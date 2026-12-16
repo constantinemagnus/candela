@@ -113,7 +113,11 @@ pub(super) fn file_name(path: &Path) -> String {
 fn is_supported_image_path(path: &Path) -> bool {
     path.extension()
         .and_then(OsStr::to_str)
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("jxl"))
+        .is_some_and(|extension| {
+            xl_view::decode::SUPPORTED_EXTENSIONS
+                .iter()
+                .any(|supported| extension.eq_ignore_ascii_case(supported))
+        })
 }
 
 fn is_hidden_path(path: &Path) -> bool {
@@ -160,7 +164,7 @@ pub(super) fn select_image_file(
     let chooser = FileDialog::new()
         .set_parent(window)
         .set_title("Open image")
-        .add_filter("Images", &["jxl"]);
+        .add_filter("Images", xl_view::decode::SUPPORTED_EXTENSIONS);
     let chooser = if let Some(folder) = current_folder {
         chooser.set_directory(folder)
     } else {

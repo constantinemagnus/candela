@@ -1,0 +1,2341 @@
+use std::io::Cursor;
+
+use moxcms::ColorProfile;
+use png::{BitDepth, ColorType as PngColorType, Encoder as PngEncoder};
+
+use super::{
+    ImageFormat, decode_file, decode_memory, decode_memory_with_rendition, detect_format,
+};
+use crate::color::{HDR_REFERENCE_WHITE_NITS, PQ_PEAK_NITS, SourceDynamicRange, pq_oetf};
+use crate::decode::{DecodeError, DecodeLimits, DecodedImage, GainMapStatus, Rendition, SourceColorEncoding};
+use crate::test_utils::{TestTempDir, fixture_path};
+
+fn limits() -> DecodeLimits {
+    DecodeLimits::from_memory_ceiling_mib(64)
+}
+
+fn assert_near(actual: f32, expected: f32, tolerance: f32, context: &str) {
+    assert!(
+        (actual - expected).abs() <= tolerance,
+        "{context}: expected {expected}, got {actual} (tolerance {tolerance})"
+    );
+}
+
+fn assert_near_f64(actual: f64, expected: f64, tolerance: f64, context: &str) {
+    assert!(
+        (actual - expected).abs() <= tolerance,
+        "{context}: expected {expected}, got {actual} (tolerance {tolerance})"
+    );
+}
+
+fn coarse_pixel(image: &DecodedImage, x: u32, y: u32) -> [f32; 4] {
+    assert_eq!(image.store.coarse_downsample(), 1);
+    let idx = (y as usize * image.width as usize + x as usize) * 4;
+    let slice = image.store.coarse_pixels();
+    [slice[idx], slice[idx + 1], slice[idx + 2], slice[idx + 3]]
+}
+
+fn canonical_pixel(image: &DecodedImage, x: u32, y: u32) -> [f32; 4] {
+    let mut row = [0.0_f32; 4];
+    image
+        .store
+        .read_canonical_row_range_rgba_f32(y, x, &mut row)
+        .expect("canonical pixel inside decoded bounds");
+    row
+}
+
+/// Encodes a simple PNG with optional extra pre-IDAT chunks.
+fn encode_png(
+    width: u32,
+    height: u32,
+    color_type: PngColorType,
+    bit_depth: BitDepth,
+    data: &[u8],
+    extra_chunks: &[([u8; 4], Vec<u8>)],
+) -> Vec<u8> {
+    let mut base = Vec::new();
+    {
+        let mut encoder = PngEncoder::new(&mut base, width, height);
+        encoder.set_color(color_type);
+        encoder.set_depth(bit_depth);
+        let mut writer = encoder.write_header().expect("valid PNG header");
+        writer.write_image_data(data).expect("valid PNG data");
+    }
+    if extra_chunks.is_empty() {
+        return base;
+    }
+    // Insert extra chunks immediately after IHDR (offset 8 + 4 + 4 + 13 + 4 = 33).
+    let insert_at = 33;
+    let mut out = Vec::with_capacity(base.len() + 256);
+    out.extend_from_slice(&base[..insert_at]);
+    for (chunk_type, payload) in extra_chunks {
+        write_png_chunk(&mut out, *chunk_type, payload);
+    }
+    out.extend_from_slice(&base[insert_at..]);
+    out
+}
+
+fn write_png_chunk(out: &mut Vec<u8>, chunk_type: [u8; 4], payload: &[u8]) {
+    let len = u32::try_from(payload.len()).expect("chunk fits u32");
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(&chunk_type);
+    out.extend_from_slice(payload);
+    let crc = crc32(chunk_type, payload);
+    out.extend_from_slice(&crc.to_be_bytes());
+}
+
+fn crc32(chunk_type: [u8; 4], payload: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFF_u32;
+    for &byte in chunk_type.iter().chain(payload.iter()) {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+/// Wraps `data` in a valid uncompressed zlib stream (stored DEFLATE blocks + Adler-32).
+fn zlib_stored(data: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x78, 0x01];
+    let chunks: Vec<&[u8]> = if data.is_empty() {
+        vec![&[]]
+    } else {
+        data.chunks(65_535).collect()
+    };
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let is_final = u8::from(idx + 1 == chunks.len());
+        let len = u16::try_from(chunk.len()).expect("chunk <= 65535");
+        out.push(is_final);
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&(!len).to_le_bytes());
+        out.extend_from_slice(chunk);
+    }
+    let mut s1 = 1_u32;
+    let mut s2 = 0_u32;
+    for &b in data {
+        s1 = (s1 + u32::from(b)) % 65_521;
+        s2 = (s2 + s1) % 65_521;
+    }
+    out.extend_from_slice(&((s2 << 16) | s1).to_be_bytes());
+    out
+}
+
+fn write_jpeg_headers(
+    out: &mut Vec<u8>,
+    width: u16,
+    height: u16,
+    app_segments: &[(u8, Vec<u8>)],
+) {
+    // SOI + Adobe APP14 (transform = 0 -> RGB so components decode without YCbCr rounding).
+    out.extend_from_slice(&[0xFF, 0xD8, 0xFF, 0xEE, 0x00, 0x0E]);
+    out.extend_from_slice(b"Adobe");
+    out.extend_from_slice(&[0x00, 0x64, 0x00, 0x00, 0x00, 0x00, 0x00]);
+    for (app_marker, payload) in app_segments {
+        let len = u16::try_from(payload.len() + 2).expect("APP segment fits u16");
+        out.extend_from_slice(&[0xFF, *app_marker]);
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(payload);
+    }
+    // DQT (table 0, all ones) + SOF0 (8-bit, 3 components, 1x1 sampling).
+    out.extend_from_slice(&[0xFF, 0xDB, 0x00, 0x43, 0x00]);
+    out.extend_from_slice(&[1_u8; 64]);
+    out.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x11, 0x08]);
+    out.extend_from_slice(&height.to_be_bytes());
+    out.extend_from_slice(&width.to_be_bytes());
+    out.extend_from_slice(&[3, 1, 0x11, 0x00, 2, 0x11, 0x00, 3, 0x11, 0x00]);
+    // DHT DC table 0 (Annex K luminance DC) + AC table 0 (EOB-only).
+    let dc_bits: [u8; 16] = [0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0];
+    let dc_vals: [u8; 12] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+    out.extend_from_slice(&[0xFF, 0xC4, 0x00, 0x1F, 0x00]);
+    out.extend_from_slice(&dc_bits);
+    out.extend_from_slice(&dc_vals);
+    let mut ac_bits = [0_u8; 16];
+    ac_bits[0] = 1;
+    out.extend_from_slice(&[0xFF, 0xC4, 0x00, 0x14, 0x10]);
+    out.extend_from_slice(&ac_bits);
+    out.push(0x00);
+    // SOS: 3 components using DC 0 / AC 0.
+    out.extend_from_slice(&[
+        0xFF, 0xDA, 0x00, 0x0C, 0x03, 0x01, 0x00, 0x02, 0x00, 0x03, 0x00, 0x00, 0x3F, 0x00,
+    ]);
+}
+
+/// Builds a valid baseline 4:4:4 RGB JPEG composed of `blocks_x` x `blocks_y`
+/// solid-color 8x8 MCUs and optional APP segments.
+fn encode_solid_blocks_jpeg(
+    blocks_x: u16,
+    blocks_y: u16,
+    block_rgb: &[[u8; 3]],
+    app_segments: &[(u8, Vec<u8>)],
+) -> Vec<u8> {
+    assert_eq!(block_rgb.len(), usize::from(blocks_x) * usize::from(blocks_y));
+    let mut out = Vec::new();
+    write_jpeg_headers(&mut out, blocks_x * 8, blocks_y * 8, app_segments);
+
+    let dc_codes: [(u16, u8); 12] = [
+        (0b00, 2),
+        (0b010, 3),
+        (0b011, 3),
+        (0b100, 3),
+        (0b101, 3),
+        (0b110, 3),
+        (0b1110, 4),
+        (0b1_1110, 5),
+        (0b11_1110, 6),
+        (0b111_1110, 7),
+        (0b1111_1110, 8),
+        (0b1_1111_1110, 9),
+    ];
+    let mut bit_buf = 0_u32;
+    let mut bit_count = 0_u8;
+    let push_bits = |bits: u16, len: u8, bit_buf: &mut u32, bit_count: &mut u8, dst: &mut Vec<u8>| {
+        *bit_buf = (*bit_buf << len) | u32::from(bits);
+        *bit_count += len;
+        while *bit_count >= 8 {
+            *bit_count -= 8;
+            let byte = ((*bit_buf >> *bit_count) & 0xFF) as u8;
+            dst.push(byte);
+            if byte == 0xFF {
+                dst.push(0x00);
+            }
+        }
+    };
+    let mut prev_dc = [0_i32; 3];
+    for rgb in block_rgb {
+        for (c, &sample) in rgb.iter().enumerate() {
+            let dc = (i32::from(sample) - 128) * 8;
+            let diff = dc - prev_dc[c];
+            prev_dc[c] = dc;
+            let abs_diff = diff.unsigned_abs();
+            let category = if abs_diff == 0 {
+                0_usize
+            } else {
+                (32 - abs_diff.leading_zeros()) as usize
+            };
+            let (code, code_len) = dc_codes[category];
+            push_bits(code, code_len, &mut bit_buf, &mut bit_count, &mut out);
+            if category > 0 {
+                let raw = if diff > 0 {
+                    diff
+                } else {
+                    (1_i32 << category) - 1 + diff
+                };
+                let extra = u16::try_from(raw).expect("JPEG DC extra bits fit u16");
+                let cat_bits = u8::try_from(category).expect("JPEG category <= 11");
+                push_bits(extra, cat_bits, &mut bit_buf, &mut bit_count, &mut out);
+            }
+            push_bits(0, 1, &mut bit_buf, &mut bit_count, &mut out);
+        }
+    }
+    if bit_count > 0 {
+        let pad = 8 - bit_count;
+        push_bits(
+            (1_u16 << pad) - 1,
+            pad,
+            &mut bit_buf,
+            &mut bit_count,
+            &mut out,
+        );
+    }
+    out.extend_from_slice(&[0xFF, 0xD9]);
+    out
+}
+
+/// Builds a minimal little-endian TIFF EXIF payload with `Orientation` and `Make`.
+fn build_exif_tiff(orientation: u16, make: &str) -> Vec<u8> {
+    let mut data = vec![b'I', b'I', 42, 0, 8, 0, 0, 0];
+    // IFD0: 2 entries (Make 0x010F, Orientation 0x0112).
+    data.extend_from_slice(&2_u16.to_le_bytes());
+    let entry_start = data.len();
+    data.resize(entry_start + 2 * 12 + 4, 0);
+    let make_offset = u32::try_from(data.len()).expect("offset fits u32");
+    data.extend_from_slice(make.as_bytes());
+    data.push(0);
+    let make_len = u32::try_from(make.len() + 1).expect("len fits u32");
+    // Entry 0: Make (ASCII = 2)
+    data[entry_start..entry_start + 2].copy_from_slice(&0x010F_u16.to_le_bytes());
+    data[entry_start + 2..entry_start + 4].copy_from_slice(&2_u16.to_le_bytes());
+    data[entry_start + 4..entry_start + 8].copy_from_slice(&make_len.to_le_bytes());
+    data[entry_start + 8..entry_start + 12].copy_from_slice(&make_offset.to_le_bytes());
+    // Entry 1: Orientation (SHORT = 3, count = 1, inline value)
+    let e1 = entry_start + 12;
+    data[e1..e1 + 2].copy_from_slice(&0x0112_u16.to_le_bytes());
+    data[e1 + 2..e1 + 4].copy_from_slice(&3_u16.to_le_bytes());
+    data[e1 + 4..e1 + 8].copy_from_slice(&1_u32.to_le_bytes());
+    data[e1 + 8..e1 + 10].copy_from_slice(&orientation.to_le_bytes());
+    data
+}
+
+#[test]
+fn magic_byte_dispatch_overrides_wrong_or_missing_extension_and_preserves_jxl() {
+    let png_bytes = encode_png(2, 2, PngColorType::Rgb, BitDepth::Eight, &[255; 12], &[]);
+    assert_eq!(detect_format(&png_bytes, None), Some(ImageFormat::Png));
+
+    let dir = TestTempDir::new("xl-view-magic-dispatch");
+    let misnamed = dir.path().join("actually_png.jxl");
+    let extensionless = dir.path().join("no_extension_file");
+    std::fs::write(&misnamed, &png_bytes).expect("write misnamed PNG");
+    std::fs::write(&extensionless, &png_bytes).expect("write extensionless PNG");
+
+    for path in [&misnamed, &extensionless] {
+        let decoded = decode_file(path, limits()).expect("PNG decodes regardless of extension");
+        assert_eq!((decoded.width, decoded.height), (2, 2));
+        assert_eq!(decoded.source_dynamic_range, SourceDynamicRange::Sdr);
+        let px = coarse_pixel(&decoded, 0, 0);
+        assert_near(px[0], 1.0, 1.0e-4, "white R");
+        assert_near(px[1], 1.0, 1.0e-4, "white G");
+        assert_near(px[2], 1.0, 1.0e-4, "white B");
+    }
+
+    // Zero JXL regression: sRGB, PQ, and gain-map fixtures keep exact behavior.
+    let srgb_jxl = decode_file(&fixture_path("test_pattern-sRGB.jxl"), limits()).expect("sRGB JXL");
+    assert_eq!(srgb_jxl.source_dynamic_range, SourceDynamicRange::Sdr);
+    assert!(!srgb_jxl.hdr_source);
+
+    let pq_jxl = decode_file(&fixture_path("test_pattern-PQ.jxl"), limits()).expect("PQ JXL");
+    assert_eq!(pq_jxl.source_dynamic_range, SourceDynamicRange::Pq);
+    assert!(pq_jxl.hdr_source);
+
+    let gm_bytes = std::fs::read(fixture_path("test_pattern-gain-map.jxl")).expect("gain map JXL");
+    let hdr_rendition =
+        decode_memory_with_rendition(&gm_bytes, limits(), Rendition::Hdr).expect("GM HDR");
+    assert!(matches!(
+        hdr_rendition.gain_map,
+        Some(GainMapStatus::Applied { .. })
+    ));
+    assert!(hdr_rendition.hdr_source);
+    let sdr_rendition =
+        decode_memory_with_rendition(&gm_bytes, limits(), Rendition::Sdr).expect("GM SDR");
+    assert!(matches!(
+        sdr_rendition.gain_map,
+        Some(GainMapStatus::Available { .. })
+    ));
+    assert!(!sdr_rendition.hdr_source);
+}
+
+#[test]
+fn jpeg_exif_orientation_rotates_90_and_270_with_correct_corners() {
+    // 16x8 image: left 8x8 block is pure red, right 8x8 block is pure blue.
+    let blocks = [[255, 0, 0], [0, 0, 255]];
+
+    let make_app1 = |orientation: u16| {
+        let mut payload = b"Exif\0\0".to_vec();
+        payload.extend_from_slice(&build_exif_tiff(orientation, "CamCo"));
+        (0xE1_u8, payload)
+    };
+
+    // Orientation 6 (90° CW): 16x8 -> 8x16; left (red) rotates to top, right (blue) to bottom.
+    let jpeg_90 = encode_solid_blocks_jpeg(2, 1, &blocks, &[make_app1(6)]);
+    let img_90 = decode_memory(&jpeg_90, limits()).expect("decode 90 CW JPEG");
+    assert_eq!((img_90.width, img_90.height), (8, 16));
+    assert_eq!(
+        img_90.metadata.exif.as_ref().and_then(|e| e.camera_make.as_deref()),
+        Some("CamCo")
+    );
+    let top = coarse_pixel(&img_90, 4, 2);
+    let bottom = coarse_pixel(&img_90, 4, 12);
+    assert!(top[0] > 0.5 && top[2] < 0.05, "top should be red: {top:?}");
+    assert!(bottom[2] > 0.7 && bottom[0] < 0.1, "bottom should be blue: {bottom:?}");
+
+    // Orientation 8 (270° CW): 16x8 -> 8x16; right (blue) rotates to top, left (red) to bottom.
+    let jpeg_270 = encode_solid_blocks_jpeg(2, 1, &blocks, &[make_app1(8)]);
+    let img_270 = decode_memory(&jpeg_270, limits()).expect("decode 270 CW JPEG");
+    assert_eq!((img_270.width, img_270.height), (8, 16));
+    let top = coarse_pixel(&img_270, 4, 2);
+    let bottom = coarse_pixel(&img_270, 4, 12);
+    assert!(top[2] > 0.7 && top[0] < 0.1, "top should be blue: {top:?}");
+    assert!(bottom[0] > 0.5 && bottom[2] < 0.05, "bottom should be red: {bottom:?}");
+}
+
+#[test]
+fn display_p3_icc_profile_transforms_primaries_to_linear_bt2020() {
+    let p3_icc = ColorProfile::new_display_p3()
+        .encode()
+        .expect("encode Display P3 ICC");
+
+    // 1. JPEG with APP2 ICC_PROFILE chunk + saturated red (255, 0, 0).
+    let mut app2_icc = b"ICC_PROFILE\0".to_vec();
+    app2_icc.push(1);
+    app2_icc.push(1);
+    app2_icc.extend_from_slice(&p3_icc);
+    let jpeg_p3 = encode_solid_blocks_jpeg(1, 1, &[[255, 0, 0]], &[(0xE2, app2_icc)]);
+    let decoded_p3 = decode_memory(&jpeg_p3, limits()).expect("decode P3 JPEG");
+    assert!(matches!(
+        decoded_p3.metadata.color_encoding,
+        SourceColorEncoding::Icc { .. }
+    ));
+
+    // Compare against untagged sRGB JPEG of the same (255, 0, 0).
+    let jpeg_srgb = encode_solid_blocks_jpeg(1, 1, &[[255, 0, 0]], &[]);
+    let decoded_srgb = decode_memory(&jpeg_srgb, limits()).expect("decode sRGB JPEG");
+
+    let p3_red = coarse_pixel(&decoded_p3, 4, 4);
+    let srgb_red = coarse_pixel(&decoded_srgb, 4, 4);
+    // Display P3 red in linear BT.2020 has R ~ 0.7538, vs sRGB red R ~ 0.6274.
+    assert_near(srgb_red[0], 0.6274, 0.01, "sRGB red in BT.2020");
+    assert_near(p3_red[0], 0.7538, 0.015, "Display P3 red in BT.2020");
+    assert!(
+        p3_red[0] > srgb_red[0] + 0.10,
+        "Display P3 red ({p3_red:?}) must exceed sRGB red ({srgb_red:?}) in BT.2020"
+    );
+}
+
+#[test]
+fn hdr_cicp_pq_png_beats_iccp_and_produces_expected_linear_nits() {
+    // Encode 1,000-nit BT.2020 white in 16-bit PQ.
+    let target_nits = 1_000.0_f32;
+    let pq_signal = pq_oetf(target_nits / PQ_PEAK_NITS);
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let code = (pq_signal * 65_535.0).round() as u16;
+    let mut pixel_bytes = Vec::with_capacity(4 * 6);
+    for _ in 0..4 {
+        for _ in 0..3 {
+            pixel_bytes.extend_from_slice(&code.to_be_bytes());
+        }
+    }
+
+    // Include cICP (BT.2020=9, PQ=16, Identity=0, full_range=1), cLLi (1000 nits),
+    // mDCv (4000 nits), AND an sRGB iCCP chunk to verify cICP > iCCP precedence
+    // and mDCv > cLLi intensity_target precedence.
+    let cicp_payload = vec![9_u8, 16, 0, 1];
+    let mut clli_payload = Vec::new();
+    clli_payload.extend_from_slice(&(1_000_u32 * 10_000).to_be_bytes());
+    clli_payload.extend_from_slice(&(400_u32 * 10_000).to_be_bytes());
+    let mut mdcv_payload = Vec::with_capacity(24);
+    for coord in [35_400_u16, 14_600, 8_500, 39_850, 6_550, 2_300, 15_635, 16_450] {
+        mdcv_payload.extend_from_slice(&coord.to_be_bytes());
+    }
+    mdcv_payload.extend_from_slice(&(4_000_u32 * 10_000).to_be_bytes());
+    mdcv_payload.extend_from_slice(&50_u32.to_be_bytes());
+    let srgb_icc = ColorProfile::new_srgb().encode().expect("encode sRGB ICC");
+    let mut iccp_payload = b"sRGB\0\0".to_vec();
+    iccp_payload.extend_from_slice(&zlib_stored(&srgb_icc));
+
+    let png_bytes = encode_png(
+        2,
+        2,
+        PngColorType::Rgb,
+        BitDepth::Sixteen,
+        &pixel_bytes,
+        &[
+            (*b"cICP", cicp_payload),
+            (*b"cLLI", clli_payload),
+            (*b"mDCV", mdcv_payload),
+            (*b"iCCP", iccp_payload),
+        ],
+    );
+
+    let decoded = decode_memory(&png_bytes, limits()).expect("decode PQ cICP PNG");
+    assert_eq!(decoded.source_dynamic_range, SourceDynamicRange::Pq);
+    assert!(decoded.hdr_source);
+    assert_near_f64(
+        decoded.intensity_target.nits(),
+        4_000.0,
+        0.5,
+        "mDCv intensity target",
+    );
+    assert!(matches!(
+        decoded.metadata.color_encoding,
+        SourceColorEncoding::Enumerated { ref transfer_function, .. } if transfer_function == "PQ"
+    ));
+
+    let expected_linear = target_nits / HDR_REFERENCE_WHITE_NITS;
+    let px = coarse_pixel(&decoded, 0, 0);
+    assert_near(px[0], expected_linear, 0.01, "PQ linear R");
+    assert_near(px[1], expected_linear, 0.01, "PQ linear G");
+    assert_near(px[2], expected_linear, 0.01, "PQ linear B");
+    assert_near_f64(
+        decoded.source_peak.nits(),
+        f64::from(target_nits),
+        2.0,
+        "PQ source peak nits",
+    );
+}
+
+#[test]
+fn linear_exr_handles_highlights_rec709_conversion_associated_alpha_and_nan_safety() {
+    use exr::prelude::{
+        Encoding, Image, Layer, LayerAttributes, SpecificChannels, Vec2, WritableImage,
+    };
+
+    // 4x1 RGBA f32 OpenEXR (no chromaticities -> Rec.709 default; associated alpha by spec):
+    // x=0: bright Rec.709 red (4.0, 0.0, 0.0, 1.0)
+    // x=1: associated-alpha 50% white (0.5, 0.5, 0.5, 0.5) -> straight white 1.0, premult 0.5
+    // x=2: non-finite (NaN, +Inf, -Inf, 1.0) -> sanitized cleanly
+    // x=3: negative out-of-gamut (-0.2, 0.5, 0.5, 1.0) -> preserved finite
+    let source_pixels: [(f32, f32, f32, f32); 4] = [
+        (4.0, 0.0, 0.0, 1.0),
+        (0.5, 0.5, 0.5, 0.5),
+        (f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1.0),
+        (-0.2, 0.5, 0.5, 1.0),
+    ];
+    let channels = SpecificChannels::rgba(|Vec2(x, _y)| source_pixels[x]);
+    let layer = Layer::new(
+        (4, 1),
+        LayerAttributes::named("main"),
+        Encoding::UNCOMPRESSED,
+        channels,
+    );
+    let image = Image::from_layer(layer);
+    let mut exr_bytes = Vec::new();
+    image
+        .write()
+        .to_buffered(Cursor::new(&mut exr_bytes))
+        .expect("encode EXR");
+
+    let decoded = decode_memory(&exr_bytes, limits()).expect("decode EXR");
+    assert_eq!((decoded.width, decoded.height), (4, 1));
+    assert_eq!(decoded.source_dynamic_range, SourceDynamicRange::Linear);
+    assert!(decoded.hdr_source);
+    assert!(decoded.store.coarse_pixels().iter().all(|v| v.is_finite()));
+
+    // Pixel 0: Rec.709 red (4, 0, 0) -> BT.2020 (~2.5096, ~0.2764, ~0.0656).
+    let p0 = coarse_pixel(&decoded, 0, 0);
+    assert_near(p0[0], 4.0 * 0.627_403_9, 1.0e-3, "EXR Rec.709->BT.2020 R");
+    assert_near(p0[1], 4.0 * 0.069_097_3, 1.0e-3, "EXR Rec.709->BT.2020 G");
+    assert_near(p0[2], 4.0 * 0.016_391_4, 1.0e-3, "EXR Rec.709->BT.2020 B");
+
+    // Pixel 1: EXR associated alpha -> straight coarse preview (1.0), premult canonical (0.5),
+    // NOT double-premultiplied (0.25).
+    let p1_coarse = coarse_pixel(&decoded, 1, 0);
+    assert_near(p1_coarse[0], 1.0, 1.0e-3, "EXR straight coarse R");
+    assert_near(p1_coarse[3], 0.5, 1.0e-3, "EXR straight coarse A");
+    let p1_canonical = canonical_pixel(&decoded, 1, 0);
+    assert_near(p1_canonical[0], 0.5, 2.0e-3, "EXR premult canonical R");
+    assert_near(p1_canonical[3], 0.5, 2.0e-3, "EXR premult canonical A");
+
+    // Pixel 2 & 3: finite canonical samples after NaN/Inf/negative input.
+    let p2 = canonical_pixel(&decoded, 2, 0);
+    assert!(p2.iter().all(|v| v.is_finite()), "sanitized pixel 2: {p2:?}");
+    let p3 = canonical_pixel(&decoded, 3, 0);
+    assert!(p3.iter().all(|v| v.is_finite()), "negative pixel 3: {p3:?}");
+}
+
+#[test]
+fn radiance_hdr_applies_exposure_and_detects_linear_hdr_highlights() {
+    // Radiance RGBE encoding: value = (mantissa / 256) * 2^(exp - 128).
+    // Raw (128, 128, 128, 132) = 0.5 * 2^4 = 8.0. With EXPOSURE=2.0 -> radiance = 4.0.
+    let mut hdr = b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\nEXPOSURE=2.0\n\n-Y 1 +X 2\n".to_vec();
+    hdr.extend_from_slice(&[128, 128, 128, 132]); // pixel 0: 8.0 / 2.0 = 4.0
+    hdr.extend_from_slice(&[128, 128, 128, 129]); // pixel 1: 1.0 / 2.0 = 0.5
+
+    let decoded = decode_memory(&hdr, limits()).expect("decode Radiance HDR");
+    assert_eq!((decoded.width, decoded.height), (2, 1));
+    assert_eq!(decoded.source_dynamic_range, SourceDynamicRange::Linear);
+    assert!(decoded.hdr_source);
+
+    let p0 = coarse_pixel(&decoded, 0, 0);
+    let p1 = coarse_pixel(&decoded, 1, 0);
+    assert_near(p0[0], 4.0, 1.0e-3, "HDR pixel 0 R");
+    assert_near(p1[0], 0.5, 1.0e-3, "HDR pixel 1 R");
+    assert_near_f64(
+        decoded.source_peak.nits(),
+        4.0 * f64::from(HDR_REFERENCE_WHITE_NITS),
+        2.0,
+        "HDR peak nits",
+    );
+}
+
+#[test]
+fn webp_tiff_and_qoi_handle_grayscale_alpha_modes_and_linear_flags() {
+    // 1. WebP RGBA (lossless).
+    let mut webp_bytes = Vec::new();
+    let webp_pixels = [255_u8, 255, 255, 128, 0, 0, 0, 255];
+    image_webp::WebPEncoder::new(&mut webp_bytes)
+        .encode(&webp_pixels, 2, 1, image_webp::ColorType::Rgba8)
+        .expect("encode WebP");
+    let webp = decode_memory(&webp_bytes, limits()).expect("decode WebP");
+    assert_eq!((webp.width, webp.height), (2, 1));
+    let wp0_coarse = coarse_pixel(&webp, 0, 0);
+    let wp0_canon = canonical_pixel(&webp, 0, 0);
+    assert_near(wp0_coarse[0], 1.0, 1.0e-3, "WebP straight coarse R");
+    assert_near(wp0_coarse[3], 128.0 / 255.0, 2.0e-3, "WebP straight coarse A");
+    assert_near(wp0_canon[0], 128.0 / 255.0, 3.0e-3, "WebP premult canonical R");
+
+    // 2. TIFF grayscale 8-bit.
+    let mut tiff_gray_bytes = Vec::new();
+    {
+        let mut enc = tiff::encoder::TiffEncoder::new(Cursor::new(&mut tiff_gray_bytes))
+            .expect("create TIFF encoder");
+        enc.write_image::<tiff::encoder::colortype::Gray8>(2, 1, &[255, 0])
+            .expect("encode gray TIFF");
+    }
+    let tiff_gray = decode_memory(&tiff_gray_bytes, limits()).expect("decode gray TIFF");
+    assert_eq!((tiff_gray.width, tiff_gray.height), (2, 1));
+    assert_near(coarse_pixel(&tiff_gray, 0, 0)[0], 1.0, 1.0e-4, "TIFF gray white");
+    assert_near(coarse_pixel(&tiff_gray, 1, 0)[0], 0.0, 1.0e-4, "TIFF gray black");
+
+    // 3. TIFF RGBA with ExtraSamples = 1 (Associated) vs 2 (Unassociated).
+    // Pixel: sRGB ~50% premultiplied white (128, 128, 128, 128) vs straight white (255, 255, 255, 128).
+    let encode_tiff_rgba = |extra_sample: u16, px: [u8; 4]| {
+        let mut bytes = Vec::new();
+        let mut enc =
+            tiff::encoder::TiffEncoder::new(Cursor::new(&mut bytes)).expect("TIFF encoder");
+        let mut img = enc
+            .new_image::<tiff::encoder::colortype::RGBA8>(1, 1)
+            .expect("TIFF RGBA image");
+        img.encoder()
+            .write_tag(tiff::tags::Tag::ExtraSamples, &[extra_sample][..])
+            .expect("write ExtraSamples");
+        img.write_data(&px).expect("write TIFF RGBA data");
+        bytes
+    };
+    let tiff_assoc = decode_memory(&encode_tiff_rgba(1, [128, 128, 128, 128]), limits())
+        .expect("decode associated-alpha TIFF");
+    let tiff_straight = decode_memory(&encode_tiff_rgba(2, [255, 255, 255, 128]), limits())
+        .expect("decode straight-alpha TIFF");
+    // Both represent straight white (1.0) at ~50% alpha: coarse must be ~1.0, canonical ~0.5.
+    assert_near(coarse_pixel(&tiff_assoc, 0, 0)[0], 1.0, 1.0e-2, "TIFF assoc coarse R");
+    assert_near(canonical_pixel(&tiff_assoc, 0, 0)[0], 0.5, 2.0e-2, "TIFF assoc canonical R");
+    assert_near(coarse_pixel(&tiff_straight, 0, 0)[0], 1.0, 1.0e-2, "TIFF straight coarse R");
+    assert_near(canonical_pixel(&tiff_straight, 0, 0)[0], 0.5, 2.0e-2, "TIFF straight canonical R");
+
+    // 4. QOI sRGB vs Linear flags.
+    let qoi_srgb_bytes = qoi::Encoder::new(&[128_u8, 128, 128], 1, 1)
+        .expect("QOI sRGB encoder")
+        .with_colorspace(qoi::ColorSpace::Srgb)
+        .encode_to_vec()
+        .expect("encode QOI sRGB");
+    let qoi_srgb = decode_memory(&qoi_srgb_bytes, limits()).expect("decode QOI sRGB");
+    assert_eq!(qoi_srgb.source_dynamic_range, SourceDynamicRange::Sdr);
+    assert_near(coarse_pixel(&qoi_srgb, 0, 0)[0], 0.2159, 2.0e-3, "QOI sRGB mid-gray");
+
+    let qoi_linear_bytes = qoi::Encoder::new(&[128_u8, 128, 128, 128], 1, 1)
+        .expect("QOI Linear encoder")
+        .with_colorspace(qoi::ColorSpace::Linear)
+        .encode_to_vec()
+        .expect("encode QOI Linear");
+    let qoi_linear = decode_memory(&qoi_linear_bytes, limits()).expect("decode QOI Linear");
+    assert_eq!(qoi_linear.source_dynamic_range, SourceDynamicRange::Linear);
+    assert!(!qoi_linear.hdr_source);
+    assert_near(
+        coarse_pixel(&qoi_linear, 0, 0)[0],
+        128.0 / 255.0,
+        2.0e-3,
+        "QOI linear coarse R",
+    );
+    assert_near(
+        canonical_pixel(&qoi_linear, 0, 0)[0],
+        (128.0 / 255.0) * (128.0 / 255.0),
+        3.0e-3,
+        "QOI linear premult canonical R",
+    );
+}
+
+#[test]
+fn preallocation_memory_limits_reject_oversized_headers() {
+    // 256x256 PNG needs > 512 KiB canonical storage; reject cleanly under a 1 KiB ceiling.
+    let data = vec![0_u8; 256 * 256 * 3];
+    let png_bytes = encode_png(256, 256, PngColorType::Rgb, BitDepth::Eight, &data, &[]);
+    let tiny_limits = DecodeLimits {
+        memory_ceiling_bytes: 1024,
+    };
+    let result = decode_memory(&png_bytes, tiny_limits);
+    assert!(
+        matches!(
+            result,
+            Err(DecodeError::OutputMemoryLimit { .. } | DecodeError::DecoderMemoryLimit { .. })
+        ),
+        "expected memory limit error, got {result:?}"
+    );
+}
+
+
+// ---------------------------------------------------------------------------
+// Phase 2 tests: Ultra HDR JPEG, AVIF, and HEIC / Apple HDR gain maps
+// ---------------------------------------------------------------------------
+
+struct TestIsoChannel {
+    gain_min: (i32, u32),
+    gain_max: (i32, u32),
+    gamma: (u32, u32),
+    base_offset: (i32, u32),
+    alt_offset: (i32, u32),
+}
+
+/// Encodes an ISO 21496-1 v0 metadata block (starting at `minimum_version`).
+fn encode_iso21496_v0(
+    use_base_color_space: bool,
+    base_headroom: (u32, u32),
+    alternate_headroom: (u32, u32),
+    channels: &[TestIsoChannel],
+) -> Vec<u8> {
+    assert!(channels.len() == 1 || channels.len() == 3);
+    let mut out = Vec::new();
+    out.extend_from_slice(&0_u16.to_be_bytes()); // minimum_version
+    out.extend_from_slice(&0_u16.to_be_bytes()); // writer_version
+    let mut flags = 0_u8;
+    if channels.len() == 3 {
+        flags |= 0x80;
+    }
+    if use_base_color_space {
+        flags |= 0x40;
+    }
+    out.push(flags);
+    out.extend_from_slice(&base_headroom.0.to_be_bytes());
+    out.extend_from_slice(&base_headroom.1.to_be_bytes());
+    out.extend_from_slice(&alternate_headroom.0.to_be_bytes());
+    out.extend_from_slice(&alternate_headroom.1.to_be_bytes());
+    for ch in channels {
+        out.extend_from_slice(&ch.gain_min.0.to_be_bytes());
+        out.extend_from_slice(&ch.gain_min.1.to_be_bytes());
+        out.extend_from_slice(&ch.gain_max.0.to_be_bytes());
+        out.extend_from_slice(&ch.gain_max.1.to_be_bytes());
+        out.extend_from_slice(&ch.gamma.0.to_be_bytes());
+        out.extend_from_slice(&ch.gamma.1.to_be_bytes());
+        out.extend_from_slice(&ch.base_offset.0.to_be_bytes());
+        out.extend_from_slice(&ch.base_offset.1.to_be_bytes());
+        out.extend_from_slice(&ch.alt_offset.0.to_be_bytes());
+        out.extend_from_slice(&ch.alt_offset.1.to_be_bytes());
+    }
+    out
+}
+
+/// Builds a two-image APP2 `MPF\0` segment pointing to a secondary JPEG that
+/// immediately follows the primary JPEG.
+fn build_mpf_app2(primary_len: u32, secondary_len: u32, mpf_origin: u32) -> (u8, Vec<u8>) {
+    let mut tiff = Vec::new();
+    // Little-endian TIFF header + IFD at offset 8.
+    tiff.extend_from_slice(b"II\x2a\x00");
+    tiff.extend_from_slice(&8_u32.to_le_bytes());
+    // IFD: 2 entries (0xB001 NumberOfImages, 0xB002 MPEntry).
+    tiff.extend_from_slice(&2_u16.to_le_bytes());
+    // Entry 0: 0xB001 = 2
+    tiff.extend_from_slice(&0xB001_u16.to_le_bytes());
+    tiff.extend_from_slice(&4_u16.to_le_bytes());
+    tiff.extend_from_slice(&1_u32.to_le_bytes());
+    tiff.extend_from_slice(&2_u32.to_le_bytes());
+    // Entry 1: 0xB002 -> 32 bytes right after IFD (offset = 8 + 2 + 24 + 4 = 38).
+    tiff.extend_from_slice(&0xB002_u16.to_le_bytes());
+    tiff.extend_from_slice(&7_u16.to_le_bytes());
+    tiff.extend_from_slice(&32_u32.to_le_bytes());
+    tiff.extend_from_slice(&38_u32.to_le_bytes());
+    tiff.extend_from_slice(&0_u32.to_le_bytes()); // next IFD
+    // MP Entry 0 (primary): attrs, size, offset=0, deps=0
+    tiff.extend_from_slice(&0x0003_0000_u32.to_le_bytes());
+    tiff.extend_from_slice(&primary_len.to_le_bytes());
+    tiff.extend_from_slice(&0_u32.to_le_bytes());
+    tiff.extend_from_slice(&0_u32.to_le_bytes());
+    // MP Entry 1 (gain map): attrs, size, relative offset from mpf_origin
+    let rel_offset = primary_len
+        .checked_sub(mpf_origin)
+        .expect("primary JPEG larger than MPF offset");
+    tiff.extend_from_slice(&0_u32.to_le_bytes());
+    tiff.extend_from_slice(&secondary_len.to_le_bytes());
+    tiff.extend_from_slice(&rel_offset.to_le_bytes());
+    tiff.extend_from_slice(&0_u32.to_le_bytes());
+
+    let mut payload = b"MPF\0".to_vec();
+    payload.extend_from_slice(&tiff);
+    (0xE2, payload)
+}
+
+/// Builds an Ultra HDR JPEG with ISO 21496-1 APP2 + MPF and optional primary
+/// extra APP segments (such as EXIF orientation or Display P3 ICC).
+fn build_ultrahdr_iso_jpeg(
+    blocks_x: u16,
+    blocks_y: u16,
+    base_blocks: &[[u8; 3]],
+    gm_blocks: &[[u8; 3]],
+    iso_meta: &[u8],
+    extra_primary_apps: &[(u8, Vec<u8>)],
+) -> Vec<u8> {
+    let mut gm_app2 = b"urn:iso:std:iso:ts:21496:-1\0".to_vec();
+    gm_app2.extend_from_slice(iso_meta);
+    let gm_jpeg = encode_solid_blocks_jpeg(blocks_x, blocks_y, gm_blocks, &[(0xE2, gm_app2)]);
+    let gm_len = u32::try_from(gm_jpeg.len()).expect("gain map JPEG fits u32");
+
+    // Primary carries a 4-byte ISO 21496-1 version stub + MPF directory.
+    let mut stub_app2 = b"urn:iso:std:iso:ts:21496:-1\0".to_vec();
+    stub_app2.extend_from_slice(&[0, 0, 0, 0]);
+
+    // First pass with placeholder MPF to find exact primary length and MPF origin.
+    let mut apps_pass1 = extra_primary_apps.to_vec();
+    apps_pass1.push((0xE2, stub_app2.clone()));
+    apps_pass1.push(build_mpf_app2(10_000, gm_len, 100));
+    let primary_pass1 = encode_solid_blocks_jpeg(blocks_x, blocks_y, base_blocks, &apps_pass1);
+    let mpf_sig_pos = primary_pass1
+        .windows(4)
+        .position(|w| w == b"MPF\0")
+        .expect("MPF marker present");
+    let mpf_origin = u32::try_from(mpf_sig_pos + 4).expect("MPF origin fits u32");
+    let primary_len = u32::try_from(primary_pass1.len()).expect("primary JPEG fits u32");
+
+    let mut apps_final = extra_primary_apps.to_vec();
+    apps_final.push((0xE2, stub_app2));
+    apps_final.push(build_mpf_app2(primary_len, gm_len, mpf_origin));
+    let mut combined = encode_solid_blocks_jpeg(blocks_x, blocks_y, base_blocks, &apps_final);
+    assert_eq!(combined.len(), primary_len as usize);
+    combined.extend_from_slice(&gm_jpeg);
+    combined
+}
+
+#[test]
+fn ultrahdr_iso21496_jpeg_reconstructs_in_base_space_with_orientation() {
+    // 16x8 Display P3 JPEG rotated 90° CW via EXIF Orientation 6 (secondary gain
+    // map omits EXIF). Left 8x8 block is pure P3 red (255, 0, 0) with max gain
+    // (+2 stops = 4x); right 8x8 block is neutral mid-gray with zero gain (1x).
+    //
+    // Using a non-zero `base_offset = 0.25` and `alternate_offset = 0.25` makes
+    // linear base-space (Display P3) reconstruction measurably distinct from
+    // linear BT.2020-space reconstruction:
+    //   In linear Display P3: R_p3 = (1.0 + 0.25)*4 - 0.25 = 4.75,
+    //                         G_p3 = (0.0 + 0.25)*4 - 0.25 = 0.75,
+    //                         B_p3 = (0.0 + 0.25)*4 - 0.25 = 0.75.
+    //   Converting [4.75, 0.75, 0.75] P3 -> BT.2020 yields a different G/B than
+    //   converting [1, 0, 0] P3 -> BT.2020 first and then applying +0.25 offset!
+    let p3_icc = ColorProfile::new_display_p3()
+        .encode()
+        .expect("encode Display P3 ICC");
+    let mut icc_app2 = b"ICC_PROFILE\0".to_vec();
+    icc_app2.push(1);
+    icc_app2.push(1);
+    icc_app2.extend_from_slice(&p3_icc);
+
+    let mut exif_app1 = b"Exif\0\0".to_vec();
+    exif_app1.extend_from_slice(&build_exif_tiff(6, "UltraCam"));
+
+    let iso_meta = encode_iso21496_v0(
+        true,
+        (0, 1),
+        (2, 1),
+        &[TestIsoChannel {
+            gain_min: (0, 1),
+            gain_max: (2, 1),
+            gamma: (1, 1),
+            base_offset: (1, 4),
+            alt_offset: (1, 4),
+        }],
+    );
+    let file = build_ultrahdr_iso_jpeg(
+        2,
+        1,
+        &[[255, 0, 0], [188, 188, 188]],
+        &[[255, 255, 255], [0, 0, 0]],
+        &iso_meta,
+        &[(0xE1, exif_app1), (0xE2, icc_app2)],
+    );
+
+    // 1. SDR rendition leaves SDR base untouched and reports Available.
+    let sdr = decode_memory_with_rendition(&file, limits(), Rendition::Sdr)
+        .expect("decode Ultra HDR JPEG SDR");
+    assert_eq!((sdr.width, sdr.height), (8, 16));
+    assert!(!sdr.hdr_source);
+    assert_eq!(
+        sdr.gain_map,
+        Some(GainMapStatus::Available {
+            base: Rendition::Sdr
+        })
+    );
+    assert_near_f64(
+        sdr.source_peak.nits(),
+        f64::from(HDR_REFERENCE_WHITE_NITS),
+        0.5,
+        "Ultra HDR SDR peak",
+    );
+
+    // 2. HDR rendition applies gain map in linear Display P3 before BT.2020,
+    // and rotates both base and gain map 90° CW -> red boosted block at top!
+    let hdr = decode_memory_with_rendition(&file, limits(), Rendition::Hdr)
+        .expect("decode Ultra HDR JPEG HDR");
+    assert_eq!((hdr.width, hdr.height), (8, 16));
+    assert!(hdr.hdr_source);
+    assert!(
+        hdr.source_peak.nits() > f64::from(HDR_REFERENCE_WHITE_NITS) * 3.0,
+        "expected HDR peak well above 203 nits, got {}",
+        hdr.source_peak.nits()
+    );
+    assert!(matches!(
+        hdr.gain_map,
+        Some(GainMapStatus::Applied {
+            base: Rendition::Sdr,
+            headroom_stops
+        }) if (headroom_stops - 2.0).abs() < 1.0e-4
+    ));
+
+    // Top block (y=2) is the boosted Display P3 red block -> linear P3 [4.75, 0.75, 0.75].
+    // Independent ITU-R/CSS Color 4 Display P3 -> BT.2020/D65 reference coordinates:
+    // [3.76533, 0.93298, 0.74516].
+    let top = coarse_pixel(&hdr, 4, 2);
+    assert_near(top[0], 3.765_33, 0.05, "Ultra HDR P3-base top R");
+    assert_near(top[1], 0.932_98, 0.03, "Ultra HDR P3-base top G");
+    assert_near(top[2], 0.745_16, 0.03, "Ultra HDR P3-base top B");
+
+    // Bottom block (y=12) had gain=0 -> 1x boost, staying SDR (~0.5 linear gray).
+    let bottom = coarse_pixel(&hdr, 4, 12);
+    assert!(
+        bottom[0] > 0.3 && bottom[0] < 0.7,
+        "unboosted bottom block should stay SDR gray: {bottom:?}"
+    );
+}
+
+#[test]
+fn ultrahdr_legacy_hdrgm_xmp_jpeg_supports_sdr_and_hdr_renditions() {
+    let gm_xmp = concat!(
+        "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">",
+        "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">",
+        "<rdf:Description xmlns:hdrgm=\"http://ns.adobe.com/hdr-gain-map/1.0/\" ",
+        "hdrgm:Version=\"1.0\" hdrgm:GainMapMin=\"0\" hdrgm:GainMapMax=\"2.0\" ",
+        "hdrgm:Gamma=\"1.0\" hdrgm:OffsetSDR=\"0\" hdrgm:OffsetHDR=\"0\" ",
+        "hdrgm:HDRCapacityMin=\"0\" hdrgm:HDRCapacityMax=\"2.0\" ",
+        "hdrgm:BaseRenditionIsHDR=\"False\"/>",
+        "</rdf:RDF></x:xmpmeta>"
+    );
+    let mut gm_xmp_app1 = b"http://ns.adobe.com/xap/1.0/\0".to_vec();
+    gm_xmp_app1.extend_from_slice(gm_xmp.as_bytes());
+    let gm_jpeg = encode_solid_blocks_jpeg(1, 1, &[[255, 255, 255]], &[(0xE1, gm_xmp_app1)]);
+
+    let prim_xmp = format!(
+        concat!(
+            "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">",
+            "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">",
+            "<rdf:Description xmlns:Container=\"http://ns.google.com/photos/1.0/container/\" ",
+            "xmlns:Item=\"http://ns.google.com/photos/1.0/container/item/\">",
+            "<Container:Directory><rdf:Seq>",
+            "<rdf:li rdf:parseType=\"Resource\"><Container:Item Item:Semantic=\"Primary\" Item:Mime=\"image/jpeg\"/></rdf:li>",
+            "<rdf:li rdf:parseType=\"Resource\"><Container:Item Item:Semantic=\"GainMap\" Item:Mime=\"image/jpeg\" Item:Length=\"{}\"/></rdf:li>",
+            "</rdf:Seq></Container:Directory>",
+            "</rdf:Description></rdf:RDF></x:xmpmeta>"
+        ),
+        gm_jpeg.len()
+    );
+    let mut prim_xmp_app1 = b"http://ns.adobe.com/xap/1.0/\0".to_vec();
+    prim_xmp_app1.extend_from_slice(prim_xmp.as_bytes());
+
+    let mut file = encode_solid_blocks_jpeg(1, 1, &[[188, 188, 188]], &[(0xE1, prim_xmp_app1)]);
+    file.extend_from_slice(&gm_jpeg);
+
+    let sdr = decode_memory_with_rendition(&file, limits(), Rendition::Sdr)
+        .expect("decode legacy hdrgm SDR");
+    assert_eq!(
+        sdr.gain_map,
+        Some(GainMapStatus::Available {
+            base: Rendition::Sdr
+        })
+    );
+    assert!(!sdr.hdr_source);
+    let sdr_px = coarse_pixel(&sdr, 0, 0);
+
+    let hdr = decode_memory_with_rendition(&file, limits(), Rendition::Hdr)
+        .expect("decode legacy hdrgm HDR");
+    assert!(hdr.hdr_source);
+    assert!(matches!(
+        hdr.gain_map,
+        Some(GainMapStatus::Applied {
+            base: Rendition::Sdr,
+            headroom_stops
+        }) if (headroom_stops - 2.0).abs() < 1.0e-4
+    ));
+    let hdr_px = coarse_pixel(&hdr, 0, 0);
+    // GainMapMax = 2.0 stops (4x linear boost) with zero offsets.
+    assert_near(hdr_px[0], sdr_px[0] * 4.0, 0.05, "legacy hdrgm 4x boost R");
+    assert!(
+        hdr.source_peak.nits() > f64::from(HDR_REFERENCE_WHITE_NITS) * 1.5,
+        "expected legacy hdrgm peak > 300 nits, got {}",
+        hdr.source_peak.nits()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Compact lossless AV1 OBU vectors + programmatic ISOBMFF AVIF builder
+// ---------------------------------------------------------------------------
+
+// 4x4 10-bit 4:4:4 BT.2020 PQ limited range: Y=768, U=512, V=512.
+const AV1_PQ_10BIT_LIM: &[u8] = &[
+    18, 0, 10, 8, 56, 4, 125, 188, 36, 64, 36, 64, 50, 10, 16, 0, 0, 0, 15, 248, 142, 152, 63,
+    192,
+];
+// 4x4 10-bit 4:4:4 BT.2020 PQ full range: Y=768, U=512, V=512.
+const AV1_PQ_10BIT_FULL: &[u8] = &[
+    18, 0, 10, 8, 56, 4, 125, 188, 36, 64, 38, 64, 50, 10, 16, 0, 0, 0, 15, 248, 142, 152, 63,
+    192,
+];
+// 4x4 10-bit 4:4:4 BT.2020 HLG full range: Y=800, U=512, V=512.
+const AV1_HLG_10BIT_FULL: &[u8] = &[
+    18, 0, 10, 8, 56, 4, 125, 188, 36, 72, 38, 64, 50, 10, 16, 0, 0, 0, 15, 248, 141, 252, 232, 48,
+];
+// 4x2 8-bit 4:4:4 BT.709 sRGB full range: TL=Red, TR=Green, BL=Blue, BR=White.
+const AV1_QUADRANTS_4X2: &[u8] = &[
+    18, 0, 10, 8, 56, 4, 59, 104, 8, 104, 12, 128, 50, 49, 16, 0, 0, 0, 166, 118, 233, 99, 15, 93,
+    26, 229, 178, 76, 218, 175, 6, 6, 190, 79, 255, 254, 154, 227, 211, 10, 247, 15, 243, 97, 140,
+    67, 228, 84, 26, 88, 27, 134, 134, 184, 110, 224, 21, 123, 8, 101, 224, 161, 80,
+];
+// 4x2 8-bit monochrome full range: Y=128 (~50% alpha).
+const AV1_ALPHA_4X2_HALF: &[u8] = &[18, 0, 10, 5, 24, 4, 59, 106, 128, 50, 3, 16, 0, 12];
+// 4x4 8-bit monochrome full range: Y=255 (max gain map sample 1.0).
+const AV1_GM_4X4_MAX: &[u8] = &[
+    18, 0, 10, 5, 24, 4, 125, 181, 64, 50, 8, 16, 0, 0, 24, 222, 162, 149, 80,
+];
+// 4x4 8-bit 4:4:4 BT.709 sRGB full range: Y=200, U=128, V=128 (neutral gray).
+const AV1_SDR_4X4_GRAY: &[u8] = &[
+    18, 0, 10, 8, 56, 4, 125, 180, 4, 52, 6, 64, 50, 9, 16, 0, 0, 0, 15, 248, 142, 171, 73,
+];
+// 4x4 8-bit 4:4:4 BT.709 sRGB full range: pure Red / pure Green tiles.
+const AV1_TILE_4X4_RED: &[u8] = &[
+    18, 0, 10, 8, 56, 4, 125, 180, 4, 52, 6, 64, 50, 18, 16, 0, 0, 0, 15, 250, 62, 154, 229, 76,
+    122, 158, 8, 4, 253, 175, 26, 3,
+];
+const AV1_TILE_4X4_GREEN: &[u8] = &[
+    18, 0, 10, 8, 56, 4, 125, 180, 4, 52, 6, 64, 50, 19, 16, 0, 0, 0, 15, 248, 144, 118, 110, 46,
+    107, 14, 37, 148, 21, 76, 140, 195, 64,
+];
+
+fn mp4_box(box_type: [u8; 4], payload: &[u8]) -> Vec<u8> {
+    let total = u32::try_from(payload.len() + 8).expect("box fits u32");
+    let mut out = Vec::with_capacity(total as usize);
+    out.extend_from_slice(&total.to_be_bytes());
+    out.extend_from_slice(&box_type);
+    out.extend_from_slice(payload);
+    out
+}
+
+fn mp4_full_box(box_type: [u8; 4], version: u8, flags: u32, payload: &[u8]) -> Vec<u8> {
+    let mut body = Vec::with_capacity(4 + payload.len());
+    let vf = (u32::from(version) << 24) | (flags & 0x00FF_FFFF);
+    body.extend_from_slice(&vf.to_be_bytes());
+    body.extend_from_slice(payload);
+    mp4_box(box_type, &body)
+}
+
+fn box_ispe(w: u32, h: u32) -> Vec<u8> {
+    let mut p = Vec::with_capacity(8);
+    p.extend_from_slice(&w.to_be_bytes());
+    p.extend_from_slice(&h.to_be_bytes());
+    mp4_full_box(*b"ispe", 0, 0, &p)
+}
+
+fn box_colr_nclx(primaries: u16, transfer: u16, matrix: u16, full_range: bool) -> Vec<u8> {
+    let mut p = b"nclx".to_vec();
+    p.extend_from_slice(&primaries.to_be_bytes());
+    p.extend_from_slice(&transfer.to_be_bytes());
+    p.extend_from_slice(&matrix.to_be_bytes());
+    p.push(if full_range { 0x80 } else { 0x00 });
+    mp4_box(*b"colr", &p)
+}
+
+fn box_irot(angle: u8) -> Vec<u8> {
+    mp4_box(*b"irot", &[angle & 3])
+}
+
+fn box_imir(axis: u8) -> Vec<u8> {
+    mp4_box(*b"imir", &[axis & 1])
+}
+
+fn box_auxc(urn: &str) -> Vec<u8> {
+    let mut p = urn.as_bytes().to_vec();
+    p.push(0);
+    mp4_full_box(*b"auxC", 0, 0, &p)
+}
+
+struct TestAvifItem {
+    id: u16,
+    item_type: [u8; 4],
+    data: Vec<u8>,
+    props: Vec<usize>, // 1-based ipco indices
+}
+
+struct TestAvifBuilder {
+    primary_id: u16,
+    items: Vec<TestAvifItem>,
+    ipco_boxes: Vec<Vec<u8>>,
+    irefs: Vec<([u8; 4], u16, Vec<u16>)>,
+    altr_groups: Vec<Vec<u32>>,
+}
+
+impl TestAvifBuilder {
+    fn new(primary_id: u16) -> Self {
+        Self {
+            primary_id,
+            items: Vec::new(),
+            ipco_boxes: Vec::new(),
+            irefs: Vec::new(),
+            altr_groups: Vec::new(),
+        }
+    }
+
+    fn add_prop(&mut self, prop_box: Vec<u8>) -> usize {
+        self.ipco_boxes.push(prop_box);
+        self.ipco_boxes.len()
+    }
+
+    fn add_item(&mut self, id: u16, item_type: [u8; 4], data: Vec<u8>, props: Vec<usize>) {
+        self.items.push(TestAvifItem {
+            id,
+            item_type,
+            data,
+            props,
+        });
+    }
+
+    fn add_iref(&mut self, kind: [u8; 4], from: u16, to: Vec<u16>) {
+        self.irefs.push((kind, from, to));
+    }
+
+    fn build(self) -> Vec<u8> {
+        let ftyp = mp4_box(*b"ftyp", b"avif\0\0\0\0mif1miafavif");
+        let pitm = mp4_full_box(*b"pitm", 0, 0, &self.primary_id.to_be_bytes());
+        let iinf = build_test_iinf(&self.items);
+        let iprp = build_test_iprp(&self.ipco_boxes, &self.items);
+        let iref = build_test_iref(&self.irefs);
+        let grpl = build_test_grpl(&self.altr_groups);
+        let (iloc, idat) = build_test_iloc_and_idat(&self.items);
+
+        let mut meta_children = Vec::new();
+        meta_children.extend_from_slice(&pitm);
+        meta_children.extend_from_slice(&iinf);
+        meta_children.extend_from_slice(&iloc);
+        meta_children.extend_from_slice(&iprp);
+        meta_children.extend_from_slice(&iref);
+        meta_children.extend_from_slice(&grpl);
+        meta_children.extend_from_slice(&idat);
+        let meta = mp4_full_box(*b"meta", 0, 0, &meta_children);
+
+        let mut file = ftyp;
+        file.extend_from_slice(&meta);
+        file
+    }
+}
+
+fn build_test_iinf(items: &[TestAvifItem]) -> Vec<u8> {
+    let mut body = u16::try_from(items.len())
+        .expect("item count fits u16")
+        .to_be_bytes()
+        .to_vec();
+    for item in items {
+        let mut infe = Vec::new();
+        infe.extend_from_slice(&item.id.to_be_bytes());
+        infe.extend_from_slice(&0_u16.to_be_bytes());
+        infe.extend_from_slice(&item.item_type);
+        infe.push(0);
+        body.extend_from_slice(&mp4_full_box(*b"infe", 2, 0, &infe));
+    }
+    mp4_full_box(*b"iinf", 0, 0, &body)
+}
+
+fn build_test_iprp(ipco_boxes: &[Vec<u8>], items: &[TestAvifItem]) -> Vec<u8> {
+    let mut ipco_body = Vec::new();
+    for p in ipco_boxes {
+        ipco_body.extend_from_slice(p);
+    }
+    let ipco = mp4_box(*b"ipco", &ipco_body);
+    let mut ipma_body = u32::try_from(items.len())
+        .expect("ipma entries fit u32")
+        .to_be_bytes()
+        .to_vec();
+    for item in items {
+        ipma_body.extend_from_slice(&item.id.to_be_bytes());
+        ipma_body.push(u8::try_from(item.props.len()).expect("assoc count fits u8"));
+        for &prop_idx in &item.props {
+            ipma_body.push(u8::try_from(prop_idx).expect("prop index fits 7 bits"));
+        }
+    }
+    let ipma = mp4_full_box(*b"ipma", 0, 0, &ipma_body);
+    let mut body = ipco;
+    body.extend_from_slice(&ipma);
+    mp4_box(*b"iprp", &body)
+}
+
+fn build_test_iref(irefs: &[([u8; 4], u16, Vec<u16>)]) -> Vec<u8> {
+    if irefs.is_empty() {
+        return Vec::new();
+    }
+    let mut body = Vec::new();
+    for (kind, from, to_list) in irefs {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&from.to_be_bytes());
+        payload.extend_from_slice(
+            &u16::try_from(to_list.len())
+                .expect("ref count fits u16")
+                .to_be_bytes(),
+        );
+        for &to in to_list {
+            payload.extend_from_slice(&to.to_be_bytes());
+        }
+        body.extend_from_slice(&mp4_box(*kind, &payload));
+    }
+    mp4_full_box(*b"iref", 0, 0, &body)
+}
+
+fn build_test_grpl(altr_groups: &[Vec<u32>]) -> Vec<u8> {
+    if altr_groups.is_empty() {
+        return Vec::new();
+    }
+    let mut body = Vec::new();
+    for (idx, group) in altr_groups.iter().enumerate() {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(
+            &u32::try_from(idx + 100)
+                .expect("group id fits u32")
+                .to_be_bytes(),
+        );
+        payload.extend_from_slice(
+            &u32::try_from(group.len())
+                .expect("group len fits u32")
+                .to_be_bytes(),
+        );
+        for &entity in group {
+            payload.extend_from_slice(&entity.to_be_bytes());
+        }
+        body.extend_from_slice(&mp4_full_box(*b"altr", 0, 0, &payload));
+    }
+    mp4_box(*b"grpl", &body)
+}
+
+fn build_test_iloc_and_idat(items: &[TestAvifItem]) -> (Vec<u8>, Vec<u8>) {
+    let mut idat_bytes = Vec::new();
+    let mut iloc_body = vec![0x44, 0x00];
+    iloc_body.extend_from_slice(
+        &u16::try_from(items.len())
+            .expect("iloc count fits u16")
+            .to_be_bytes(),
+    );
+    for item in items {
+        let offset = u32::try_from(idat_bytes.len()).expect("idat offset fits u32");
+        let len = u32::try_from(item.data.len()).expect("item len fits u32");
+        idat_bytes.extend_from_slice(&item.data);
+        iloc_body.extend_from_slice(&item.id.to_be_bytes());
+        iloc_body.extend_from_slice(&1_u16.to_be_bytes()); // construction_method = 1 (idat)
+        iloc_body.extend_from_slice(&0_u16.to_be_bytes());
+        iloc_body.extend_from_slice(&1_u16.to_be_bytes());
+        iloc_body.extend_from_slice(&offset.to_be_bytes());
+        iloc_body.extend_from_slice(&len.to_be_bytes());
+    }
+    (
+        mp4_full_box(*b"iloc", 1, 0, &iloc_body),
+        mp4_box(*b"idat", &idat_bytes),
+    )
+}
+
+#[test]
+fn avif_10bit_pq_hlg_cicp_fallback_and_yuv_range() {
+    // 1. 10-bit PQ limited range with explicit container `nclx` (9/16/9, limited).
+    let mut b_lim = TestAvifBuilder::new(1);
+    let p_ispe = b_lim.add_prop(box_ispe(4, 4));
+    let p_nclx = b_lim.add_prop(box_colr_nclx(9, 16, 9, false));
+    b_lim.add_item(1, *b"av01", AV1_PQ_10BIT_LIM.to_vec(), vec![p_ispe, p_nclx]);
+    let pq_lim = decode_memory(&b_lim.build(), limits()).expect("decode 10-bit PQ limited AVIF");
+    assert_eq!(pq_lim.source_dynamic_range, SourceDynamicRange::Pq);
+    assert!(pq_lim.hdr_source);
+
+    // 2. Same Y=768 10-bit PQ OBU without ANY container `colr` box: falls back to
+    // AV1 sequence-header CICP (9/16/9, full range) and yields a lower luminance
+    // than limited range because 768/1023 < (768-64)/876.
+    let mut b_full = TestAvifBuilder::new(1);
+    let p_ispe_f = b_full.add_prop(box_ispe(4, 4));
+    b_full.add_item(1, *b"av01", AV1_PQ_10BIT_FULL.to_vec(), vec![p_ispe_f]);
+    let pq_full = decode_memory(&b_full.build(), limits()).expect("decode 10-bit PQ full AVIF");
+    assert_eq!(pq_full.source_dynamic_range, SourceDynamicRange::Pq);
+    assert!(pq_full.hdr_source);
+    let lim_y = coarse_pixel(&pq_lim, 0, 0)[0];
+    let full_y = coarse_pixel(&pq_full, 0, 0)[0];
+    // Independent ST 2084 PQ EOTF reference at 10-bit Y=768:
+    // - Limited [64, 940]: E' = 704/876 = 0.803653 -> 1608.14 nits (7.9219 working units).
+    // - Full [0, 1023]:    E' = 768/1023 = 0.750733 -> 990.01 nits (4.8769 working units).
+    assert_near(lim_y, 7.9219, 0.05, "10-bit PQ limited Y=768");
+    assert_near(full_y, 4.8769, 0.04, "10-bit PQ full Y=768");
+
+    // 3. 10-bit HLG with NO container `colr` box (bitstream CICP fallback 9/18/9).
+    // Independent BT.2100 HLG OOTF (L_W=1000 nits, gamma=1.2) at 10-bit full Y=800:
+    // 247.37 nits (1.2186 working units).
+    let mut b_hlg = TestAvifBuilder::new(1);
+    let p_ispe_h = b_hlg.add_prop(box_ispe(4, 4));
+    b_hlg.add_item(1, *b"av01", AV1_HLG_10BIT_FULL.to_vec(), vec![p_ispe_h]);
+    let hlg = decode_memory(&b_hlg.build(), limits()).expect("decode 10-bit HLG AVIF");
+    assert_eq!(hlg.source_dynamic_range, SourceDynamicRange::Hlg);
+    assert!(hlg.hdr_source);
+    assert_near(coarse_pixel(&hlg, 0, 0)[0], 1.2186, 0.02, "10-bit HLG full Y=800");
+    assert_near_f64(hlg.source_peak.nits(), 247.37, 2.5, "10-bit HLG peak nits");
+}
+
+#[test]
+fn avif_grid_tile_crop_to_ispe() {
+    // 2x1 grid of 4x4 tiles (raw 8x4) cropped by `ispe` to 6x3:
+    // left 4 columns = Red, right 2 columns = Green.
+    let mut b = TestAvifBuilder::new(1);
+    let p_grid_ispe = b.add_prop(box_ispe(6, 3));
+    let p_tile_ispe = b.add_prop(box_ispe(4, 4));
+    // Grid descriptor: version=0, flags=0 (16-bit dims), rows-1=0, cols-1=1, w=8, h=4.
+    let mut grid_desc = vec![0, 0, 0, 1];
+    grid_desc.extend_from_slice(&8_u16.to_be_bytes());
+    grid_desc.extend_from_slice(&4_u16.to_be_bytes());
+    b.add_item(1, *b"grid", grid_desc, vec![p_grid_ispe]);
+    b.add_item(2, *b"av01", AV1_TILE_4X4_RED.to_vec(), vec![p_tile_ispe]);
+    b.add_item(3, *b"av01", AV1_TILE_4X4_GREEN.to_vec(), vec![p_tile_ispe]);
+    b.add_iref(*b"dimg", 1, vec![2, 3]);
+
+    let decoded = decode_memory(&b.build(), limits()).expect("decode cropped AVIF grid");
+    assert_eq!((decoded.width, decoded.height), (6, 3));
+    let left = coarse_pixel(&decoded, 0, 0);
+    let right = coarse_pixel(&decoded, 5, 2);
+    assert!(left[0] > 0.5 && left[1] < 0.2, "left tile should be red: {left:?}");
+    assert!(right[1] > 0.5 && right[0] < 0.4, "right tile should be green: {right:?}");
+}
+
+#[test]
+fn avif_irot_imir_ipma_order_and_ignores_exif_orientation() {
+    // 4x2 quadrants: TL=Red, TR=Green, BL=Blue, BR=White.
+    // Embed conflicting EXIF Orientation = 6 (90° CW) and verify MIAF ignores it
+    // while still parsing camera_make from EXIF.
+    let mut exif_item = 0_u32.to_be_bytes().to_vec(); // exif_tiff_header_offset = 0
+    exif_item.extend_from_slice(&build_exif_tiff(6, "AvifCam"));
+
+    // Order A: irot(1) [90° CCW] THEN imir(0) [top-to-bottom flip].
+    // After irot(1): 2x4 where top row = (Green, White), bottom row = (Red, Blue).
+    // After imir(0) (vertical flip): top row = (Red, Blue), bottom row = (Green, White).
+    let mut b_a = TestAvifBuilder::new(1);
+    let p_ispe = b_a.add_prop(box_ispe(4, 2));
+    let p_irot = b_a.add_prop(box_irot(1));
+    let p_imir = b_a.add_prop(box_imir(0));
+    b_a.add_item(1, *b"av01", AV1_QUADRANTS_4X2.to_vec(), vec![p_ispe, p_irot, p_imir]);
+    b_a.add_item(2, *b"Exif", exif_item.clone(), vec![]);
+    b_a.add_iref(*b"cdsc", 2, vec![1]);
+    let img_a = decode_memory(&b_a.build(), limits()).expect("decode AVIF irot->imir");
+    assert_eq!((img_a.width, img_a.height), (2, 4));
+    assert_eq!(
+        img_a.metadata.exif.as_ref().and_then(|e| e.camera_make.as_deref()),
+        Some("AvifCam")
+    );
+    let top_left_a = coarse_pixel(&img_a, 0, 0);
+    let top_right_a = coarse_pixel(&img_a, 1, 0);
+    assert!(
+        top_left_a[0] > 0.5 && top_left_a[2] < 0.1,
+        "order A TL should be red: {top_left_a:?}"
+    );
+    assert!(
+        top_right_a[2] > 0.6 && top_right_a[0] < 0.1,
+        "order A TR should be blue: {top_right_a:?}"
+    );
+
+    // Order B: imir(0) [top-to-bottom flip] THEN irot(1) [90° CCW].
+    // After imir(0): 4x2 where top = (Blue, White), bottom = (Red, Green).
+    // After irot(1): 2x4 where top row = (White, Green), bottom row = (Blue, Red).
+    let mut b_b = TestAvifBuilder::new(1);
+    let p_ispe = b_b.add_prop(box_ispe(4, 2));
+    let p_imir = b_b.add_prop(box_imir(0));
+    let p_irot = b_b.add_prop(box_irot(1));
+    b_b.add_item(1, *b"av01", AV1_QUADRANTS_4X2.to_vec(), vec![p_ispe, p_imir, p_irot]);
+    b_b.add_item(2, *b"Exif", exif_item, vec![]);
+    b_b.add_iref(*b"cdsc", 2, vec![1]);
+    let img_b = decode_memory(&b_b.build(), limits()).expect("decode AVIF imir->irot");
+    assert_eq!((img_b.width, img_b.height), (2, 4));
+    let top_left_b = coarse_pixel(&img_b, 0, 0);
+    let bottom_left_b = coarse_pixel(&img_b, 0, 3);
+    assert!(
+        top_left_b[0] > 0.9 && top_left_b[1] > 0.9 && top_left_b[2] > 0.9,
+        "order B TL should be white: {top_left_b:?}"
+    );
+    assert!(
+        bottom_left_b[2] > 0.6 && bottom_left_b[0] < 0.1,
+        "order B BL should be blue: {bottom_left_b:?}"
+    );
+}
+
+#[test]
+fn avif_alpha_straight_and_premultiplied() {
+    // Use valid premultiplied color == alpha == 128/255 (~0.502) so straight vs.
+    // premultiplied decoding produce genuinely distinct linear values:
+    // - Straight: encoded 128/255 -> linear 0.2159, canonical premul 0.2159 * 0.502 = 0.1084.
+    // - Premultiplied (`prem`): unpremultiplied (128/255)/(128/255) = 1.0 -> linear 1.0,
+    //   canonical premul 1.0 * 0.502 = 0.502.
+    let build_with_alpha = |premultiplied: bool| {
+        let mut b = TestAvifBuilder::new(1);
+        let p_ispe = b.add_prop(box_ispe(4, 2));
+        let p_auxc = b.add_prop(box_auxc(super::isobmff::ALPHA_AUX_URN));
+        b.add_item(1, *b"av01", AV1_ALPHA_4X2_HALF.to_vec(), vec![p_ispe]);
+        b.add_item(2, *b"av01", AV1_ALPHA_4X2_HALF.to_vec(), vec![p_ispe, p_auxc]);
+        b.add_iref(*b"auxl", 2, vec![1]);
+        if premultiplied {
+            b.add_iref(*b"prem", 1, vec![2]);
+        }
+        decode_memory(&b.build(), limits()).expect("decode AVIF with alpha")
+    };
+
+    let straight = build_with_alpha(false);
+    assert_near(coarse_pixel(&straight, 0, 0)[0], 0.2159, 0.02, "AVIF straight coarse Y");
+    assert_near(coarse_pixel(&straight, 0, 0)[3], 0.5020, 0.02, "AVIF straight alpha");
+    assert_near(canonical_pixel(&straight, 0, 0)[0], 0.1084, 0.02, "AVIF straight canonical Y");
+
+    let premult = build_with_alpha(true);
+    let p_coarse = coarse_pixel(&premult, 0, 0);
+    let p_canon = canonical_pixel(&premult, 0, 0);
+    assert_near(p_coarse[0], 1.0, 0.02, "AVIF prem coarse unpremultiplied Y");
+    assert_near(p_coarse[3], 0.5020, 0.02, "AVIF prem alpha");
+    assert_near(p_canon[0], 0.5020, 0.02, "AVIF prem canonical Y");
+}
+
+#[test]
+fn avif_tmap_gain_map_sdr_and_hdr_renditions() {
+    let mut tmap_payload = vec![0_u8]; // tmap version = 0
+    tmap_payload.extend_from_slice(&encode_iso21496_v0(
+        true,
+        (0, 1),
+        (2, 1),
+        &[TestIsoChannel {
+            gain_min: (0, 1),
+            gain_max: (2, 1),
+            gamma: (1, 1),
+            base_offset: (0, 1),
+            alt_offset: (0, 1),
+        }],
+    ));
+
+    let mut b = TestAvifBuilder::new(1);
+    let p_ispe = b.add_prop(box_ispe(4, 4));
+    let p_srgb = b.add_prop(box_colr_nclx(1, 13, 1, true));
+    b.add_item(1, *b"av01", AV1_SDR_4X4_GRAY.to_vec(), vec![p_ispe, p_srgb]);
+    b.add_item(2, *b"av01", AV1_GM_4X4_MAX.to_vec(), vec![p_ispe]);
+    b.add_item(3, *b"tmap", tmap_payload, vec![p_ispe]);
+    b.add_iref(*b"dimg", 3, vec![1, 2]);
+    b.altr_groups.push(vec![3, 1]);
+    let file = b.build();
+
+    let sdr = decode_memory_with_rendition(&file, limits(), Rendition::Sdr)
+        .expect("decode AVIF tmap SDR");
+    assert_eq!(
+        sdr.gain_map,
+        Some(GainMapStatus::Available {
+            base: Rendition::Sdr
+        })
+    );
+    assert!(!sdr.hdr_source);
+    let sdr_luma = coarse_pixel(&sdr, 0, 0)[0];
+
+    let hdr = decode_memory_with_rendition(&file, limits(), Rendition::Hdr)
+        .expect("decode AVIF tmap HDR");
+    assert!(hdr.hdr_source);
+    assert!(matches!(
+        hdr.gain_map,
+        Some(GainMapStatus::Applied {
+            base: Rendition::Sdr,
+            headroom_stops
+        }) if (headroom_stops - 2.0).abs() < 1.0e-4
+    ));
+    let hdr_luma = coarse_pixel(&hdr, 0, 0)[0];
+    assert_near(hdr_luma, sdr_luma * 4.0, 0.05, "AVIF tmap 4x HDR boost");
+    assert!(
+        hdr.source_peak.nits() > f64::from(HDR_REFERENCE_WHITE_NITS) * 2.0,
+        "expected AVIF tmap HDR peak > 406 nits, got {}",
+        hdr.source_peak.nits()
+    );
+}
+
+#[test]
+fn isobmff_sniffing_separates_avif_from_heic_and_reports_disabled_feature() {
+    // AVIF with generic `mif1` major brand and `avif` compatible brand -> MUST stay Avif!
+    let mut mif_avif = Vec::new();
+    mif_avif.extend_from_slice(&28_u32.to_be_bytes());
+    mif_avif.extend_from_slice(b"ftypmif1\0\0\0\0miafavifheic");
+    assert_eq!(detect_format(&mif_avif, None), Some(ImageFormat::Avif));
+
+    // Pure HEIC -> Heic.
+    let mut heic_hdr = Vec::new();
+    heic_hdr.extend_from_slice(&24_u32.to_be_bytes());
+    heic_hdr.extend_from_slice(b"ftypheic\0\0\0\0mif1heic");
+    assert_eq!(detect_format(&heic_hdr, None), Some(ImageFormat::Heic));
+
+    #[cfg(not(feature = "heic"))]
+    {
+        let err = decode_memory(&heic_hdr, limits()).expect_err("HEIC without feature must error");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("--features heic"),
+            "expected clear `--features heic` message, got: {msg}"
+        );
+    }
+
+    #[cfg(feature = "heic")]
+    {
+        assert!(super::SUPPORTED_EXTENSIONS.contains(&"heic"));
+        assert!(super::SUPPORTED_EXTENSIONS.contains(&"heif"));
+    }
+}
+
+#[test]
+fn apple_hdr_linear_gain_map_equation_and_headroom_parsers() {
+    // 1. Apple XMP `HDRGainMapHeadroom` parsing (attribute & element forms).
+    let xmp_attr = br#"<x:xmpmeta><rdf:RDF><rdf:Description apdi:HDRGainMapVersion="131072" apdi:HDRGainMapHeadroom="4.0"/></rdf:RDF></x:xmpmeta>"#;
+    assert_near(
+        super::gain_map::parse_apple_xmp_headroom(xmp_attr).expect("XMP attr headroom"),
+        4.0,
+        1.0e-5,
+        "Apple XMP attr headroom",
+    );
+    let xmp_elem = br"<x:xmpmeta><rdf:RDF><rdf:Description><HDRGainMap:HDRGainMapHeadroom>2.5</HDRGainMap:HDRGainMapHeadroom></rdf:Description></rdf:RDF></x:xmpmeta>";
+    assert_near(
+        super::gain_map::parse_apple_xmp_headroom(xmp_elem).expect("XMP elem headroom"),
+        2.5,
+        1.0e-5,
+        "Apple XMP elem headroom",
+    );
+
+    // 2. Apple MakerNote IFD tags 33 & 48 parsing and piecewise stops formula.
+    let build_apple_makernote = |m33_num: i32, m33_den: i32, m48_num: i32, m48_den: i32| -> Vec<u8> {
+        let mut mn = b"Apple iOS\0\x00\x01MM".to_vec();
+        mn.extend_from_slice(&2_u16.to_be_bytes()); // 2 entries
+        let val_offset_33 = 16_u32 + 2 * 12;
+        let val_offset_48 = val_offset_33 + 8;
+        // Tag 33 (SRATIONAL = 10)
+        mn.extend_from_slice(&33_u16.to_be_bytes());
+        mn.extend_from_slice(&10_u16.to_be_bytes());
+        mn.extend_from_slice(&1_u32.to_be_bytes());
+        mn.extend_from_slice(&val_offset_33.to_be_bytes());
+        // Tag 48 (SRATIONAL = 10)
+        mn.extend_from_slice(&48_u16.to_be_bytes());
+        mn.extend_from_slice(&10_u16.to_be_bytes());
+        mn.extend_from_slice(&1_u32.to_be_bytes());
+        mn.extend_from_slice(&val_offset_48.to_be_bytes());
+        mn.extend_from_slice(&m33_num.to_be_bytes());
+        mn.extend_from_slice(&m33_den.to_be_bytes());
+        mn.extend_from_slice(&m48_num.to_be_bytes());
+        mn.extend_from_slice(&m48_den.to_be_bytes());
+        mn
+    };
+    // maker33 >= 1.0, maker48 = 0.0 -> stops = 3.0 -> headroom = 2^3 = 8.0.
+    let mn_high = build_apple_makernote(2, 1, 0, 1);
+    assert_near(
+        super::gain_map::parse_apple_makernote_headroom(&mn_high).expect("MakerNote high"),
+        8.0,
+        1.0e-4,
+        "MakerNote 33>=1, 48=0",
+    );
+    // maker33 < 1.0, maker48 = 0.0 -> stops = 1.8 -> headroom = 2^1.8.
+    let mn_low = build_apple_makernote(0, 1, 0, 1);
+    assert_near(
+        super::gain_map::parse_apple_makernote_headroom(&mn_low).expect("MakerNote low"),
+        1.8_f32.exp2(),
+        1.0e-4,
+        "MakerNote 33<1, 48=0",
+    );
+    // Independent precomputed Apple MakerNote headroom reference constants:
+    // - (0.5, 0.5)  -> 2^1.5505 = 2.929186
+    // - (1.5, 0.5)  -> 2^2.1515 = 4.442895
+    assert_near(
+        super::gain_map::apple_makernote_headroom_from_tags(0.5, 0.5),
+        2.929_186,
+        1.0e-4,
+        "MakerNote branch 33<1, 48>0.01",
+    );
+    assert_near(
+        super::gain_map::apple_makernote_headroom_from_tags(1.5, 0.5),
+        4.442_895,
+        1.0e-4,
+        "MakerNote branch 33>=1, 48>0.01",
+    );
+
+    // Verify EXIF TIFF MakerNote extraction + XMP precedence through `parse_apple_hdr_headroom`.
+    let build_exif_with_makernote = |mn: &[u8]| -> Vec<u8> {
+        let mut tiff = vec![b'I', b'I', 42, 0, 8, 0, 0, 0];
+        // IFD0 -> ExifIFDPointer (0x8769) at offset 26.
+        tiff.extend_from_slice(&1_u16.to_le_bytes());
+        tiff.extend_from_slice(&0x8769_u16.to_le_bytes());
+        tiff.extend_from_slice(&4_u16.to_le_bytes()); // LONG
+        tiff.extend_from_slice(&1_u32.to_le_bytes());
+        tiff.extend_from_slice(&26_u32.to_le_bytes());
+        tiff.extend_from_slice(&0_u32.to_le_bytes()); // next IFD
+        // ExifIFD at offset 26 -> MakerNote (0x927C) at offset 44.
+        tiff.extend_from_slice(&1_u16.to_le_bytes());
+        tiff.extend_from_slice(&0x927C_u16.to_le_bytes());
+        tiff.extend_from_slice(&7_u16.to_le_bytes()); // UNDEFINED
+        tiff.extend_from_slice(&u32::try_from(mn.len()).expect("mn len").to_le_bytes());
+        tiff.extend_from_slice(&44_u32.to_le_bytes());
+        tiff.extend_from_slice(&0_u32.to_le_bytes());
+        tiff.extend_from_slice(mn);
+        tiff
+    };
+    let exif_mn_high = build_exif_with_makernote(&mn_high);
+    assert_near(
+        super::gain_map::parse_apple_hdr_headroom(None, None, Some(&exif_mn_high))
+            .expect("EXIF MakerNote fallback headroom"),
+        8.0,
+        1.0e-4,
+        "Apple EXIF MakerNote fallback",
+    );
+    // Explicit XMP headroom takes precedence over MakerNote fallback.
+    assert_near(
+        super::gain_map::parse_apple_hdr_headroom(Some(xmp_attr), None, Some(&exif_mn_high))
+            .expect("XMP overrides MakerNote"),
+        4.0,
+        1.0e-4,
+        "Apple XMP takes precedence over MakerNote",
+    );
+}
+
+#[test]
+fn apple_makernote_single_tag_and_piecewise_boundaries() {
+    assert_near(
+        super::gain_map::apple_makernote_headroom_from_tags(0.5, 0.01),
+        3.031_433,
+        1.0e-4,
+        "MakerNote boundary 33<1, 48=0.01",
+    );
+    assert_near(
+        super::gain_map::apple_makernote_headroom_from_tags(1.5, 0.01),
+        4.924_578,
+        1.0e-4,
+        "MakerNote boundary 33>=1, 48=0.01",
+    );
+    assert_near(
+        super::gain_map::apple_makernote_headroom_from_tags(0.5, 20.0),
+        1.0,
+        1.0e-4,
+        "MakerNote negative stops clamped to 1.0",
+    );
+
+    // Single-tag MakerNote (only tag 33 present, tag 48 defaults to 0.0 -> 2^3 = 8.0).
+    let mut mn_tag33_only = b"Apple iOS\0\x00\x01MM".to_vec();
+    mn_tag33_only.extend_from_slice(&1_u16.to_be_bytes());
+    mn_tag33_only.extend_from_slice(&33_u16.to_be_bytes());
+    mn_tag33_only.extend_from_slice(&10_u16.to_be_bytes()); // SRATIONAL
+    mn_tag33_only.extend_from_slice(&1_u32.to_be_bytes());
+    mn_tag33_only.extend_from_slice(&(16_u32 + 12).to_be_bytes());
+    mn_tag33_only.extend_from_slice(&2_i32.to_be_bytes());
+    mn_tag33_only.extend_from_slice(&1_i32.to_be_bytes());
+    assert_near(
+        super::gain_map::parse_apple_makernote_headroom(&mn_tag33_only)
+            .expect("single-tag MakerNote 33"),
+        8.0,
+        1.0e-4,
+        "MakerNote tag 33 only defaults tag 48 to 0",
+    );
+}
+
+#[test]
+fn apple_hdr_linear_gain_map_equation_applies_in_linear_space() {
+    // Verify Apple linear gain equation through `pipeline::finalize`:
+    //    hdr = sdr * (1.0 + (headroom - 1.0) * srgb_to_linear(gain_map))
+    //    For gain_map = 128/255 (≈0.50196), srgb_to_linear ≈ 0.21586;
+    //    with headroom = 4.0, multiplier ≈ 1.0 + 3.0 * 0.21586 ≈ 1.64758
+    //    (distinct from ISO 21496-1's 2^(2 * 0.50196) ≈ 2.0054!).
+    let headroom = 4.0_f32;
+    let gm_byte = 128_u8;
+
+    let make_apple_raw = || super::pipeline::RawImage {
+        width: 2,
+        height: 2,
+        pixels: super::pipeline::PixelData::U8 {
+            samples: vec![255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255],
+            channels: 3,
+        },
+        alpha: super::pipeline::AlphaMode::Opaque,
+        is_cmyk: false,
+        orientation: super::pipeline::Orientation::Identity,
+        color: super::pipeline::ColorSpec::srgb(),
+        intensity_target: crate::color::SourceIntensityTarget::REFERENCE_WHITE,
+        linear_unit: None,
+        exif: None,
+        xmp: None,
+        sanitize_non_finite: false,
+        clamp_to_nominal_range: true,
+        gain_map: Some(super::gain_map::GainMapCandidate::Deferred {
+            metadata: super::gain_map::GainMapMetadata {
+                use_base_color_space: true,
+                equation: super::gain_map::GainMapEquation::AppleLinear { headroom },
+                alternate_color: None,
+            },
+            decode: Box::new(move |_budget, _limits| {
+                super::gain_map::GainMapPixels::from_u8(1, 1, 1, &[gm_byte])
+            }),
+        }),
+    };
+
+    let sdr = super::pipeline::finalize(make_apple_raw(), limits(), None, &|| Rendition::Sdr)
+        .expect("Apple gain map SDR");
+    assert_eq!(
+        sdr.gain_map,
+        Some(GainMapStatus::Available {
+            base: Rendition::Sdr
+        })
+    );
+    assert!(!sdr.hdr_source);
+    assert_near(coarse_pixel(&sdr, 0, 0)[0], 1.0, 1.0e-3, "Apple SDR white");
+
+    let hdr = super::pipeline::finalize(make_apple_raw(), limits(), None, &|| Rendition::Hdr)
+        .expect("Apple gain map HDR");
+    assert!(hdr.hdr_source);
+    assert!(matches!(
+        hdr.gain_map,
+        Some(GainMapStatus::Applied {
+            base: Rendition::Sdr,
+            headroom_stops
+        }) if (headroom_stops - 2.0).abs() < 1.0e-4
+    ));
+    // Independent reference: srgb_to_linear(128/255) = 0.2158605;
+    // 1.0 + (4.0 - 1.0) * 0.2158605 = 1.647582.
+    assert_near(
+        coarse_pixel(&hdr, 0, 0)[0],
+        1.647_582,
+        1.0e-3,
+        "Apple linear gain formula (1 + (H-1)*srgb_to_linear(gm))",
+    );
+}
+
+#[test]
+fn exr_cie_xyz_matches_rec709_and_preserves_emissive_associated_alpha() {
+    use exr::meta::attribute::Chromaticities;
+    use exr::prelude::{
+        Encoding, Image, Layer, LayerAttributes, SpecificChannels, Vec2, WritableImage,
+    };
+
+    // 1. Rec.709 [1.0, 0.5, 0.25] has CIE XYZ (D65) [0.636303, 0.588271, 0.316561],
+    // both mapping to linear BT.2020 [0.80287, 0.53171, 0.28430] with zero
+    // Illuminant E -> D65 Bradford shift on OpenEXR CIE XYZ chromaticities.
+    let rec709_layer = Layer::new(
+        (2, 1),
+        LayerAttributes::named("main"),
+        Encoding::UNCOMPRESSED,
+        SpecificChannels::rgb(|_pos: Vec2<usize>| (1.0_f32, 0.5_f32, 0.25_f32)),
+    );
+    let mut rec709_bytes = Vec::new();
+    Image::from_layer(rec709_layer)
+        .write()
+        .to_buffered(std::io::Cursor::new(&mut rec709_bytes))
+        .expect("encode Rec709 EXR");
+
+    let xyz_layer = Layer::new(
+        (2, 1),
+        LayerAttributes::named("main"),
+        Encoding::UNCOMPRESSED,
+        SpecificChannels::rgb(|_pos: Vec2<usize>| (0.636_303_f32, 0.588_271_f32, 0.316_561_f32)),
+    );
+    let mut xyz_img = Image::from_layer(xyz_layer);
+    xyz_img.attributes.chromaticities = Some(Chromaticities {
+        red: Vec2(1.0, 0.0),
+        green: Vec2(0.0, 1.0),
+        blue: Vec2(0.0, 0.0),
+        white: Vec2(1.0 / 3.0, 1.0 / 3.0),
+    });
+    let mut xyz_bytes = Vec::new();
+    xyz_img
+        .write()
+        .to_buffered(std::io::Cursor::new(&mut xyz_bytes))
+        .expect("encode CIE XYZ EXR");
+
+    let rec709 = decode_memory(&rec709_bytes, limits()).expect("decode Rec709 EXR");
+    let xyz = decode_memory(&xyz_bytes, limits()).expect("decode CIE XYZ EXR");
+    let p_709 = coarse_pixel(&rec709, 0, 0);
+    let p_xyz = coarse_pixel(&xyz, 0, 0);
+    assert_near(p_709[0], 0.802_87, 0.002, "Rec709 EXR BT.2020 R");
+    assert_near(p_709[1], 0.531_71, 0.002, "Rec709 EXR BT.2020 G");
+    assert_near(p_709[2], 0.284_30, 0.002, "Rec709 EXR BT.2020 B");
+    assert_near(p_xyz[0], p_709[0], 0.002, "XYZ EXR matches Rec709 R");
+    assert_near(p_xyz[1], p_709[1], 0.002, "XYZ EXR matches Rec709 G");
+    assert_near(p_xyz[2], p_709[2], 0.002, "XYZ EXR matches Rec709 B");
+
+    // 2. Linear associated-alpha emissive pixel (alpha == 0, RGB > 0) and
+    // small-alpha bright pixel (R = 2.0, alpha = 1e-4) stay preserved in
+    // canonical RGBA16F without darkening or zeroing.
+    let emissive_pixels: [(f32, f32, f32, f32); 2] = [
+        (3.0, 3.0, 3.0, 0.0),
+        (2.0, 2.0, 2.0, 1.0e-4),
+    ];
+    let emissive_layer = Layer::new(
+        (2, 1),
+        LayerAttributes::named("main"),
+        Encoding::UNCOMPRESSED,
+        SpecificChannels::rgba(|Vec2(x, _y)| emissive_pixels[x]),
+    );
+    let mut emissive_bytes = Vec::new();
+    Image::from_layer(emissive_layer)
+        .write()
+        .to_buffered(std::io::Cursor::new(&mut emissive_bytes))
+        .expect("encode emissive EXR");
+    let decoded = decode_memory(&emissive_bytes, limits()).expect("decode emissive EXR");
+    assert!(decoded.hdr_source);
+    let c0 = canonical_pixel(&decoded, 0, 0);
+    assert_near(c0[0], 3.0, 0.02, "emissive canonical R preserved");
+    assert_near(c0[3], 0.0, 1.0e-4, "emissive canonical A == 0");
+    let p0 = coarse_pixel(&decoded, 0, 0);
+    assert!(p0.iter().all(|v| v.is_finite()), "emissive coarse pixel finite");
+    assert_near(p0[3], 0.0, 1.0e-4, "emissive coarse A == 0");
+
+    let c1 = canonical_pixel(&decoded, 1, 0);
+    assert_near(c1[0], 2.0, 0.02, "small-alpha bright canonical R not darkened");
+}
+
+#[test]
+fn isobmff_iloc_zero_byte_extent_bomb_and_truncated_grpl_rejected() {
+    // 1. iloc v0 with offset_size=0, length_size=0, base_offset_size=0,
+    // item_count=64, extent_count=4096 (0 input bytes per extent).
+    let mut iloc_body = vec![0_u8, 0_u8]; // sizes1=0, sizes2=0
+    iloc_body.extend_from_slice(&64_u16.to_be_bytes());
+    for id in 1..=64_u16 {
+        iloc_body.extend_from_slice(&id.to_be_bytes());
+        iloc_body.extend_from_slice(&0_u16.to_be_bytes()); // data_ref_index
+        iloc_body.extend_from_slice(&4096_u16.to_be_bytes()); // extent_count bomb
+    }
+    let pitm = mp4_full_box(*b"pitm", 0, 0, &1_u16.to_be_bytes());
+    let iloc = mp4_full_box(*b"iloc", 0, 0, &iloc_body);
+    let mut meta_children = pitm.clone();
+    meta_children.extend_from_slice(&iloc);
+    let mut bomb_file = mp4_box(*b"ftyp", b"avif\0\0\0\0mif1avif");
+    bomb_file.extend_from_slice(&mp4_full_box(*b"meta", 0, 0, &meta_children));
+
+    let small_limits = DecodeLimits::from_memory_ceiling_mib(1);
+    assert!(
+        super::isobmff::AvifContainer::parse(&bomb_file, small_limits).is_err(),
+        "zero-byte-extent iloc bomb must be rejected immediately"
+    );
+
+    // 2. Truncated grpl/altr declaring 65_000 entities with 0 bytes left.
+    let mut altr_body = Vec::new();
+    altr_body.extend_from_slice(&1_u32.to_be_bytes()); // group_id
+    altr_body.extend_from_slice(&65_000_u32.to_be_bytes()); // count
+    let grpl = mp4_box(*b"grpl", &mp4_full_box(*b"altr", 0, 0, &altr_body));
+    let mut grpl_meta = pitm;
+    grpl_meta.extend_from_slice(&grpl);
+    let mut grpl_file = mp4_box(*b"ftyp", b"avif\0\0\0\0mif1avif");
+    grpl_file.extend_from_slice(&mp4_full_box(*b"meta", 0, 0, &grpl_meta));
+    assert!(
+        super::isobmff::AvifContainer::parse(&grpl_file, small_limits).is_err(),
+        "truncated grpl/altr must be rejected without allocating"
+    );
+}
+
+#[test]
+fn isobmff_long_ftyp_and_ma1b_sniff_as_avif() {
+    // 1. ftyp > 64 bytes: major = mif1, 15 dummy compatible brands, then `avif` at byte 76.
+    let mut payload = b"mif1\0\0\0\0".to_vec();
+    for _ in 0..15 {
+        payload.extend_from_slice(b"xxxx");
+    }
+    payload.extend_from_slice(b"avif");
+    let long_ftyp = mp4_box(*b"ftyp", &payload);
+    assert!(long_ftyp.len() > 64);
+    assert_eq!(detect_format(&long_ftyp, None), Some(ImageFormat::Avif));
+
+    // Also verify file-probing path reads past 64 bytes for `ftyp`.
+    let temp = std::env::temp_dir().join("xl_view_long_ftyp_test.bin");
+    std::fs::write(&temp, &long_ftyp).expect("write temp long ftyp");
+    let probed = super::probe_file_format(&temp).expect("probe long ftyp");
+    let _ = std::fs::remove_file(&temp);
+    assert_eq!(probed, ImageFormat::Avif);
+
+    // 2. `mif1` + `MA1B` (AVIF Main profile) without explicit `avif` brand.
+    let ma1b_ftyp = mp4_box(*b"ftyp", b"mif1\0\0\0\0miafMA1B");
+    assert_eq!(detect_format(&ma1b_ftyp, None), Some(ImageFormat::Avif));
+}
+
+#[test]
+fn yuv_malformed_and_truncated_planes_return_error_without_panic() {
+    use super::yuv::{PlaneRef, YuvFrame, YuvLayout, YuvMatrix, yuv_to_pixel_data};
+
+    let truncated_y = YuvFrame {
+        width: 4,
+        height: 4,
+        bit_depth: 8,
+        layout: YuvLayout::Monochrome,
+        matrix: YuvMatrix::Bt601,
+        full_range: true,
+        y: PlaneRef {
+            bytes: &[128_u8; 4], // needs 16 bytes
+            stride_bytes: 4,
+            width: 4,
+            height: 4,
+        },
+        u: None,
+        v: None,
+        alpha: None,
+    };
+    assert!(yuv_to_pixel_data(&truncated_y).is_err());
+
+    let bad_stride_10bit = YuvFrame {
+        width: 4,
+        height: 2,
+        bit_depth: 10,
+        layout: YuvLayout::Yuv420,
+        matrix: YuvMatrix::Bt2020Ncl,
+        full_range: false,
+        y: PlaneRef {
+            bytes: &[0_u8; 16],
+            stride_bytes: 4, // 10-bit 4px requires stride >= 8
+            width: 4,
+            height: 2,
+        },
+        u: Some(PlaneRef {
+            bytes: &[0_u8; 4],
+            stride_bytes: 4,
+            width: 2,
+            height: 1,
+        }),
+        v: Some(PlaneRef {
+            bytes: &[0_u8; 4],
+            stride_bytes: 4,
+            width: 2,
+            height: 1,
+        }),
+        alpha: None,
+    };
+    assert!(yuv_to_pixel_data(&bad_stride_10bit).is_err());
+
+    #[cfg(feature = "heic")]
+    {
+        assert!(super::heic::validate_plane_bounds(4, 4, 4, 1, 15).is_err());
+        assert!(super::heic::validate_plane_bounds(4, 4, 3, 1, 64).is_err());
+        assert!(super::heic::validate_plane_bounds(4, 4, 8, 2, 31).is_err());
+        assert!(super::heic::validate_plane_bounds(4, 4, 8, 2, 32).is_ok());
+    }
+}
+
+#[test]
+fn avif_rotated_tmap_preserves_miaf_orientation_and_gain_map_alignment() {
+    // Primary item is `tmap` (item 3) referencing `color_id=1` (4x2 quadrants,
+    // irot(3) = 90° CW -> 2x4) and `gm_id=2` (4x2 max gain, irot(3) = 90° CW).
+    // Because both base and gain map carry irot(3), `gm_orient.then(base_orient.inverse())`
+    // is Identity and `raw.orientation` is Rotate90 -> output is 2x4 portrait,
+    // NOT double-rotated back to 4x2!
+    let mut tmap_payload = vec![0_u8];
+    tmap_payload.extend_from_slice(&encode_iso21496_v0(
+        true,
+        (0, 1),
+        (2, 1),
+        &[TestIsoChannel {
+            gain_min: (0, 1),
+            gain_max: (2, 1),
+            gamma: (1, 1),
+            base_offset: (0, 1),
+            alt_offset: (0, 1),
+        }],
+    ));
+
+    let mut b = TestAvifBuilder::new(3); // primary_id == tmap_id!
+    let p_ispe_4x2 = b.add_prop(box_ispe(4, 2));
+    let p_ispe_2x4 = b.add_prop(box_ispe(2, 4));
+    let p_srgb = b.add_prop(box_colr_nclx(1, 13, 1, true));
+    let p_irot_cw90 = b.add_prop(box_irot(3));
+    b.add_item(
+        1,
+        *b"av01",
+        AV1_QUADRANTS_4X2.to_vec(),
+        vec![p_ispe_4x2, p_srgb, p_irot_cw90],
+    );
+    b.add_item(
+        2,
+        *b"av01",
+        AV1_ALPHA_4X2_HALF.to_vec(),
+        vec![p_ispe_4x2, p_irot_cw90],
+    );
+    b.add_item(3, *b"tmap", tmap_payload, vec![p_ispe_2x4]);
+    b.add_iref(*b"dimg", 3, vec![1, 2]);
+    let file = b.build();
+
+    let hdr = decode_memory_with_rendition(&file, limits(), Rendition::Hdr)
+        .expect("decode rotated primary tmap AVIF");
+    assert_eq!((hdr.width, hdr.height), (2, 4));
+    assert!(hdr.hdr_source);
+    // Unoriented 4x2 quadrants: TL=Red, TR=Green, BL=Blue, BR=White.
+    // After 90° CW (Rotate90): TL=(0,0) is BL(Blue), TR=(1,0) is TL(Red),
+    // BL=(0,3) is BR(White), BR=(1,3) is TR(Green).
+    let tl = coarse_pixel(&hdr, 0, 0);
+    let tr = coarse_pixel(&hdr, 1, 0);
+    let bl = coarse_pixel(&hdr, 0, 3);
+    assert!(tl[2] > 1.5 && tl[0] < 0.2, "rotated tmap TL should be boosted blue: {tl:?}");
+    assert!(tr[0] > 1.2 && tr[2] < 0.2, "rotated tmap TR should be boosted red: {tr:?}");
+    assert!(bl[0] > 1.8 && bl[1] > 1.8 && bl[2] > 1.8, "rotated tmap BL should be boosted white: {bl:?}");
+}
+
+#[test]
+fn png_16bit_narrow_range_cicp_pq_maps_legal_bounds_accurately() {
+    // 2x1 16-bit narrow-range PQ PNG (`cICP = 9/16/0/0`):
+    // x=0: legal 16-bit peak 235<<8 = 60160 -> E'=1.0 -> 10,000 nits (49.261 ws).
+    // x=1: legal 16-bit black 16<<8 = 4096  -> E'=0.0 -> 0.0 nits.
+    let mut pixel_bytes = Vec::with_capacity(12);
+    for code in [60_160_u16, 4_096_u16] {
+        for _ in 0..3 {
+            pixel_bytes.extend_from_slice(&code.to_be_bytes());
+        }
+    }
+    let png_bytes = encode_png(
+        2,
+        1,
+        PngColorType::Rgb,
+        BitDepth::Sixteen,
+        &pixel_bytes,
+        &[(*b"cICP", vec![9_u8, 16, 0, 0])],
+    );
+    let decoded = decode_memory(&png_bytes, limits()).expect("decode 16-bit narrow PQ PNG");
+    assert_eq!(decoded.source_dynamic_range, SourceDynamicRange::Pq);
+    assert_near_f64(decoded.intensity_target.nits(), 10_000.0, 1.0, "unified PQ fallback");
+    let peak_px = coarse_pixel(&decoded, 0, 0);
+    let black_px = coarse_pixel(&decoded, 1, 0);
+    assert_near(peak_px[0], 49.261, 0.05, "16-bit narrow PQ peak maps to 10,000 nits");
+    assert_near(black_px[0], 0.0, 1.0e-4, "16-bit narrow PQ black maps to 0.0");
+}
+
+#[test]
+fn hlg_uses_mdcv_not_clli_for_ootf_display_peak() {
+    // 1. AVIF HLG with low cLLi (150 nits) and mDCv (1000 nits):
+    // HLG OOTF must use mDCv = 1000 nits, NOT cLLi = 150 nits.
+    let mut clli_box = Vec::new();
+    clli_box.extend_from_slice(&150_u16.to_be_bytes());
+    clli_box.extend_from_slice(&80_u16.to_be_bytes());
+    let mut mdcv_box = vec![0_u8; 16];
+    mdcv_box.extend_from_slice(&(1_000_u32 * 10_000).to_be_bytes());
+    mdcv_box.extend_from_slice(&50_u32.to_be_bytes());
+
+    let mut b = TestAvifBuilder::new(1);
+    let p_ispe = b.add_prop(box_ispe(4, 4));
+    let p_clli = b.add_prop(mp4_box(*b"clli", &clli_box));
+    let p_mdcv = b.add_prop(mp4_box(*b"mdcv", &mdcv_box));
+    b.add_item(
+        1,
+        *b"av01",
+        AV1_HLG_10BIT_FULL.to_vec(),
+        vec![p_ispe, p_clli, p_mdcv],
+    );
+    let avif = decode_memory(&b.build(), limits()).expect("decode HLG AVIF with low cLLi");
+    assert_eq!(avif.source_dynamic_range, SourceDynamicRange::Hlg);
+    assert!(avif.hdr_source);
+    assert_near_f64(avif.intensity_target.nits(), 1_000.0, 0.5, "HLG AVIF uses mDCv");
+    assert_near(coarse_pixel(&avif, 0, 0)[0], 1.2186, 0.02, "HLG AVIF 1000-nit OOTF");
+
+    // 2. PNG HLG with low cLLI (150 nits) and NO mDCV: must fall back to 1000 nits, never cLLI.
+    let mut png_clli = Vec::new();
+    png_clli.extend_from_slice(&(150_u32 * 10_000).to_be_bytes());
+    png_clli.extend_from_slice(&(80_u32 * 10_000).to_be_bytes());
+    let code = 49_200_u16; // ~0.75074 -> 204.06 nits (1.0052 ws) at 1000-nit OOTF
+    let mut px = Vec::with_capacity(6);
+    for _ in 0..3 {
+        px.extend_from_slice(&code.to_be_bytes());
+    }
+    let png_bytes = encode_png(
+        1,
+        1,
+        PngColorType::Rgb,
+        BitDepth::Sixteen,
+        &px,
+        &[(*b"cICP", vec![9_u8, 18, 0, 1]), (*b"cLLI", png_clli)],
+    );
+    let png = decode_memory(&png_bytes, limits()).expect("decode HLG PNG with low cLLi");
+    assert_eq!(png.source_dynamic_range, SourceDynamicRange::Hlg);
+    assert!(png.hdr_source);
+    assert_near_f64(png.intensity_target.nits(), 1_000.0, 0.5, "HLG PNG ignores cLLi");
+    assert_near(coarse_pixel(&png, 0, 0)[0], 1.0052, 0.02, "HLG PNG 1000-nit OOTF");
+}
+
+#[test]
+fn gain_map_hdr_base_to_lower_hdr_alternate_and_f16_clamp() {
+    use super::gain_map::{
+        GainMapCandidate, GainMapEquation, GainMapMetadata, GainMapPixels, IsoChannel,
+    };
+    use super::pipeline::{AlphaMode, ColorSpec, Orientation, PixelData, RawImage, finalize};
+
+    // 1. HDR base (base_headroom=3.0) -> lower-headroom HDR alternate (alternate_headroom=1.0):
+    // `reconstructs_sdr` must be false so `hdr_source == true` and `source_peak > 203 nits`.
+    let make_hdr_base = || RawImage {
+        width: 1,
+        height: 1,
+        pixels: PixelData::F32 {
+            samples: vec![8.0, 8.0, 8.0], // 8 * 203 = 1624 nits linear BT.2020
+            channels: 3,
+        },
+        alpha: AlphaMode::Opaque,
+        is_cmyk: false,
+        orientation: Orientation::Identity,
+        color: ColorSpec::linear_primaries(super::pipeline::Primaries::BT2020),
+        intensity_target: crate::color::SourceIntensityTarget::new(2_000.0).expect("valid nits"),
+        linear_unit: None,
+        exif: None,
+        xmp: None,
+        sanitize_non_finite: true,
+        clamp_to_nominal_range: false,
+        gain_map: Some(GainMapCandidate::Deferred {
+            metadata: GainMapMetadata {
+                use_base_color_space: true,
+                equation: GainMapEquation::Iso21496 {
+                    channels: [IsoChannel::validated(0.0, 2.0, 1.0, 0.0, 0.0).expect("chan"); 3],
+                    base_headroom: 3.0,
+                    alternate_headroom: 1.0,
+                },
+                alternate_color: None,
+            },
+            decode: Box::new(|_, _| GainMapPixels::from_u8(1, 1, 1, &[255])),
+        }),
+    };
+    // Requesting Rendition::Sdr reconstructs the lower-headroom HDR alternate: 8 * 2^(-2) = 2.0 (406 nits).
+    let alt = finalize(make_hdr_base(), limits(), None, &|| Rendition::Sdr)
+        .expect("decode HDR-base to lower-HDR-alternate");
+    assert!(alt.hdr_source, "alternate_headroom=1.0 must remain hdr_source");
+    assert_near(coarse_pixel(&alt, 0, 0)[0], 2.0, 0.02, "reconstructed lower HDR alternate");
+    assert_near_f64(alt.source_peak.nits(), 406.0, 2.0, "reconstructed lower HDR peak");
+
+    // 2. Extreme gain_max (30 stops) must clamp to MAX_FINITE_F16 instead of NonFiniteOutput.
+    let extreme_raw = RawImage {
+        width: 1,
+        height: 1,
+        pixels: PixelData::U8 {
+            samples: vec![255, 255, 255],
+            channels: 3,
+        },
+        alpha: AlphaMode::Opaque,
+        is_cmyk: false,
+        orientation: Orientation::Identity,
+        color: ColorSpec::srgb(),
+        intensity_target: crate::color::SourceIntensityTarget::REFERENCE_WHITE,
+        linear_unit: None,
+        exif: None,
+        xmp: None,
+        sanitize_non_finite: false,
+        clamp_to_nominal_range: true,
+        gain_map: Some(GainMapCandidate::Deferred {
+            metadata: GainMapMetadata {
+                use_base_color_space: true,
+                equation: GainMapEquation::Iso21496 {
+                    channels: [IsoChannel::validated(0.0, 30.0, 1.0, 0.0, 0.0).expect("chan"); 3],
+                    base_headroom: 0.0,
+                    alternate_headroom: 30.0,
+                },
+                alternate_color: None,
+            },
+            decode: Box::new(|_, _| GainMapPixels::from_u8(1, 1, 1, &[255])),
+        }),
+    };
+    let clamped = finalize(extreme_raw, limits(), None, &|| Rendition::Hdr)
+        .expect("extreme gain map must clamp cleanly to MAX_FINITE_F16");
+    assert!(canonical_pixel(&clamped, 0, 0).iter().all(|v| v.is_finite()));
+}
+
+#[test]
+fn gain_map_icc_linear_twin_preserves_negative_and_custom_xmp_prefix() {
+    use super::gain_map::{
+        AlternateColor, GainMapCandidate, GainMapEquation, GainMapMetadata, GainMapPixels,
+        IsoChannel, parse_hdrgm_xmp,
+    };
+    use super::pipeline::{AlphaMode, ColorSpec, Orientation, PixelData, RawImage, finalize};
+
+    // Linear-twin ICC with `use_base_color_space == false` (Display P3 base -> sRGB alt ICC)
+    // must preserve negative out-of-gamut channels rather than clipping to 0.
+    let p3_icc = ColorProfile::new_display_p3().encode().expect("encode P3 ICC");
+    let srgb_icc = ColorProfile::new_srgb().encode().expect("encode sRGB ICC");
+    let wide_to_narrow_raw = RawImage {
+        width: 1,
+        height: 1,
+        pixels: PixelData::U8 {
+            samples: vec![255, 0, 0], // saturated Display P3 red -> negative G/B in linear sRGB
+            channels: 3,
+        },
+        alpha: AlphaMode::Opaque,
+        is_cmyk: false,
+        orientation: Orientation::Identity,
+        color: ColorSpec::Icc(p3_icc),
+        intensity_target: crate::color::SourceIntensityTarget::REFERENCE_WHITE,
+        linear_unit: None,
+        exif: None,
+        xmp: None,
+        sanitize_non_finite: false,
+        clamp_to_nominal_range: true,
+        gain_map: Some(GainMapCandidate::Deferred {
+            metadata: GainMapMetadata {
+                use_base_color_space: false,
+                equation: GainMapEquation::Iso21496 {
+                    channels: [IsoChannel::validated(0.0, 1.0, 1.0, 0.0, 0.0).expect("chan"); 3],
+                    base_headroom: 0.0,
+                    alternate_headroom: 1.0,
+                },
+                alternate_color: Some(AlternateColor::Icc(srgb_icc)),
+            },
+            decode: Box::new(|_, _| GainMapPixels::from_u8(1, 1, 1, &[255])),
+        }),
+    };
+    let wide_hdr = finalize(wide_to_narrow_raw, limits(), None, &|| Rendition::Hdr)
+        .expect("P3 base -> sRGB alt ICC gain map");
+    let px = coarse_pixel(&wide_hdr, 0, 0);
+    // Display P3 red boosted 2x in linear sRGB without negative clipping maps back to
+    // 2 * P3_red in BT.2020: [1.5077, 0.0915, -0.0024]. If linear-twin clipped negative
+    // sRGB green (~-0.046 -> 0), BT.2020 green would jump to ~0.18+!
+    assert_near(px[0], 1.5077, 0.03, "unclipped P3->sRGB->BT2020 R");
+    assert_near(px[1], 0.0915, 0.02, "unclipped P3->sRGB->BT2020 G");
+
+    // 4. Custom XML prefix bound to `http://ns.adobe.com/hdr-gain-map/1.0/`.
+    let custom_xmp = br#"<x:xmpmeta xmlns:x="adobe:ns:meta/">
+        <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+            <rdf:Description xmlns:gm="http://ns.adobe.com/hdr-gain-map/1.0/"
+                gm:Version="1.0" gm:GainMapMax="2.5" gm:HDRCapacityMax="2.5"/>
+        </rdf:RDF></x:xmpmeta>"#;
+    let parsed = parse_hdrgm_xmp(custom_xmp)
+        .expect("parse custom prefix XMP")
+        .expect("custom prefix hdrgm detected");
+    let GainMapEquation::Iso21496 {
+        alternate_headroom, ..
+    } = parsed.equation
+    else {
+        panic!("expected ISO 21496 equation");
+    };
+    assert_near_f64(alternate_headroom, 2.5, 1.0e-4, "custom prefix headroom");
+}
+
+#[test]
+fn radiance_hdr_rejects_column_major_plus_x_minus_y() {
+    let mut hdr = b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n+X 4 -Y 2\n".to_vec();
+    // 8 uncompressed RGBE pixels.
+    hdr.extend_from_slice(&[128_u8; 8 * 4]);
+    let err = decode_memory(&hdr, limits()).expect_err("column-major +X -Y HDR must error");
+    assert!(
+        err.to_string().contains("orientation"),
+        "expected orientation error, got: {err}"
+    );
+}
+
+#[test]
+fn exif_orientations_2_3_4_5_7_place_corners_correctly() {
+    use super::pipeline::{AlphaMode, ColorSpec, Orientation, PixelData, RawImage, finalize};
+
+    // Asymmetric 3x2 grid with distinct R values per pixel:
+    // row 0: [10, 20, 30], row 1: [40, 50, 60] (stored as linear f32 for exact matching).
+    let make_grid = |orientation: Orientation| RawImage {
+        width: 3,
+        height: 2,
+        pixels: PixelData::F32 {
+            samples: vec![
+                1.0, 0.0, 0.0, 2.0, 0.0, 0.0, 3.0, 0.0, 0.0,
+                4.0, 0.0, 0.0, 5.0, 0.0, 0.0, 6.0, 0.0, 0.0,
+            ],
+            channels: 3,
+        },
+        alpha: AlphaMode::Opaque,
+        is_cmyk: false,
+        orientation,
+        color: ColorSpec::linear_primaries(super::pipeline::Primaries::BT2020),
+        intensity_target: crate::color::SourceIntensityTarget::REFERENCE_WHITE,
+        linear_unit: None,
+        exif: None,
+        xmp: None,
+        sanitize_non_finite: false,
+        clamp_to_nominal_range: false,
+        gain_map: None,
+    };
+
+    // Expected (width, height, TL, TR, BL, BR) for EXIF 2, 3, 4, 5, 7:
+    let cases: [(u16, u32, u32, f32, f32, f32, f32); 5] = [
+        (2, 3, 2, 3.0, 1.0, 6.0, 4.0), // FlipHorizontal
+        (3, 3, 2, 6.0, 4.0, 3.0, 1.0), // Rotate180
+        (4, 3, 2, 4.0, 6.0, 1.0, 3.0), // FlipVertical
+        (5, 2, 3, 1.0, 4.0, 3.0, 6.0), // Transpose
+        (7, 2, 3, 6.0, 3.0, 4.0, 1.0), // Transverse
+    ];
+    for (exif_val, exp_w, exp_h, tl, tr, bl, br) in cases {
+        let orient = Orientation::from_exif(exif_val);
+        let decoded = finalize(make_grid(orient), limits(), None, &|| Rendition::Hdr)
+            .expect("decode oriented grid");
+        assert_eq!((decoded.width, decoded.height), (exp_w, exp_h), "EXIF {exif_val} dims");
+        assert_near(coarse_pixel(&decoded, 0, 0)[0], tl, 1.0e-3, "TL");
+        assert_near(coarse_pixel(&decoded, exp_w - 1, 0)[0], tr, 1.0e-3, "TR");
+        assert_near(coarse_pixel(&decoded, 0, exp_h - 1)[0], bl, 1.0e-3, "BL");
+        assert_near(coarse_pixel(&decoded, exp_w - 1, exp_h - 1)[0], br, 1.0e-3, "BR");
+        assert_eq!(orient.then(orient.inverse()), Orientation::Identity);
+    }
+}
+
+#[test]
+fn ultrahdr_mpf_skips_thumbnail_before_gain_map() {
+    // Primary JPEG carries legacy `hdrgm:*` XMP (max=1.0) AND MPF pointing to:
+    // - Entry 1: an SDR thumbnail JPEG with NO gain-map metadata (black, 0)
+    // - Entry 2: the real gain-map JPEG with ISO 21496-1 APP2 (max=2.0, white=255)
+    // Pass 1 must choose Entry 2 (ISO 2.0 stops) instead of mistaking Entry 1 for the gain map.
+    let thumb_jpeg = encode_solid_blocks_jpeg(1, 1, &[[0, 0, 0]], &[]);
+    let iso_payload = encode_iso21496_v0(
+        true,
+        (0, 1),
+        (2, 1),
+        &[TestIsoChannel {
+            gain_min: (0, 1),
+            gain_max: (2, 1),
+            gamma: (1, 1),
+            base_offset: (0, 1),
+            alt_offset: (0, 1),
+        }],
+    );
+    let mut gm_iso_app2 = b"urn:iso:std:iso:ts:21496:-1\0".to_vec();
+    gm_iso_app2.extend_from_slice(&iso_payload);
+    let gm_jpeg = encode_solid_blocks_jpeg(1, 1, &[[255, 255, 255]], &[(0xE2, gm_iso_app2)]);
+
+    let prim_xmp = concat!(
+        "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">",
+        "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">",
+        "<rdf:Description xmlns:hdrgm=\"http://ns.adobe.com/hdr-gain-map/1.0/\" ",
+        "hdrgm:Version=\"1.0\" hdrgm:GainMapMax=\"1.0\" hdrgm:HDRCapacityMax=\"1.0\"/>",
+        "</rdf:RDF></x:xmpmeta>"
+    );
+    let mut prim_xmp_app1 = b"http://ns.adobe.com/xap/1.0/\0".to_vec();
+    prim_xmp_app1.extend_from_slice(prim_xmp.as_bytes());
+
+    // Build 3-entry MPF (primary + thumb + gain_map).
+    let build_mpf3 = |prim_len: u32, thumb_off: u32, thumb_len: u32, gm_off: u32, gm_len: u32| {
+        let mut p = b"MPF\0".to_vec();
+        p.extend_from_slice(b"MM\x00\x2a");
+        p.extend_from_slice(&8_u32.to_be_bytes());
+        p.extend_from_slice(&2_u16.to_be_bytes()); // 2 IFD entries
+        // 0xB001 NumberOfImages = 3
+        p.extend_from_slice(&0xB001_u16.to_be_bytes());
+        p.extend_from_slice(&4_u16.to_be_bytes());
+        p.extend_from_slice(&1_u32.to_be_bytes());
+        p.extend_from_slice(&3_u32.to_be_bytes());
+        // 0xB002 MPEntry = 48 bytes at offset 38 (8 + 2 + 24 + 4)
+        p.extend_from_slice(&0xB002_u16.to_be_bytes());
+        p.extend_from_slice(&7_u16.to_be_bytes());
+        p.extend_from_slice(&48_u32.to_be_bytes());
+        p.extend_from_slice(&38_u32.to_be_bytes());
+        p.extend_from_slice(&0_u32.to_be_bytes());
+        // Entry 0: Primary
+        p.extend_from_slice(&0x0003_0000_u32.to_be_bytes());
+        p.extend_from_slice(&prim_len.to_be_bytes());
+        p.extend_from_slice(&0_u32.to_be_bytes());
+        p.extend_from_slice(&0_u32.to_be_bytes());
+        // Entry 1: Thumbnail
+        p.extend_from_slice(&0x0001_0001_u32.to_be_bytes());
+        p.extend_from_slice(&thumb_len.to_be_bytes());
+        p.extend_from_slice(&thumb_off.to_be_bytes());
+        p.extend_from_slice(&0_u32.to_be_bytes());
+        // Entry 2: Gain map
+        p.extend_from_slice(&0_u32.to_be_bytes());
+        p.extend_from_slice(&gm_len.to_be_bytes());
+        p.extend_from_slice(&gm_off.to_be_bytes());
+        p.extend_from_slice(&0_u32.to_be_bytes());
+        p
+    };
+
+    let dummy_mpf = build_mpf3(0, 0, 0, 0, 0);
+    let prim_dummy = encode_solid_blocks_jpeg(
+        1,
+        1,
+        &[[255, 255, 255]],
+        &[(0xE1, prim_xmp_app1.clone()), (0xE2, dummy_mpf)],
+    );
+    let mpf_sig_pos = prim_dummy
+        .windows(4)
+        .position(|w| w == b"MPF\0")
+        .expect("MPF marker present");
+    let mpf_origin = mpf_sig_pos + 4;
+    let thumb_off = u32::try_from(prim_dummy.len() - mpf_origin).expect("thumb_off fits u32");
+    let thumb_len = u32::try_from(thumb_jpeg.len()).expect("thumb_len fits u32");
+    let gm_off = thumb_off + thumb_len;
+    let gm_len = u32::try_from(gm_jpeg.len()).expect("gm_len fits u32");
+    let real_mpf = build_mpf3(
+        u32::try_from(prim_dummy.len()).expect("prim len"),
+        thumb_off,
+        thumb_len,
+        gm_off,
+        gm_len,
+    );
+    let mut file = encode_solid_blocks_jpeg(
+        1,
+        1,
+        &[[255, 255, 255]],
+        &[(0xE1, prim_xmp_app1), (0xE2, real_mpf)],
+    );
+    file.extend_from_slice(&thumb_jpeg);
+    file.extend_from_slice(&gm_jpeg);
+
+    let hdr = decode_memory_with_rendition(&file, limits(), Rendition::Hdr)
+        .expect("decode Ultra HDR JPEG with MPF thumbnail before gain map");
+    assert!(hdr.hdr_source);
+    assert!(matches!(
+        hdr.gain_map,
+        Some(GainMapStatus::Applied {
+            base: Rendition::Sdr,
+            headroom_stops
+        }) if (headroom_stops - 2.0).abs() < 1.0e-4
+    ));
+    assert_near(coarse_pixel(&hdr, 0, 0)[0], 4.0, 0.15, "selected Entry 2 gain map (4x)");
+}

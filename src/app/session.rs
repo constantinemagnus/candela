@@ -1083,7 +1083,7 @@ fn decode_failure_reason(error: &DecodeError) -> &'static str {
             io_failure_reason(source)
         }
         DecodeError::SourceChanged { .. } => "the file changed while it was being opened",
-        DecodeError::Decoder(_) => "invalid or unsupported JPEG XL data",
+        DecodeError::Decoder(_) => "invalid or unsupported image data",
         DecodeError::DecoderMemoryLimit { .. }
         | DecodeError::OutputMemoryLimit { .. }
         | DecodeError::PrefetchTooLarge { .. } => "memory limit exceeded",

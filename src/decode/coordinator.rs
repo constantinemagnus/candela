@@ -128,7 +128,7 @@ impl DecodeCoordinator {
         let decode = {
             let hdr_rendition = Arc::clone(&hdr_rendition);
             Arc::new(move |key: &ImageKey, maximum_retained_bytes| {
-                super::jxl::decode_file_for_key(key, limits, maximum_retained_bytes, &|| {
+                super::decoders::decode_file_for_key(key, limits, maximum_retained_bytes, &|| {
                     if hdr_rendition.load(Ordering::Relaxed) {
                         Rendition::Hdr
                     } else {

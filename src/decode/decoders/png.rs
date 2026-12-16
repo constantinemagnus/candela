@@ -1,0 +1,289 @@
+//! PNG decoder backend powered by `png` 0.18, supporting cICP/mDCv/cLLi HDR,
+//! iCCP, sRGB, gAMA+cHRM, eXIf, iTXt XMP, 16-bit samples, and APNG first-frame
+//! decoding.
+
+use std::io::Cursor;
+
+use png::{BitDepth, ColorType, Decoder, Limits, Transformations};
+
+use super::pipeline::{
+    AlphaMode, ColorSpec, PixelData, Primaries, RawImage, TransferSpec, allocate_vec,
+    extract_exif_orientation, resolve_hdr_intensity_target, strip_exif_prefix,
+    validate_image_memory, white_point_label,
+};
+use crate::color::{HDR_REFERENCE_WHITE_NITS, SourceIntensityTarget};
+use crate::decode::{DecodeError, DecodeLimits, LinearUnit};
+use crate::metadata::{parse_exif, parse_xmp};
+use crate::units::u64_from_usize;
+
+pub(super) fn decode(
+    bytes: &[u8],
+    limits: DecodeLimits,
+    maximum_retained_bytes: Option<u64>,
+) -> Result<RawImage<'_>, DecodeError> {
+    let mut decoder = Decoder::new_with_limits(
+        Cursor::new(bytes),
+        Limits {
+            bytes: limits.memory_ceiling_bytes,
+        },
+    );
+    // Expand sub-8-bit grayscale, palettes, and tRNS while keeping 16-bit intact.
+    decoder.set_transformations(Transformations::EXPAND);
+
+    let mut reader = decoder
+        .read_info()
+        .map_err(|error| png_error(error, limits))?;
+
+    let PngHeaderMetadata {
+        color,
+        intensity_target,
+        exif_raw,
+        xmp_raw,
+    } = extract_header_metadata(reader.info())?;
+    let orientation = exif_raw
+        .as_deref()
+        .map_or_else(Default::default, extract_exif_orientation);
+
+    let (header_w, header_h) = reader.info().frame_control.map_or(
+        (reader.info().width, reader.info().height),
+        |fc| (fc.width, fc.height),
+    );
+    let (out_w, out_h) = orientation.oriented_dimensions(header_w, header_h);
+    let frame_bytes = reader
+        .output_buffer_size()
+        .ok_or(DecodeError::SizeOverflow)?;
+    validate_image_memory(
+        out_w,
+        out_h,
+        u64_from_usize(frame_bytes),
+        limits,
+        maximum_retained_bytes,
+    )?;
+
+    let mut buf = allocate_vec::<u8>(frame_bytes, false)?;
+    // On APNG, `next_frame` decodes only the first frame.
+    let output_info = reader
+        .next_frame(&mut buf)
+        .map_err(|error| png_error(error, limits))?;
+    buf.truncate(output_info.buffer_size());
+
+    // Re-check EXIF/XMP in case chunks appeared between IHDR and the frame end.
+    let exif_raw = exif_raw.or_else(|| reader.info().exif_metadata.as_deref().map(Vec::from));
+    let xmp_raw = xmp_raw.or_else(|| extract_xmp_chunk(reader.info()));
+
+    let orientation = exif_raw
+        .as_deref()
+        .map_or(orientation, extract_exif_orientation);
+    let exif = exif_raw
+        .as_deref()
+        .map(|raw| parse_exif(strip_exif_prefix(raw), 0));
+    let xmp = xmp_raw.as_deref().map(parse_xmp);
+
+    let (channels, alpha) = match output_info.color_type {
+        ColorType::Grayscale => (1, AlphaMode::Opaque),
+        ColorType::GrayscaleAlpha => (2, AlphaMode::Straight),
+        ColorType::Rgb => (3, AlphaMode::Opaque),
+        ColorType::Rgba => (4, AlphaMode::Straight),
+        ColorType::Indexed => {
+            return Err(DecodeError::Decoder(Box::new(std::io::Error::other(
+                "indexed PNG was not expanded",
+            ))));
+        }
+    };
+
+    let pixels = decode_pixel_buffer(buf, output_info.bit_depth, channels)?;
+
+    let linear_unit = matches!(
+        color,
+        ColorSpec::Enumerated {
+            transfer: TransferSpec::Linear,
+            ..
+        } | ColorSpec::XyzLinear { .. }
+    )
+    .then_some(LinearUnit {
+        nits: HDR_REFERENCE_WHITE_NITS,
+        assumed: true,
+    });
+
+    Ok(RawImage {
+        width: output_info.width,
+        height: output_info.height,
+        pixels,
+        alpha,
+        is_cmyk: false,
+        orientation,
+        color,
+        intensity_target,
+        linear_unit,
+        exif,
+        xmp,
+        sanitize_non_finite: false,
+        clamp_to_nominal_range: true,
+        gain_map: None,
+    })
+}
+
+fn decode_pixel_buffer(
+    buf: Vec<u8>,
+    bit_depth: BitDepth,
+    channels: usize,
+) -> Result<PixelData, DecodeError> {
+    match bit_depth {
+        BitDepth::Eight => Ok(PixelData::U8 {
+            samples: buf,
+            channels,
+        }),
+        BitDepth::Sixteen => {
+            if !buf.len().is_multiple_of(2) {
+                return Err(DecodeError::Decoder(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "16-bit PNG frame has an odd byte count",
+                ))));
+            }
+            let sample_count = buf.len() / 2;
+            let mut samples = allocate_vec::<u16>(sample_count, false)?;
+            for (dst, chunk) in samples.iter_mut().zip(buf.as_chunks::<2>().0) {
+                *dst = u16::from_be_bytes(*chunk);
+            }
+            Ok(PixelData::U16 { samples, channels })
+        }
+        other => Err(DecodeError::Decoder(Box::new(std::io::Error::other(
+            format!("unexpected expanded PNG bit depth {other:?}"),
+        )))),
+    }
+}
+
+struct PngHeaderMetadata {
+    color: ColorSpec,
+    intensity_target: SourceIntensityTarget,
+    exif_raw: Option<Vec<u8>>,
+    xmp_raw: Option<Vec<u8>>,
+}
+
+/// Resolves PNG color encoding using strict PNG 3rd Edition precedence:
+/// `cICP` > `iCCP` > `sRGB` > `gAMA` + `cHRM` > default sRGB.
+fn extract_header_metadata(info: &png::Info<'_>) -> Result<PngHeaderMetadata, DecodeError> {
+    let exif_raw = info.exif_metadata.as_deref().map(Vec::from);
+    let xmp_raw = extract_xmp_chunk(info);
+
+    if let Some(cicp) = info.coding_independent_code_points {
+        let color = ColorSpec::from_cicp(
+            cicp.color_primaries,
+            cicp.transfer_function,
+            cicp.matrix_coefficients,
+            cicp.is_video_full_range_image,
+        )?;
+        let mdcv_nits = info
+            .mastering_display_color_volume
+            .filter(|mdcv| mdcv.max_luminance > 0)
+            .map(|mdcv| f64::from(mdcv.max_luminance) / 10_000.0);
+        let clli_nits = info
+            .content_light_level
+            .filter(|clli| clli.max_content_light_level > 0)
+            .map(|clli| f64::from(clli.max_content_light_level) / 10_000.0);
+        let intensity_target =
+            resolve_hdr_intensity_target(cicp.transfer_function, mdcv_nits, clli_nits);
+        return Ok(PngHeaderMetadata {
+            color,
+            intensity_target,
+            exif_raw,
+            xmp_raw,
+        });
+    }
+
+    if let Some(icc) = &info.icc_profile {
+        return Ok(PngHeaderMetadata {
+            color: ColorSpec::Icc(icc.to_vec()),
+            intensity_target: SourceIntensityTarget::REFERENCE_WHITE,
+            exif_raw,
+            xmp_raw,
+        });
+    }
+
+    if info.srgb.is_some() {
+        return Ok(PngHeaderMetadata {
+            color: ColorSpec::srgb(),
+            intensity_target: SourceIntensityTarget::REFERENCE_WHITE,
+            exif_raw,
+            xmp_raw,
+        });
+    }
+
+    if info.gama_chunk.is_some() || info.chrm_chunk.is_some() {
+        let primaries = info.chrm_chunk.map_or(Primaries::BT709, |chrm| Primaries {
+            white: [
+                f64::from(chrm.white.0.into_value()),
+                f64::from(chrm.white.1.into_value()),
+            ],
+            red: [
+                f64::from(chrm.red.0.into_value()),
+                f64::from(chrm.red.1.into_value()),
+            ],
+            green: [
+                f64::from(chrm.green.0.into_value()),
+                f64::from(chrm.green.1.into_value()),
+            ],
+            blue: [
+                f64::from(chrm.blue.0.into_value()),
+                f64::from(chrm.blue.1.into_value()),
+            ],
+        });
+        let (transfer, transfer_label) = match info.gama_chunk {
+            Some(gama) if gama.into_value() > 0.0 => {
+                let display_gamma = 1.0 / gama.into_value();
+                if (display_gamma - 1.0).abs() <= 1.0e-4 {
+                    (TransferSpec::Linear, "Linear".to_owned())
+                } else {
+                    let formatted = format!("{display_gamma:.2}");
+                    let label = format!(
+                        "Gamma {}",
+                        formatted.trim_end_matches('0').trim_end_matches('.')
+                    );
+                    (TransferSpec::Gamma(display_gamma), label)
+                }
+            }
+            _ => (TransferSpec::Srgb, "sRGB".to_owned()),
+        };
+        let color = ColorSpec::Enumerated {
+            primaries,
+            transfer,
+            primaries_label: primaries.label(),
+            white_point_label: white_point_label(primaries.white),
+            transfer_label,
+            narrow_range: false,
+        };
+        return Ok(PngHeaderMetadata {
+            color,
+            intensity_target: SourceIntensityTarget::REFERENCE_WHITE,
+            exif_raw,
+            xmp_raw,
+        });
+    }
+
+    Ok(PngHeaderMetadata {
+        color: ColorSpec::srgb(),
+        intensity_target: SourceIntensityTarget::REFERENCE_WHITE,
+        exif_raw,
+        xmp_raw,
+    })
+}
+
+fn extract_xmp_chunk(info: &png::Info<'_>) -> Option<Vec<u8>> {
+    for chunk in &info.utf8_text {
+        if chunk.keyword == "XML:com.adobe.xmp"
+            && let Ok(text) = chunk.get_text()
+        {
+            return Some(text.into_bytes());
+        }
+    }
+    None
+}
+
+fn png_error(error: png::DecodingError, limits: DecodeLimits) -> DecodeError {
+    match error {
+        png::DecodingError::LimitsExceeded => DecodeError::DecoderMemoryLimit {
+            limit: limits.memory_ceiling_bytes,
+        },
+        other => DecodeError::Decoder(Box::new(other)),
+    }
+}

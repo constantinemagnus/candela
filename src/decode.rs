@@ -36,6 +36,7 @@ use std::time::SystemTime;
 use half::prelude::{HalfBitsSliceExt, HalfFloatSliceExt};
 
 mod coordinator;
+mod decoders;
 mod gain_map;
 mod jxl;
 
@@ -44,7 +45,9 @@ use crate::units::{mib_to_bytes, usize_from_u32};
 
 pub use crate::color::SourceDynamicRange;
 pub use coordinator::{DecodeCompletion, DecodeCoordinator, DecodePurpose, DecodeQueueDisposition};
-pub use jxl::{decode_file, decode_memory, decode_memory_with_rendition};
+pub use decoders::{
+    SUPPORTED_EXTENSIONS, decode_file, decode_memory, decode_memory_with_rendition,
+};
 
 pub const TILE_SIZE: u32 = 512;
 // Eight source pixels preserve one filtering texel through three tile mip
@@ -358,7 +361,7 @@ impl DecodedTileStore {
         Ok(output)
     }
 
-    fn new(
+    pub(super) fn new(
         width: u32,
         height: u32,
         coarse_width: u32,
@@ -508,23 +511,23 @@ pub struct DecodedImage {
 
 #[derive(Debug, thiserror::Error)]
 pub enum DecodeError {
-    #[error("failed to inspect JPEG XL source {path}: {source}")]
+    #[error("failed to inspect image source {path}: {source}")]
     SourceMetadata {
         path: PathBuf,
         #[source]
         source: std::io::Error,
     },
-    #[error("failed to read JPEG XL source {path}: {source}")]
+    #[error("failed to read image source {path}: {source}")]
     Read {
         path: PathBuf,
         #[source]
         source: std::io::Error,
     },
-    #[error("JPEG XL source changed while it was being opened: {path}")]
+    #[error("image source changed while it was being opened: {path}")]
     SourceChanged { path: PathBuf },
-    #[error("invalid or unsupported JPEG XL data: {0}")]
+    #[error("invalid or unsupported image data: {0}")]
     Decoder(#[from] Box<dyn std::error::Error + Send + Sync + 'static>),
-    #[error("JPEG XL decoder sample or allocation limit exceeded ({limit} byte budget)")]
+    #[error("image decoder sample or allocation limit exceeded ({limit} byte budget)")]
     DecoderMemoryLimit { limit: usize },
     #[error("invalid image dimensions {width}x{height}")]
     InvalidDimensions { width: u32, height: u32 },

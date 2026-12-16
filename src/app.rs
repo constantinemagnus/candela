@@ -388,7 +388,7 @@ impl Application {
             FilePickerResult::Unsupported(path) => {
                 tracing::warn!(path = %path.display(), "selected file is not a supported image");
                 self.session
-                    .notify(Notice::error(open_failure(&path, "not a JPEG XL file")));
+                    .notify(Notice::error(open_failure(&path, "unsupported image format")));
             }
         }
     }
@@ -674,7 +674,7 @@ impl Application {
             PendingDropData::Path(path) => self.select_path(path, None),
             PendingDropData::Unsupported => {
                 self.session.notify(Notice::error(
-                    "Failed to open the dropped files: no JPEG XL file",
+                    "Failed to open the dropped files: no supported image file",
                 ));
             }
             PendingDropData::Unreadable => {
@@ -706,8 +706,9 @@ impl Application {
                 if let Some(path) = first_image_path(&paths) {
                     self.select_path(path, None);
                 } else {
-                    self.session
-                        .notify(Notice::error("Failed to open the files: no JPEG XL file"));
+                    self.session.notify(Notice::error(
+                        "Failed to open the files: no supported image file",
+                    ));
                 }
             }
             UserEvent::FolderNavigationComplete {

@@ -1,0 +1,2230 @@
+//! Shared CPU color-management, orientation, calibration, histogram, coarse
+//! preview, and canonical RGBA16F packing pipeline for non-JXL decoders.
+//!
+//! Outputs the exact same [`DecodedImage`] contract as `jxl.rs` (premultiplied
+//! linear-light BT.2020/D65 RGBA16F tile store + straight-alpha linear BT.2020
+//! `f32` coarse preview, normalized so `1.0` equals 203 nits reference white).
+
+use std::ops::RangeInclusive;
+use std::sync::Arc;
+
+use exif::{In, Tag};
+use moxcms::{
+    CicpColorPrimaries, CicpProfile, ColorProfile, DataColorSpace, Layout, MatrixCoefficients,
+    ProfileText, TransferCharacteristics, TransformF32Executor, TransformOptions,
+};
+use rayon::prelude::*;
+
+use super::gain_map::{self, GainMapCandidate, PreparedGainMap};
+use crate::color::{
+    BT2020_LUMA_F32, HDR_REFERENCE_WHITE_NITS, PQ_PEAK_NITS, SourceDynamicRange,
+    SourceIntensityTarget, hlg_inverse_oetf, hlg_system_gamma, pq_eotf,
+};
+use crate::decode::{
+    CANONICAL_BYTES_PER_PIXEL, CanonicalPixel, CoarsePixel, DecodeError, DecodeLimits,
+    DecodeResult, DecodedImage, DecodedTileStore, HISTOGRAM_BINS, HISTOGRAM_BINS_PER_STOP,
+    HISTOGRAM_REFERENCE_WHITE_BIN, Histogram, ImageMetadata, LinearUnit, MAX_FINITE_F16, Rendition,
+    SourceColorEncoding, ToneMappingMetadata,
+};
+use crate::metadata::{ExifMetadata, XmpMetadata, normalize_text};
+use crate::units::{mib_to_bytes, mib_to_usize_bytes, u64_from_usize, usize_from_u32};
+
+const CHUNK_PIXELS: usize = 65_536;
+const MAX_SCRATCH_BYTES: usize = mib_to_usize_bytes(32);
+const MAX_COARSE_BYTES: u64 = mib_to_bytes(64);
+const MAX_COARSE_DIMENSION: u32 = 4_096;
+const HLG_SIGNAL_MIN: f32 = half::f16::from_f32_const(-0.074).to_f32_const();
+const HLG_SIGNAL_MAX: f32 = half::f16::from_f32_const(1.1).to_f32_const();
+// Conversion input (up to 4 channels for CMYK) + output (3 channels).
+const CONVERSION_FLOATS_PER_PIXEL: usize = 7;
+const WORKER_SCRATCH_BYTES: usize = CHUNK_PIXELS * CONVERSION_FLOATS_PER_PIXEL * size_of::<f32>()
+    + MAX_COARSE_DIMENSION as usize * size_of::<[f64; 4]>();
+const MAX_WORKERS: usize = MAX_SCRATCH_BYTES / WORKER_SCRATCH_BYTES;
+
+/// CIE 1931 D65 white point chromaticity.
+pub(super) const D65_WHITE: [f64; 2] = [0.3127, 0.3290];
+/// CIE 1931 D65 XYZ white point (`Y = 1.0`), matching `src/color.rs`.
+const XYZ_D65: [f64; 3] = [0.950_455_927_051_671_6, 1.0, 1.089_057_750_759_878_4];
+
+/// CIE XYZ (D65) to linear BT.2020 (D65), matching `src/color.rs`.
+const XYZ_D65_TO_BT2020: [[f64; 3]; 3] = [
+    [
+        1.716_651_187_971_268,
+        -0.355_670_783_776_392_4,
+        -0.253_366_281_373_659_74,
+    ],
+    [
+        -0.666_684_351_832_489,
+        1.616_481_236_634_939_5,
+        0.015_768_545_813_911_13,
+    ],
+    [
+        0.017_639_857_445_310_783,
+        -0.042_770_613_257_808_524,
+        0.942_103_121_235_473_8,
+    ],
+];
+
+/// Bradford cone-response matrix (CIE XYZ -> LMS).
+const BRADFORD: [[f64; 3]; 3] = [
+    [0.8951, 0.2664, -0.1614],
+    [-0.7502, 1.7135, 0.0367],
+    [0.0389, -0.0685, 1.0296],
+];
+
+/// Inverse Bradford matrix (LMS -> CIE XYZ).
+const BRADFORD_INV: [[f64; 3]; 3] = [
+    [0.986_992_905_466_712_3, -0.147_054_256_420_990_13, 0.159_962_651_663_731_25],
+    [0.432_305_269_723_394_56, 0.518_360_271_536_777_6, 0.049_291_228_212_855_6],
+    [-0.008_528_664_575_177_328, 0.040_042_821_654_084_87, 0.968_486_695_787_550_2],
+];
+
+/// EXIF / TIFF orientation values 1..=8.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) enum Orientation {
+    #[default]
+    Identity = 1,
+    FlipHorizontal = 2,
+    Rotate180 = 3,
+    FlipVertical = 4,
+    Transpose = 5,
+    Rotate90 = 6,
+    Transverse = 7,
+    Rotate270 = 8,
+}
+
+impl Orientation {
+    pub(super) const fn from_exif(value: u16) -> Self {
+        match value {
+            2 => Self::FlipHorizontal,
+            3 => Self::Rotate180,
+            4 => Self::FlipVertical,
+            5 => Self::Transpose,
+            6 => Self::Rotate90,
+            7 => Self::Transverse,
+            8 => Self::Rotate270,
+            _ => Self::Identity,
+        }
+    }
+
+    pub(super) const fn oriented_dimensions(self, width: u32, height: u32) -> (u32, u32) {
+        match self {
+            Self::Identity | Self::FlipHorizontal | Self::Rotate180 | Self::FlipVertical => {
+                (width, height)
+            }
+            Self::Transpose | Self::Rotate90 | Self::Transverse | Self::Rotate270 => {
+                (height, width)
+            }
+        }
+    }
+
+    /// Maps an oriented destination pixel `(dx, dy)` back to the unoriented
+    /// source pixel `(sx, sy)`.
+    #[inline]
+    pub(super) const fn source_coords(
+        self,
+        dx: usize,
+        dy: usize,
+        out_w: usize,
+        out_h: usize,
+    ) -> (usize, usize) {
+        match self {
+            Self::Identity => (dx, dy),
+            Self::FlipHorizontal => (out_w - 1 - dx, dy),
+            Self::Rotate180 => (out_w - 1 - dx, out_h - 1 - dy),
+            Self::FlipVertical => (dx, out_h - 1 - dy),
+            Self::Transpose => (dy, dx),
+            Self::Rotate90 => (dy, out_w - 1 - dx),
+            Self::Transverse => (out_h - 1 - dy, out_w - 1 - dx),
+            Self::Rotate270 => (out_h - 1 - dy, dx),
+        }
+    }
+
+    /// Returns the inverse orientation (`self.then(self.inverse()) == Identity`).
+    pub(super) const fn inverse(self) -> Self {
+        match self {
+            Self::Rotate90 => Self::Rotate270,
+            Self::Rotate270 => Self::Rotate90,
+            // Identity, flips, Rotate180, Transpose, and Transverse are involutions.
+            other => other,
+        }
+    }
+
+    /// Composes `next` after `self` (first apply `self`, then apply `next`).
+    pub(super) fn then(self, next: Self) -> Self {
+        const ALL: [Orientation; 8] = [
+            Orientation::Identity,
+            Orientation::FlipHorizontal,
+            Orientation::Rotate180,
+            Orientation::FlipVertical,
+            Orientation::Transpose,
+            Orientation::Rotate90,
+            Orientation::Transverse,
+            Orientation::Rotate270,
+        ];
+        // A 3x2 asymmetric rectangle uniquely identifies every element of D4.
+        let (mid_w, mid_h) = self.oriented_dimensions(3, 2);
+        let (out_w, out_h) = next.oriented_dimensions(mid_w, mid_h);
+        let (mid_width, mid_height) = (usize_from_u32(mid_w), usize_from_u32(mid_h));
+        let (dst_width, dst_height) = (usize_from_u32(out_w), usize_from_u32(out_h));
+        for candidate in ALL {
+            if candidate.oriented_dimensions(3, 2) != (out_w, out_h) {
+                continue;
+            }
+            let mut matches_all = true;
+            for dy in 0..dst_height {
+                for dx in 0..dst_width {
+                    let (mx, my) = next.source_coords(dx, dy, dst_width, dst_height);
+                    let expected = self.source_coords(mx, my, mid_width, mid_height);
+                    if candidate.source_coords(dx, dy, dst_width, dst_height) != expected {
+                        matches_all = false;
+                        break;
+                    }
+                }
+                if !matches_all {
+                    break;
+                }
+            }
+            if matches_all {
+                return candidate;
+            }
+        }
+        Self::Identity
+    }
+
+    /// Composes an ISOBMFF `irot` counter-clockwise `angle * 90°` rotation.
+    pub(super) fn compose_irot(self, angle: u8) -> Self {
+        let step = match angle & 0x03 {
+            1 => Self::Rotate270,
+            2 => Self::Rotate180,
+            3 => Self::Rotate90,
+            _ => Self::Identity,
+        };
+        self.then(step)
+    }
+
+    /// Composes an ISOBMFF `imir` mirror per ISO/IEC 23008-12:2022:
+    /// `0` = top-to-bottom (vertical) flip, `1` = left-to-right (horizontal) flip.
+    pub(super) fn compose_imir(self, axis: u8) -> Self {
+        let step = match axis & 0x01 {
+            0 => Self::FlipVertical,
+            _ => Self::FlipHorizontal,
+        };
+        self.then(step)
+    }
+}
+
+/// Alpha representation of the decoded source buffer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum AlphaMode {
+    /// No alpha channel in the source pixels; every pixel has alpha `1.0`.
+    Opaque,
+    /// Unassociated (straight) alpha channel is the last sample of each pixel.
+    Straight,
+    /// Associated (premultiplied) alpha channel is the last sample of each pixel.
+    Associated,
+}
+
+/// Interleaved decoded pixel storage before color conversion and orientation.
+pub(super) enum PixelData {
+    U8 { samples: Vec<u8>, channels: usize },
+    U16 { samples: Vec<u16>, channels: usize },
+    F32 { samples: Vec<f32>, channels: usize },
+}
+
+impl PixelData {
+    pub(super) const fn channels(&self) -> usize {
+        match self {
+            Self::U8 { channels, .. }
+            | Self::U16 { channels, .. }
+            | Self::F32 { channels, .. } => *channels,
+        }
+    }
+
+    #[inline]
+    fn narrow_range_params(&self) -> (f32, f32) {
+        match self {
+            // ITU-T H.273 16-bit narrow range is [16 << 8, 235 << 8] = [4096, 60160].
+            Self::U16 { .. } => (4_096.0 / 65_535.0, 65_535.0 / 56_064.0),
+            Self::U8 { .. } | Self::F32 { .. } => (16.0 / 255.0, 255.0 / 219.0),
+        }
+    }
+
+    #[inline]
+    fn sample_f32(&self, pixel_index: usize, channel: usize) -> f32 {
+        match self {
+            Self::U8 { samples, channels } => {
+                f32::from(samples[pixel_index * *channels + channel]) / 255.0
+            }
+            Self::U16 { samples, channels } => {
+                f32::from(samples[pixel_index * *channels + channel]) / 65_535.0
+            }
+            Self::F32 { samples, channels } => samples[pixel_index * *channels + channel],
+        }
+    }
+}
+
+/// CIE 1931 xy chromaticities for an RGB color space.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Primaries {
+    pub(super) white: [f64; 2],
+    pub(super) red: [f64; 2],
+    pub(super) green: [f64; 2],
+    pub(super) blue: [f64; 2],
+}
+
+impl Primaries {
+    pub(super) const BT709: Self = Self {
+        white: D65_WHITE,
+        red: [0.64, 0.33],
+        green: [0.30, 0.60],
+        blue: [0.15, 0.06],
+    };
+    pub(super) const BT2020: Self = Self {
+        white: D65_WHITE,
+        red: [0.708, 0.292],
+        green: [0.170, 0.797],
+        blue: [0.131, 0.046],
+    };
+    pub(super) const DISPLAY_P3: Self = Self {
+        white: D65_WHITE,
+        red: [0.680, 0.320],
+        green: [0.265, 0.690],
+        blue: [0.150, 0.060],
+    };
+    pub(super) const DCI_P3: Self = Self {
+        white: [0.314, 0.351],
+        red: [0.680, 0.320],
+        green: [0.265, 0.690],
+        blue: [0.150, 0.060],
+    };
+    pub(super) const BT470M: Self = Self {
+        white: [0.310, 0.316],
+        red: [0.67, 0.33],
+        green: [0.21, 0.71],
+        blue: [0.14, 0.08],
+    };
+    pub(super) const BT470BG: Self = Self {
+        white: D65_WHITE,
+        red: [0.64, 0.33],
+        green: [0.29, 0.60],
+        blue: [0.15, 0.06],
+    };
+    pub(super) const BT601: Self = Self {
+        white: D65_WHITE,
+        red: [0.630, 0.340],
+        green: [0.310, 0.595],
+        blue: [0.155, 0.070],
+    };
+    pub(super) const GENERIC_FILM: Self = Self {
+        white: [0.310, 0.316],
+        red: [0.681, 0.319],
+        green: [0.243, 0.692],
+        blue: [0.145, 0.049],
+    };
+    pub(super) const EBU_3213: Self = Self {
+        white: D65_WHITE,
+        red: [0.630, 0.340],
+        green: [0.295, 0.605],
+        blue: [0.155, 0.077],
+    };
+
+    pub(super) const fn from_cicp(code: u8) -> Option<Self> {
+        match code {
+            1 | 2 => Some(Self::BT709),
+            4 => Some(Self::BT470M),
+            5 => Some(Self::BT470BG),
+            6 | 7 => Some(Self::BT601),
+            8 => Some(Self::GENERIC_FILM),
+            9 => Some(Self::BT2020),
+            11 => Some(Self::DCI_P3),
+            12 => Some(Self::DISPLAY_P3),
+            22 => Some(Self::EBU_3213),
+            _ => None,
+        }
+    }
+
+    #[expect(clippy::cast_possible_truncation)] // Luminance weights narrowed to f32 for HLG OOTF.
+    pub(super) fn luminance_weights(self) -> [f32; 3] {
+        if self.is_bt2020_d65() {
+            return BT2020_LUMA_F32;
+        }
+        rgb_to_xyz_matrix(self).map_or(BT2020_LUMA_F32, |m| {
+            [m[1][0] as f32, m[1][1] as f32, m[1][2] as f32]
+        })
+    }
+
+    pub(super) fn is_bt2020_d65(self) -> bool {
+        near_pair(self.white, Self::BT2020.white, 1.0e-4)
+            && near_pair(self.red, Self::BT2020.red, 1.0e-4)
+            && near_pair(self.green, Self::BT2020.green, 1.0e-4)
+            && near_pair(self.blue, Self::BT2020.blue, 1.0e-4)
+    }
+
+    pub(super) fn is_cie_xyz_primaries(self) -> bool {
+        const ILLUMINANT_E: [f64; 2] = [1.0 / 3.0, 1.0 / 3.0];
+        near_pair(self.red, [1.0, 0.0], 1.0e-4)
+            && near_pair(self.green, [0.0, 1.0], 1.0e-4)
+            && near_pair(self.blue, [0.0, 0.0], 1.0e-4)
+            && near_pair(self.white, ILLUMINANT_E, 1.0e-4)
+    }
+
+    pub(super) fn label(self) -> String {
+        if self.is_bt2020_d65() {
+            "BT.2020".to_owned()
+        } else if self.is_cie_xyz_primaries() {
+            "CIE XYZ".to_owned()
+        } else if near_pair(self.red, Self::BT709.red, 5.0e-4)
+            && near_pair(self.green, Self::BT709.green, 5.0e-4)
+            && near_pair(self.blue, Self::BT709.blue, 5.0e-4)
+        {
+            "sRGB".to_owned()
+        } else if near_pair(self.red, Self::DISPLAY_P3.red, 5.0e-4)
+            && near_pair(self.green, Self::DISPLAY_P3.green, 5.0e-4)
+            && near_pair(self.blue, Self::DISPLAY_P3.blue, 5.0e-4)
+        {
+            "P3".to_owned()
+        } else {
+            "custom".to_owned()
+        }
+    }
+
+    /// Computes the exact linear source-RGB -> linear BT.2020/D65 3x3 matrix
+    /// (including Bradford chromatic adaptation to D65 when needed).
+    /// Returns `Ok(None)` when the source is already BT.2020/D65.
+    #[expect(clippy::cast_possible_truncation)] // f64 matrix intentionally narrowed to f32 for pixel math.
+    pub(super) fn to_bt2020_matrix(self) -> Result<Option<[[f32; 3]; 3]>, DecodeError> {
+        if self.is_bt2020_d65() {
+            return Ok(None);
+        }
+        let rgb_to_xyz = rgb_to_xyz_matrix(self)?;
+        let white_xyz = xy_to_xyz(self.white)?;
+        // OpenEXR CIE XYZ chromaticities (`R=(1,0), G=(0,1), B=(0,0), W=(1/3,1/3)`)
+        // encode scene D65 directly in raw XYZ (`RGB -> XYZ = I`), so do not apply
+        // Illuminant E -> D65 Bradford adaptation.
+        let adapted = if near_pair(self.white, D65_WHITE, 1.0e-5) || self.is_cie_xyz_primaries() {
+            rgb_to_xyz
+        } else {
+            let bradford = bradford_adaptation(white_xyz, XYZ_D65)?;
+            mat3_mul(bradford, rgb_to_xyz)
+        };
+        let to_bt2020 = mat3_mul(XYZ_D65_TO_BT2020, adapted);
+        if to_bt2020.as_flattened().iter().any(|value| !value.is_finite()) {
+            return Err(profile_error("chromaticities produced a non-finite color matrix"));
+        }
+        Ok(Some(to_bt2020.map(|row| row.map(|value| value as f32))))
+    }
+}
+
+/// Computes the exact CIE XYZ (adapted from `white` to D65) -> linear BT.2020/D65 matrix.
+#[expect(clippy::cast_possible_truncation)] // f64 matrix intentionally narrowed to f32 for pixel math.
+pub(super) fn xyz_to_bt2020_matrix(white: [f64; 2]) -> Result<[[f32; 3]; 3], DecodeError> {
+    let white_xyz = xy_to_xyz(white)?;
+    let to_bt2020 = if near_pair(white, D65_WHITE, 1.0e-5) {
+        XYZ_D65_TO_BT2020
+    } else {
+        let bradford = bradford_adaptation(white_xyz, XYZ_D65)?;
+        mat3_mul(XYZ_D65_TO_BT2020, bradford)
+    };
+    if to_bt2020.as_flattened().iter().any(|value| !value.is_finite()) {
+        return Err(profile_error("white point produced a non-finite XYZ matrix"));
+    }
+    Ok(to_bt2020.map(|row| row.map(|value| value as f32)))
+}
+
+pub(super) fn white_point_label(white: [f64; 2]) -> String {
+    const D50: [f64; 2] = [0.3457, 0.3585];
+    const DCI: [f64; 2] = [0.314, 0.351];
+    const E: [f64; 2] = [1.0 / 3.0, 1.0 / 3.0];
+    if near_pair(white, D65_WHITE, 5.0e-4) {
+        "D65".to_owned()
+    } else if near_pair(white, D50, 5.0e-4) {
+        "D50".to_owned()
+    } else if near_pair(white, DCI, 5.0e-4) {
+        "DCI".to_owned()
+    } else if near_pair(white, E, 5.0e-4) {
+        "E (equal-energy)".to_owned()
+    } else {
+        format!("x {:.4}, y {:.4}", white[0], white[1])
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum TransferSpec {
+    Srgb,
+    Bt709,
+    Gamma(f32),
+    Linear,
+    Pq,
+    Hlg,
+}
+
+impl TransferSpec {
+    pub(super) const fn dynamic_range(self) -> SourceDynamicRange {
+        match self {
+            Self::Srgb | Self::Bt709 | Self::Gamma(_) => SourceDynamicRange::Sdr,
+            Self::Linear => SourceDynamicRange::Linear,
+            Self::Pq => SourceDynamicRange::Pq,
+            Self::Hlg => SourceDynamicRange::Hlg,
+        }
+    }
+
+    #[inline]
+    fn to_linear(self, value: f32) -> f32 {
+        match self {
+            Self::Srgb => srgb_eotf_f32(value),
+            Self::Bt709 => bt709_eotf_f32(value),
+            Self::Gamma(gamma) => {
+                if value <= 0.0 {
+                    0.0
+                } else {
+                    value.powf(gamma)
+                }
+            }
+            Self::Linear => value,
+            Self::Pq => pq_eotf(value.clamp(0.0, 1.0)),
+            Self::Hlg => hlg_inverse_oetf(value.clamp(HLG_SIGNAL_MIN, HLG_SIGNAL_MAX)),
+        }
+    }
+}
+
+/// Source color description resolved by a format backend.
+#[derive(Clone, Debug)]
+pub(super) enum ColorSpec {
+    Enumerated {
+        primaries: Primaries,
+        transfer: TransferSpec,
+        primaries_label: String,
+        white_point_label: String,
+        transfer_label: String,
+        narrow_range: bool,
+    },
+    XyzLinear {
+        white: [f64; 2],
+        white_point_label: String,
+    },
+    Icc(Vec<u8>),
+    CicpFallback {
+        primaries: CicpColorPrimaries,
+        transfer: TransferCharacteristics,
+        primaries_label: String,
+        white_point_label: String,
+        transfer_label: String,
+        narrow_range: bool,
+    },
+}
+
+impl ColorSpec {
+    pub(super) fn srgb() -> Self {
+        Self::Enumerated {
+            primaries: Primaries::BT709,
+            transfer: TransferSpec::Srgb,
+            primaries_label: "sRGB".to_owned(),
+            white_point_label: "D65".to_owned(),
+            transfer_label: "sRGB".to_owned(),
+            narrow_range: false,
+        }
+    }
+
+    pub(super) fn linear_rec709() -> Self {
+        Self::Enumerated {
+            primaries: Primaries::BT709,
+            transfer: TransferSpec::Linear,
+            primaries_label: "sRGB".to_owned(),
+            white_point_label: "D65".to_owned(),
+            transfer_label: "Linear".to_owned(),
+            narrow_range: false,
+        }
+    }
+
+    pub(super) fn linear_primaries(primaries: Primaries) -> Self {
+        Self::Enumerated {
+            primaries,
+            transfer: TransferSpec::Linear,
+            primaries_label: primaries.label(),
+            white_point_label: white_point_label(primaries.white),
+            transfer_label: "Linear".to_owned(),
+            narrow_range: false,
+        }
+    }
+
+    /// Resolves an ITU-T H.273 CICP tuple into a [`ColorSpec`].
+    ///
+    /// PQ and HLG always resolve to [`ColorSpec::Enumerated`] so they linearize
+    /// through `crate::color::{pq_eotf, hlg_inverse_oetf, hlg_system_gamma}`
+    /// plus an exact primaries-to-BT.2020 matrix rather than a LUT profile.
+    pub(super) fn from_cicp(
+        primaries_code: u8,
+        transfer_code: u8,
+        matrix_code: u8,
+        full_range: bool,
+    ) -> Result<Self, DecodeError> {
+        if matrix_code != 0 {
+            return Err(profile_error(format!(
+                "unsupported CICP matrix coefficients {matrix_code} (expected 0 / Identity)"
+            )));
+        }
+        let (primaries, cicp_primaries, primaries_label) = match primaries_code {
+            1 | 2 => (Primaries::BT709, CicpColorPrimaries::Bt709, "sRGB"),
+            4 => (Primaries::BT470M, CicpColorPrimaries::Bt470M, "BT.470M"),
+            5 => (Primaries::BT470BG, CicpColorPrimaries::Bt470Bg, "BT.470BG"),
+            6 | 7 => (Primaries::BT601, CicpColorPrimaries::Bt601, "BT.601"),
+            8 => (
+                Primaries::GENERIC_FILM,
+                CicpColorPrimaries::GenericFilm,
+                "Generic film",
+            ),
+            9 => (Primaries::BT2020, CicpColorPrimaries::Bt2020, "BT.2020"),
+            10 => {
+                // SMPTE ST 428-1 CIE XYZ with equal-energy illuminant E.
+                if transfer_code == 8 {
+                    return Ok(Self::XyzLinear {
+                        white: [1.0 / 3.0, 1.0 / 3.0],
+                        white_point_label: "E (equal-energy)".to_owned(),
+                    });
+                }
+                return Err(profile_error(format!(
+                    "unsupported CICP XYZ primaries with transfer {transfer_code}"
+                )));
+            }
+            11 => (Primaries::DCI_P3, CicpColorPrimaries::Smpte431, "P3"),
+            12 => (Primaries::DISPLAY_P3, CicpColorPrimaries::Smpte432, "P3"),
+            22 => (Primaries::EBU_3213, CicpColorPrimaries::Ebu3213, "EBU 3213"),
+            other => {
+                return Err(profile_error(format!(
+                    "unsupported CICP color primaries {other}"
+                )));
+            }
+        };
+        let white_label = white_point_label(primaries.white);
+        let narrow_range = !full_range;
+        let enumerated = |transfer: TransferSpec, label: &str| {
+            Ok(Self::Enumerated {
+                primaries,
+                transfer,
+                primaries_label: primaries_label.to_owned(),
+                white_point_label: white_label.clone(),
+                transfer_label: label.to_owned(),
+                narrow_range,
+            })
+        };
+        match transfer_code {
+            1 | 6 | 14 | 15 => enumerated(TransferSpec::Bt709, "BT.709"),
+            2 | 13 => enumerated(TransferSpec::Srgb, "sRGB"),
+            4 => enumerated(TransferSpec::Gamma(2.2), "Gamma 2.2"),
+            5 => enumerated(TransferSpec::Gamma(2.8), "Gamma 2.8"),
+            8 => enumerated(TransferSpec::Linear, "Linear"),
+            16 => enumerated(TransferSpec::Pq, "PQ"),
+            18 => enumerated(TransferSpec::Hlg, "HLG"),
+            7 | 9 | 10 | 11 | 12 | 17 => {
+                let transfer =
+                    TransferCharacteristics::try_from(transfer_code).map_err(profile_error)?;
+                let transfer_label = match transfer_code {
+                    7 => "SMPTE 240M",
+                    9 => "Log 100",
+                    10 => "Log 100*sqrt(10)",
+                    11 => "IEC 61966-2-4",
+                    12 => "BT.1361",
+                    17 => "SMPTE ST 428",
+                    _ => "CICP",
+                };
+                Ok(Self::CicpFallback {
+                    primaries: cicp_primaries,
+                    transfer,
+                    primaries_label: primaries_label.to_owned(),
+                    white_point_label: white_label,
+                    transfer_label: transfer_label.to_owned(),
+                    narrow_range,
+                })
+            }
+            other => Err(profile_error(format!(
+                "unsupported CICP transfer characteristics {other}"
+            ))),
+        }
+    }
+}
+
+/// Resolves the HDR `intensity_target` consistently across PNG, AVIF, and HEIC:
+/// - HLG (18): mastering display peak `L_W` from `mDCv` only (never `cLLi`), falling back to 1,000 nits.
+/// - PQ (16): `mDCv`, else `cLLi` above reference white, else 10,000 nits.
+pub(super) fn resolve_hdr_intensity_target(
+    transfer_code: u8,
+    mdcv_max_nits: Option<f64>,
+    clli_max_nits: Option<f64>,
+) -> SourceIntensityTarget {
+    match transfer_code {
+        16 => {
+            if let Some(nits) = mdcv_max_nits
+                && let Some(target) = SourceIntensityTarget::new(nits)
+            {
+                return target;
+            }
+            if let Some(nits) = clli_max_nits
+                && nits > f64::from(HDR_REFERENCE_WHITE_NITS)
+                && let Some(target) = SourceIntensityTarget::new(nits)
+            {
+                return target;
+            }
+            SourceIntensityTarget::new(f64::from(PQ_PEAK_NITS)).expect("PQ peak nits is valid")
+        }
+        18 => {
+            if let Some(nits) = mdcv_max_nits
+                && let Some(target) = SourceIntensityTarget::new(nits)
+            {
+                return target;
+            }
+            SourceIntensityTarget::FALLBACK
+        }
+        _ => SourceIntensityTarget::REFERENCE_WHITE,
+    }
+}
+
+/// Format-neutral intermediate decoded image passed to [`finalize`].
+pub(super) struct RawImage<'a> {
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) pixels: PixelData,
+    pub(super) alpha: AlphaMode,
+    pub(super) is_cmyk: bool,
+    pub(super) orientation: Orientation,
+    pub(super) color: ColorSpec,
+    /// Declared intensity target (for PQ/HLG; SDR uses `REFERENCE_WHITE`).
+    pub(super) intensity_target: SourceIntensityTarget,
+    /// Calibration of linear value `1.0` when `SourceDynamicRange::Linear`.
+    pub(super) linear_unit: Option<LinearUnit>,
+    pub(super) exif: Option<ExifMetadata>,
+    pub(super) xmp: Option<XmpMetadata>,
+    /// Linear float formats (EXR, Radiance HDR, float TIFF) can carry `NaN`,
+    /// `±Inf`, or values beyond `f16::MAX`. Sanitizing avoids spurious decode
+    /// failures while preserving finite negative out-of-gamut colors.
+    pub(super) sanitize_non_finite: bool,
+    /// Clamp integer SDR samples to `[0, 1]` before conversion.
+    pub(super) clamp_to_nominal_range: bool,
+    /// Optional HDR gain map to apply when the requested rendition differs from
+    /// the base image's rendition.
+    pub(super) gain_map: Option<GainMapCandidate<'a>>,
+}
+
+/// Strips an optional `"Exif\0\0"` prefix so [`crate::metadata::parse_exif`]
+/// always sees the raw TIFF header at offset 0.
+pub(super) fn strip_exif_prefix(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix(b"Exif\0\0").unwrap_or(bytes)
+}
+
+/// Extracts EXIF `Tag::Orientation` (1..=8) from raw TIFF bytes.
+pub(super) fn extract_exif_orientation(raw_tiff: &[u8]) -> Orientation {
+    let raw_tiff = strip_exif_prefix(raw_tiff);
+    let mut reader = exif::Reader::new();
+    reader.continue_on_error(true);
+    let exif_data = match reader.read_raw(raw_tiff.to_vec()) {
+        Ok(exif_data) => exif_data,
+        Err(exif::Error::PartialResult(partial)) => partial.into_inner().0,
+        Err(_) => return Orientation::Identity,
+    };
+    exif_data
+        .get_field(Tag::Orientation, In::PRIMARY)
+        .and_then(|field| field.value.get_uint(0))
+        .and_then(|value| u16::try_from(value).ok())
+        .map_or(Orientation::Identity, Orientation::from_exif)
+}
+
+/// Validates non-zero dimensions and overflow safety.
+pub(super) fn validate_dimensions(width: u32, height: u32) -> Result<(), DecodeError> {
+    if width == 0 || height == 0 {
+        Err(DecodeError::InvalidDimensions { width, height })
+    } else {
+        checked_pixel_count(width, height)?
+            .checked_mul(CANONICAL_BYTES_PER_PIXEL)
+            .ok_or(DecodeError::SizeOverflow)
+            .map(|_| ())
+    }
+}
+
+/// Validates that the decoded intermediate buffer (if any), canonical RGBA16F
+/// storage, coarse preview, and conversion scratch fit within `limits` and
+/// `maximum_retained_bytes`.
+pub(super) fn validate_image_memory(
+    width: u32,
+    height: u32,
+    extra_decode_bytes: u64,
+    limits: DecodeLimits,
+    maximum_retained_bytes: Option<u64>,
+) -> Result<(), DecodeError> {
+    validate_dimensions(width, height)?;
+    let retained = estimated_memory_cost_bytes(width, height)?;
+    let scratch = estimated_conversion_scratch_bytes(width, height)?;
+    let required_with_scratch = retained
+        .checked_add(scratch)
+        .and_then(|bytes| bytes.checked_add(extra_decode_bytes))
+        .ok_or(DecodeError::SizeOverflow)?;
+    let limit = u64_from_usize(limits.memory_ceiling_bytes);
+    if required_with_scratch > limit {
+        return Err(DecodeError::OutputMemoryLimit {
+            required: required_with_scratch,
+            limit,
+        });
+    }
+    if let Some(available) = maximum_retained_bytes
+        && retained > available
+    {
+        return Err(DecodeError::PrefetchTooLarge {
+            required: retained,
+            available,
+        });
+    }
+    Ok(())
+}
+
+pub(super) fn allocate_vec<T: Default>(
+    count: usize,
+    canonical: bool,
+) -> Result<Vec<T>, DecodeError> {
+    let required = count
+        .checked_mul(size_of::<T>())
+        .ok_or(DecodeError::SizeOverflow)?;
+    let mut buffer = Vec::new();
+    buffer.try_reserve_exact(count).map_err(|source| {
+        if canonical {
+            DecodeError::OutputAllocation { required, source }
+        } else {
+            DecodeError::ScratchAllocation { required, source }
+        }
+    })?;
+    buffer.resize_with(count, T::default);
+    Ok(buffer)
+}
+
+/// Converts a format-neutral [`RawImage`] into XL-View's canonical
+/// [`DecodedImage`].
+pub(super) fn finalize(
+    mut raw: RawImage<'_>,
+    limits: DecodeLimits,
+    maximum_retained_bytes: Option<u64>,
+    rendition: &dyn Fn() -> Rendition,
+) -> DecodeResult {
+    let (out_w, out_h) = raw.orientation.oriented_dimensions(raw.width, raw.height);
+    validate_image_memory(out_w, out_h, 0, limits, maximum_retained_bytes)?;
+    let retained = estimated_memory_cost_bytes(out_w, out_h)?;
+    let scratch = estimated_conversion_scratch_bytes(out_w, out_h)?;
+    let image_bytes = retained.saturating_add(scratch);
+    let gain_map_budget = usize::try_from(
+        u64_from_usize(limits.memory_ceiling_bytes).saturating_sub(image_bytes),
+    )
+    .unwrap_or(usize::MAX);
+
+    let (color_channels, is_gray) = validate_raw_pixels(&raw)?;
+
+    let base_dynamic_range = match &raw.color {
+        ColorSpec::Enumerated { transfer, .. } => transfer.dynamic_range(),
+        ColorSpec::XyzLinear { .. } => SourceDynamicRange::Linear,
+        ColorSpec::Icc(_) | ColorSpec::CicpFallback { .. } => SourceDynamicRange::Sdr,
+    };
+    let gain_map_candidate = raw.gain_map.take();
+    let (prepared_gain_map, gain_map_status) = gain_map::prepare(
+        gain_map_candidate,
+        &raw.color,
+        base_dynamic_range,
+        is_gray || raw.is_cmyk,
+        gain_map_budget,
+        limits,
+        rendition,
+    );
+
+    let cms_target = prepared_gain_map
+        .as_ref()
+        .and_then(|gm| gm.space.cms_target_profile.as_ref());
+    let ResolvedColor {
+        processor,
+        color_encoding,
+        source_dynamic_range,
+    } = ColorProcessor::resolve(&raw, color_channels, is_gray, cms_target)?;
+
+    if raw.alpha == AlphaMode::Associated
+        && matches!(
+            source_dynamic_range,
+            SourceDynamicRange::Pq | SourceDynamicRange::Hlg
+        )
+    {
+        return Err(DecodeError::UnsupportedAssociatedAlphaEncoding);
+    }
+
+    let linear_unit = if source_dynamic_range == SourceDynamicRange::Linear {
+        Some(raw.linear_unit.unwrap_or(LinearUnit {
+            nits: HDR_REFERENCE_WHITE_NITS,
+            assumed: true,
+        }))
+    } else {
+        None
+    };
+
+    let (store, stats) = convert_and_orient(
+        &raw,
+        out_w,
+        out_h,
+        &processor,
+        color_channels,
+        prepared_gain_map.as_ref(),
+    )?;
+
+    let (source_peak, hdr_source) = resolve_peak_and_hdr(
+        source_dynamic_range,
+        raw.intensity_target,
+        prepared_gain_map.as_ref(),
+        stats.presentation_peak(),
+    );
+
+    let memory_cost_bytes = store.memory_cost_bytes();
+    #[expect(clippy::cast_possible_truncation)] // ToneMappingMetadata stores f32 nits.
+    let tone_mapping_nits = raw.intensity_target.nits() as f32;
+    let metadata = ImageMetadata {
+        color_encoding,
+        tone_mapping: ToneMappingMetadata {
+            intensity_target_nits: tone_mapping_nits,
+        },
+        exif: raw.exif,
+        xmp: raw.xmp,
+    };
+
+    Ok(Arc::new(DecodedImage {
+        store: Arc::new(store),
+        width: out_w,
+        height: out_h,
+        source_dynamic_range,
+        source_peak,
+        histogram: stats.histogram,
+        intensity_target: raw.intensity_target,
+        linear_unit,
+        hdr_source,
+        gain_map: gain_map_status,
+        metadata,
+        memory_cost_bytes,
+    }))
+}
+
+fn validate_raw_pixels(raw: &RawImage<'_>) -> Result<(usize, bool), DecodeError> {
+    let total_channels = raw.pixels.channels();
+    let has_alpha = raw.alpha != AlphaMode::Opaque;
+    let color_channels = if has_alpha {
+        total_channels
+            .checked_sub(1)
+            .ok_or_else(|| profile_error("alpha image has zero color channels"))?
+    } else {
+        total_channels
+    };
+    let is_gray = !raw.is_cmyk && color_channels == 1;
+    let expected_pixels = checked_pixel_count(raw.width, raw.height)?;
+    let expected_samples = expected_pixels
+        .checked_mul(total_channels)
+        .ok_or(DecodeError::SizeOverflow)?;
+    let actual_samples = match &raw.pixels {
+        PixelData::U8 { samples, .. } => samples.len(),
+        PixelData::U16 { samples, .. } => samples.len(),
+        PixelData::F32 { samples, .. } => samples.len(),
+    };
+    if actual_samples < expected_samples {
+        return Err(DecodeError::Decoder(Box::new(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "decoded pixel buffer is shorter than image dimensions",
+        ))));
+    }
+    Ok((color_channels, is_gray))
+}
+
+fn resolve_peak_and_hdr(
+    source_dynamic_range: SourceDynamicRange,
+    intensity_target: SourceIntensityTarget,
+    prepared_gain_map: Option<&PreparedGainMap>,
+    presentation_peak: f32,
+) -> (SourceIntensityTarget, bool) {
+    let shows_sdr = prepared_gain_map.map_or(
+        source_dynamic_range == SourceDynamicRange::Sdr,
+        |gain_map| gain_map.reconstructs_sdr,
+    );
+    if shows_sdr {
+        return (SourceIntensityTarget::REFERENCE_WHITE, false);
+    }
+    let peak = measured_source_peak(presentation_peak);
+    let hdr = if prepared_gain_map.is_some() {
+        peak.nits() > f64::from(HDR_REFERENCE_WHITE_NITS)
+    } else {
+        match source_dynamic_range {
+            SourceDynamicRange::Sdr => false,
+            SourceDynamicRange::Linear => peak.nits() > f64::from(HDR_REFERENCE_WHITE_NITS),
+            SourceDynamicRange::Pq | SourceDynamicRange::Hlg => {
+                intensity_target.nits() > f64::from(HDR_REFERENCE_WHITE_NITS)
+            }
+        }
+    };
+    (peak, hdr)
+}
+
+enum ColorTransformKind {
+    Direct {
+        transfer: TransferSpec,
+        matrix: Option<[[f32; 3]; 3]>,
+        narrow_range: bool,
+        naive_cmyk: bool,
+    },
+    MoxCms {
+        transform: Arc<TransformF32Executor>,
+        input_channels: usize,
+        input_range: Option<RangeInclusive<f32>>,
+        narrow_range: bool,
+    },
+}
+
+struct ResolvedColor {
+    processor: ColorProcessor,
+    color_encoding: SourceColorEncoding,
+    source_dynamic_range: SourceDynamicRange,
+}
+
+struct ColorProcessor {
+    kind: ColorTransformKind,
+    scale: f32,
+    hlg_gamma: Option<f32>,
+    base_luma_weights: [f32; 3],
+    associated: bool,
+    sanitize_non_finite: bool,
+    clamp_to_nominal_range: bool,
+}
+
+impl ColorProcessor {
+    #[expect(clippy::cast_possible_truncation)] // Intensity target in nits fits f32 cleanly.
+    fn resolve(
+        raw: &RawImage<'_>,
+        color_channels: usize,
+        is_gray: bool,
+        cms_target_override: Option<&ColorProfile>,
+    ) -> Result<ResolvedColor, DecodeError> {
+        let intensity = raw.intensity_target.nits() as f32;
+        let linear_scale = raw
+            .linear_unit
+            .map_or(1.0, |unit| unit.nits / HDR_REFERENCE_WHITE_NITS);
+
+        match &raw.color {
+            ColorSpec::Enumerated {
+                primaries,
+                transfer,
+                primaries_label,
+                white_point_label,
+                transfer_label,
+                narrow_range,
+            } => {
+                let dynamic_range = transfer.dynamic_range();
+                let (scale, hlg_gamma) = match dynamic_range {
+                    SourceDynamicRange::Sdr => (1.0, None),
+                    SourceDynamicRange::Linear => (linear_scale, None),
+                    SourceDynamicRange::Pq => (PQ_PEAK_NITS / HDR_REFERENCE_WHITE_NITS, None),
+                    SourceDynamicRange::Hlg => (
+                        intensity / HDR_REFERENCE_WHITE_NITS,
+                        Some(hlg_system_gamma(intensity)),
+                    ),
+                };
+                let matrix = if is_gray {
+                    None
+                } else {
+                    primaries.to_bt2020_matrix()?
+                };
+                let encoding = SourceColorEncoding::Enumerated {
+                    color_space: if raw.is_cmyk {
+                        "CMYK"
+                    } else if is_gray {
+                        "Grayscale"
+                    } else {
+                        "RGB"
+                    }
+                    .to_owned(),
+                    white_point: white_point_label.clone(),
+                    primaries: (!is_gray).then(|| primaries_label.clone()),
+                    transfer_function: transfer_label.clone(),
+                };
+                Ok(ResolvedColor {
+                    processor: Self {
+                        kind: ColorTransformKind::Direct {
+                            transfer: *transfer,
+                            matrix,
+                            narrow_range: *narrow_range,
+                            naive_cmyk: raw.is_cmyk,
+                        },
+                        scale,
+                        hlg_gamma,
+                        base_luma_weights: primaries.luminance_weights(),
+                        associated: raw.alpha == AlphaMode::Associated,
+                        sanitize_non_finite: raw.sanitize_non_finite,
+                        clamp_to_nominal_range: raw.clamp_to_nominal_range,
+                    },
+                    color_encoding: encoding,
+                    source_dynamic_range: dynamic_range,
+                })
+            }
+            ColorSpec::XyzLinear {
+                white,
+                white_point_label,
+            } => Self::resolve_xyz_linear(raw, *white, white_point_label, linear_scale),
+            ColorSpec::Icc(bytes) => {
+                Self::resolve_icc(raw, bytes, color_channels, cms_target_override)
+            }
+            ColorSpec::CicpFallback {
+                primaries,
+                transfer,
+                primaries_label,
+                white_point_label,
+                transfer_label,
+                narrow_range,
+            } => Self::resolve_cicp_fallback(
+                raw,
+                *primaries,
+                *transfer,
+                primaries_label,
+                white_point_label,
+                transfer_label,
+                *narrow_range,
+                is_gray,
+            ),
+        }
+    }
+
+    fn resolve_xyz_linear(
+        raw: &RawImage<'_>,
+        white: [f64; 2],
+        white_point_label: &str,
+        linear_scale: f32,
+    ) -> Result<ResolvedColor, DecodeError> {
+        let matrix = xyz_to_bt2020_matrix(white)?;
+        let encoding = SourceColorEncoding::Enumerated {
+            color_space: "XYZ".to_owned(),
+            white_point: white_point_label.to_owned(),
+            primaries: Some("CIE XYZ".to_owned()),
+            transfer_function: "Linear".to_owned(),
+        };
+        Ok(ResolvedColor {
+            processor: Self {
+                kind: ColorTransformKind::Direct {
+                    transfer: TransferSpec::Linear,
+                    matrix: Some(matrix),
+                    narrow_range: false,
+                    naive_cmyk: false,
+                },
+                scale: linear_scale,
+                hlg_gamma: None,
+                base_luma_weights: BT2020_LUMA_F32,
+                associated: raw.alpha == AlphaMode::Associated,
+                sanitize_non_finite: raw.sanitize_non_finite,
+                clamp_to_nominal_range: false,
+            },
+            color_encoding: encoding,
+            source_dynamic_range: SourceDynamicRange::Linear,
+        })
+    }
+
+    fn resolve_icc(
+        raw: &RawImage<'_>,
+        bytes: &[u8],
+        color_channels: usize,
+        cms_target_override: Option<&ColorProfile>,
+    ) -> Result<ResolvedColor, DecodeError> {
+        let source = ColorProfile::new_from_slice(bytes).map_err(profile_error)?;
+        if source.cicp.is_some_and(|cicp| {
+            matches!(
+                cicp.transfer_characteristics,
+                TransferCharacteristics::Smpte2084 | TransferCharacteristics::Hlg
+            )
+        }) {
+            return Err(profile_error(
+                "embedded PQ/HLG ICC profiles are not supported",
+            ));
+        }
+        let (input_layout, input_channels, space_label) = match source.color_space {
+            DataColorSpace::Rgb => (Layout::Rgb, 3, "RGB"),
+            DataColorSpace::Gray => (Layout::Gray, 1, "Grayscale"),
+            DataColorSpace::Cmyk => (Layout::Rgba, 4, "CMYK"),
+            _ => {
+                return Err(profile_error(
+                    "only RGB, grayscale, and CMYK ICC profiles are supported",
+                ));
+            }
+        };
+        if raw.is_cmyk && source.color_space != DataColorSpace::Cmyk {
+            return Err(profile_error("CMYK image carries a non-CMYK ICC profile"));
+        }
+        if !raw.is_cmyk && source.color_space == DataColorSpace::Cmyk {
+            return Err(profile_error("non-CMYK image carries a CMYK ICC profile"));
+        }
+        if color_channels == 3 && source.color_space == DataColorSpace::Gray {
+            return Err(profile_error("RGB image carries a grayscale ICC profile"));
+        }
+        let default_target;
+        let target = if let Some(target_override) = cms_target_override {
+            target_override
+        } else {
+            default_target = working_bt2020_linear_profile();
+            &default_target
+        };
+        let lut = source.lut_a_to_b_perceptual.is_some()
+            || source.lut_a_to_b_colorimetric.is_some()
+            || source.lut_a_to_b_saturation.is_some();
+        let transform = source
+            .create_transform_f32(
+                input_layout,
+                target,
+                Layout::Rgb,
+                TransformOptions {
+                    rendering_intent: profile_intent(bytes),
+                    prefer_fixed_point: false,
+                    allow_extended_range_rgb_xyz: true,
+                    ..Default::default()
+                },
+            )
+            .map_err(profile_error)?;
+        let mut bounded_below = lut || source.color_space == DataColorSpace::Cmyk;
+        let mut bounded_above = lut || source.color_space == DataColorSpace::Cmyk;
+        if !bounded_below || !bounded_above {
+            let support = supported_input_range(transform.as_ref(), input_channels);
+            bounded_below |= !support.below_zero;
+            bounded_above |= !support.above_one;
+        }
+        let encoding = SourceColorEncoding::Icc {
+            color_space: space_label.to_owned(),
+            description: source.description.as_ref().and_then(icc_description),
+            profile_bytes: bytes.len(),
+        };
+        Ok(ResolvedColor {
+            processor: Self {
+                kind: ColorTransformKind::MoxCms {
+                    transform,
+                    input_channels,
+                    input_range: input_range(bounded_below, bounded_above),
+                    narrow_range: false,
+                },
+                scale: 1.0,
+                hlg_gamma: None,
+                base_luma_weights: BT2020_LUMA_F32,
+                associated: raw.alpha == AlphaMode::Associated,
+                sanitize_non_finite: raw.sanitize_non_finite,
+                clamp_to_nominal_range: raw.clamp_to_nominal_range,
+            },
+            color_encoding: encoding,
+            source_dynamic_range: SourceDynamicRange::Sdr,
+        })
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn resolve_cicp_fallback(
+        raw: &RawImage<'_>,
+        primaries: CicpColorPrimaries,
+        transfer: TransferCharacteristics,
+        primaries_label: &str,
+        white_point_label: &str,
+        transfer_label: &str,
+        narrow_range: bool,
+        is_gray: bool,
+    ) -> Result<ResolvedColor, DecodeError> {
+        let source = ColorProfile::new_from_cicp(CicpProfile {
+            color_primaries: primaries,
+            transfer_characteristics: transfer,
+            matrix_coefficients: MatrixCoefficients::Identity,
+            full_range: !narrow_range,
+        });
+        let target = working_bt2020_linear_profile();
+        let transform = source
+            .create_transform_f32(
+                Layout::Rgb,
+                &target,
+                Layout::Rgb,
+                TransformOptions {
+                    rendering_intent: moxcms::RenderingIntent::RelativeColorimetric,
+                    prefer_fixed_point: false,
+                    allow_extended_range_rgb_xyz: true,
+                    ..Default::default()
+                },
+            )
+            .map_err(profile_error)?;
+        let support = supported_input_range(transform.as_ref(), 3);
+        let encoding = SourceColorEncoding::Enumerated {
+            color_space: if is_gray { "Grayscale" } else { "RGB" }.to_owned(),
+            white_point: white_point_label.to_owned(),
+            primaries: (!is_gray).then(|| primaries_label.to_owned()),
+            transfer_function: transfer_label.to_owned(),
+        };
+        Ok(ResolvedColor {
+            processor: Self {
+                kind: ColorTransformKind::MoxCms {
+                    transform,
+                    input_channels: 3,
+                    input_range: input_range(!support.below_zero, !support.above_one),
+                    narrow_range,
+                },
+                scale: 1.0,
+                hlg_gamma: None,
+                base_luma_weights: BT2020_LUMA_F32,
+                associated: raw.alpha == AlphaMode::Associated,
+                sanitize_non_finite: raw.sanitize_non_finite,
+                clamp_to_nominal_range: raw.clamp_to_nominal_range,
+            },
+            color_encoding: encoding,
+            source_dynamic_range: SourceDynamicRange::Sdr,
+        })
+    }
+
+    #[inline]
+    fn prepare_sample(
+        &self,
+        mut value: f32,
+        alpha: f32,
+        narrow_range: Option<(f32, f32)>,
+        unpremultiply: bool,
+    ) -> f32 {
+        if self.sanitize_non_finite {
+            value = sanitize_float(value);
+        }
+        if let Some((offset, scale)) = narrow_range {
+            value = (value - offset) * scale;
+        }
+        if self.clamp_to_nominal_range {
+            value = value.clamp(0.0, 1.0);
+        }
+        if unpremultiply {
+            value = if alpha > 0.0 { value / alpha } else { 0.0 };
+        }
+        if self.sanitize_non_finite {
+            value = sanitize_float(value);
+        }
+        value
+    }
+
+    #[inline]
+    fn normalize_with_weights(&self, rgb: &mut [f32; 3], luma_weights: [f32; 3]) {
+        let multiplier = self.hlg_gamma.map_or(self.scale, |gamma| {
+            let luminance = rgb[0].mul_add(
+                luma_weights[0],
+                rgb[1].mul_add(luma_weights[1], rgb[2] * luma_weights[2]),
+            );
+            if luminance > 0.0 {
+                luminance.powf(gamma - 1.0) * self.scale
+            } else {
+                0.0
+            }
+        });
+        for value in rgb {
+            let scaled = *value * multiplier;
+            *value = if self.sanitize_non_finite {
+                sanitize_for_f16(scaled)
+            } else {
+                scaled
+            };
+        }
+    }
+
+    #[inline]
+    fn normalize(&self, rgb: &mut [f32; 3]) {
+        self.normalize_with_weights(rgb, BT2020_LUMA_F32);
+    }
+}
+
+fn convert_and_orient(
+    raw: &RawImage<'_>,
+    out_w: u32,
+    out_h: u32,
+    processor: &ColorProcessor,
+    color_channels: usize,
+    gain_map: Option<&PreparedGainMap>,
+) -> Result<(DecodedTileStore, PixelStats), DecodeError> {
+    let mut pixels = allocate_vec::<CanonicalPixel>(checked_pixel_count(out_w, out_h)?, true)?;
+    let downsample = coarse_downsample(out_w, out_h);
+    let coarse_width = out_w.div_ceil(downsample);
+    let coarse_height = out_h.div_ceil(downsample);
+    let mut preview =
+        allocate_vec::<CoarsePixel>(checked_pixel_count(coarse_width, coarse_height)?, false)?;
+    let coarse_rows_per_worker =
+        usize_from_u32(coarse_height).div_ceil(conversion_workers(out_w, out_h));
+    let rows_per_worker = coarse_rows_per_worker
+        .checked_mul(usize_from_u32(downsample))
+        .ok_or(DecodeError::SizeOverflow)?;
+    let band_pixels = rows_per_worker
+        .checked_mul(usize_from_u32(out_w))
+        .ok_or(DecodeError::SizeOverflow)?;
+
+    let stats = pixels
+        .par_chunks_mut(band_pixels)
+        .zip(preview.par_chunks_mut(coarse_rows_per_worker * usize_from_u32(coarse_width)))
+        .enumerate()
+        .map(|(band, (band_dst, band_preview))| {
+            let start_row = band * rows_per_worker;
+            convert_band(
+                raw,
+                band_dst,
+                band_preview,
+                start_row,
+                out_w,
+                out_h,
+                downsample,
+                processor,
+                color_channels,
+                gain_map,
+            )
+        })
+        .try_reduce(|| PixelStats::EMPTY, |left, right| Ok(left.merge(&right)))?;
+
+    Ok((
+        DecodedTileStore::new(
+            out_w,
+            out_h,
+            coarse_width,
+            coarse_height,
+            downsample,
+            preview,
+            pixels,
+        ),
+        stats,
+    ))
+}
+
+struct BandGeometry {
+    start_row: usize,
+    out_width: usize,
+    out_height: usize,
+    src_width: usize,
+    src_height: usize,
+    opaque: bool,
+    color_channels: usize,
+}
+
+#[expect(clippy::too_many_arguments)]
+fn convert_band(
+    raw: &RawImage<'_>,
+    pixels: &mut [CanonicalPixel],
+    preview: &mut [CoarsePixel],
+    start_row: usize,
+    out_w: u32,
+    out_h: u32,
+    downsample: u32,
+    processor: &ColorProcessor,
+    color_channels: usize,
+    gain_map: Option<&PreparedGainMap>,
+) -> Result<PixelStats, DecodeError> {
+    let geometry = BandGeometry {
+        start_row,
+        out_width: usize_from_u32(out_w),
+        out_height: usize_from_u32(out_h),
+        src_width: usize_from_u32(raw.width),
+        src_height: usize_from_u32(raw.height),
+        opaque: raw.alpha == AlphaMode::Opaque,
+        color_channels,
+    };
+    let rows = pixels.len() / geometry.out_width;
+    let mut preview = BandPreview::new(preview, out_w, downsample, geometry.opaque)?;
+    let mut stats = PixelStats::EMPTY;
+
+    match &processor.kind {
+        ColorTransformKind::Direct {
+            transfer,
+            matrix,
+            narrow_range,
+            naive_cmyk,
+        } => {
+            convert_band_direct(
+                raw,
+                pixels,
+                &geometry,
+                processor,
+                *transfer,
+                matrix.as_ref(),
+                *narrow_range,
+                *naive_cmyk,
+                gain_map,
+                &mut preview,
+                &mut stats,
+            )?;
+        }
+        ColorTransformKind::MoxCms {
+            transform,
+            input_channels,
+            input_range,
+            narrow_range,
+        } => {
+            convert_band_cms(
+                raw,
+                pixels,
+                &geometry,
+                processor,
+                transform.as_ref(),
+                *input_channels,
+                input_range.as_ref(),
+                *narrow_range,
+                gain_map,
+                &mut preview,
+                &mut stats,
+            )?;
+        }
+    }
+
+    preview.finish(rows);
+    Ok(stats)
+}
+
+#[expect(clippy::too_many_arguments)]
+fn convert_band_direct(
+    raw: &RawImage<'_>,
+    pixels: &mut [CanonicalPixel],
+    geometry: &BandGeometry,
+    processor: &ColorProcessor,
+    transfer: TransferSpec,
+    matrix: Option<&[[f32; 3]; 3]>,
+    narrow_range: bool,
+    naive_cmyk: bool,
+    gain_map: Option<&PreparedGainMap>,
+    preview: &mut BandPreview<'_>,
+    stats: &mut PixelStats,
+) -> Result<(), DecodeError> {
+    let alpha_channel = geometry.color_channels;
+    let narrow_params = narrow_range.then(|| raw.pixels.narrow_range_params());
+    // For linear associated alpha without a gain map, the 3x3 gamut matrix and
+    // linear scale commute with premultiplication. Keeping RGB premultiplied
+    // preserves additive emissive (`alpha == 0, RGB > 0`) OpenEXR pixels and
+    // prevents small-alpha bright pixels from clipping on unpremultiplication.
+    let preserve_premultiplied =
+        processor.associated && matches!(transfer, TransferSpec::Linear) && gain_map.is_none();
+    let unpremultiply = processor.associated && !preserve_premultiplied;
+
+    for (pos_in_band, dst) in pixels.iter_mut().enumerate() {
+        let dx = pos_in_band % geometry.out_width;
+        let dy = geometry.start_row + pos_in_band / geometry.out_width;
+        let (sx, sy) =
+            raw.orientation
+                .source_coords(dx, dy, geometry.out_width, geometry.out_height);
+        let src_index = sy * geometry.src_width + sx;
+        let alpha = if geometry.opaque {
+            1.0
+        } else {
+            finite_alpha(raw.pixels.sample_f32(src_index, alpha_channel))
+        };
+        let mut rgb = if naive_cmyk {
+            let c = processor
+                .prepare_sample(raw.pixels.sample_f32(src_index, 0), alpha, None, unpremultiply)
+                .clamp(0.0, 1.0);
+            let m = processor
+                .prepare_sample(raw.pixels.sample_f32(src_index, 1), alpha, None, unpremultiply)
+                .clamp(0.0, 1.0);
+            let y = processor
+                .prepare_sample(raw.pixels.sample_f32(src_index, 2), alpha, None, unpremultiply)
+                .clamp(0.0, 1.0);
+            let k = processor
+                .prepare_sample(raw.pixels.sample_f32(src_index, 3), alpha, None, unpremultiply)
+                .clamp(0.0, 1.0);
+            let inv_k = 1.0 - k;
+            [
+                transfer.to_linear((1.0 - c) * inv_k),
+                transfer.to_linear((1.0 - m) * inv_k),
+                transfer.to_linear((1.0 - y) * inv_k),
+            ]
+        } else if geometry.color_channels == 1 {
+            let v = processor.prepare_sample(
+                raw.pixels.sample_f32(src_index, 0),
+                alpha,
+                narrow_params,
+                unpremultiply,
+            );
+            let lin = transfer.to_linear(v);
+            [lin, lin, lin]
+        } else {
+            let r = processor.prepare_sample(
+                raw.pixels.sample_f32(src_index, 0),
+                alpha,
+                narrow_params,
+                unpremultiply,
+            );
+            let g = processor.prepare_sample(
+                raw.pixels.sample_f32(src_index, 1),
+                alpha,
+                narrow_params,
+                unpremultiply,
+            );
+            let b = processor.prepare_sample(
+                raw.pixels.sample_f32(src_index, 2),
+                alpha,
+                narrow_params,
+                unpremultiply,
+            );
+            [
+                transfer.to_linear(r),
+                transfer.to_linear(g),
+                transfer.to_linear(b),
+            ]
+        };
+        if let Some(gain_map) = gain_map {
+            // Reconstruct in linear gain-map application space first, then
+            // convert to linear BT.2020/D65 inside `apply_pixel`.
+            processor.normalize_with_weights(&mut rgb, processor.base_luma_weights);
+            rgb = gain_map.apply_pixel(rgb, sx, sy, geometry.src_width, geometry.src_height);
+        } else {
+            if let Some(matrix) = matrix {
+                rgb = mat3_mul_vec3_f32(matrix, rgb);
+            }
+            processor.normalize(&mut rgb);
+        }
+        if preserve_premultiplied {
+            if alpha > 0.0 {
+                let straight = rgb.map(|value| sanitize_for_f16(value / alpha));
+                stats.add(&straight);
+            } else if rgb.iter().any(|&value| value > 0.0) {
+                stats.add(&rgb);
+            }
+            preview.add_premultiplied(pos_in_band, &rgb, alpha);
+            *dst = pack_already_premultiplied(&rgb, alpha)?;
+        } else {
+            if alpha > 0.0 {
+                stats.add(&rgb);
+            }
+            preview.add(pos_in_band, &rgb, alpha);
+            *dst = pack_premultiplied(&rgb, alpha)?;
+        }
+    }
+    Ok(())
+}
+
+#[expect(clippy::too_many_arguments)]
+fn convert_band_cms(
+    raw: &RawImage<'_>,
+    pixels: &mut [CanonicalPixel],
+    geometry: &BandGeometry,
+    processor: &ColorProcessor,
+    transform: &TransformF32Executor,
+    input_channels: usize,
+    input_range: Option<&RangeInclusive<f32>>,
+    narrow_range: bool,
+    gain_map: Option<&PreparedGainMap>,
+    preview: &mut BandPreview<'_>,
+    stats: &mut PixelStats,
+) -> Result<(), DecodeError> {
+    let alpha_channel = geometry.color_channels;
+    let narrow_params = narrow_range.then(|| raw.pixels.narrow_range_params());
+    let unpremultiply = processor.associated;
+    let scratch_pixels = pixels.len().min(CHUNK_PIXELS);
+    let mut cms_input = allocate_vec::<f32>(scratch_pixels * input_channels, false)?;
+    let mut cms_output = allocate_vec::<f32>(scratch_pixels * 3, false)?;
+    let mut chunk_alphas = allocate_vec::<f32>(scratch_pixels, false)?;
+
+    for (chunk_index, chunk) in pixels.chunks_mut(CHUNK_PIXELS).enumerate() {
+        let band_pixel_base = chunk_index * CHUNK_PIXELS;
+        let in_slice = &mut cms_input[..chunk.len() * input_channels];
+        let out_slice = &mut cms_output[..chunk.len() * 3];
+        let alphas = &mut chunk_alphas[..chunk.len()];
+        for (offset, (dst_in, dst_alpha)) in in_slice
+            .chunks_exact_mut(input_channels)
+            .zip(alphas.iter_mut())
+            .enumerate()
+        {
+            let pos_in_band = band_pixel_base + offset;
+            let dx = pos_in_band % geometry.out_width;
+            let dy = geometry.start_row + pos_in_band / geometry.out_width;
+            let (sx, sy) =
+                raw.orientation
+                    .source_coords(dx, dy, geometry.out_width, geometry.out_height);
+            let src_index = sy * geometry.src_width + sx;
+            let alpha = if geometry.opaque {
+                1.0
+            } else {
+                finite_alpha(raw.pixels.sample_f32(src_index, alpha_channel))
+            };
+            *dst_alpha = alpha;
+            if input_channels == 3 && geometry.color_channels == 1 {
+                let v = processor.prepare_sample(
+                    raw.pixels.sample_f32(src_index, 0),
+                    alpha,
+                    narrow_params,
+                    unpremultiply,
+                );
+                dst_in[0] = v;
+                dst_in[1] = v;
+                dst_in[2] = v;
+            } else {
+                for (c, sample) in dst_in.iter_mut().enumerate() {
+                    *sample = processor.prepare_sample(
+                        raw.pixels.sample_f32(src_index, c),
+                        alpha,
+                        narrow_params,
+                        unpremultiply,
+                    );
+                }
+            }
+        }
+        if let Some(range) = input_range
+            && in_slice
+                .iter()
+                .any(|value| !value.is_finite() || !range.contains(value))
+        {
+            return Err(profile_error(
+                "extended-range samples with a range-limited ICC profile are not supported",
+            ));
+        }
+        transform
+            .transform(in_slice, out_slice)
+            .map_err(profile_error)?;
+        for (offset, ((dst, rgb_slice), &alpha)) in chunk
+            .iter_mut()
+            .zip(out_slice.as_chunks::<3>().0)
+            .zip(alphas.iter())
+            .enumerate()
+        {
+            let mut rgb = *rgb_slice;
+            if let Some(gain_map) = gain_map {
+                let pos_in_band = band_pixel_base + offset;
+                let dx = pos_in_band % geometry.out_width;
+                let dy = geometry.start_row + pos_in_band / geometry.out_width;
+                let (sx, sy) = raw.orientation.source_coords(
+                    dx,
+                    dy,
+                    geometry.out_width,
+                    geometry.out_height,
+                );
+                // CMS already targeted linear gain-map application space; apply
+                // gain map here, then convert to linear BT.2020/D65.
+                rgb = gain_map.apply_pixel(rgb, sx, sy, geometry.src_width, geometry.src_height);
+            } else {
+                processor.normalize(&mut rgb);
+            }
+            if alpha > 0.0 {
+                stats.add(&rgb);
+            }
+            preview.add(band_pixel_base + offset, &rgb, alpha);
+            *dst = pack_premultiplied(&rgb, alpha)?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn working_bt2020_linear_profile() -> ColorProfile {
+    ColorProfile::new_from_cicp(CicpProfile {
+        color_primaries: CicpColorPrimaries::Bt2020,
+        transfer_characteristics: TransferCharacteristics::Linear,
+        matrix_coefficients: MatrixCoefficients::Identity,
+        full_range: true,
+    })
+}
+
+fn profile_intent(source_icc: &[u8]) -> moxcms::RenderingIntent {
+    let value = source_icc.get(64..68).map_or(1, |bytes| {
+        u32::from_be_bytes(bytes.try_into().expect("four-byte intent"))
+    });
+    match value {
+        0 => moxcms::RenderingIntent::Perceptual,
+        2 => moxcms::RenderingIntent::Saturation,
+        3 => moxcms::RenderingIntent::AbsoluteColorimetric,
+        _ => moxcms::RenderingIntent::RelativeColorimetric,
+    }
+}
+
+fn icc_description(text: &ProfileText) -> Option<String> {
+    match text {
+        ProfileText::PlainString(text) => normalize_text(text),
+        ProfileText::Description(text) => {
+            normalize_text(&text.unicode_string).or_else(|| normalize_text(&text.ascii_string))
+        }
+        ProfileText::Localizable(records) => {
+            let english = records
+                .iter()
+                .filter(|record| record.language.eq_ignore_ascii_case("en"));
+            english
+                .chain(records)
+                .find_map(|record| normalize_text(&record.value))
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct RangeSupport {
+    below_zero: bool,
+    above_one: bool,
+}
+
+fn supported_input_range(transform: &TransformF32Executor, channels: usize) -> RangeSupport {
+    const PROBES: [f32; 4] = [0.0, 1.0, -0.25, 2.0];
+    let mut source = [0.0; 4 * PROBES.len()];
+    for (pixel, value) in source
+        .chunks_exact_mut(channels)
+        .take(PROBES.len())
+        .zip(PROBES)
+    {
+        pixel.fill(value);
+    }
+    let mut output = [[0.0_f32; 3]; PROBES.len()];
+    if transform
+        .transform(
+            &source[..channels * PROBES.len()],
+            output.as_flattened_mut(),
+        )
+        .is_err()
+        || output.as_flattened().iter().any(|value| !value.is_finite())
+    {
+        return RangeSupport::default();
+    }
+    let [zero, one, below_zero, above_one] = output;
+    RangeSupport {
+        below_zero: (0..3).all(|channel| below_zero[channel] < zero[channel] - 0.0001),
+        above_one: (0..3).all(|channel| above_one[channel] > one[channel] + 0.0001),
+    }
+}
+
+fn input_range(bounded_below: bool, bounded_above: bool) -> Option<RangeInclusive<f32>> {
+    (bounded_below || bounded_above).then(|| {
+        let lower = if bounded_below {
+            0.0
+        } else {
+            f32::NEG_INFINITY
+        };
+        let upper = if bounded_above { 1.0 } else { f32::INFINITY };
+        lower..=upper
+    })
+}
+
+pub(super) fn profile_error(error: impl std::fmt::Display) -> DecodeError {
+    DecodeError::UnsupportedColorProfile(error.to_string())
+}
+
+#[inline]
+pub(super) fn srgb_eotf_f32(encoded: f32) -> f32 {
+    if encoded <= 0.0 {
+        0.0
+    } else if encoded <= 0.040_45 {
+        encoded / 12.92
+    } else {
+        ((encoded + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+#[inline]
+fn bt709_eotf_f32(encoded: f32) -> f32 {
+    // ITU-R BT.2020 10-bit continuous alpha/beta matching `moxcms`.
+    const ALPHA: f32 = 1.099_296_8;
+    const THRESHOLD: f32 = 4.5 * 0.018_053_97;
+    if encoded <= 0.0 {
+        0.0
+    } else if encoded < THRESHOLD {
+        encoded / 4.5
+    } else {
+        ((encoded + (ALPHA - 1.0)) / ALPHA).powf(1.0 / 0.45)
+    }
+}
+
+#[inline]
+fn sanitize_float(value: f32) -> f32 {
+    if value.is_nan() {
+        0.0
+    } else if value == f32::INFINITY {
+        MAX_FINITE_F16
+    } else if value == f32::NEG_INFINITY {
+        0.0
+    } else {
+        value
+    }
+}
+
+#[inline]
+fn sanitize_for_f16(value: f32) -> f32 {
+    if value.is_nan() {
+        0.0
+    } else {
+        value.clamp(-MAX_FINITE_F16, MAX_FINITE_F16)
+    }
+}
+
+#[inline]
+fn finite_alpha(alpha: f32) -> f32 {
+    if alpha.is_finite() {
+        alpha.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+fn premultiply(rgb: &[f32; 3], alpha: f32) -> [f32; 3] {
+    if alpha > 0.0 {
+        [rgb[0] * alpha, rgb[1] * alpha, rgb[2] * alpha]
+    } else {
+        [0.0; 3]
+    }
+}
+
+fn pack_premultiplied(rgb: &[f32; 3], alpha: f32) -> Result<CanonicalPixel, DecodeError> {
+    let premul = premultiply(rgb, alpha);
+    pack_already_premultiplied(&premul, alpha)
+}
+
+fn pack_already_premultiplied(rgb: &[f32; 3], alpha: f32) -> Result<CanonicalPixel, DecodeError> {
+    let [red, green, blue] = rgb.map(half::f16::from_f32);
+    let pixel = [red, green, blue, half::f16::from_f32(alpha)];
+    if pixel.iter().all(|value| value.is_finite()) {
+        Ok(pixel.map(half::f16::to_bits))
+    } else {
+        Err(DecodeError::NonFiniteOutput)
+    }
+}
+
+fn measured_source_peak(observed_peak_linear: f32) -> SourceIntensityTarget {
+    let peak_linear = if observed_peak_linear <= 1.0 + 1.0 / 2048.0 {
+        1.0
+    } else {
+        observed_peak_linear
+    };
+    let nits = (peak_linear * HDR_REFERENCE_WHITE_NITS).min(PQ_PEAK_NITS);
+    SourceIntensityTarget::new(f64::from(nits))
+        .expect("measured peaks lie between reference white and 10,000 nits")
+}
+
+struct PixelStats {
+    peak: f32,
+    histogram: Histogram,
+}
+
+impl PixelStats {
+    const EMPTY: Self = Self {
+        peak: 0.0,
+        histogram: [0; HISTOGRAM_BINS],
+    };
+
+    fn add(&mut self, rgb: &[f32; 3]) {
+        // Negative/NaN channels fold against 0.0 so `value` is always >= 0.0.
+        let value = rgb.iter().copied().fold(0.0_f32, f32::max);
+        let value = if value.is_finite() { value } else { 0.0 };
+        self.peak = self.peak.max(value);
+        self.histogram[histogram_bin(value)] += 1;
+    }
+
+    fn merge(mut self, other: &Self) -> Self {
+        self.peak = self.peak.max(other.peak);
+        for (count, other) in self.histogram.iter_mut().zip(other.histogram) {
+            *count += other;
+        }
+        self
+    }
+
+    fn presentation_peak(&self) -> f32 {
+        let glints = self.histogram.iter().sum::<u64>() / 10_000;
+        let mut brighter = 0;
+        for (bin, count) in self.histogram.iter().enumerate().rev() {
+            if brighter + count > glints {
+                return if brighter == 0 {
+                    self.peak
+                } else {
+                    histogram_bin_end(bin)
+                };
+            }
+            brighter += count;
+        }
+        self.peak
+    }
+}
+
+fn histogram_bin(value: f32) -> usize {
+    const EXPONENT_SHIFT: u32 = f32::MANTISSA_DIGITS - 1;
+    const BELOW_EDGE: f32 = 1.0 - 1.0 / 256.0;
+    let reference_white = usize_from_u32(1.0_f32.to_bits() >> EXPONENT_SHIFT);
+    // Clamp before raising to the 8th power so very bright linear float values
+    // cannot overflow f32 to +Inf (exponent 255 still maps to last bin safely,
+    // but clamping avoids Inf * BELOW_EDGE surprises).
+    let clamped = value.clamp(0.0, PQ_PEAK_NITS / HDR_REFERENCE_WHITE_NITS);
+    let square = clamped * clamped;
+    let fourth = square * square;
+    let power = fourth * fourth * BELOW_EDGE;
+    let eighths = usize_from_u32(power.to_bits() >> EXPONENT_SHIFT);
+    (eighths + HISTOGRAM_REFERENCE_WHITE_BIN)
+        .saturating_sub(reference_white)
+        .min(HISTOGRAM_BINS - 1)
+}
+
+#[expect(clippy::cast_precision_loss)] // A histogram has 125 bins.
+fn histogram_bin_end(bin: usize) -> f32 {
+    let bins = (bin + 1) as f32 - HISTOGRAM_REFERENCE_WHITE_BIN as f32;
+    (bins / HISTOGRAM_BINS_PER_STOP as f32).exp2()
+}
+
+struct BandPreview<'a> {
+    preview: &'a mut [CoarsePixel],
+    width: usize,
+    downsample: usize,
+    coarse_width: usize,
+    opaque: bool,
+    sums: Vec<[f64; 4]>,
+    coarse_y: usize,
+}
+
+impl<'a> BandPreview<'a> {
+    fn new(
+        preview: &'a mut [CoarsePixel],
+        width: u32,
+        downsample: u32,
+        opaque: bool,
+    ) -> Result<Self, DecodeError> {
+        let width = usize_from_u32(width);
+        let downsample = usize_from_u32(downsample);
+        let coarse_width = width.div_ceil(downsample);
+        let accumulator_width = if downsample == 1 { 0 } else { coarse_width };
+        Ok(Self {
+            preview,
+            width,
+            downsample,
+            coarse_width,
+            opaque,
+            sums: allocate_vec(accumulator_width, false)?,
+            coarse_y: 0,
+        })
+    }
+
+    fn add(&mut self, position: usize, rgb: &[f32; 3], alpha: f32) {
+        if self.downsample == 1 {
+            self.preview[position] = if alpha > 0.0 {
+                [rgb[0], rgb[1], rgb[2], alpha]
+            } else {
+                [0.0; 4]
+            };
+            return;
+        }
+        if position / self.width / self.downsample != self.coarse_y {
+            self.finish_row(self.downsample);
+        }
+        let sum = &mut self.sums[position % self.width / self.downsample];
+        for (total, value) in sum[..3].iter_mut().zip(premultiply(rgb, alpha)) {
+            *total += f64::from(value);
+        }
+        sum[3] += f64::from(alpha);
+    }
+
+    /// Accumulates an already-premultiplied linear pixel into the straight-alpha
+    /// coarse preview without unpremultiplying before downsampling.
+    fn add_premultiplied(&mut self, position: usize, premul_rgb: &[f32; 3], alpha: f32) {
+        if self.downsample == 1 {
+            self.preview[position] = if alpha > 0.0 {
+                [
+                    sanitize_for_f16(premul_rgb[0] / alpha),
+                    sanitize_for_f16(premul_rgb[1] / alpha),
+                    sanitize_for_f16(premul_rgb[2] / alpha),
+                    alpha,
+                ]
+            } else {
+                [0.0; 4]
+            };
+            return;
+        }
+        if position / self.width / self.downsample != self.coarse_y {
+            self.finish_row(self.downsample);
+        }
+        let sum = &mut self.sums[position % self.width / self.downsample];
+        if alpha > 0.0 {
+            for (total, &value) in sum[..3].iter_mut().zip(premul_rgb) {
+                *total += f64::from(value);
+            }
+            sum[3] += f64::from(alpha);
+        }
+    }
+
+    fn finish(mut self, rows: usize) {
+        if self.downsample > 1 {
+            self.finish_row(rows - self.coarse_y * self.downsample);
+        }
+    }
+
+    fn finish_row(&mut self, rows: usize) {
+        let start = self.coarse_y * self.coarse_width;
+        finish_preview_row(
+            &self.sums,
+            &mut self.preview[start..start + self.coarse_width],
+            self.width,
+            self.downsample,
+            rows,
+            self.opaque,
+        );
+        self.sums.fill([0.0; 4]);
+        self.coarse_y += 1;
+    }
+}
+
+#[expect(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+fn finish_preview_row(
+    sums: &[[f64; 4]],
+    preview: &mut [CoarsePixel],
+    width: usize,
+    downsample: usize,
+    rows: usize,
+    opaque: bool,
+) {
+    for (x, (sum, pixel)) in sums.iter().zip(preview).enumerate() {
+        let count = (width - x * downsample).min(downsample) as f64 * rows as f64;
+        let alpha = if opaque { 1.0 } else { (sum[3] / count) as f32 };
+        *pixel = if sum[3] > 0.0 {
+            [
+                (sum[0] / sum[3]) as f32,
+                (sum[1] / sum[3]) as f32,
+                (sum[2] / sum[3]) as f32,
+                alpha,
+            ]
+        } else {
+            [0.0, 0.0, 0.0, alpha]
+        };
+    }
+}
+
+fn checked_pixel_count(width: u32, height: u32) -> Result<usize, DecodeError> {
+    usize_from_u32(width)
+        .checked_mul(usize_from_u32(height))
+        .ok_or(DecodeError::SizeOverflow)
+}
+
+fn coarse_downsample(width: u32, height: u32) -> u32 {
+    let mut minimum = 1_u32;
+    let mut maximum = width.max(height).max(1);
+    while minimum < maximum {
+        let candidate = minimum + (maximum - minimum) / 2;
+        let (w, h) = (width.div_ceil(candidate), height.div_ceil(candidate));
+        if w <= MAX_COARSE_DIMENSION
+            && h <= MAX_COARSE_DIMENSION
+            && u64::from(w) * u64::from(h) * u64_from_usize(size_of::<CoarsePixel>())
+                <= MAX_COARSE_BYTES
+        {
+            maximum = candidate;
+        } else {
+            minimum = candidate + 1;
+        }
+    }
+    minimum
+}
+
+fn conversion_workers(width: u32, height: u32) -> usize {
+    rayon::current_num_threads()
+        .min(MAX_WORKERS)
+        .min(
+            checked_pixel_count(width, height)
+                .unwrap_or(usize::MAX)
+                .div_ceil(CHUNK_PIXELS),
+        )
+        .min(usize_from_u32(
+            height.div_ceil(coarse_downsample(width, height)),
+        ))
+        .max(1)
+}
+
+fn estimated_memory_cost_bytes(width: u32, height: u32) -> Result<u64, DecodeError> {
+    let canonical = u64::from(width)
+        .checked_mul(u64::from(height))
+        .and_then(|pixels| pixels.checked_mul(u64_from_usize(CANONICAL_BYTES_PER_PIXEL)))
+        .ok_or(DecodeError::SizeOverflow)?;
+    let downsample = coarse_downsample(width, height);
+    canonical
+        .checked_add(
+            u64::from(width.div_ceil(downsample))
+                * u64::from(height.div_ceil(downsample))
+                * u64_from_usize(size_of::<CoarsePixel>()),
+        )
+        .ok_or(DecodeError::SizeOverflow)
+}
+
+fn estimated_conversion_scratch_bytes(width: u32, height: u32) -> Result<u64, DecodeError> {
+    let pixels = checked_pixel_count(width, height)?.min(CHUNK_PIXELS);
+    let downsample = coarse_downsample(width, height);
+    let row = if downsample == 1 {
+        0
+    } else {
+        usize_from_u32(width.div_ceil(downsample)) * size_of::<[f64; 4]>()
+    };
+    Ok(u64_from_usize(
+        (pixels * CONVERSION_FLOATS_PER_PIXEL * size_of::<f32>() + row)
+            * conversion_workers(width, height),
+    ))
+}
+
+fn near_pair(left: [f64; 2], right: [f64; 2], tolerance: f64) -> bool {
+    (left[0] - right[0]).abs() <= tolerance && (left[1] - right[1]).abs() <= tolerance
+}
+
+fn xy_to_xyz(xy: [f64; 2]) -> Result<[f64; 3], DecodeError> {
+    let [x, y] = xy;
+    if !x.is_finite() || !y.is_finite() || y <= 1.0e-6 {
+        return Err(profile_error("invalid chromaticity coordinates"));
+    }
+    Ok([x / y, 1.0, (1.0 - x - y) / y])
+}
+
+fn rgb_to_xyz_matrix(primaries: Primaries) -> Result<[[f64; 3]; 3], DecodeError> {
+    // SMPTE RP 177-1993 homogeneous primary columns `(x, y, 1 - x - y)` avoid
+    // dividing by `primary.y`, supporting CIE XYZ primaries where `r.y == 0`
+    // and `b.y == 0`.
+    let coords = [primaries.red, primaries.green, primaries.blue];
+    if coords
+        .as_flattened()
+        .iter()
+        .any(|value| !value.is_finite())
+    {
+        return Err(profile_error("invalid chromaticity coordinates"));
+    }
+    let w = xy_to_xyz(primaries.white)?;
+    let [r, g, b] = coords.map(|[x, y]| [x, y, 1.0 - x - y]);
+    let basis = [[r[0], g[0], b[0]], [r[1], g[1], b[1]], [r[2], g[2], b[2]]];
+    let inv = mat3_inv(basis)
+        .ok_or_else(|| profile_error("degenerate RGB primaries chromaticities"))?;
+    let scale = mat3_mul_vec3_f64(inv, w);
+    if scale.iter().any(|value| !value.is_finite() || *value <= 0.0) {
+        return Err(profile_error("invalid RGB white point for primaries"));
+    }
+    Ok([
+        [r[0] * scale[0], g[0] * scale[1], b[0] * scale[2]],
+        [r[1] * scale[0], g[1] * scale[1], b[1] * scale[2]],
+        [r[2] * scale[0], g[2] * scale[1], b[2] * scale[2]],
+    ])
+}
+
+fn bradford_adaptation(src_white: [f64; 3], dst_white: [f64; 3]) -> Result<[[f64; 3]; 3], DecodeError> {
+    let src_cone = mat3_mul_vec3_f64(BRADFORD, src_white);
+    let dst_cone = mat3_mul_vec3_f64(BRADFORD, dst_white);
+    if src_cone.iter().any(|value| value.abs() <= 1.0e-12 || !value.is_finite()) {
+        return Err(profile_error("invalid chromatic adaptation white point"));
+    }
+    let diag = [
+        [dst_cone[0] / src_cone[0], 0.0, 0.0],
+        [0.0, dst_cone[1] / src_cone[1], 0.0],
+        [0.0, 0.0, dst_cone[2] / src_cone[2]],
+    ];
+    Ok(mat3_mul(BRADFORD_INV, mat3_mul(diag, BRADFORD)))
+}
+
+#[expect(clippy::many_single_char_names)]
+fn mat3_inv(matrix: [[f64; 3]; 3]) -> Option<[[f64; 3]; 3]> {
+    let [[a, b, c], [d, e, f], [g, h, i]] = matrix;
+    let det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
+    if !det.is_finite() || det.abs() <= 1.0e-15 {
+        return None;
+    }
+    let inv = [
+        [e * i - f * h, c * h - b * i, b * f - c * e],
+        [f * g - d * i, a * i - c * g, c * d - a * f],
+        [d * h - e * g, b * g - a * h, a * e - b * d],
+    ]
+    .map(|row| row.map(|value| value / det));
+    inv.as_flattened()
+        .iter()
+        .all(|value| value.is_finite())
+        .then_some(inv)
+}
+
+fn mat3_mul(left: [[f64; 3]; 3], right: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
+    std::array::from_fn(|row| {
+        std::array::from_fn(|col| {
+            left[row][0] * right[0][col]
+                + left[row][1] * right[1][col]
+                + left[row][2] * right[2][col]
+        })
+    })
+}
+
+fn mat3_mul_vec3_f64(matrix: [[f64; 3]; 3], vec: [f64; 3]) -> [f64; 3] {
+    matrix.map(|row| row[0] * vec[0] + row[1] * vec[1] + row[2] * vec[2])
+}
+
+#[inline]
+fn mat3_mul_vec3_f32(matrix: &[[f32; 3]; 3], vec: [f32; 3]) -> [f32; 3] {
+    [
+        matrix[0][0].mul_add(vec[0], matrix[0][1].mul_add(vec[1], matrix[0][2] * vec[2])),
+        matrix[1][0].mul_add(vec[0], matrix[1][1].mul_add(vec[1], matrix[1][2] * vec[2])),
+        matrix[2][0].mul_add(vec[0], matrix[2][1].mul_add(vec[1], matrix[2][2] * vec[2])),
+    ]
+}

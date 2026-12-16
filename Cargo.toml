@@ -26,12 +26,17 @@ rust-version = "1.100"
 license = "GPL-3.0-only"
 repository = "https://github.com/andrinbr/xl-view"
 
+[features]
+default = []
+heic = ["dep:libheif-rs"]
+
 [dependencies]
 # Already part of jxl's "brotli" feature. Used directly to decompress gain map
 # boxes within a byte limit.
 brotli-decompressor = "6.4.2"
 bytemuck = "1.25.2"
 clap = { version = "4.6.10", features = ["derive"] }
+dav1d = "0.12"
 # egui-wgpu's defaults turn on every wgpu backend plus WebGL. Keep them off.
 egui = { version = "0.38.0", default-features = false }
 egui-wgpu = { version = "0.38.0", default-features = false }
@@ -39,11 +44,16 @@ egui-wgpu = { version = "0.38.0", default-features = false }
 egui-phosphor = { version = "0.15.0", default-features = false, features = [
     "subset",
 ] }
+exr = "1.74"
 half = "2.7.1"
+image-webp = "0.2"
 jxl = { version = "=0.8.0", features = ["brotli"] }
 kamadak-exif = "0.6.2"
+libheif-rs = { version = "3.0", optional = true, default-features = false, features = ["v1_17"] }
 moxcms = { version = "=0.9.3", features = ["extended_range"] }
+png = "0.18"
 pollster = "1.0.3"
+qoi = "0.4"
 quick-xml = "0.42.0"
 rayon = "1.12.0"
 resvg = { version = "0.51.0", default-features = false }
@@ -53,6 +63,7 @@ rfd = { version = "0.18.0", default-features = false, features = [
 ] }
 sysinfo = { version = "0.40.5", default-features = false, features = ["system"] }
 thiserror = "2.0.21"
+tiff = "0.11"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 # Converts the `file:` URIs of dropped files to paths.
@@ -64,6 +75,9 @@ winit = { version = "=0.31.0-beta.5", default-features = false, features = [
     "wayland-csd-adwaita",
     "wayland-dlopen",
 ] }
+zune-core = "0.5"
+zune-hdr = "0.5"
+zune-jpeg = "0.5"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 wgpu = { version = "30.0.2", default-features = false, features = [
