@@ -1011,6 +1011,10 @@ impl ImageSession {
         self.current_path.as_deref()
     }
 
+    pub(super) fn current_key(&self) -> Option<&ImageKey> {
+        self.current_key.as_ref()
+    }
+
     pub(super) fn status_message(&self) -> Option<&str> {
         self.status_message.as_deref()
     }
@@ -1057,6 +1061,12 @@ impl ImageSession {
             self.current_image_presentation,
             ImagePresentationState::Presented
         )
+    }
+
+    pub(super) fn set_animation_info(&mut self, value: Option<String>) {
+        if let Some(image) = self.loaded_image.as_mut() {
+            image.set_animation_row(value);
+        }
     }
 
     pub(super) fn shutdown(&mut self) {

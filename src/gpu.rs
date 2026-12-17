@@ -2,6 +2,7 @@
 //! [`surface`], pure surface-selection and HDR/output policy live in [`output`],
 //! and textual reports live in [`diagnostics`].
 
+mod animation;
 mod diagnostics;
 mod display_target;
 mod egui_layer;

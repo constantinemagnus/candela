@@ -46,12 +46,14 @@ use xl_view::decode::{DecodeCompletion, DecodeCoordinator, DecodeLimits, ImageKe
 use xl_view::memory::total_system_memory_bytes;
 use xl_view::units::{BYTES_PER_MIB, mib_to_bytes, milliseconds};
 
+mod animation;
 mod decoded_cache;
 mod files;
 mod info;
 mod input;
 mod session;
 
+use self::animation::{AnimationController, AnimationTick};
 use self::decoded_cache::automatic_decoded_cache_bytes;
 use self::files::{
     FilePickerResult, FolderDirection, FolderPosition, FolderReadError, NeighborPaths,
@@ -90,6 +92,7 @@ enum StartupDiagnosticsState {
 }
 
 struct Application {
+    animation: AnimationController,
     /// The cursor last set on the window.
     applied_cursor: Option<CursorIcon>,
     cursor_hide_deadline: Option<Instant>,
@@ -186,6 +189,8 @@ impl Application {
     }
 
     fn select_path(&mut self, path: PathBuf, direction: Option<FolderDirection>) {
+        self.animation.stop();
+        self.session.set_animation_info(None);
         match self.session.select_path(path, direction) {
             SelectionEffect::Install(install) => self.install_image(install),
             SelectionEffect::Pending | SelectionEffect::StatusChanged => {
@@ -217,6 +222,15 @@ impl Application {
 
         let retain_decoded_image = self.gpu.is_none();
         self.session.commit_install(install, retain_decoded_image);
+        self.animation.stop();
+        if self.gpu.is_some()
+            && let (Some(key), Some(path)) = (
+                self.session.current_key().cloned(),
+                self.session.current_path().map(Path::to_path_buf),
+            )
+        {
+            self.animation.start_for_image(&key, &path);
+        }
         self.update_window_title();
         self.start_folder_position_lookup();
         self.request_ui_pass();
@@ -225,6 +239,64 @@ impl Application {
             window.request_redraw();
         }
         self.sync_image_rendition();
+    }
+
+    fn apply_animation_tick(&mut self, tick: AnimationTick) {
+        if let Some((generation, info)) = tick.needs_gpu_target {
+            let query = self
+                .gpu
+                .as_ref()
+                .map(|gpu| gpu.query_animation_target(info.source_width, info.source_height));
+            match query {
+                Some(Ok((target_w, target_h))) => {
+                    self.animation
+                        .confirm_gpu_target(generation, target_w, target_h);
+                }
+                Some(Err(error)) => {
+                    tracing::warn!(%error, "failed to compute GPU animation target; keeping static frame");
+                    self.animation.stop();
+                    self.session.set_animation_info(None);
+                }
+                None => {}
+            }
+        }
+        if let Some(frame) = tick.upload_frame
+            && let Some(gpu) = self.gpu.as_mut()
+        {
+            match gpu.present_animation_frame(
+                &frame.pixels,
+                frame.width,
+                frame.height,
+                frame.source_peak_nits,
+            ) {
+                Ok(()) => self.animation.mark_present_pending(),
+                Err(error) => {
+                    tracing::warn!(%error, "failed to upload animation frame; stopping animation");
+                    self.animation.stop();
+                    self.session.set_animation_info(None);
+                    if self.info_visible {
+                        self.request_ui_pass();
+                    }
+                    return;
+                }
+            }
+        }
+        if tick.info_row_changed {
+            self.session.set_animation_info(tick.info_row);
+            if self.info_visible {
+                self.request_ui_pass();
+            }
+        }
+    }
+
+    fn handle_animation_key(&mut self, action: KeyboardAction) {
+        let tick = match action {
+            KeyboardAction::TogglePlayback => self.animation.toggle_playback(Instant::now()),
+            KeyboardAction::StepFrameBackward => self.animation.step_backward(),
+            KeyboardAction::StepFrameForward => self.animation.step_forward(),
+            _ => return,
+        };
+        self.apply_animation_tick(tick);
     }
 
     /// Gain map images follow the output surface: their SDR image unless it
@@ -761,6 +833,12 @@ impl Application {
             UserEvent::FolderPositionComplete { path, result } => {
                 self.handle_folder_position(path, result);
             }
+            UserEvent::AnimationReady(generation) => {
+                if generation == self.animation.generation() {
+                    let tick = self.animation.poll(Instant::now());
+                    self.apply_animation_tick(tick);
+                }
+            }
             UserEvent::GpuWorkReady => {
                 if let Some(gpu) = self.gpu.as_mut()
                     && let Err(error) = gpu.process_background_work()
@@ -872,6 +950,12 @@ impl Application {
                     gpu.pan_by(0.0, -KEYBOARD_PAN_STEP_PIXELS);
                 }
             }
+            KeyboardAction::TogglePlayback
+            | KeyboardAction::StepFrameBackward
+            | KeyboardAction::StepFrameForward => {
+                self.handle_animation_key(action);
+                return;
+            }
         }
         self.update_window_title();
         // Exposure, background and the sidebar show the result.
@@ -883,6 +967,18 @@ impl Application {
         event_loop: &dyn ActiveEventLoop,
         size: PhysicalSize<u32>,
     ) {
+        let minimized = size.width == 0
+            || size.height == 0
+            || self
+                .window
+                .as_ref()
+                .and_then(|window| window.is_minimized())
+                .unwrap_or(false);
+        let now = Instant::now();
+        self.animation.set_minimized(minimized, now);
+        if !minimized {
+            self.animation.note_presented(now);
+        }
         if let Some(gpu) = self.gpu.as_mut()
             && let Err(error) = gpu.resize(size)
         {
@@ -971,7 +1067,9 @@ impl Application {
             return;
         };
         self.note_display_refresh(refresh);
-        self.note_pointer_activity(Instant::now());
+        let now = Instant::now();
+        self.animation.note_presented(now);
+        self.note_pointer_activity(now);
     }
 
     fn handle_file_dropped(&mut self, id: DataTransferId) {
@@ -1156,10 +1254,13 @@ impl Application {
     }
 
     fn handle_keyboard_input(&mut self, event_loop: &dyn ActiveEventLoop, event: &KeyEvent) {
-        if event.state != ElementState::Pressed || event.repeat {
+        if event.state != ElementState::Pressed {
             return;
         }
         if let Some(action) = keyboard_action(event.physical_key, self.modifiers, self.fullscreen) {
+            if event.repeat && !action.allows_key_repeat() {
+                return;
+            }
             self.handle_keyboard_action(event_loop, action);
         }
     }
@@ -1186,6 +1287,9 @@ impl Application {
                 None
             }
             Ok(outcome) => {
+                if outcome.presented {
+                    self.animation.note_presented(Instant::now());
+                }
                 if outcome.presented
                     && let Some((path, opening)) = self.session.finish_presentation()
                 {
@@ -1229,6 +1333,7 @@ impl Application {
     }
 
     fn shutdown(&mut self) {
+        self.animation.shutdown();
         self.session.shutdown();
         if let Some(report) = self.current_image_finished_report("shutdown") {
             diagnostics::print_report("image-finished", &report);
@@ -1293,6 +1398,7 @@ enum UserEvent {
     DisplayChanged,
     GpuFailure(gpu::GpuFailure),
     GpuWorkReady,
+    AnimationReady(u64),
 }
 
 impl ApplicationHandler for Application {
@@ -1352,12 +1458,14 @@ impl ApplicationHandler for Application {
             &callbacks,
         ) {
             Ok(mut gpu) => {
-                if let Some(image) = self.session.take_decoded_image()
-                    && let Err(error) = gpu.set_image(&image, false)
-                {
-                    self.session.cancel_pending_presentation();
-                    self.fail(event_loop, RuntimeError::ImageInstall(error));
-                    return;
+                let mut installed_initial_image = false;
+                if let Some(image) = self.session.take_decoded_image() {
+                    if let Err(error) = gpu.set_image(&image, false) {
+                        self.session.cancel_pending_presentation();
+                        self.fail(event_loop, RuntimeError::ImageInstall(error));
+                        return;
+                    }
+                    installed_initial_image = true;
                 }
                 window.request_redraw();
                 self.ui = Some(UiRuntime::new(window.scale_factor()));
@@ -1370,6 +1478,14 @@ impl ApplicationHandler for Application {
                     window.set_cursor_visible(self.cursor_visibility == CursorVisibility::Visible);
                 }
                 self.sync_image_rendition();
+                if installed_initial_image
+                    && let (Some(key), Some(path)) = (
+                        self.session.current_key().cloned(),
+                        self.session.current_path().map(Path::to_path_buf),
+                    )
+                {
+                    self.animation.start_for_image(&key, &path);
+                }
             }
             Err(error) => {
                 self.fail(event_loop, RuntimeError::GpuInitialization(error));
@@ -1398,6 +1514,13 @@ impl ApplicationHandler for Application {
         }
 
         let now = Instant::now();
+        let minimized = self.window.as_ref().is_some_and(|window| {
+            let size = window.surface_size();
+            size.width == 0 || size.height == 0 || window.is_minimized().unwrap_or(false)
+        });
+        self.animation.set_minimized(minimized, now);
+        let animation_tick = self.animation.poll(now);
+        self.apply_animation_tick(animation_tick);
         if self
             .session
             .prefetch_deadline()
@@ -1425,6 +1548,10 @@ impl ApplicationHandler for Application {
             self.cursor_hide_deadline,
             self.ui.as_ref().and_then(UiRuntime::deadline),
         );
+        let next_deadline = [next_deadline, self.animation.deadline()]
+            .into_iter()
+            .flatten()
+            .min();
 
         #[cfg(target_os = "linux")]
         let monitor_poll_needed = self.window.as_ref().is_some_and(|window| {
@@ -1474,8 +1601,11 @@ impl ApplicationHandler for Application {
             }
             WindowEvent::Moved(_) => self.handle_window_moved(event_loop),
             WindowEvent::Focused(focused) => self.handle_focus_changed(event_loop, focused),
-            WindowEvent::Occluded(false) => {
-                if let Some(window) = self.window.as_ref() {
+            WindowEvent::Occluded(occluded) => {
+                self.animation.set_occluded(occluded, Instant::now());
+                if !occluded
+                    && let Some(window) = self.window.as_ref()
+                {
                     window.request_redraw();
                 }
             }
@@ -1558,7 +1688,13 @@ pub(super) fn run(cli: &Cli) -> Result<(), AppError> {
         decode_event_sender.send(UserEvent::DecodeComplete(Box::new(completion)));
     })
     .map_err(RuntimeError::DecodeCoordinator)?;
+    let animation_event_sender = event_sender.clone();
+    let animation = AnimationController::spawn(decode_limits, move |generation| {
+        animation_event_sender.send(UserEvent::AnimationReady(generation));
+    })
+    .map_err(RuntimeError::DecodeCoordinator)?;
     let mut application = Application {
+        animation,
         applied_cursor: None,
         cursor_hide_deadline: None,
         cursor_position: None,

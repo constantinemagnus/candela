@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use winit::dpi::PhysicalSize;
 use winit::window::Window;
 
+use super::animation::{AnimationUploadState, compute_animation_texture_dimensions};
 use super::diagnostics::{self, ImageDiagnostics, ImageWorkDiagnostics};
 #[cfg(target_os = "linux")]
 use super::display_target::HdrUnavailableReason;
@@ -206,6 +207,7 @@ struct ImageState {
     cpu_storage_bytes: usize,
     upload_staging_buffer_bytes: usize,
     coarse_mip_levels: u32,
+    animation_upload: Option<Box<AnimationUploadState>>,
 }
 
 impl ImageState {
@@ -686,6 +688,90 @@ impl GpuState {
         Ok(())
     }
 
+    /// Computes the `(width, height)` animation upload dimensions respecting
+    /// `max_texture_dimension_2d` and `gpu_memory_limit_bytes` without mutating
+    /// static GPU resources. Fails if no image is currently loaded.
+    pub fn query_animation_target(
+        &self,
+        source_width: u32,
+        source_height: u32,
+    ) -> Result<(u32, u32), GpuOperationError> {
+        if self.image.loaded().is_none() {
+            return Err(io::Error::other("cannot start animation without a loaded image").into());
+        }
+        let max_dim = self.device.limits().max_texture_dimension_2d;
+        compute_animation_texture_dimensions(
+            source_width,
+            source_height,
+            max_dim,
+            self.gpu_memory_limit_bytes,
+        )
+        .map_err(Into::into)
+    }
+
+    /// Atomically activates single-texture animation mode on the first frame
+    /// (allocating/swapping `coarse_texture`, uploading frame pixels before
+    /// binding, dropping `TileCache`/`ViewportResampler`, and rebuilding the
+    /// bind group once) and updates `coarse_texture` in-place on subsequent frames.
+    pub fn present_animation_frame(
+        &mut self,
+        pixels: &[u8],
+        width: u32,
+        height: u32,
+        source_peak_nits: f32,
+    ) -> Result<(), GpuOperationError> {
+        let Some(image) = self.image.loaded_mut() else {
+            return Err(io::Error::other("cannot upload animation frame without a loaded image").into());
+        };
+        let mut activated_now = false;
+        if let Some(upload) = image.animation_upload.as_mut() {
+            upload.upload_frame(
+                &self.workers,
+                &image.bindings.coarse_texture,
+                pixels,
+                width,
+                height,
+            )?;
+        } else {
+            let mut upload = AnimationUploadState::new(&self.device, width, height)?;
+            let current_size = image.bindings.coarse_texture.size();
+            if current_size.width != width || current_size.height != height {
+                let new_texture = upload.create_texture(&self.device);
+                upload.upload_frame(&self.workers, &new_texture, pixels, width, height)?;
+                image.bindings.coarse_texture = new_texture;
+            } else {
+                upload.upload_frame(
+                    &self.workers,
+                    &image.bindings.coarse_texture,
+                    pixels,
+                    width,
+                    height,
+                )?;
+            }
+            image.bindings.tile_cache = TileCache::fallback(&self.device);
+            image.bindings.viewport_resampler = ViewportResampler::fallback(&self.device, 0);
+            image.coarse_gpu_bytes = upload.gpu_bytes();
+            image.base_gpu_budget_bytes = upload.gpu_bytes();
+            image.coarse_mip_levels = upload.mip_levels();
+            image.upload_staging_buffer_bytes = upload.staging_bytes();
+            image.animation_upload = Some(Box::new(upload));
+            activated_now = true;
+        }
+        let mut peak_changed = false;
+        if source_peak_nits.is_finite() && source_peak_nits > image.source_peak_nits {
+            image.source_peak_nits = source_peak_nits;
+            peak_changed = true;
+        }
+        if activated_now {
+            self.rebuild_image_bind_group();
+            self.update_params();
+        } else if peak_changed {
+            self.update_params();
+        }
+        self.window.request_redraw();
+        Ok(())
+    }
+
     pub fn resize(&mut self, size: PhysicalSize<u32>) -> Result<(), GpuOperationError> {
         if size.width == 0 || size.height == 0 {
             return Ok(());
@@ -822,7 +908,11 @@ impl GpuState {
     }
 
     fn request_view_work(&mut self) {
-        if self.image.loaded().is_none() {
+        if self
+            .image
+            .loaded()
+            .is_none_or(|image| image.animation_upload.is_some())
+        {
             return;
         }
         let resampling_gpu_bytes = self.current_resampling_reservation_bytes();
@@ -1408,6 +1498,7 @@ fn create_image_state(
             cpu_storage_bytes: image.memory_cost_bytes,
             upload_staging_buffer_bytes,
             coarse_mip_levels: mip_level_count(coarse_width, coarse_height),
+            animation_upload: None,
         },
         resampling_reservation,
     ))

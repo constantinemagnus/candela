@@ -5,12 +5,21 @@
 //! [`pipeline::finalize`] into the same canonical linear BT.2020 RGBA16F
 //! [`DecodedImage`] contract.
 
+use std::collections::VecDeque;
 use std::fs::{self, File, Metadata};
 use std::io::{self, Read};
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 
 use super::{DecodeError, DecodeLimits, DecodeResult, ImageKey, Rendition};
 
+pub use animation::{
+    AnimationFrame, AnimationInfo, AnimationStream, LEGACY_FALLBACK_DELAY, LoopPolicy,
+    MIN_FRAME_DELAY, can_path_animate, clamp_apng_delay, clamp_gif_delay_cs, clamp_jxl_delay_ms,
+    clamp_webp_delay_ms,
+};
+
+mod animation;
 mod avif;
 mod bmp;
 mod exr;
@@ -379,6 +388,7 @@ pub(super) fn decode_file_for_key(
     let header = read_header_bytes(&mut file, &key.normalized_path)?;
     let format = detect_format(&header, Some(&key.normalized_path))
         .ok_or_else(unsupported_format_error)?;
+    record_animatable_format(key, format);
     if format == ImageFormat::Jxl {
         drop(file);
         return super::jxl::decode_file_for_key(key, limits, maximum_retained_bytes, rendition);
@@ -565,6 +575,52 @@ fn heic_feature_disabled_error() -> DecodeError {
         io::ErrorKind::Unsupported,
         "HEIC/HEIF support requires building with `--features heic`",
     )))
+}
+
+const MAX_RECORDED_FORMAT_KEYS: usize = 64;
+
+fn recorded_animatable_formats() -> &'static Mutex<VecDeque<(ImageKey, bool)>> {
+    static RECORDED: OnceLock<Mutex<VecDeque<(ImageKey, bool)>>> = OnceLock::new();
+    RECORDED.get_or_init(|| Mutex::new(VecDeque::with_capacity(MAX_RECORDED_FORMAT_KEYS)))
+}
+
+const fn is_animatable_format(format: ImageFormat) -> bool {
+    matches!(
+        format,
+        ImageFormat::Gif | ImageFormat::Png | ImageFormat::WebP | ImageFormat::Jxl
+    )
+}
+
+fn record_animatable_format(key: &ImageKey, format: ImageFormat) {
+    let mut cache = recorded_animatable_formats()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let animatable = is_animatable_format(format);
+    if let Some(entry) = cache.iter_mut().find(|(existing, _)| existing == key) {
+        entry.1 = animatable;
+        return;
+    }
+    if cache.len() >= MAX_RECORDED_FORMAT_KEYS {
+        cache.pop_front();
+    }
+    cache.push_back((key.clone(), animatable));
+}
+
+/// Returns whether a statically decoded image identified by `key` can animate,
+/// using the format already detected by [`decode_file_for_key`] (so misnamed
+/// animated files like a GIF named `.jpg` still animate while true static
+/// JPEGs/EXRs incur zero extra I/O). Falls back to [`can_path_animate`] when
+/// `key` was not decoded through `decode_file_for_key`.
+#[must_use]
+pub fn can_image_animate(key: &ImageKey, path: &Path) -> bool {
+    let cache = recorded_animatable_formats()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(&(_, animatable)) = cache.iter().rev().find(|(existing, _)| existing == key) {
+        return animatable;
+    }
+    drop(cache);
+    can_path_animate(path)
 }
 
 #[cfg(test)]

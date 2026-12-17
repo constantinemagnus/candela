@@ -153,16 +153,18 @@ fn decode_pixel_buffer(
     }
 }
 
-struct PngHeaderMetadata {
-    color: ColorSpec,
-    intensity_target: SourceIntensityTarget,
-    exif_raw: Option<Vec<u8>>,
-    xmp_raw: Option<Vec<u8>>,
+pub(super) struct PngHeaderMetadata {
+    pub(super) color: ColorSpec,
+    pub(super) intensity_target: SourceIntensityTarget,
+    pub(super) exif_raw: Option<Vec<u8>>,
+    pub(super) xmp_raw: Option<Vec<u8>>,
 }
 
 /// Resolves PNG color encoding using strict PNG 3rd Edition precedence:
 /// `cICP` > `iCCP` > `sRGB` > `gAMA` + `cHRM` > default sRGB.
-fn extract_header_metadata(info: &png::Info<'_>) -> Result<PngHeaderMetadata, DecodeError> {
+pub(super) fn extract_header_metadata(
+    info: &png::Info<'_>,
+) -> Result<PngHeaderMetadata, DecodeError> {
     let exif_raw = info.exif_metadata.as_deref().map(Vec::from);
     let xmp_raw = extract_xmp_chunk(info);
 

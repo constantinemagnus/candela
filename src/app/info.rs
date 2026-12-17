@@ -47,6 +47,36 @@ impl LoadedImageSummary {
             file_name,
         }
     }
+
+    /// Updates or removes the `"Animation"` row in the Image section without
+    /// rebuilding the rest of the sidebar metadata.
+    pub(super) fn set_animation_row(&mut self, value: Option<String>) {
+        let Some(image_section) = self
+            .sections
+            .iter_mut()
+            .find(|section| section.kind == InfoSectionKind::Image)
+        else {
+            return;
+        };
+        let existing = image_section
+            .rows
+            .iter()
+            .position(|row| matches!(row, InfoRow::Text(label, _) if label == "Animation"));
+        match (existing, value) {
+            (Some(index), Some(text)) => {
+                image_section.rows[index] = InfoRow::Text("Animation".to_owned(), text);
+            }
+            (Some(index), None) => {
+                image_section.rows.remove(index);
+            }
+            (None, Some(text)) => {
+                image_section
+                    .rows
+                    .push(InfoRow::Text("Animation".to_owned(), text));
+            }
+            (None, None) => {}
+        }
+    }
 }
 
 fn info_sections(

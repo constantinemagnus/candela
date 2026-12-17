@@ -40,6 +40,9 @@ pub(super) fn keyboard_action(
         PhysicalKey::Code(KeyCode::KeyS) => Some(KeyboardAction::PanDown),
         PhysicalKey::Code(KeyCode::ArrowLeft) => Some(KeyboardAction::PreviousImage),
         PhysicalKey::Code(KeyCode::ArrowRight) => Some(KeyboardAction::NextImage),
+        PhysicalKey::Code(KeyCode::Space) => Some(KeyboardAction::TogglePlayback),
+        PhysicalKey::Code(KeyCode::Comma) => Some(KeyboardAction::StepFrameBackward),
+        PhysicalKey::Code(KeyCode::Period) => Some(KeyboardAction::StepFrameForward),
         _ => None,
     }
 }
@@ -154,6 +157,15 @@ pub(super) enum KeyboardAction {
     PanDown,
     PreviousImage,
     NextImage,
+    TogglePlayback,
+    StepFrameBackward,
+    StepFrameForward,
+}
+
+impl KeyboardAction {
+    pub(super) const fn allows_key_repeat(self) -> bool {
+        matches!(self, Self::StepFrameBackward | Self::StepFrameForward)
+    }
 }
 
 impl FullscreenState {
@@ -209,6 +221,9 @@ mod tests {
             (KeyCode::KeyS, KeyboardAction::PanDown),
             (KeyCode::ArrowLeft, KeyboardAction::PreviousImage),
             (KeyCode::ArrowRight, KeyboardAction::NextImage),
+            (KeyCode::Space, KeyboardAction::TogglePlayback),
+            (KeyCode::Comma, KeyboardAction::StepFrameBackward),
+            (KeyCode::Period, KeyboardAction::StepFrameForward),
         ];
         for (key, expected) in bindings {
             assert_eq!(
@@ -220,6 +235,11 @@ mod tests {
                 Some(expected),
             );
         }
+
+        assert!(!KeyboardAction::TogglePlayback.allows_key_repeat());
+        assert!(KeyboardAction::StepFrameBackward.allows_key_repeat());
+        assert!(KeyboardAction::StepFrameForward.allows_key_repeat());
+        assert!(!KeyboardAction::NextImage.allows_key_repeat());
 
         assert_eq!(
             keyboard_action(
