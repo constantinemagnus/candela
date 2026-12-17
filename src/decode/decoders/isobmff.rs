@@ -2,7 +2,9 @@
 //! (and `ftyp` brand sniffing to cleanly separate AVIF from HEIC).
 
 use std::collections::HashMap;
-use std::io;
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom};
+use std::path::Path;
 
 use super::pipeline::Orientation;
 use crate::decode::{DecodeError, DecodeLimits};
@@ -11,6 +13,11 @@ const MAX_ITEMS: usize = 65_536;
 const MAX_PROPERTIES: usize = 65_536;
 const MAX_EXTENTS_PER_ITEM: usize = 4_096;
 const MAX_GRID_TILES: usize = 16_384;
+const MAX_TRACKS: usize = 64;
+const MAX_TRACK_SAMPLES: usize = 262_144;
+const MAX_TABLE_ENTRIES: usize = 262_144;
+const MAX_TOP_LEVEL_BOXES: usize = 4_096;
+const MAX_AUX_URN_BYTES: usize = 1_024;
 
 pub(super) const ALPHA_AUX_URN: &str = "urn:mpeg:mpegB:cicp:systems:auxiliary:alpha";
 
@@ -586,9 +593,34 @@ impl<'a> Cursor<'a> {
         Ok(u16::from_be_bytes([b[0], b[1]]))
     }
 
+    fn i16(&mut self) -> Result<i16, DecodeError> {
+        let b = self.take(2)?;
+        Ok(i16::from_be_bytes([b[0], b[1]]))
+    }
+
     fn u32(&mut self) -> Result<u32, DecodeError> {
         let b = self.take(4)?;
         Ok(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn i32(&mut self) -> Result<i32, DecodeError> {
+        let b = self.take(4)?;
+        Ok(i32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn u64(&mut self) -> Result<u64, DecodeError> {
+        let b = self.take(8)?;
+        Ok(u64::from_be_bytes(b.try_into().expect("eight bytes")))
+    }
+
+    fn i64(&mut self) -> Result<i64, DecodeError> {
+        let b = self.take(8)?;
+        Ok(i64::from_be_bytes(b.try_into().expect("eight bytes")))
+    }
+
+    fn fourcc(&mut self) -> Result<[u8; 4], DecodeError> {
+        let b = self.take(4)?;
+        Ok([b[0], b[1], b[2], b[3]])
     }
 
     fn uint_n(&mut self, size: u8) -> Result<u64, DecodeError> {
@@ -805,7 +837,7 @@ fn parse_iprp(
     for child in BoxIter::new(payload) {
         let child = child?;
         match &child.box_type {
-            b"ipco" => parse_ipco(child.payload, properties)?,
+            b"ipco" => parse_ipco(child.payload, properties, budget)?,
             b"ipma" => parse_ipma(child.payload, property_map, budget)?,
             _ => {}
         }
@@ -813,7 +845,11 @@ fn parse_iprp(
     Ok(())
 }
 
-fn parse_ipco(payload: &[u8], properties: &mut Vec<ItemProperty>) -> Result<(), DecodeError> {
+fn parse_ipco(
+    payload: &[u8],
+    properties: &mut Vec<ItemProperty>,
+    budget: &mut MetaBudget,
+) -> Result<(), DecodeError> {
     for child in BoxIter::new(payload) {
         let child = child?;
         if properties.len() >= MAX_PROPERTIES {
@@ -828,22 +864,10 @@ fn parse_ipco(payload: &[u8], properties: &mut Vec<ItemProperty>) -> Result<(), 
                     height: c.u32()?,
                 }
             }
-            b"colr" => parse_colr(child.payload)?,
-            b"clli" => {
-                let mut c = Cursor::new(child.payload);
-                ItemProperty::ContentLightLevel(ContentLightLevel {
-                    max_cll: c.u16()?,
-                    max_fall: c.u16()?,
-                })
-            }
-            b"mdcv" => {
-                let mut c = Cursor::new(child.payload);
-                // 6x u16 primaries + 2x u16 white point = 16 bytes before max_luminance.
-                let _ = c.take(16)?;
-                let max_luminance = c.u32()?;
-                let _min_luminance = c.u32()?;
-                ItemProperty::MasteringDisplay(MasteringDisplay { max_luminance })
-            }
+            b"colr" => parse_colr_box(child.payload, budget)?
+                .map_or(ItemProperty::Unknown, ItemProperty::Color),
+            b"clli" => ItemProperty::ContentLightLevel(parse_clli_box(child.payload)?),
+            b"mdcv" => ItemProperty::MasteringDisplay(parse_mdcv_box(child.payload)?),
             b"irot" => {
                 let mut c = Cursor::new(child.payload);
                 ItemProperty::Rotation(c.u8()? & 0x03)
@@ -852,11 +876,7 @@ fn parse_ipco(payload: &[u8], properties: &mut Vec<ItemProperty>) -> Result<(), 
                 let mut c = Cursor::new(child.payload);
                 ItemProperty::Mirror(c.u8()? & 0x01)
             }
-            b"auxC" => {
-                let mut c = Cursor::new(child.payload);
-                let _ = c.full_box_header()?;
-                ItemProperty::AuxiliaryType(c.cstring())
-            }
+            b"auxC" => ItemProperty::AuxiliaryType(parse_aux_type_box(child.payload, budget)?),
             _ => ItemProperty::Unknown,
         };
         properties.push(prop);
@@ -864,7 +884,10 @@ fn parse_ipco(payload: &[u8], properties: &mut Vec<ItemProperty>) -> Result<(), 
     Ok(())
 }
 
-fn parse_colr(payload: &[u8]) -> Result<ItemProperty, DecodeError> {
+fn parse_colr_box(
+    payload: &[u8],
+    budget: &mut MetaBudget,
+) -> Result<Option<ColorBox>, DecodeError> {
     let mut c = Cursor::new(payload);
     let kind = c.take(4)?;
     match kind {
@@ -873,16 +896,64 @@ fn parse_colr(payload: &[u8]) -> Result<ItemProperty, DecodeError> {
             let transfer = c.u16()?;
             let matrix = c.u16()?;
             let full_range = (c.u8()? & 0x80) != 0;
-            Ok(ItemProperty::Color(ColorBox::Nclx(NclxColor {
+            Ok(Some(ColorBox::Nclx(NclxColor {
                 primaries,
                 transfer,
                 matrix,
                 full_range,
             })))
         }
-        b"rICC" | b"prof" => Ok(ItemProperty::Color(ColorBox::Icc(c.0.to_vec()))),
-        _ => Ok(ItemProperty::Unknown),
+        b"rICC" | b"prof" => {
+            budget.charge(c.0.len())?;
+            let mut icc = Vec::new();
+            icc.try_reserve_exact(c.0.len())
+                .map_err(|source| DecodeError::ScratchAllocation {
+                    required: c.0.len(),
+                    source,
+                })?;
+            icc.extend_from_slice(c.0);
+            Ok(Some(ColorBox::Icc(icc)))
+        }
+        _ => Ok(None),
     }
+}
+
+fn parse_clli_box(payload: &[u8]) -> Result<ContentLightLevel, DecodeError> {
+    let mut c = Cursor::new(payload);
+    Ok(ContentLightLevel {
+        max_cll: c.u16()?,
+        max_fall: c.u16()?,
+    })
+}
+
+fn parse_mdcv_box(payload: &[u8]) -> Result<MasteringDisplay, DecodeError> {
+    let mut c = Cursor::new(payload);
+    // 6x u16 primaries + 2x u16 white point = 16 bytes before max_luminance.
+    let _ = c.take(16)?;
+    let max_luminance = c.u32()?;
+    let _min_luminance = c.u32()?;
+    Ok(MasteringDisplay { max_luminance })
+}
+
+fn parse_aux_type_box(payload: &[u8], budget: &mut MetaBudget) -> Result<String, DecodeError> {
+    let mut c = Cursor::new(payload);
+    let _ = c.full_box_header()?;
+    let end = c.0.iter().position(|&b| b == 0).unwrap_or(c.0.len());
+    let capped = &c.0[..end.min(MAX_AUX_URN_BYTES)];
+    let worst_case_utf8 = capped
+        .len()
+        .checked_mul(3)
+        .ok_or(DecodeError::SizeOverflow)?;
+    budget.charge(worst_case_utf8)?;
+    let text = String::from_utf8_lossy(capped);
+    let mut out = String::new();
+    out.try_reserve_exact(text.len())
+        .map_err(|source| DecodeError::ScratchAllocation {
+            required: text.len(),
+            source,
+        })?;
+    out.push_str(&text);
+    Ok(out)
 }
 
 fn parse_ipma(
@@ -1029,4 +1100,1307 @@ fn format_err(message: impl Into<String>) -> DecodeError {
         io::ErrorKind::InvalidData,
         message.into(),
     )))
+}
+
+// ---------------------------------------------------------------------------
+// ISOBMFF `moov` / `trak` image sequence parser (AVIS / `msf1`)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct Av1Config {
+    pub(super) seq_profile: u8,
+    pub(super) bit_depth: u8,
+    pub(super) monochrome: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct CleanAperture {
+    pub(super) width_n: u32,
+    pub(super) width_d: u32,
+    pub(super) height_n: u32,
+    pub(super) height_d: u32,
+    pub(super) horiz_off_n: i32,
+    pub(super) horiz_off_d: u32,
+    pub(super) vert_off_n: i32,
+    pub(super) vert_off_d: u32,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct TrackSample {
+    /// Byte offset of the AV1 temporal unit within the file.
+    pub(super) offset: usize,
+    /// Byte length of the AV1 temporal unit within the file.
+    pub(super) size: usize,
+    /// Decode timestamp (DTS) in track `timescale` units.
+    pub(super) dts: i64,
+    /// Presentation timestamp (PTS = DTS + `ctts_offset`) in track `timescale` units.
+    pub(super) pts: i64,
+    /// Resolved display duration in track `timescale` units.
+    pub(super) duration: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum TrackRepeat {
+    /// No `elst` box present; use default AVIS looping.
+    Default,
+    /// `elst` present without repeat flag (`flags & 1 == 0`); play once.
+    Once,
+    /// `elst` present with repeat flag and unbounded/zero duration.
+    Infinite,
+    /// `elst` present with repeat flag and finite total play count (`>= 1`).
+    TotalPlays(u32),
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct AvisTrack {
+    pub(super) track_id: u32,
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) timescale: u32,
+    pub(super) orientation: Orientation,
+    pub(super) av1_config: Option<Av1Config>,
+    pub(super) nclx: Option<NclxColor>,
+    pub(super) icc: Option<Vec<u8>>,
+    pub(super) clli: Option<ContentLightLevel>,
+    pub(super) mdcv: Option<MasteringDisplay>,
+    pub(super) clap: Option<CleanAperture>,
+    pub(super) repeat: TrackRepeat,
+    pub(super) samples: Vec<TrackSample>,
+}
+
+impl AvisTrack {
+    /// Returns the expected unoriented output extents, honoring a valid
+    /// origin-aligned `clap` box if present.
+    pub(super) fn expected_extents(&self) -> Option<(u32, u32)> {
+        if self.width == 0 || self.height == 0 {
+            return None;
+        }
+        if let Some(clap) = self.clap
+            && clap.width_n % clap.width_d == 0
+            && clap.height_n % clap.height_d == 0
+        {
+            let cw = clap.width_n / clap.width_d;
+            let ch = clap.height_n / clap.height_d;
+            if cw > 0 && ch > 0 && cw <= self.width && ch <= self.height {
+                let horiz_origin_aligned = (i128::from(self.width) - i128::from(cw))
+                    * i128::from(clap.horiz_off_d)
+                    + i128::from(clap.horiz_off_n) * 2
+                    == 0;
+                let vert_origin_aligned = (i128::from(self.height) - i128::from(ch))
+                    * i128::from(clap.vert_off_d)
+                    + i128::from(clap.vert_off_n) * 2
+                    == 0;
+                if horiz_origin_aligned && vert_origin_aligned {
+                    return Some((cw, ch));
+                }
+            }
+        }
+        Some((self.width, self.height))
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct AvisSequence {
+    pub(super) color_track: AvisTrack,
+    pub(super) alpha_track: Option<AvisTrack>,
+    pub(super) alpha_premultiplied: bool,
+    pub(super) has_meta_primary: bool,
+}
+
+/// Fast zero-allocation top-level scan checking whether an in-memory ISOBMFF
+/// payload contains a `moov` box.
+pub(super) fn has_moov_box(bytes: &[u8]) -> bool {
+    for box_slice in BoxIter::new(bytes).take(MAX_TOP_LEVEL_BOXES) {
+        match box_slice {
+            Ok(b) if b.box_type == *b"moov" => return true,
+            Ok(_) => {}
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+/// Fast seek-based top-level box scan on an open file so static single-frame
+/// `.avif` files skip reading `mdat` completely during animation probing.
+/// Always restores the file's original cursor position before returning.
+pub(super) fn file_has_moov_box(file: &mut File, path: &Path) -> Result<bool, DecodeError> {
+    let read_err = |source| DecodeError::Read {
+        path: path.to_owned(),
+        source,
+    };
+    let saved_pos = file.stream_position().map_err(read_err)?;
+    let file_len = file.metadata().map_err(read_err)?.len();
+    let mut offset = 0_u64;
+    let mut found = false;
+
+    for _ in 0..MAX_TOP_LEVEL_BOXES {
+        if offset.saturating_add(8) > file_len {
+            break;
+        }
+        file.seek(SeekFrom::Start(offset)).map_err(read_err)?;
+        let mut header = [0_u8; 8];
+        if file.read_exact(&mut header).is_err() {
+            break;
+        }
+        let size32 = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+        let box_type = [header[4], header[5], header[6], header[7]];
+        if box_type == *b"moov" {
+            found = true;
+            break;
+        }
+        let total_len = match size32 {
+            0 => break,
+            1 => {
+                if offset.saturating_add(16) > file_len {
+                    break;
+                }
+                let mut large = [0_u8; 8];
+                if file.read_exact(&mut large).is_err() {
+                    break;
+                }
+                let size64 = u64::from_be_bytes(large);
+                if size64 < 16 {
+                    break;
+                }
+                size64
+            }
+            n if n < 8 => break,
+            n => u64::from(n),
+        };
+        let Some(next) = offset.checked_add(total_len) else {
+            break;
+        };
+        if next > file_len {
+            break;
+        }
+        offset = next;
+    }
+
+    file.seek(SeekFrom::Start(saved_pos)).map_err(read_err)?;
+    Ok(found)
+}
+
+/// Fast zero-allocation check for whether a top-level `meta` box defines a
+/// primary still item (`pitm`).
+pub(super) fn has_meta_primary_item(bytes: &[u8]) -> bool {
+    for box_slice in BoxIter::new(bytes).take(MAX_TOP_LEVEL_BOXES) {
+        let Ok(b) = box_slice else {
+            return false;
+        };
+        if b.box_type != *b"meta" {
+            continue;
+        }
+        if b.payload.len() < 4 {
+            return false;
+        }
+        for child in BoxIter::new(&b.payload[4..]) {
+            let Ok(c) = child else {
+                return false;
+            };
+            if c.box_type == *b"pitm" {
+                return true;
+            }
+        }
+        return false;
+    }
+    false
+}
+
+impl AvisSequence {
+    /// Parses an ISOBMFF `moov` AV1 image sequence (`.avis` / `msf1`) if present.
+    /// Returns `Ok(None)` if the file has no `moov` box or no primary `pict` AV1 track.
+    pub(super) fn parse(bytes: &[u8], limits: DecodeLimits) -> Result<Option<Self>, DecodeError> {
+        let mut moov_payload: Option<&[u8]> = None;
+        for box_slice in BoxIter::new(bytes) {
+            let box_slice = box_slice?;
+            if box_slice.box_type == *b"moov" {
+                moov_payload = Some(box_slice.payload);
+                break;
+            }
+        }
+        let Some(moov_payload) = moov_payload else {
+            return Ok(None);
+        };
+
+        let mut budget = MetaBudget::new(limits.memory_ceiling_bytes);
+        let mut parsed_tracks = Vec::new();
+        for child in BoxIter::new(moov_payload) {
+            let child = child?;
+            if child.box_type == *b"trak" {
+                if parsed_tracks.len() >= MAX_TRACKS {
+                    return Err(format_err("AVIS moov track count exceeds limit"));
+                }
+                if let Some(track) = parse_trak(child.payload, bytes.len(), &mut budget)? {
+                    parsed_tracks.push(track);
+                }
+            }
+        }
+
+        let Some(color_pos) = parsed_tracks.iter().position(|t| {
+            t.handler_type == *b"pict"
+                && t.tref_auxl.is_empty()
+                && t.aux_urn.as_deref() != Some(ALPHA_AUX_URN)
+        }) else {
+            return Ok(None);
+        };
+        let color_parsed = parsed_tracks.remove(color_pos);
+        let color_id = color_parsed.track.track_id;
+
+        let alpha_pos = parsed_tracks.iter().position(|t| {
+            t.tref_auxl.contains(&color_id) && t.aux_urn.as_deref() == Some(ALPHA_AUX_URN)
+        });
+        let (alpha_track, alpha_premultiplied) = if let Some(pos) = alpha_pos {
+            let alpha_parsed = parsed_tracks.remove(pos);
+            let alpha = alpha_parsed.track;
+            if alpha.samples.len() != color_parsed.track.samples.len() {
+                return Err(format_err(format!(
+                    "AVIS alpha track has {} samples, expected {}",
+                    alpha.samples.len(),
+                    color_parsed.track.samples.len()
+                )));
+            }
+            if alpha.width > 0
+                && alpha.height > 0
+                && color_parsed.track.width > 0
+                && color_parsed.track.height > 0
+                && (alpha.width != color_parsed.track.width
+                    || alpha.height != color_parsed.track.height)
+            {
+                return Err(format_err(
+                    "AVIS alpha track dimensions do not match color track",
+                ));
+            }
+            let prem = color_parsed.tref_prem.contains(&alpha.track_id);
+            (Some(alpha), prem)
+        } else {
+            (None, false)
+        };
+
+        Ok(Some(Self {
+            color_track: color_parsed.track,
+            alpha_track,
+            alpha_premultiplied,
+            has_meta_primary: has_meta_primary_item(bytes),
+        }))
+    }
+}
+
+struct ParsedTrack {
+    handler_type: [u8; 4],
+    tref_auxl: Vec<u32>,
+    tref_prem: Vec<u32>,
+    aux_urn: Option<String>,
+    track: AvisTrack,
+}
+
+#[derive(Clone, Copy)]
+struct TkhdInfo {
+    track_id: u32,
+    duration: u64,
+    unbounded_duration: bool,
+    orientation: Orientation,
+    width: u32,
+    height: u32,
+}
+
+#[derive(Clone, Copy)]
+struct ElstInfo {
+    repeat: bool,
+    segment_duration_sum: u64,
+}
+
+#[derive(Clone, Copy)]
+struct SttsEntry {
+    sample_count: u32,
+    sample_delta: u32,
+}
+
+#[derive(Clone, Copy)]
+struct CttsEntry {
+    sample_count: u32,
+    sample_offset: i64,
+}
+
+#[derive(Clone, Copy)]
+struct StscEntry {
+    first_chunk: u32,
+    samples_per_chunk: u32,
+}
+
+enum SampleSizes {
+    Constant { size: u32, count: usize },
+    Variable(Vec<u32>),
+}
+
+impl SampleSizes {
+    fn len(&self) -> usize {
+        match self {
+            Self::Constant { count, .. } => *count,
+            Self::Variable(v) => v.len(),
+        }
+    }
+
+    fn get(&self, index: usize) -> u32 {
+        match self {
+            Self::Constant { size, .. } => *size,
+            Self::Variable(v) => v[index],
+        }
+    }
+}
+
+struct Av01SampleEntry {
+    width: u16,
+    height: u16,
+    av1_config: Option<Av1Config>,
+    nclx: Option<NclxColor>,
+    icc: Option<Vec<u8>>,
+    clli: Option<ContentLightLevel>,
+    mdcv: Option<MasteringDisplay>,
+    clap: Option<CleanAperture>,
+    aux_urn: Option<String>,
+}
+
+struct ParsedStbl {
+    entry: Av01SampleEntry,
+    samples: Vec<TrackSample>,
+}
+
+fn parse_trak(
+    payload: &[u8],
+    file_len: usize,
+    budget: &mut MetaBudget,
+) -> Result<Option<ParsedTrack>, DecodeError> {
+    let mut tkhd: Option<TkhdInfo> = None;
+    let mut tref_auxl = Vec::new();
+    let mut tref_prem = Vec::new();
+    let mut elst: Option<ElstInfo> = None;
+    let mut mdia_payload: Option<&[u8]> = None;
+
+    for child in BoxIter::new(payload) {
+        let child = child?;
+        match &child.box_type {
+            b"tkhd" => tkhd = Some(parse_tkhd(child.payload)?),
+            b"tref" => parse_tref(child.payload, &mut tref_auxl, &mut tref_prem, budget)?,
+            b"edts" => {
+                if let Some(parsed_elst) = parse_edts(child.payload)? {
+                    elst = Some(parsed_elst);
+                }
+            }
+            b"mdia" => mdia_payload = Some(child.payload),
+            _ => {}
+        }
+    }
+
+    let Some(mdia_payload) = mdia_payload else {
+        return Ok(None);
+    };
+
+    // Inspect handler first so non-image tracks (e.g., audio) are skipped cleanly.
+    let mut handler_type: Option<[u8; 4]> = None;
+    let mut timescale: Option<u32> = None;
+    let mut minf_payload: Option<&[u8]> = None;
+    for child in BoxIter::new(mdia_payload) {
+        let child = child?;
+        match &child.box_type {
+            b"hdlr" => handler_type = Some(parse_hdlr(child.payload)?),
+            b"mdhd" => timescale = Some(parse_mdhd(child.payload)?),
+            b"minf" => minf_payload = Some(child.payload),
+            _ => {}
+        }
+    }
+
+    let Some(handler_type) = handler_type else {
+        return Ok(None);
+    };
+    if !matches!(&handler_type, b"pict" | b"auxv") {
+        return Ok(None);
+    }
+
+    let tkhd = tkhd.ok_or_else(|| format_err("AVIS track missing tkhd box"))?;
+    let timescale = timescale.ok_or_else(|| format_err("AVIS track missing mdhd box"))?;
+    if timescale == 0 {
+        return Err(format_err("AVIS track mdhd timescale is zero"));
+    }
+    let minf_payload = minf_payload.ok_or_else(|| format_err("AVIS track missing minf box"))?;
+
+    let mut stbl_payload: Option<&[u8]> = None;
+    for child in BoxIter::new(minf_payload) {
+        let child = child?;
+        if child.box_type == *b"stbl" {
+            stbl_payload = Some(child.payload);
+            break;
+        }
+    }
+    let stbl_payload = stbl_payload.ok_or_else(|| format_err("AVIS track missing stbl box"))?;
+    let Some(stbl) = parse_stbl(stbl_payload, file_len, budget)? else {
+        return Ok(None);
+    };
+
+    let (width, height) = if stbl.entry.width > 0 && stbl.entry.height > 0 {
+        (u32::from(stbl.entry.width), u32::from(stbl.entry.height))
+    } else {
+        (tkhd.width, tkhd.height)
+    };
+    let repeat = resolve_track_repeat(elst, tkhd);
+
+    Ok(Some(ParsedTrack {
+        handler_type,
+        tref_auxl,
+        tref_prem,
+        aux_urn: stbl.entry.aux_urn,
+        track: AvisTrack {
+            track_id: tkhd.track_id,
+            width,
+            height,
+            timescale,
+            orientation: tkhd.orientation,
+            av1_config: stbl.entry.av1_config,
+            nclx: stbl.entry.nclx,
+            icc: stbl.entry.icc,
+            clli: stbl.entry.clli,
+            mdcv: stbl.entry.mdcv,
+            clap: stbl.entry.clap,
+            repeat,
+            samples: stbl.samples,
+        },
+    }))
+}
+
+fn parse_stbl(
+    stbl_payload: &[u8],
+    file_len: usize,
+    budget: &mut MetaBudget,
+) -> Result<Option<ParsedStbl>, DecodeError> {
+    let mut sample_entry: Option<Av01SampleEntry> = None;
+    let mut stts: Option<Vec<SttsEntry>> = None;
+    let mut ctts: Option<Vec<CttsEntry>> = None;
+    let mut stsc: Option<Vec<StscEntry>> = None;
+    let mut sizes: Option<SampleSizes> = None;
+    let mut chunk_offsets: Option<Vec<u64>> = None;
+
+    for child in BoxIter::new(stbl_payload) {
+        let child = child?;
+        match &child.box_type {
+            b"stsd" => sample_entry = parse_stsd(child.payload, budget)?,
+            b"stts" => stts = Some(parse_stts(child.payload, budget)?),
+            b"ctts" => ctts = Some(parse_ctts(child.payload, budget)?),
+            b"stsc" => stsc = Some(parse_stsc(child.payload, budget)?),
+            b"stsz" => sizes = Some(parse_stsz(child.payload, budget)?),
+            b"stz2" => sizes = Some(parse_stz2(child.payload, budget)?),
+            b"stco" => chunk_offsets = Some(parse_stco(child.payload, false, budget)?),
+            b"co64" => chunk_offsets = Some(parse_stco(child.payload, true, budget)?),
+            _ => {}
+        }
+    }
+
+    let Some(entry) = sample_entry else {
+        // Non-AV1 image track (e.g., HEVC or unsupported codec); ignore cleanly.
+        return Ok(None);
+    };
+    let sizes = sizes.ok_or_else(|| format_err("AVIS track missing stsz/stz2 box"))?;
+    let stts = stts.ok_or_else(|| format_err("AVIS track missing stts box"))?;
+    let stsc = stsc.ok_or_else(|| format_err("AVIS track missing stsc box"))?;
+    let chunk_offsets =
+        chunk_offsets.ok_or_else(|| format_err("AVIS track missing stco/co64 box"))?;
+    let samples = build_track_samples(
+        &sizes,
+        &stts,
+        ctts.as_deref(),
+        &stsc,
+        &chunk_offsets,
+        file_len,
+        budget,
+    )?;
+    Ok(Some(ParsedStbl { entry, samples }))
+}
+
+fn parse_tkhd(payload: &[u8]) -> Result<TkhdInfo, DecodeError> {
+    let mut c = Cursor::new(payload);
+    let (version, _) = c.full_box_header()?;
+    let (track_id, duration, unbounded_duration) = match version {
+        0 => {
+            let _creation_time = c.u32()?;
+            let _modification_time = c.u32()?;
+            let track_id = c.u32()?;
+            let _reserved = c.u32()?;
+            let duration = c.u32()?;
+            (track_id, u64::from(duration), duration == u32::MAX)
+        }
+        1 => {
+            let _creation_time = c.u64()?;
+            let _modification_time = c.u64()?;
+            let track_id = c.u32()?;
+            let _reserved = c.u32()?;
+            let duration = c.u64()?;
+            (track_id, duration, duration == u64::MAX)
+        }
+        other => {
+            return Err(format_err(format!("unsupported AVIS tkhd version {other}")));
+        }
+    };
+    let _reserved = c.take(8)?;
+    let _layer = c.i16()?;
+    let _alternate_group = c.i16()?;
+    let _volume = c.i16()?;
+    let _reserved2 = c.u16()?;
+    let mut matrix = [0_i32; 9];
+    for elem in &mut matrix {
+        *elem = c.i32()?;
+    }
+    let width_fp = c.u32()?;
+    let height_fp = c.u32()?;
+    let orientation = orientation_from_tkhd_matrix(&matrix);
+    Ok(TkhdInfo {
+        track_id,
+        duration,
+        unbounded_duration,
+        orientation,
+        width: width_fp >> 16,
+        height: height_fp >> 16,
+    })
+}
+
+/// Converts an ISO/IEC 14496-12 `tkhd` 3×3 transformation matrix
+/// `[a, b, u, c, d, v, tx, ty, w]` (row-vector convention: `x' = a*x + c*y + tx`,
+/// `y' = b*x + d*y + ty`) into the matching D4 [`Orientation`].
+fn orientation_from_tkhd_matrix(matrix: &[i32; 9]) -> Orientation {
+    let a = matrix[0];
+    let b = matrix[1];
+    let c = matrix[3];
+    let d = matrix[4];
+    if b == 0 && c == 0 && a != 0 && d != 0 {
+        match (a > 0, d > 0) {
+            (true, true) => Orientation::Identity,
+            (false, true) => Orientation::FlipHorizontal,
+            (true, false) => Orientation::FlipVertical,
+            (false, false) => Orientation::Rotate180,
+        }
+    } else if a == 0 && d == 0 && b != 0 && c != 0 {
+        match (b > 0, c > 0) {
+            (true, false) => Orientation::Rotate90,
+            (false, true) => Orientation::Rotate270,
+            (true, true) => Orientation::Transpose,
+            (false, false) => Orientation::Transverse,
+        }
+    } else {
+        Orientation::Identity
+    }
+}
+
+fn parse_tref(
+    payload: &[u8],
+    auxl: &mut Vec<u32>,
+    prem: &mut Vec<u32>,
+    budget: &mut MetaBudget,
+) -> Result<(), DecodeError> {
+    for child in BoxIter::new(payload) {
+        let child = child?;
+        let target = match &child.box_type {
+            b"auxl" => &mut *auxl,
+            b"prem" => &mut *prem,
+            _ => continue,
+        };
+        if child.payload.len() % 4 != 0 {
+            return Err(format_err("AVIS tref reference box length not multiple of 4"));
+        }
+        let count = child.payload.len() / 4;
+        if count > MAX_TRACKS || target.len().saturating_add(count) > MAX_TRACKS {
+            return Err(format_err("AVIS tref reference count exceeds limit"));
+        }
+        let alloc_bytes = count
+            .checked_mul(size_of::<u32>())
+            .ok_or(DecodeError::SizeOverflow)?;
+        budget.charge(alloc_bytes)?;
+        target
+            .try_reserve(count)
+            .map_err(|source| DecodeError::ScratchAllocation {
+                required: alloc_bytes,
+                source,
+            })?;
+        let mut c = Cursor::new(child.payload);
+        for _ in 0..count {
+            target.push(c.u32()?);
+        }
+    }
+    Ok(())
+}
+
+fn parse_edts(payload: &[u8]) -> Result<Option<ElstInfo>, DecodeError> {
+    for child in BoxIter::new(payload) {
+        let child = child?;
+        if child.box_type != *b"elst" {
+            continue;
+        }
+        let mut c = Cursor::new(child.payload);
+        let (version, flags) = c.full_box_header()?;
+        let entry_bytes = match version {
+            0 => 12_usize,
+            1 => 20_usize,
+            other => {
+                return Err(format_err(format!("unsupported AVIS elst version {other}")));
+            }
+        };
+        let entry_count = usize::try_from(c.u32()?).map_err(|_| DecodeError::SizeOverflow)?;
+        if entry_count > MAX_TABLE_ENTRIES {
+            return Err(format_err("AVIS elst entry count exceeds limit"));
+        }
+        if entry_count
+            .checked_mul(entry_bytes)
+            .is_none_or(|needed| needed > c.0.len())
+        {
+            return Err(format_err("AVIS elst entries truncated"));
+        }
+        let mut segment_duration_sum = 0_u64;
+        for _ in 0..entry_count {
+            let (seg_dur, _media_time) = if version == 0 {
+                (u64::from(c.u32()?), i64::from(c.i32()?))
+            } else {
+                (c.u64()?, c.i64()?)
+            };
+            let _media_rate_int = c.i16()?;
+            let _media_rate_frac = c.i16()?;
+            segment_duration_sum = segment_duration_sum
+                .checked_add(seg_dur)
+                .ok_or(DecodeError::SizeOverflow)?;
+        }
+        return Ok(Some(ElstInfo {
+            repeat: (flags & 1) != 0,
+            segment_duration_sum,
+        }));
+    }
+    Ok(None)
+}
+
+fn resolve_track_repeat(elst: Option<ElstInfo>, tkhd: TkhdInfo) -> TrackRepeat {
+    let Some(elst) = elst else {
+        return TrackRepeat::Default;
+    };
+    if !elst.repeat {
+        return TrackRepeat::Once;
+    }
+    if tkhd.unbounded_duration || tkhd.duration == 0 || elst.segment_duration_sum == 0 {
+        return TrackRepeat::Infinite;
+    }
+    let plays = tkhd.duration.div_ceil(elst.segment_duration_sum).max(1);
+    TrackRepeat::TotalPlays(u32::try_from(plays).unwrap_or(u32::MAX))
+}
+
+fn parse_mdhd(payload: &[u8]) -> Result<u32, DecodeError> {
+    let mut c = Cursor::new(payload);
+    let (version, _) = c.full_box_header()?;
+    match version {
+        0 => {
+            let _creation = c.u32()?;
+            let _modification = c.u32()?;
+            let timescale = c.u32()?;
+            let _duration = c.u32()?;
+            Ok(timescale)
+        }
+        1 => {
+            let _creation = c.u64()?;
+            let _modification = c.u64()?;
+            let timescale = c.u32()?;
+            let _duration = c.u64()?;
+            Ok(timescale)
+        }
+        other => Err(format_err(format!("unsupported AVIS mdhd version {other}"))),
+    }
+}
+
+fn parse_hdlr(payload: &[u8]) -> Result<[u8; 4], DecodeError> {
+    let mut c = Cursor::new(payload);
+    let _ = c.full_box_header()?;
+    let _pre_defined = c.u32()?;
+    c.fourcc()
+}
+
+fn parse_stsd(
+    payload: &[u8],
+    budget: &mut MetaBudget,
+) -> Result<Option<Av01SampleEntry>, DecodeError> {
+    let mut c = Cursor::new(payload);
+    let _ = c.full_box_header()?;
+    let entry_count = usize::try_from(c.u32()?).map_err(|_| DecodeError::SizeOverflow)?;
+    if entry_count > MAX_ITEMS {
+        return Err(format_err("AVIS stsd entry count exceeds limit"));
+    }
+    for child in BoxIter::new(c.0).take(entry_count) {
+        let child = child?;
+        if child.box_type == *b"av01" {
+            return parse_av01_sample_entry(child.payload, budget).map(Some);
+        }
+    }
+    Ok(None)
+}
+
+fn parse_av01_sample_entry(
+    payload: &[u8],
+    budget: &mut MetaBudget,
+) -> Result<Av01SampleEntry, DecodeError> {
+    let mut c = Cursor::new(payload);
+    // SampleEntry (8 bytes) + VisualSampleEntry fixed fields up to width/height (16 bytes).
+    let _ = c.take(24)?;
+    let width = c.u16()?;
+    let height = c.u16()?;
+    // Remaining fixed VisualSampleEntry fields after width/height: 50 bytes (total 78 bytes).
+    let _ = c.take(50)?;
+
+    let mut av1_config = None;
+    let mut nclx = None;
+    let mut icc = None;
+    let mut clli = None;
+    let mut mdcv = None;
+    let mut clap = None;
+    let mut aux_urn = None;
+
+    for child in BoxIter::new(c.0) {
+        let child = child?;
+        match &child.box_type {
+            b"av1C" => av1_config = Some(parse_av1c(child.payload)?),
+            b"colr" => {
+                if let Some(color) = parse_colr_box(child.payload, budget)? {
+                    match color {
+                        ColorBox::Nclx(v) => {
+                            nclx.get_or_insert(v);
+                        }
+                        ColorBox::Icc(bytes) => {
+                            icc.get_or_insert(bytes);
+                        }
+                    }
+                }
+            }
+            b"clli" => clli = Some(parse_clli_box(child.payload)?),
+            b"mdcv" => mdcv = Some(parse_mdcv_box(child.payload)?),
+            b"pasp" => validate_pasp(child.payload)?,
+            b"clap" => clap = Some(parse_clap(child.payload)?),
+            b"auxC" | b"auxi" => aux_urn = Some(parse_aux_type_box(child.payload, budget)?),
+            _ => {}
+        }
+    }
+
+    Ok(Av01SampleEntry {
+        width,
+        height,
+        av1_config,
+        nclx,
+        icc,
+        clli,
+        mdcv,
+        clap,
+        aux_urn,
+    })
+}
+
+fn parse_av1c(payload: &[u8]) -> Result<Av1Config, DecodeError> {
+    let mut c = Cursor::new(payload);
+    let b0 = c.u8()?;
+    let b1 = c.u8()?;
+    let b2 = c.u8()?;
+    let _b3 = c.u8()?;
+    if (b0 & 0x80) == 0 || (b0 & 0x7F) != 1 {
+        return Err(format_err("invalid AVIS av1C marker or version"));
+    }
+    let high_bitdepth = (b2 & 0x40) != 0;
+    let twelve_bit = (b2 & 0x20) != 0;
+    let bit_depth = if twelve_bit {
+        12
+    } else if high_bitdepth {
+        10
+    } else {
+        8
+    };
+    Ok(Av1Config {
+        seq_profile: b1 >> 5,
+        bit_depth,
+        monochrome: (b2 & 0x10) != 0,
+    })
+}
+
+fn validate_pasp(payload: &[u8]) -> Result<(), DecodeError> {
+    let mut c = Cursor::new(payload);
+    let h_spacing = c.u32()?;
+    let v_spacing = c.u32()?;
+    if h_spacing == 0 || v_spacing == 0 {
+        return Err(format_err("AVIS pasp spacing is zero"));
+    }
+    Ok(())
+}
+
+fn parse_clap(payload: &[u8]) -> Result<CleanAperture, DecodeError> {
+    let mut c = Cursor::new(payload);
+    let width_n = c.u32()?;
+    let width_d = c.u32()?;
+    let height_n = c.u32()?;
+    let height_d = c.u32()?;
+    let horiz_off_n = c.i32()?;
+    let horiz_off_d = c.u32()?;
+    let vert_off_n = c.i32()?;
+    let vert_off_d = c.u32()?;
+    if width_d == 0 || height_d == 0 || horiz_off_d == 0 || vert_off_d == 0 {
+        return Err(format_err("AVIS clap denominator is zero"));
+    }
+    Ok(CleanAperture {
+        width_n,
+        width_d,
+        height_n,
+        height_d,
+        horiz_off_n,
+        horiz_off_d,
+        vert_off_n,
+        vert_off_d,
+    })
+}
+
+fn parse_stts(payload: &[u8], budget: &mut MetaBudget) -> Result<Vec<SttsEntry>, DecodeError> {
+    let mut c = Cursor::new(payload);
+    let _ = c.full_box_header()?;
+    let entry_count = usize::try_from(c.u32()?).map_err(|_| DecodeError::SizeOverflow)?;
+    if entry_count > MAX_TABLE_ENTRIES {
+        return Err(format_err("AVIS stts entry count exceeds limit"));
+    }
+    if entry_count
+        .checked_mul(8)
+        .is_none_or(|needed| needed > c.0.len())
+    {
+        return Err(format_err("AVIS stts entries truncated"));
+    }
+    let alloc_bytes = entry_count
+        .checked_mul(size_of::<SttsEntry>())
+        .ok_or(DecodeError::SizeOverflow)?;
+    budget.charge(alloc_bytes)?;
+    let mut entries = Vec::new();
+    entries
+        .try_reserve_exact(entry_count)
+        .map_err(|source| DecodeError::ScratchAllocation {
+            required: alloc_bytes,
+            source,
+        })?;
+    let mut total_samples = 0_usize;
+    for _ in 0..entry_count {
+        let sample_count = c.u32()?;
+        let sample_delta = c.u32()?;
+        let count_usize = usize::try_from(sample_count).map_err(|_| DecodeError::SizeOverflow)?;
+        total_samples = total_samples
+            .checked_add(count_usize)
+            .ok_or(DecodeError::SizeOverflow)?;
+        if total_samples > MAX_TRACK_SAMPLES {
+            return Err(format_err("AVIS stts cumulative sample count exceeds limit"));
+        }
+        entries.push(SttsEntry {
+            sample_count,
+            sample_delta,
+        });
+    }
+    Ok(entries)
+}
+
+fn parse_ctts(payload: &[u8], budget: &mut MetaBudget) -> Result<Vec<CttsEntry>, DecodeError> {
+    let mut c = Cursor::new(payload);
+    let (version, _) = c.full_box_header()?;
+    if version > 1 {
+        return Err(format_err(format!("unsupported AVIS ctts version {version}")));
+    }
+    let entry_count = usize::try_from(c.u32()?).map_err(|_| DecodeError::SizeOverflow)?;
+    if entry_count > MAX_TABLE_ENTRIES {
+        return Err(format_err("AVIS ctts entry count exceeds limit"));
+    }
+    if entry_count
+        .checked_mul(8)
+        .is_none_or(|needed| needed > c.0.len())
+    {
+        return Err(format_err("AVIS ctts entries truncated"));
+    }
+    let alloc_bytes = entry_count
+        .checked_mul(size_of::<CttsEntry>())
+        .ok_or(DecodeError::SizeOverflow)?;
+    budget.charge(alloc_bytes)?;
+    let mut entries = Vec::new();
+    entries
+        .try_reserve_exact(entry_count)
+        .map_err(|source| DecodeError::ScratchAllocation {
+            required: alloc_bytes,
+            source,
+        })?;
+    let mut total_samples = 0_usize;
+    for _ in 0..entry_count {
+        let sample_count = c.u32()?;
+        let sample_offset = if version == 0 {
+            i64::from(c.u32()?)
+        } else {
+            i64::from(c.i32()?)
+        };
+        let count_usize = usize::try_from(sample_count).map_err(|_| DecodeError::SizeOverflow)?;
+        total_samples = total_samples
+            .checked_add(count_usize)
+            .ok_or(DecodeError::SizeOverflow)?;
+        if total_samples > MAX_TRACK_SAMPLES {
+            return Err(format_err("AVIS ctts cumulative sample count exceeds limit"));
+        }
+        entries.push(CttsEntry {
+            sample_count,
+            sample_offset,
+        });
+    }
+    Ok(entries)
+}
+
+fn parse_stsc(payload: &[u8], budget: &mut MetaBudget) -> Result<Vec<StscEntry>, DecodeError> {
+    let mut c = Cursor::new(payload);
+    let _ = c.full_box_header()?;
+    let entry_count = usize::try_from(c.u32()?).map_err(|_| DecodeError::SizeOverflow)?;
+    if entry_count > MAX_TABLE_ENTRIES {
+        return Err(format_err("AVIS stsc entry count exceeds limit"));
+    }
+    if entry_count
+        .checked_mul(12)
+        .is_none_or(|needed| needed > c.0.len())
+    {
+        return Err(format_err("AVIS stsc entries truncated"));
+    }
+    let alloc_bytes = entry_count
+        .checked_mul(size_of::<StscEntry>())
+        .ok_or(DecodeError::SizeOverflow)?;
+    budget.charge(alloc_bytes)?;
+    let mut entries = Vec::new();
+    entries
+        .try_reserve_exact(entry_count)
+        .map_err(|source| DecodeError::ScratchAllocation {
+            required: alloc_bytes,
+            source,
+        })?;
+    let mut prev_first_chunk = 0_u32;
+    for _ in 0..entry_count {
+        let first_chunk = c.u32()?;
+        let samples_per_chunk = c.u32()?;
+        let _sample_desc_index = c.u32()?;
+        if first_chunk == 0 || first_chunk <= prev_first_chunk {
+            return Err(format_err("AVIS stsc first_chunk must be strictly increasing from 1"));
+        }
+        if samples_per_chunk == 0 {
+            return Err(format_err("AVIS stsc samples_per_chunk is zero"));
+        }
+        prev_first_chunk = first_chunk;
+        entries.push(StscEntry {
+            first_chunk,
+            samples_per_chunk,
+        });
+    }
+    Ok(entries)
+}
+
+fn parse_stsz(payload: &[u8], budget: &mut MetaBudget) -> Result<SampleSizes, DecodeError> {
+    let mut c = Cursor::new(payload);
+    let _ = c.full_box_header()?;
+    let sample_size = c.u32()?;
+    let sample_count = usize::try_from(c.u32()?).map_err(|_| DecodeError::SizeOverflow)?;
+    if sample_count > MAX_TRACK_SAMPLES {
+        return Err(format_err("AVIS stsz sample count exceeds limit"));
+    }
+    if sample_size != 0 {
+        return Ok(SampleSizes::Constant {
+            size: sample_size,
+            count: sample_count,
+        });
+    }
+    if sample_count
+        .checked_mul(4)
+        .is_none_or(|needed| needed > c.0.len())
+    {
+        return Err(format_err("AVIS stsz sample sizes truncated"));
+    }
+    let alloc_bytes = sample_count
+        .checked_mul(size_of::<u32>())
+        .ok_or(DecodeError::SizeOverflow)?;
+    budget.charge(alloc_bytes)?;
+    let mut sizes = Vec::new();
+    sizes
+        .try_reserve_exact(sample_count)
+        .map_err(|source| DecodeError::ScratchAllocation {
+            required: alloc_bytes,
+            source,
+        })?;
+    for _ in 0..sample_count {
+        sizes.push(c.u32()?);
+    }
+    Ok(SampleSizes::Variable(sizes))
+}
+
+fn parse_stz2(payload: &[u8], budget: &mut MetaBudget) -> Result<SampleSizes, DecodeError> {
+    let mut c = Cursor::new(payload);
+    let _ = c.full_box_header()?;
+    let _reserved = c.take(3)?;
+    let field_size = c.u8()?;
+    let sample_count = usize::try_from(c.u32()?).map_err(|_| DecodeError::SizeOverflow)?;
+    if sample_count > MAX_TRACK_SAMPLES {
+        return Err(format_err("AVIS stz2 sample count exceeds limit"));
+    }
+    let needed_bytes = match field_size {
+        4 => sample_count.div_ceil(2),
+        8 => sample_count,
+        16 => sample_count
+            .checked_mul(2)
+            .ok_or(DecodeError::SizeOverflow)?,
+        other => {
+            return Err(format_err(format!("unsupported AVIS stz2 field_size {other}")));
+        }
+    };
+    if needed_bytes > c.0.len() {
+        return Err(format_err("AVIS stz2 sample sizes truncated"));
+    }
+    let alloc_bytes = sample_count
+        .checked_mul(size_of::<u32>())
+        .ok_or(DecodeError::SizeOverflow)?;
+    budget.charge(alloc_bytes)?;
+    let mut sizes = Vec::new();
+    sizes
+        .try_reserve_exact(sample_count)
+        .map_err(|source| DecodeError::ScratchAllocation {
+            required: alloc_bytes,
+            source,
+        })?;
+    match field_size {
+        4 => {
+            let mut remaining = sample_count;
+            while remaining > 0 {
+                let byte = c.u8()?;
+                sizes.push(u32::from(byte >> 4));
+                remaining -= 1;
+                if remaining > 0 {
+                    sizes.push(u32::from(byte & 0x0F));
+                    remaining -= 1;
+                }
+            }
+        }
+        8 => {
+            for _ in 0..sample_count {
+                sizes.push(u32::from(c.u8()?));
+            }
+        }
+        16 => {
+            for _ in 0..sample_count {
+                sizes.push(u32::from(c.u16()?));
+            }
+        }
+        _ => unreachable!(),
+    }
+    Ok(SampleSizes::Variable(sizes))
+}
+
+fn parse_stco(
+    payload: &[u8],
+    is_co64: bool,
+    budget: &mut MetaBudget,
+) -> Result<Vec<u64>, DecodeError> {
+    let mut c = Cursor::new(payload);
+    let _ = c.full_box_header()?;
+    let entry_count = usize::try_from(c.u32()?).map_err(|_| DecodeError::SizeOverflow)?;
+    if entry_count > MAX_TABLE_ENTRIES {
+        return Err(format_err("AVIS chunk offset count exceeds limit"));
+    }
+    let wire_bytes = if is_co64 { 8_usize } else { 4_usize };
+    if entry_count
+        .checked_mul(wire_bytes)
+        .is_none_or(|needed| needed > c.0.len())
+    {
+        return Err(format_err("AVIS chunk offset table truncated"));
+    }
+    let alloc_bytes = entry_count
+        .checked_mul(size_of::<u64>())
+        .ok_or(DecodeError::SizeOverflow)?;
+    budget.charge(alloc_bytes)?;
+    let mut offsets = Vec::new();
+    offsets
+        .try_reserve_exact(entry_count)
+        .map_err(|source| DecodeError::ScratchAllocation {
+            required: alloc_bytes,
+            source,
+        })?;
+    for _ in 0..entry_count {
+        let offset = if is_co64 { c.u64()? } else { u64::from(c.u32()?) };
+        offsets.push(offset);
+    }
+    Ok(offsets)
+}
+
+fn build_track_samples(
+    sizes: &SampleSizes,
+    stts: &[SttsEntry],
+    ctts: Option<&[CttsEntry]>,
+    stsc: &[StscEntry],
+    chunk_offsets: &[u64],
+    file_len: usize,
+    budget: &mut MetaBudget,
+) -> Result<Vec<TrackSample>, DecodeError> {
+    let sample_count = sizes.len();
+    if sample_count == 0 {
+        return Ok(Vec::new());
+    }
+    if stsc.is_empty() || chunk_offsets.is_empty() {
+        return Err(format_err("AVIS track has samples but empty stsc or chunk offsets"));
+    }
+    if stsc[0].first_chunk != 1 {
+        return Err(format_err("AVIS stsc must start at chunk 1"));
+    }
+
+    let alloc_bytes = sample_count
+        .checked_mul(size_of::<TrackSample>())
+        .ok_or(DecodeError::SizeOverflow)?;
+    budget.charge(alloc_bytes)?;
+    let mut samples = Vec::new();
+    samples
+        .try_reserve_exact(sample_count)
+        .map_err(|source| DecodeError::ScratchAllocation {
+            required: alloc_bytes,
+            source,
+        })?;
+
+    let file_len_u64 = u64::try_from(file_len).unwrap_or(u64::MAX);
+    let total_chunks = chunk_offsets.len();
+    let mut sample_idx = 0_usize;
+
+    for (run_idx, run) in stsc.iter().enumerate() {
+        if sample_idx >= sample_count {
+            break;
+        }
+        let start_chunk_1 = usize::try_from(run.first_chunk).map_err(|_| DecodeError::SizeOverflow)?;
+        if start_chunk_1 > total_chunks {
+            return Err(format_err("AVIS stsc first_chunk exceeds chunk offset count"));
+        }
+        let end_chunk_1 = match stsc.get(run_idx + 1) {
+            Some(next) => {
+                let next_1 =
+                    usize::try_from(next.first_chunk).map_err(|_| DecodeError::SizeOverflow)?;
+                next_1.min(total_chunks + 1)
+            }
+            None => total_chunks + 1,
+        };
+        for &chunk_offset in &chunk_offsets[(start_chunk_1 - 1)..(end_chunk_1 - 1)] {
+            let mut cursor_offset = chunk_offset;
+            for _ in 0..run.samples_per_chunk {
+                if sample_idx >= sample_count {
+                    break;
+                }
+                let size_u32 = sizes.get(sample_idx);
+                let end_u64 = cursor_offset
+                    .checked_add(u64::from(size_u32))
+                    .ok_or(DecodeError::SizeOverflow)?;
+                if end_u64 > file_len_u64 {
+                    return Err(format_err("AVIS sample offset/size extends past end of file"));
+                }
+                let offset =
+                    usize::try_from(cursor_offset).map_err(|_| DecodeError::SizeOverflow)?;
+                let size = usize::try_from(size_u32).map_err(|_| DecodeError::SizeOverflow)?;
+                samples.push(TrackSample {
+                    offset,
+                    size,
+                    dts: 0,
+                    pts: 0,
+                    duration: 0,
+                });
+                cursor_offset = end_u64;
+                sample_idx += 1;
+            }
+            if sample_idx >= sample_count {
+                break;
+            }
+        }
+    }
+
+    if samples.len() != sample_count {
+        return Err(format_err(
+            "AVIS stsc/stco chunk table does not cover all declared samples",
+        ));
+    }
+
+    apply_sample_timing(&mut samples, stts, ctts, budget)?;
+    Ok(samples)
+}
+
+fn apply_sample_timing(
+    samples: &mut [TrackSample],
+    stts: &[SttsEntry],
+    ctts: Option<&[CttsEntry]>,
+    budget: &mut MetaBudget,
+) -> Result<(), DecodeError> {
+    let sample_count = samples.len();
+    let mut dts = 0_i64;
+    let mut stts_pos = 0_usize;
+    for entry in stts {
+        for _ in 0..entry.sample_count {
+            if stts_pos >= sample_count {
+                return Err(format_err("AVIS stts sample count exceeds stsz sample count"));
+            }
+            samples[stts_pos].dts = dts;
+            samples[stts_pos].pts = dts;
+            samples[stts_pos].duration = u64::from(entry.sample_delta);
+            dts = dts
+                .checked_add(i64::from(entry.sample_delta))
+                .ok_or(DecodeError::SizeOverflow)?;
+            stts_pos += 1;
+        }
+    }
+    if stts_pos != sample_count {
+        return Err(format_err(
+            "AVIS stts sample count is smaller than stsz sample count",
+        ));
+    }
+
+    if let Some(ctts_entries) = ctts {
+        let mut ctts_pos = 0_usize;
+        for entry in ctts_entries {
+            for _ in 0..entry.sample_count {
+                if ctts_pos >= sample_count {
+                    return Err(format_err("AVIS ctts sample count exceeds stsz sample count"));
+                }
+                samples[ctts_pos].pts = samples[ctts_pos]
+                    .dts
+                    .checked_add(entry.sample_offset)
+                    .ok_or(DecodeError::SizeOverflow)?;
+                ctts_pos += 1;
+            }
+        }
+        if ctts_pos != sample_count {
+            return Err(format_err(
+                "AVIS ctts sample count is smaller than stsz sample count",
+            ));
+        }
+
+        let needs_reorder = samples.windows(2).any(|w| w[0].pts > w[1].pts);
+        if needs_reorder {
+            let order_bytes = sample_count
+                .checked_mul(size_of::<usize>())
+                .ok_or(DecodeError::SizeOverflow)?;
+            budget.charge(order_bytes)?;
+            let mut order = Vec::new();
+            order
+                .try_reserve_exact(sample_count)
+                .map_err(|source| DecodeError::ScratchAllocation {
+                    required: order_bytes,
+                    source,
+                })?;
+            order.extend(0..sample_count);
+            order.sort_by_key(|&idx| (samples[idx].pts, idx));
+            for pos in 0..order.len().saturating_sub(1) {
+                let cur = order[pos];
+                let next = order[pos + 1];
+                if let Some(gap) = samples[next].pts.checked_sub(samples[cur].pts)
+                    && let Ok(gap_u64) = u64::try_from(gap)
+                    && gap_u64 > 0
+                {
+                    samples[cur].duration = gap_u64;
+                }
+            }
+        } else {
+            for cur in 0..sample_count.saturating_sub(1) {
+                if let Some(gap) = samples[cur + 1].pts.checked_sub(samples[cur].pts)
+                    && let Ok(gap_u64) = u64::try_from(gap)
+                    && gap_u64 > 0
+                {
+                    samples[cur].duration = gap_u64;
+                }
+            }
+        }
+    }
+
+    Ok(())
 }

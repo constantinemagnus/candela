@@ -15,7 +15,8 @@ use super::gain_map::{
     AlternateColor, GainMapCandidate, GainMapPixels, parse_tmap_payload,
 };
 use super::isobmff::{
-    AvifContainer, ContentLightLevel, MasteringDisplay, NclxColor, strip_isobmff_exif_header,
+    AvifContainer, AvisSequence, ContentLightLevel, MasteringDisplay, NclxColor, has_moov_box,
+    strip_isobmff_exif_header,
 };
 use super::pipeline::{
     AlphaMode, ColorSpec, Orientation, Primaries, RawImage, allocate_vec,
@@ -38,8 +39,26 @@ pub(super) fn decode(
     limits: DecodeLimits,
     maximum_retained_bytes: Option<u64>,
 ) -> Result<RawImage<'_>, DecodeError> {
-    let container = AvifContainer::parse(bytes, limits)?;
-    let primary = resolve_primary_and_tmap(&container)?;
+    match AvifContainer::parse(bytes, limits) {
+        Ok(container) => decode_still_container(&container, bytes, limits, maximum_retained_bytes),
+        Err(still_err) => {
+            if has_moov_box(bytes)
+                && let Some(sequence) = AvisSequence::parse(bytes, limits)?
+            {
+                return decode_avis_first_frame(bytes, &sequence, limits, maximum_retained_bytes);
+            }
+            Err(still_err)
+        }
+    }
+}
+
+fn decode_still_container<'a>(
+    container: &AvifContainer<'a>,
+    bytes: &'a [u8],
+    limits: DecodeLimits,
+    maximum_retained_bytes: Option<u64>,
+) -> Result<RawImage<'a>, DecodeError> {
+    let primary = resolve_primary_and_tmap(container)?;
     // Preserve MIAF derivation semantics: input item `color_id`'s transforms
     // apply before `tmap` reconstruction, and `tmap`'s own transforms apply
     // after reconstruction. Since `pipeline.rs` keeps `raw.pixels` unoriented
@@ -55,7 +74,7 @@ pub(super) fn decode(
     let alpha_link = container.find_alpha_item(primary.color_id);
 
     precheck_declared_memory(
-        &container,
+        container,
         primary.color_id,
         orientation,
         alpha_link.is_some(),
@@ -64,7 +83,7 @@ pub(super) fn decode(
     )?;
 
     let color_planes =
-        decode_image_item(&container, primary.color_id, limits, maximum_retained_bytes)?;
+        decode_image_item(container, primary.color_id, limits, maximum_retained_bytes)?;
     let width = color_planes.width;
     let height = color_planes.height;
     let (out_w, out_h) = orientation.oriented_dimensions(width, height);
@@ -78,7 +97,7 @@ pub(super) fn decode(
     validate_image_memory(out_w, out_h, output_bytes, limits, maximum_retained_bytes)?;
 
     let (alpha_planes, alpha_mode, alpha_full_range) = decode_optional_alpha(
-        &container,
+        container,
         alpha_link,
         width,
         height,
@@ -106,9 +125,9 @@ pub(super) fn decode(
         }),
     })?;
 
-    let (color, intensity_target) = resolve_avif_color_and_target(
-        &container,
-        primary.color_id,
+    let (color, intensity_target) = resolve_color_and_target(
+        container.item_clli(primary.color_id),
+        container.item_mdcv(primary.color_id),
         container_icc,
         resolved_cicp,
         color_planes.clli,
@@ -125,7 +144,7 @@ pub(super) fn decode(
         .map(|raw| parse_xmp(&raw));
 
     let gain_map = primary.tmap.map(|(tmap_id, gain_map_item_id)| {
-        build_tmap_candidate(&container, bytes, tmap_id, gain_map_item_id, base_orient)
+        build_tmap_candidate(container, bytes, tmap_id, gain_map_item_id, base_orient)
     });
 
     Ok(RawImage {
@@ -143,6 +162,105 @@ pub(super) fn decode(
         sanitize_non_finite: false,
         clamp_to_nominal_range: true,
         gain_map,
+    })
+}
+
+fn decode_avis_first_frame<'a>(
+    bytes: &'a [u8],
+    sequence: &AvisSequence,
+    limits: DecodeLimits,
+    maximum_retained_bytes: Option<u64>,
+) -> Result<RawImage<'a>, DecodeError> {
+    let color_track = &sequence.color_track;
+    let orientation = color_track.orientation;
+    let has_alpha = sequence.alpha_track.is_some();
+
+    if color_track.width > 0 && color_track.height > 0 {
+        let (out_w, out_h) = orientation.oriented_dimensions(color_track.width, color_track.height);
+        let est_channels: u64 = if has_alpha { 8 } else { 6 };
+        let extra = u64::from(color_track.width)
+            .checked_mul(u64::from(color_track.height))
+            .and_then(|p| p.checked_mul(est_channels))
+            .ok_or(DecodeError::SizeOverflow)?;
+        validate_image_memory(out_w, out_h, extra, limits, maximum_retained_bytes)?;
+    }
+
+    let (color_planes, alpha_planes) = super::animation::decode_avis_first_frame_planes(
+        bytes,
+        sequence,
+        limits,
+        maximum_retained_bytes,
+    )?;
+    let width = color_planes.width;
+    let height = color_planes.height;
+    let (out_w, out_h) = orientation.oriented_dimensions(width, height);
+    let output_bytes = estimated_output_bytes(
+        width,
+        height,
+        color_planes.bit_depth,
+        color_planes.layout,
+        alpha_planes.is_some(),
+    )?;
+    validate_image_memory(out_w, out_h, output_bytes, limits, maximum_retained_bytes)?;
+
+    let (alpha_mode, alpha_full_range) = match (&sequence.alpha_track, &alpha_planes) {
+        (Some(alpha_track), Some(a)) => {
+            let full_range = alpha_track
+                .nclx
+                .map_or(a.bitstream_cicp.full_range, |n| n.full_range);
+            let mode = if sequence.alpha_premultiplied {
+                AlphaMode::Associated
+            } else {
+                AlphaMode::Straight
+            };
+            (mode, full_range)
+        }
+        _ => (AlphaMode::Opaque, true),
+    };
+
+    let resolved_cicp = resolve_cicp(color_track.nclx, color_planes.bitstream_cicp);
+    let yuv_matrix = resolve_yuv_matrix(color_planes.layout, resolved_cicp.matrix)?;
+    let pixels = yuv_to_pixel_data(&YuvFrame {
+        width,
+        height,
+        bit_depth: color_planes.bit_depth,
+        layout: color_planes.layout,
+        matrix: yuv_matrix,
+        full_range: resolved_cicp.full_range,
+        y: color_planes.y_ref(),
+        u: color_planes.u_ref(),
+        v: color_planes.v_ref(),
+        alpha: alpha_planes.as_ref().map(|a| AlphaPlane {
+            plane: a.y_ref(),
+            bit_depth: a.bit_depth,
+            full_range: alpha_full_range,
+        }),
+    })?;
+
+    let (color, intensity_target) = resolve_color_and_target(
+        color_track.clli,
+        color_track.mdcv,
+        color_track.icc.as_deref(),
+        resolved_cicp,
+        color_planes.clli,
+        color_planes.mdcv,
+    )?;
+
+    Ok(RawImage {
+        width,
+        height,
+        pixels,
+        alpha: alpha_mode,
+        is_cmyk: false,
+        orientation,
+        color,
+        intensity_target,
+        linear_unit: None,
+        exif: None,
+        xmp: None,
+        sanitize_non_finite: false,
+        clamp_to_nominal_range: true,
+        gain_map: None,
     })
 }
 
@@ -214,7 +332,7 @@ fn decode_optional_alpha(
     Ok((Some(decoded_alpha), mode, full_range))
 }
 
-fn resolve_yuv_matrix(layout: YuvLayout, matrix_code: u8) -> Result<YuvMatrix, DecodeError> {
+pub(super) fn resolve_yuv_matrix(layout: YuvLayout, matrix_code: u8) -> Result<YuvMatrix, DecodeError> {
     if layout == YuvLayout::Monochrome {
         Ok(YuvMatrix::Bt601)
     } else {
@@ -445,19 +563,19 @@ fn declared_item_dimensions(
     Ok(None)
 }
 
-#[derive(Clone, Copy, Debug)]
-struct BitstreamCicp {
-    primaries: u8,
-    transfer: u8,
-    matrix: u8,
-    full_range: bool,
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct BitstreamCicp {
+    pub(super) primaries: u8,
+    pub(super) transfer: u8,
+    pub(super) matrix: u8,
+    pub(super) full_range: bool,
 }
 
-struct DecodedPlanes {
-    width: u32,
-    height: u32,
-    bit_depth: u8,
-    layout: YuvLayout,
+pub(super) struct DecodedPlanes {
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) bit_depth: u8,
+    pub(super) layout: YuvLayout,
     y: Vec<u8>,
     y_stride: usize,
     u: Vec<u8>,
@@ -465,13 +583,13 @@ struct DecodedPlanes {
     uv_stride: usize,
     uv_width: u32,
     uv_height: u32,
-    bitstream_cicp: BitstreamCicp,
-    clli: Option<ContentLightLevel>,
-    mdcv: Option<MasteringDisplay>,
+    pub(super) bitstream_cicp: BitstreamCicp,
+    pub(super) clli: Option<ContentLightLevel>,
+    pub(super) mdcv: Option<MasteringDisplay>,
 }
 
 impl DecodedPlanes {
-    fn y_ref(&self) -> PlaneRef<'_> {
+    pub(super) fn y_ref(&self) -> PlaneRef<'_> {
         PlaneRef {
             bytes: &self.y,
             stride_bytes: self.y_stride,
@@ -480,7 +598,7 @@ impl DecodedPlanes {
         }
     }
 
-    fn u_ref(&self) -> Option<PlaneRef<'_>> {
+    pub(super) fn u_ref(&self) -> Option<PlaneRef<'_>> {
         (self.layout != YuvLayout::Monochrome).then_some(PlaneRef {
             bytes: &self.u,
             stride_bytes: self.uv_stride,
@@ -489,7 +607,7 @@ impl DecodedPlanes {
         })
     }
 
-    fn v_ref(&self) -> Option<PlaneRef<'_>> {
+    pub(super) fn v_ref(&self) -> Option<PlaneRef<'_>> {
         (self.layout != YuvLayout::Monochrome).then_some(PlaneRef {
             bytes: &self.v,
             stride_bytes: self.uv_stride,
@@ -801,7 +919,7 @@ fn blit_plane(
     }
 }
 
-fn extract_picture_planes(
+pub(super) fn extract_picture_planes(
     pic: &Picture,
     expected_extents: Option<(u32, u32)>,
     limits: DecodeLimits,
@@ -910,7 +1028,7 @@ fn extract_picture_planes(
     })
 }
 
-fn create_dav1d_decoder(
+pub(super) fn create_dav1d_decoder(
     limits: DecodeLimits,
     maximum_retained_bytes: Option<u64>,
     n_threads: u32,
@@ -1073,7 +1191,10 @@ fn picture_mdcv(pic: &Picture) -> Option<MasteringDisplay> {
 }
 
 /// Resolves container `nclx` with AV1 sequence-header CICP fallback per AVIF spec.
-fn resolve_cicp(container_nclx: Option<NclxColor>, bitstream: BitstreamCicp) -> BitstreamCicp {
+pub(super) fn resolve_cicp(
+    container_nclx: Option<NclxColor>,
+    bitstream: BitstreamCicp,
+) -> BitstreamCicp {
     let pick = |container_val: Option<u16>, bs_val: u8, default_val: u8| -> u8 {
         if let Some(val) = container_val
             && val != 2
@@ -1099,9 +1220,9 @@ fn resolve_cicp(container_nclx: Option<NclxColor>, bitstream: BitstreamCicp) -> 
     }
 }
 
-fn resolve_avif_color_and_target(
-    container: &AvifContainer<'_>,
-    color_id: u32,
+pub(super) fn resolve_color_and_target(
+    container_clli: Option<ContentLightLevel>,
+    container_mdcv: Option<MasteringDisplay>,
     container_icc: Option<&[u8]>,
     resolved_cicp: BitstreamCicp,
     bitstream_clli: Option<ContentLightLevel>,
@@ -1115,13 +1236,11 @@ fn resolve_avif_color_and_target(
     }
     // YUV -> RGB already expanded limited range to full-range [0, 1].
     let spec = ColorSpec::from_cicp(resolved_cicp.primaries, resolved_cicp.transfer, 0, true)?;
-    let mdcv_nits = container
-        .item_mdcv(color_id)
+    let mdcv_nits = container_mdcv
         .or(bitstream_mdcv)
         .filter(|m| m.max_luminance > 0)
         .map(|m| f64::from(m.max_luminance) / 10_000.0);
-    let clli_nits = container
-        .item_clli(color_id)
+    let clli_nits = container_clli
         .or(bitstream_clli)
         .filter(|c| c.max_cll > 0)
         .map(|c| f64::from(c.max_cll));

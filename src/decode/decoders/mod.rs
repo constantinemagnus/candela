@@ -46,16 +46,17 @@ mod yuv;
 /// or extensionless files still open cleanly.
 #[cfg(not(feature = "heic"))]
 pub const SUPPORTED_EXTENSIONS: &[&str] = &[
-    "jxl", "jpg", "jpeg", "png", "webp", "tif", "tiff", "qoi", "exr", "hdr", "avif", "jxr", "wdp",
-    "gif", "bmp", "ico", "svg", "svgz", "ppm", "pgm", "pbm", "pam", "pfm",
+    "jxl", "jpg", "jpeg", "png", "webp", "tif", "tiff", "qoi", "exr", "hdr", "avif", "avis",
+    "jxr", "wdp", "gif", "bmp", "ico", "svg", "svgz", "ppm", "pgm", "pbm", "pam", "pfm",
 ];
 
 /// File extensions recognized for folder navigation, drag-and-drop, and the
 /// file picker (including HEIC/HEIF when built with `--features heic`).
 #[cfg(feature = "heic")]
 pub const SUPPORTED_EXTENSIONS: &[&str] = &[
-    "jxl", "jpg", "jpeg", "png", "webp", "tif", "tiff", "qoi", "exr", "hdr", "avif", "heic",
-    "heif", "jxr", "wdp", "gif", "bmp", "ico", "svg", "svgz", "ppm", "pgm", "pbm", "pam", "pfm",
+    "jxl", "jpg", "jpeg", "png", "webp", "tif", "tiff", "qoi", "exr", "hdr", "avif", "avis",
+    "heic", "heif", "jxr", "wdp", "gif", "bmp", "ico", "svg", "svgz", "ppm", "pgm", "pbm", "pam",
+    "pfm",
 ];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -301,7 +302,7 @@ fn detect_extension(extension: &str) -> Option<ImageFormat> {
         Some(ImageFormat::OpenExr)
     } else if extension.eq_ignore_ascii_case("hdr") {
         Some(ImageFormat::RadianceHdr)
-    } else if extension.eq_ignore_ascii_case("avif") {
+    } else if extension.eq_ignore_ascii_case("avif") || extension.eq_ignore_ascii_case("avis") {
         Some(ImageFormat::Avif)
     } else if extension.eq_ignore_ascii_case("heic") || extension.eq_ignore_ascii_case("heif") {
         Some(ImageFormat::Heic)
@@ -388,14 +389,20 @@ pub(super) fn decode_file_for_key(
     let header = read_header_bytes(&mut file, &key.normalized_path)?;
     let format = detect_format(&header, Some(&key.normalized_path))
         .ok_or_else(unsupported_format_error)?;
-    record_animatable_format(key, format);
     if format == ImageFormat::Jxl {
+        record_animatable_format(key, true);
         drop(file);
         return super::jxl::decode_file_for_key(key, limits, maximum_retained_bytes, rendition);
     }
     let mut bytes = read_remaining_bounded(file, header, &key.normalized_path, limits)?;
     let after = fs::metadata(&key.normalized_path).map_err(metadata_error)?;
     verify_source_identity(key, &after)?;
+    let animatable = if format == ImageFormat::Avif {
+        isobmff::has_moov_box(&bytes)
+    } else {
+        is_animatable_format(format)
+    };
+    record_animatable_format(key, animatable);
     let decoded = decode_non_jxl(format, &bytes, limits, maximum_retained_bytes, rendition);
     bytes.clear();
     decoded
@@ -587,15 +594,18 @@ fn recorded_animatable_formats() -> &'static Mutex<VecDeque<(ImageKey, bool)>> {
 const fn is_animatable_format(format: ImageFormat) -> bool {
     matches!(
         format,
-        ImageFormat::Gif | ImageFormat::Png | ImageFormat::WebP | ImageFormat::Jxl
+        ImageFormat::Gif
+            | ImageFormat::Png
+            | ImageFormat::WebP
+            | ImageFormat::Jxl
+            | ImageFormat::Avif
     )
 }
 
-fn record_animatable_format(key: &ImageKey, format: ImageFormat) {
+fn record_animatable_format(key: &ImageKey, animatable: bool) {
     let mut cache = recorded_animatable_formats()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let animatable = is_animatable_format(format);
     if let Some(entry) = cache.iter_mut().find(|(existing, _)| existing == key) {
         entry.1 = animatable;
         return;

@@ -1,0 +1,797 @@
+//! Streaming animated AVIF (`.avis` / `msf1`) decoder powered by `isobmff` +
+//! `dav1d` (`libdav1d`).
+//!
+//! Decodes AV1 track samples incrementally through stateful `dav1d::Decoder`
+//! instances (handling `ctts` presentation-order reordering, invisible frames,
+//! EOF draining, and optional paired `auxl` alpha tracks matched by PTS), and
+//! converts each frame through `yuv.rs` + [`FrameColorConverter`] into tightly
+//! packed premultiplied linear-light BT.2020 RGBA16F bytes.
+
+use std::collections::BTreeMap;
+use std::io;
+use std::sync::Arc;
+
+use dav1d::{Decoder, Error as Dav1dError, Picture, PlanarImageComponent};
+
+use super::{AnimationFrame, AnimationInfo, LoopPolicy, clamp_jxl_delay_ms};
+use crate::decode::decoders::avif::{
+    BitstreamCicp, DecodedPlanes, create_dav1d_decoder, extract_picture_planes, resolve_cicp,
+    resolve_color_and_target, resolve_yuv_matrix,
+};
+use crate::decode::decoders::isobmff::{
+    AvisSequence, ContentLightLevel, MasteringDisplay, NclxColor, TrackRepeat, TrackSample,
+    has_moov_box,
+};
+use crate::decode::decoders::pipeline::{
+    AlphaMode, FrameColorConverter, Orientation, PixelData, PixelSlice, checked_pixel_count,
+    validate_dimensions,
+};
+use crate::decode::decoders::yuv::{AlphaPlane, YuvFrame, YuvLayout, yuv_to_pixel_data};
+use crate::decode::{CANONICAL_BYTES_PER_PIXEL, DecodeError, DecodeLimits};
+use crate::units::{u64_from_usize, usize_from_u32};
+
+/// Maximum number of decoded `dav1d::Picture` frames buffered simultaneously to
+/// satisfy `ctts` presentation-order reordering.
+const MAX_REORDER_BUFFER_FRAMES: usize = 16;
+/// Maximum consecutive `send_pending_data -> Again` + `get_picture -> Again`
+/// drain steps for one AV1 Temporal Unit (covers multi-frame / multi-layer TUs
+/// while bounding pathological spins).
+const MAX_PENDING_DRAIN_SPINS: u32 = 64;
+
+/// Zero-copy slice view over an `Arc<Vec<u8>>` suitable for `dav1d::Decoder::send_data`.
+struct SharedRange {
+    bytes: Arc<Vec<u8>>,
+    start: usize,
+    end: usize,
+}
+
+impl AsRef<[u8]> for SharedRange {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes[self.start..self.end]
+    }
+}
+
+struct EmittedPicture {
+    picture: Picture,
+    plane_bytes: usize,
+    pts: i64,
+    duration: u64,
+}
+
+fn picture_plane_bytes(pic: &Picture) -> Result<usize, DecodeError> {
+    let mut total = 0_usize;
+    for component in [
+        PlanarImageComponent::Y,
+        PlanarImageComponent::U,
+        PlanarImageComponent::V,
+    ] {
+        let (stride, height) = pic.plane_data_geometry(component);
+        let bytes = usize_from_u32(stride)
+            .checked_mul(usize_from_u32(height))
+            .ok_or(DecodeError::SizeOverflow)?;
+        total = total.checked_add(bytes).ok_or(DecodeError::SizeOverflow)?;
+    }
+    Ok(total)
+}
+
+struct TrackDecoder {
+    bytes: Arc<Vec<u8>>,
+    samples: Vec<TrackSample>,
+    /// `suffix_min_pts[i] = min_{j >= i} samples[j].pts`, allowing immediate
+    /// emission as soon as no unconfirmed or unfed sample can precede the front
+    /// of `reorder_buf`.
+    suffix_min_pts: Vec<i64>,
+    decoder: Decoder,
+    next_feed_idx: usize,
+    has_pending_data: bool,
+    eof_drained: bool,
+    last_emitted_sample: Option<usize>,
+    emit_seq: u32,
+    reorder_buf: BTreeMap<(i64, usize, u32), EmittedPicture>,
+    retained_bytes: usize,
+    limits: DecodeLimits,
+}
+
+impl TrackDecoder {
+    fn new(
+        bytes: Arc<Vec<u8>>,
+        samples: Vec<TrackSample>,
+        limits: DecodeLimits,
+        maximum_retained_bytes: Option<u64>,
+        n_threads: u32,
+    ) -> Result<Self, DecodeError> {
+        let mut suffix_min_pts = Vec::new();
+        suffix_min_pts
+            .try_reserve_exact(samples.len())
+            .map_err(|source| DecodeError::ScratchAllocation {
+                required: samples.len().saturating_mul(size_of::<i64>()),
+                source,
+            })?;
+        suffix_min_pts.resize(samples.len(), i64::MAX);
+        let mut running_min = i64::MAX;
+        for (idx, sample) in samples.iter().enumerate().rev() {
+            running_min = running_min.min(sample.pts);
+            suffix_min_pts[idx] = running_min;
+        }
+        let decoder = create_dav1d_decoder(limits, maximum_retained_bytes, n_threads)?;
+        Ok(Self {
+            bytes,
+            samples,
+            suffix_min_pts,
+            decoder,
+            next_feed_idx: 0,
+            has_pending_data: false,
+            eof_drained: false,
+            last_emitted_sample: None,
+            emit_seq: 0,
+            reorder_buf: BTreeMap::new(),
+            retained_bytes: 0,
+            limits,
+        })
+    }
+
+    const fn retained_bytes(&self) -> usize {
+        self.retained_bytes
+    }
+
+    fn rewind(&mut self) {
+        self.decoder.flush();
+        self.next_feed_idx = 0;
+        self.has_pending_data = false;
+        self.eof_drained = false;
+        self.last_emitted_sample = None;
+        self.emit_seq = 0;
+        self.reorder_buf.clear();
+        self.retained_bytes = 0;
+    }
+
+    fn push_emitted(
+        &mut self,
+        pic: Picture,
+        peer_retained_bytes: usize,
+    ) -> Result<(), DecodeError> {
+        if self.reorder_buf.len() >= MAX_REORDER_BUFFER_FRAMES {
+            return Err(DecodeError::DecoderMemoryLimit {
+                limit: self.limits.memory_ceiling_bytes,
+            });
+        }
+        let plane_bytes = picture_plane_bytes(&pic)?;
+        let next_retained = self
+            .retained_bytes
+            .checked_add(plane_bytes)
+            .ok_or(DecodeError::SizeOverflow)?;
+        let combined_retained = next_retained
+            .checked_add(peer_retained_bytes)
+            .ok_or(DecodeError::SizeOverflow)?;
+        if combined_retained > self.limits.memory_ceiling_bytes {
+            return Err(DecodeError::DecoderMemoryLimit {
+                limit: self.limits.memory_ceiling_bytes,
+            });
+        }
+        let sample_idx = usize::try_from(pic.offset())
+            .ok()
+            .filter(|&i| i < self.samples.len())
+            .ok_or_else(|| avis_err("AVIS dav1d emitted frame with out-of-range sample index"))?;
+        let sample = self.samples[sample_idx];
+        let pts = pic.timestamp().unwrap_or(sample.pts);
+        let duration = u64::try_from(pic.duration())
+            .ok()
+            .filter(|&d| d > 0)
+            .unwrap_or(sample.duration);
+        self.last_emitted_sample = Some(
+            self.last_emitted_sample
+                .map_or(sample_idx, |prev| prev.max(sample_idx)),
+        );
+        let seq = self.emit_seq;
+        self.emit_seq = self.emit_seq.wrapping_add(1);
+        self.retained_bytes = next_retained;
+        self.reorder_buf.insert(
+            (pts, sample_idx, seq),
+            EmittedPicture {
+                picture: pic,
+                plane_bytes,
+                pts,
+                duration,
+            },
+        );
+        Ok(())
+    }
+
+    fn next_picture(
+        &mut self,
+        peer_retained_bytes: usize,
+    ) -> Result<Option<EmittedPicture>, DecodeError> {
+        let mut stalled_pending_spins = 0_u32;
+        loop {
+            let future_min_pts = if self.eof_drained {
+                i64::MAX
+            } else {
+                let min_unconfirmed = self.last_emitted_sample.map_or(0, |s| s + 1);
+                self.suffix_min_pts
+                    .get(min_unconfirmed)
+                    .copied()
+                    .unwrap_or(i64::MAX)
+            };
+            if let Some((&(first_pts, _, _), _)) = self.reorder_buf.first_key_value()
+                && first_pts <= future_min_pts
+            {
+                let (_, emitted) = self
+                    .reorder_buf
+                    .pop_first()
+                    .expect("reorder_buf was just checked non-empty");
+                self.retained_bytes = self.retained_bytes.saturating_sub(emitted.plane_bytes);
+                return Ok(Some(emitted));
+            }
+
+            if self.eof_drained {
+                return Ok(None);
+            }
+
+            match self.decoder.get_picture() {
+                Ok(pic) => {
+                    stalled_pending_spins = 0;
+                    self.push_emitted(pic, peer_retained_bytes)?;
+                    continue;
+                }
+                Err(Dav1dError::Again) => {}
+                Err(err) => return Err(map_dav1d_error(err, self.limits)),
+            }
+
+            if self.has_pending_data {
+                match self.decoder.send_pending_data() {
+                    Ok(()) => {
+                        self.has_pending_data = false;
+                        stalled_pending_spins = 0;
+                    }
+                    Err(Dav1dError::Again) => match self.decoder.get_picture() {
+                        Ok(pic) => {
+                            stalled_pending_spins = 0;
+                            self.push_emitted(pic, peer_retained_bytes)?;
+                        }
+                        Err(Dav1dError::Again) => {
+                            stalled_pending_spins += 1;
+                            if stalled_pending_spins > MAX_PENDING_DRAIN_SPINS {
+                                return Err(avis_err(
+                                    "AVIS dav1d stalled draining pending packet data",
+                                ));
+                            }
+                        }
+                        Err(err) => return Err(map_dav1d_error(err, self.limits)),
+                    },
+                    Err(err) => return Err(map_dav1d_error(err, self.limits)),
+                }
+                continue;
+            }
+
+            if self.next_feed_idx < self.samples.len() {
+                let idx = self.next_feed_idx;
+                self.next_feed_idx += 1;
+                let sample = self.samples[idx];
+                if sample.size == 0 {
+                    continue;
+                }
+                let end = sample
+                    .offset
+                    .checked_add(sample.size)
+                    .ok_or(DecodeError::SizeOverflow)?;
+                if end > self.bytes.len() {
+                    return Err(avis_err("AVIS sample slice extends past end of buffer"));
+                }
+                let slice = SharedRange {
+                    bytes: Arc::clone(&self.bytes),
+                    start: sample.offset,
+                    end,
+                };
+                let offset_i64 = i64::try_from(idx).map_err(|_| DecodeError::SizeOverflow)?;
+                let duration_i64 = i64::try_from(sample.duration).unwrap_or(i64::MAX);
+                match self.decoder.send_data(
+                    slice,
+                    Some(offset_i64),
+                    Some(sample.pts),
+                    Some(duration_i64),
+                ) {
+                    Ok(()) => {}
+                    Err(Dav1dError::Again) => self.has_pending_data = true,
+                    Err(err) => return Err(map_dav1d_error(err, self.limits)),
+                }
+                continue;
+            }
+
+            self.eof_drained = true;
+        }
+    }
+}
+
+struct AlphaStreamState {
+    decoder: TrackDecoder,
+    timescale: u32,
+    nclx: Option<NclxColor>,
+    expected_extents: Option<(u32, u32)>,
+    held: Option<EmittedPicture>,
+}
+
+impl AlphaStreamState {
+    fn retained_bytes(&self) -> usize {
+        self.decoder
+            .retained_bytes()
+            .saturating_add(self.held.as_ref().map_or(0, |e| e.plane_bytes))
+    }
+
+    fn rewind(&mut self) {
+        self.decoder.rewind();
+        self.held = None;
+    }
+
+    fn pair_for_color(
+        &mut self,
+        color_pts: i64,
+        color_timescale: u32,
+        peer_retained_bytes: usize,
+    ) -> Result<EmittedPicture, DecodeError> {
+        let target = i128::from(color_pts) * i128::from(self.timescale);
+        loop {
+            let candidate = if let Some(held) = self.held.take() {
+                held
+            } else {
+                self.decoder
+                    .next_picture(peer_retained_bytes)?
+                    .ok_or_else(|| avis_err("AVIS alpha track ended before color track"))?
+            };
+            let alpha_time = i128::from(candidate.pts) * i128::from(color_timescale);
+            if alpha_time == target {
+                return Ok(candidate);
+            }
+            if alpha_time < target {
+                // Alpha emitted an earlier timestamp than the visible color frame;
+                // continue advancing alpha until timestamps match.
+                continue;
+            }
+            self.held = Some(candidate);
+            return Err(avis_err(
+                "AVIS alpha track PTS does not match color frame PTS",
+            ));
+        }
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct ConverterKey {
+    cicp: BitstreamCicp,
+    clli: Option<ContentLightLevel>,
+    mdcv: Option<MasteringDisplay>,
+    color_channels: usize,
+}
+
+pub(super) struct AvisAnimation {
+    limits: DecodeLimits,
+    color_decoder: TrackDecoder,
+    alpha_stream: Option<AlphaStreamState>,
+    alpha_mode: AlphaMode,
+    orientation: Orientation,
+    expected_extents: Option<(u32, u32)>,
+    timescale: u32,
+    container_nclx: Option<NclxColor>,
+    container_icc: Option<Vec<u8>>,
+    container_clli: Option<ContentLightLevel>,
+    container_mdcv: Option<MasteringDisplay>,
+    cached_converter: Option<(ConverterKey, FrameColorConverter)>,
+    max_source_peak_nits: f32,
+    finished_pass: bool,
+    next_index: u32,
+    discovered_frame_count: Option<u32>,
+}
+
+impl AvisAnimation {
+    pub(super) fn open(
+        bytes: Vec<u8>,
+        limits: DecodeLimits,
+    ) -> Result<Option<(AnimationInfo, Self)>, DecodeError> {
+        if !has_moov_box(&bytes) {
+            return Ok(None);
+        }
+        let Some(sequence) = AvisSequence::parse(&bytes, limits)? else {
+            return Ok(None);
+        };
+        if sequence.color_track.samples.len() <= 1 {
+            return Ok(None);
+        }
+
+        let color_track = sequence.color_track;
+        let expected_extents = color_track.expected_extents();
+        let (width, height) = expected_extents.unwrap_or((color_track.width, color_track.height));
+        validate_dimensions(width, height)?;
+
+        let orientation = color_track.orientation;
+        let (out_w, out_h) = orientation.oriented_dimensions(width, height);
+        validate_dimensions(out_w, out_h)?;
+
+        let has_alpha = sequence.alpha_track.is_some();
+        precheck_sequence_memory(&color_track, out_w, out_h, has_alpha, limits)?;
+
+        let loop_policy = match color_track.repeat {
+            TrackRepeat::Default | TrackRepeat::Infinite => LoopPolicy::Infinite,
+            TrackRepeat::Once => LoopPolicy::TotalPlays(1),
+            TrackRepeat::TotalPlays(plays) => LoopPolicy::TotalPlays(plays.max(1)),
+        };
+        let frame_count = u32::try_from(color_track.samples.len()).ok();
+
+        let shared_bytes = Arc::new(bytes);
+        let threads = u32::try_from(rayon::current_num_threads().clamp(1, 4)).unwrap_or(1);
+        let color_decoder = TrackDecoder::new(
+            Arc::clone(&shared_bytes),
+            color_track.samples,
+            limits,
+            None,
+            threads,
+        )?;
+        let (alpha_stream, alpha_mode) = if let Some(alpha_track) = sequence.alpha_track {
+            let alpha_extents = if alpha_track.clap.is_some() {
+                alpha_track.expected_extents()
+            } else {
+                expected_extents.or_else(|| alpha_track.expected_extents())
+            };
+            let alpha_decoder = TrackDecoder::new(
+                Arc::clone(&shared_bytes),
+                alpha_track.samples,
+                limits,
+                None,
+                threads,
+            )?;
+            let mode = if sequence.alpha_premultiplied {
+                AlphaMode::Associated
+            } else {
+                AlphaMode::Straight
+            };
+            (
+                Some(AlphaStreamState {
+                    decoder: alpha_decoder,
+                    timescale: alpha_track.timescale,
+                    nclx: alpha_track.nclx,
+                    expected_extents: alpha_extents,
+                    held: None,
+                }),
+                mode,
+            )
+        } else {
+            (None, AlphaMode::Opaque)
+        };
+
+        let info = AnimationInfo {
+            source_width: out_w,
+            source_height: out_h,
+            frame_count,
+            loop_policy,
+            first_frame_differs_from_static: sequence.has_meta_primary,
+        };
+
+        Ok(Some((
+            info,
+            Self {
+                limits,
+                color_decoder,
+                alpha_stream,
+                alpha_mode,
+                orientation,
+                expected_extents,
+                timescale: color_track.timescale,
+                container_nclx: color_track.nclx,
+                container_icc: color_track.icc,
+                container_clli: color_track.clli,
+                container_mdcv: color_track.mdcv,
+                cached_converter: None,
+                max_source_peak_nits: 0.0,
+                finished_pass: false,
+                next_index: 0,
+                discovered_frame_count: None,
+            },
+        )))
+    }
+
+    pub(super) fn next_frame(
+        &mut self,
+        target_w: u32,
+        target_h: u32,
+    ) -> Result<Option<AnimationFrame>, DecodeError> {
+        if self.finished_pass {
+            return Ok(None);
+        }
+
+        let alpha_retained = self
+            .alpha_stream
+            .as_ref()
+            .map_or(0, AlphaStreamState::retained_bytes);
+        let Some(color_emitted) = self.color_decoder.next_picture(alpha_retained)? else {
+            self.finished_pass = true;
+            self.discovered_frame_count = Some(self.next_index);
+            return Ok(None);
+        };
+
+        let color_planes = extract_picture_planes(
+            &color_emitted.picture,
+            self.expected_extents,
+            self.limits,
+        )?;
+        let color_pts = color_emitted.pts;
+        let color_duration = color_emitted.duration;
+        let color_retained = self
+            .color_decoder
+            .retained_bytes()
+            .saturating_add(color_emitted.plane_bytes);
+        let (alpha_planes, alpha_full_range) = if let Some(alpha) = &mut self.alpha_stream {
+            let alpha_emitted = alpha.pair_for_color(color_pts, self.timescale, color_retained)?;
+            let planes = extract_picture_planes(
+                &alpha_emitted.picture,
+                alpha.expected_extents,
+                self.limits,
+            )?;
+            if planes.width != color_planes.width || planes.height != color_planes.height {
+                return Err(avis_err(
+                    "AVIS alpha frame dimensions do not match color frame",
+                ));
+            }
+            let full_range = alpha
+                .nclx
+                .map_or(planes.bitstream_cicp.full_range, |n| n.full_range);
+            (Some(planes), full_range)
+        } else {
+            (None, true)
+        };
+        drop(color_emitted);
+
+        let (pixels, frame_peak_nits) = self.convert_frame_planes(
+            &color_planes,
+            alpha_planes.as_ref(),
+            alpha_full_range,
+            target_w,
+            target_h,
+        )?;
+        if frame_peak_nits.is_finite() {
+            self.max_source_peak_nits = self.max_source_peak_nits.max(frame_peak_nits);
+        }
+        let source_peak_nits = if self.max_source_peak_nits > 0.0 {
+            self.max_source_peak_nits
+        } else {
+            frame_peak_nits
+        };
+
+        #[expect(clippy::cast_precision_loss)] // Sample durations fit accurately in f64 ms.
+        let duration_ms = (color_duration as f64) * 1_000.0 / f64::from(self.timescale);
+        let delay = clamp_jxl_delay_ms(duration_ms);
+
+        let index = self.next_index;
+        self.next_index = self.next_index.saturating_add(1);
+        Ok(Some(AnimationFrame {
+            index,
+            width: target_w,
+            height: target_h,
+            delay,
+            source_peak_nits,
+            pixels,
+        }))
+    }
+
+    fn convert_frame_planes(
+        &mut self,
+        color_planes: &DecodedPlanes,
+        alpha_planes: Option<&DecodedPlanes>,
+        alpha_full_range: bool,
+        target_w: u32,
+        target_h: u32,
+    ) -> Result<(Vec<u8>, f32), DecodeError> {
+        let resolved_cicp = resolve_cicp(self.container_nclx, color_planes.bitstream_cicp);
+        let yuv_matrix = resolve_yuv_matrix(color_planes.layout, resolved_cicp.matrix)?;
+        let pixel_data = yuv_to_pixel_data(&YuvFrame {
+            width: color_planes.width,
+            height: color_planes.height,
+            bit_depth: color_planes.bit_depth,
+            layout: color_planes.layout,
+            matrix: yuv_matrix,
+            full_range: resolved_cicp.full_range,
+            y: color_planes.y_ref(),
+            u: color_planes.u_ref(),
+            v: color_planes.v_ref(),
+            alpha: alpha_planes.map(|a| AlphaPlane {
+                plane: a.y_ref(),
+                bit_depth: a.bit_depth,
+                full_range: alpha_full_range,
+            }),
+        })?;
+
+        let color_channels = if color_planes.layout == YuvLayout::Monochrome {
+            1
+        } else {
+            3
+        };
+        let key = ConverterKey {
+            cicp: resolved_cicp,
+            clli: color_planes.clli,
+            mdcv: color_planes.mdcv,
+            color_channels,
+        };
+        if self.cached_converter.as_ref().is_none_or(|(k, _)| *k != key) {
+            let (color_spec, intensity_target) = resolve_color_and_target(
+                self.container_clli,
+                self.container_mdcv,
+                self.container_icc.as_deref(),
+                resolved_cicp,
+                color_planes.clli,
+                color_planes.mdcv,
+            )?;
+            let converter = FrameColorConverter::new(
+                color_spec,
+                self.alpha_mode,
+                self.orientation,
+                intensity_target,
+                None,
+                color_channels,
+                true,
+            )?;
+            self.cached_converter = Some((key, converter));
+        }
+        let (_, converter) = self
+            .cached_converter
+            .as_ref()
+            .expect("converter populated above");
+
+        let pixel_slice = match &pixel_data {
+            PixelData::U8 { samples, channels } => PixelSlice::U8 {
+                samples,
+                channels: *channels,
+            },
+            PixelData::U16 { samples, channels } => PixelSlice::U16 {
+                samples,
+                channels: *channels,
+            },
+            PixelData::F32 { .. } => {
+                return Err(avis_err("unexpected floating-point YUV conversion output"));
+            }
+        };
+        converter.convert_frame(
+            pixel_slice,
+            color_planes.width,
+            color_planes.height,
+            target_w,
+            target_h,
+            self.limits,
+        )
+    }
+
+    pub(super) fn rewind(&mut self) {
+        self.color_decoder.rewind();
+        if let Some(alpha) = &mut self.alpha_stream {
+            alpha.rewind();
+        }
+        self.finished_pass = false;
+        self.next_index = 0;
+    }
+
+    pub(super) const fn discovered_frame_count(&self) -> Option<u32> {
+        self.discovered_frame_count
+    }
+}
+
+/// Decodes the first visible presentation-order frame (plus paired alpha if
+/// present) from an `.avis` sequence for static still-image fallback when the
+/// container has a `moov` sequence without a primary `meta` `pitm` item.
+pub(in crate::decode::decoders) fn decode_avis_first_frame_planes(
+    bytes: &[u8],
+    sequence: &AvisSequence,
+    limits: DecodeLimits,
+    maximum_retained_bytes: Option<u64>,
+) -> Result<(DecodedPlanes, Option<DecodedPlanes>), DecodeError> {
+    if sequence.color_track.samples.is_empty() {
+        return Err(avis_err("AVIS sequence contains no samples"));
+    }
+    let mut owned = Vec::new();
+    owned
+        .try_reserve_exact(bytes.len())
+        .map_err(|source| DecodeError::ScratchAllocation {
+            required: bytes.len(),
+            source,
+        })?;
+    owned.extend_from_slice(bytes);
+    let shared_bytes = Arc::new(owned);
+    let threads = u32::try_from(rayon::current_num_threads().clamp(1, 8)).unwrap_or(1);
+    let mut color_decoder = TrackDecoder::new(
+        Arc::clone(&shared_bytes),
+        sequence.color_track.samples.clone(),
+        limits,
+        maximum_retained_bytes,
+        threads,
+    )?;
+    let color_emitted = color_decoder
+        .next_picture(0)?
+        .ok_or_else(|| avis_err("AVIS sequence produced no visible frames"))?;
+    let expected_extents = sequence.color_track.expected_extents();
+    let color_planes =
+        extract_picture_planes(&color_emitted.picture, expected_extents, limits)?;
+    let color_pts = color_emitted.pts;
+    let color_retained = color_emitted.plane_bytes;
+    drop(color_emitted);
+    drop(color_decoder);
+
+    let alpha_planes = if let Some(alpha_track) = &sequence.alpha_track {
+        let alpha_extents = if alpha_track.clap.is_some() {
+            alpha_track.expected_extents()
+        } else {
+            expected_extents.or_else(|| alpha_track.expected_extents())
+        };
+        let alpha_decoder = TrackDecoder::new(
+            Arc::clone(&shared_bytes),
+            alpha_track.samples.clone(),
+            limits,
+            maximum_retained_bytes,
+            threads,
+        )?;
+        let mut alpha_state = AlphaStreamState {
+            decoder: alpha_decoder,
+            timescale: alpha_track.timescale,
+            nclx: alpha_track.nclx,
+            expected_extents: alpha_extents,
+            held: None,
+        };
+        let alpha_emitted = alpha_state.pair_for_color(
+            color_pts,
+            sequence.color_track.timescale,
+            color_retained,
+        )?;
+        let planes = extract_picture_planes(&alpha_emitted.picture, alpha_extents, limits)?;
+        if planes.width != color_planes.width || planes.height != color_planes.height {
+            return Err(avis_err(
+                "AVIS alpha frame dimensions do not match color frame",
+            ));
+        }
+        Some(planes)
+    } else {
+        None
+    };
+
+    Ok((color_planes, alpha_planes))
+}
+
+fn precheck_sequence_memory(
+    color_track: &crate::decode::decoders::isobmff::AvisTrack,
+    out_w: u32,
+    out_h: u32,
+    has_alpha: bool,
+    limits: DecodeLimits,
+) -> Result<(), DecodeError> {
+    let high_bit_depth = color_track
+        .av1_config
+        .is_some_and(|cfg| cfg.bit_depth > 8);
+    let bps = if high_bit_depth { 2_usize } else { 1_usize };
+    let channels = if has_alpha { 4_usize } else { 3_usize };
+    let yuv_bytes = checked_pixel_count(color_track.width, color_track.height)?
+        .checked_mul(channels)
+        .and_then(|v| v.checked_mul(bps))
+        .ok_or(DecodeError::SizeOverflow)?;
+    let canonical_bytes = checked_pixel_count(out_w, out_h)?
+        .checked_mul(CANONICAL_BYTES_PER_PIXEL)
+        .ok_or(DecodeError::SizeOverflow)?;
+    let required = yuv_bytes
+        .checked_add(canonical_bytes)
+        .ok_or(DecodeError::SizeOverflow)?;
+    if required > limits.memory_ceiling_bytes {
+        return Err(DecodeError::OutputMemoryLimit {
+            required: u64_from_usize(required),
+            limit: u64_from_usize(limits.memory_ceiling_bytes),
+        });
+    }
+    Ok(())
+}
+
+fn map_dav1d_error(error: Dav1dError, limits: DecodeLimits) -> DecodeError {
+    match error {
+        Dav1dError::NotEnoughMemory => DecodeError::DecoderMemoryLimit {
+            limit: limits.memory_ceiling_bytes,
+        },
+        other => DecodeError::Decoder(Box::new(other)),
+    }
+}
+
+fn avis_err(message: impl Into<String>) -> DecodeError {
+    DecodeError::Decoder(Box::new(io::Error::new(
+        io::ErrorKind::InvalidData,
+        message.into(),
+    )))
+}

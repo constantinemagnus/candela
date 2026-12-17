@@ -1,5 +1,5 @@
-//! Streaming multi-frame animation decoders for GIF, APNG, animated WebP, and
-//! animated JPEG XL.
+//! Streaming multi-frame animation decoders for GIF, APNG, animated WebP,
+//! animated JPEG XL, and animated AVIF (`.avis` / `msf1`).
 //!
 //! Each backend decodes frames sequentially into a bounded single-canvas
 //! workspace and outputs tightly packed premultiplied linear-light BT.2020
@@ -13,9 +13,12 @@ use super::{ImageFormat, detect_format, open_file, read_header_bytes, read_remai
 use crate::decode::{DecodeError, DecodeLimits};
 
 mod apng;
+mod avis;
 mod gif;
 mod jxl;
 mod webp;
+
+pub(super) use avis::decode_avis_first_frame_planes;
 
 /// Minimum frame duration floor (`10 ms`, i.e. 100 fps cap) for non-zero tiny delays.
 pub const MIN_FRAME_DELAY: Duration = Duration::from_millis(10);
@@ -84,6 +87,8 @@ pub fn can_path_animate(path: &Path) -> bool {
         || ext.eq_ignore_ascii_case("png")
         || ext.eq_ignore_ascii_case("webp")
         || ext.eq_ignore_ascii_case("jxl")
+        || ext.eq_ignore_ascii_case("avif")
+        || ext.eq_ignore_ascii_case("avis")
     {
         return true;
     }
@@ -95,7 +100,6 @@ pub fn can_path_animate(path: &Path) -> bool {
         || ext.eq_ignore_ascii_case("qoi")
         || ext.eq_ignore_ascii_case("exr")
         || ext.eq_ignore_ascii_case("hdr")
-        || ext.eq_ignore_ascii_case("avif")
         || ext.eq_ignore_ascii_case("heic")
         || ext.eq_ignore_ascii_case("heif")
         || ext.eq_ignore_ascii_case("jxr")
@@ -166,6 +170,7 @@ enum AnimationBackend {
     Apng(Box<apng::ApngAnimation>),
     Webp(Box<webp::WebpAnimation>),
     Jxl(Box<jxl::JxlAnimationStream>),
+    Avis(Box<avis::AvisAnimation>),
 }
 
 /// Streaming multi-frame animation decoder.
@@ -190,8 +195,17 @@ impl AnimationStream {
         };
         if !matches!(
             format,
-            ImageFormat::Gif | ImageFormat::Png | ImageFormat::WebP | ImageFormat::Jxl
+            ImageFormat::Gif
+                | ImageFormat::Png
+                | ImageFormat::WebP
+                | ImageFormat::Jxl
+                | ImageFormat::Avif
         ) {
+            return Ok(None);
+        }
+        // Static single-frame `.avif` files have no top-level `moov` box; check
+        // top-level box headers via seek so probing skips reading `mdat`.
+        if format == ImageFormat::Avif && !super::isobmff::file_has_moov_box(&mut file, path)? {
             return Ok(None);
         }
         let bytes = read_remaining_bounded(file, header, path, limits)?;
@@ -224,6 +238,8 @@ impl AnimationStream {
                 .map(|(info, decoder)| (info, AnimationBackend::Webp(Box::new(decoder)))),
             ImageFormat::Jxl => jxl::JxlAnimationStream::open(bytes, limits)?
                 .map(|(info, decoder)| (info, AnimationBackend::Jxl(Box::new(decoder)))),
+            ImageFormat::Avif => avis::AvisAnimation::open(bytes, limits)?
+                .map(|(info, decoder)| (info, AnimationBackend::Avis(Box::new(decoder)))),
             _ => None,
         };
         Ok(opened.map(|(info, backend)| Self {
@@ -258,6 +274,7 @@ impl AnimationStream {
             AnimationBackend::Apng(decoder) => decoder.next_frame(target_w, target_h),
             AnimationBackend::Webp(decoder) => decoder.next_frame(target_w, target_h),
             AnimationBackend::Jxl(decoder) => decoder.next_frame(target_w, target_h),
+            AnimationBackend::Avis(decoder) => decoder.next_frame(target_w, target_h),
         }
     }
 
@@ -274,11 +291,15 @@ impl AnimationStream {
                 Ok(())
             }
             AnimationBackend::Jxl(decoder) => decoder.rewind(),
+            AnimationBackend::Avis(decoder) => {
+                decoder.rewind();
+                Ok(())
+            }
         }
     }
 
     /// Returns the exact total frame count if known (including counts
-    /// discovered after completing the first pass of a streaming GIF or JXL).
+    /// discovered after completing the first pass of a streaming GIF, JXL, or AVIS).
     #[must_use]
     pub fn discovered_frame_count(&self) -> Option<u32> {
         match &self.backend {
@@ -286,6 +307,7 @@ impl AnimationStream {
             AnimationBackend::Apng(decoder) => Some(decoder.frame_count()),
             AnimationBackend::Webp(decoder) => Some(decoder.frame_count()),
             AnimationBackend::Jxl(decoder) => decoder.discovered_frame_count(),
+            AnimationBackend::Avis(decoder) => decoder.discovered_frame_count(),
         }
     }
 }

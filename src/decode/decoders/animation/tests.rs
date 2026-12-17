@@ -11,7 +11,9 @@ use super::{
     AnimationStream, LEGACY_FALLBACK_DELAY, LoopPolicy, MIN_FRAME_DELAY, can_path_animate,
     clamp_apng_delay, clamp_gif_delay_cs, clamp_jxl_delay_ms, clamp_webp_delay_ms,
 };
-use crate::color::{HDR_REFERENCE_WHITE_NITS, PQ_PEAK_NITS, pq_eotf};
+use crate::color::{
+    HDR_REFERENCE_WHITE_NITS, PQ_PEAK_NITS, hlg_inverse_oetf, hlg_system_gamma, pq_eotf,
+};
 use crate::decode::decoders::decode_file_for_key;
 use crate::decode::decoders::pipeline::{Primaries, srgb_eotf_f32};
 use crate::decode::{CANONICAL_BYTES_PER_PIXEL, DecodeError, DecodeLimits, ImageKey, Rendition, can_image_animate};
@@ -91,7 +93,6 @@ fn can_path_animate_skips_known_static_formats_without_io() {
         "photo.JPEG",
         "render.exr",
         "scan.tiff",
-        "clip.avif",
         "icon.bmp",
         "vector.svg",
         "hdr.hdr",
@@ -99,7 +100,15 @@ fn can_path_animate_skips_known_static_formats_without_io() {
     ] {
         assert!(!can_path_animate(Path::new(static_name)), "{static_name}");
     }
-    for anim_name in ["a.gif", "a.PNG", "a.webp", "a.jxl", "extensionless"] {
+    for anim_name in [
+        "a.gif",
+        "a.PNG",
+        "a.webp",
+        "a.jxl",
+        "clip.avif",
+        "clip.AVIS",
+        "extensionless",
+    ] {
         assert!(can_path_animate(Path::new(anim_name)), "{anim_name}");
     }
 }
@@ -1167,4 +1176,1532 @@ fn webp_animation_enforces_internal_decoder_buffer_budget() {
     };
     let result = AnimationStream::open_memory(bytes, tight_limits);
     assert!(matches!(result, Err(DecodeError::OutputMemoryLimit { .. })));
+}
+
+// ---------------------------------------------------------------------------
+// Phase 4b tests: animated AVIF (`.avis` / `msf1`)
+// ---------------------------------------------------------------------------
+
+// Compact lossless AV1 OBU temporal units (matching `decoders/tests.rs`).
+// 4x4 10-bit 4:4:4 BT.2020 PQ limited range: Y=768, U=512, V=512.
+const AV1_PQ_10BIT_LIM: &[u8] = &[
+    18, 0, 10, 8, 56, 4, 125, 188, 36, 64, 36, 64, 50, 10, 16, 0, 0, 0, 15, 248, 142, 152, 63,
+    192,
+];
+// 4x4 10-bit 4:4:4 BT.2020 PQ full range: Y=768, U=512, V=512.
+const AV1_PQ_10BIT_FULL: &[u8] = &[
+    18, 0, 10, 8, 56, 4, 125, 188, 36, 64, 38, 64, 50, 10, 16, 0, 0, 0, 15, 248, 142, 152, 63,
+    192,
+];
+// 4x4 10-bit 4:4:4 BT.2020 HLG full range: Y=800, U=512, V=512.
+const AV1_HLG_10BIT_FULL: &[u8] = &[
+    18, 0, 10, 8, 56, 4, 125, 188, 36, 72, 38, 64, 50, 10, 16, 0, 0, 0, 15, 248, 141, 252, 232, 48,
+];
+// 4x2 8-bit 4:4:4 BT.709 sRGB full range: TL=Red, TR=Green, BL=Blue, BR=White.
+const AV1_QUADRANTS_4X2: &[u8] = &[
+    18, 0, 10, 8, 56, 4, 59, 104, 8, 104, 12, 128, 50, 49, 16, 0, 0, 0, 166, 118, 233, 99, 15, 93,
+    26, 229, 178, 76, 218, 175, 6, 6, 190, 79, 255, 254, 154, 227, 211, 10, 247, 15, 243, 97, 140,
+    67, 228, 84, 26, 88, 27, 134, 134, 184, 110, 224, 21, 123, 8, 101, 224, 161, 80,
+];
+// 4x2 8-bit monochrome full range: Y=128 (~50% alpha).
+const AV1_ALPHA_4X2_HALF: &[u8] = &[18, 0, 10, 5, 24, 4, 59, 106, 128, 50, 3, 16, 0, 12];
+// 4x4 8-bit 4:4:4 BT.709 sRGB full range: Y=200, U=128, V=128 (neutral gray).
+const AV1_SDR_4X4_GRAY: &[u8] = &[
+    18, 0, 10, 8, 56, 4, 125, 180, 4, 52, 6, 64, 50, 9, 16, 0, 0, 0, 15, 248, 142, 171, 73,
+];
+// 4x4 8-bit 4:4:4 BT.709 sRGB full range: pure Red / pure Green.
+const AV1_TILE_4X4_RED: &[u8] = &[
+    18, 0, 10, 8, 56, 4, 125, 180, 4, 52, 6, 64, 50, 18, 16, 0, 0, 0, 15, 250, 62, 154, 229, 76,
+    122, 158, 8, 4, 253, 175, 26, 3,
+];
+const AV1_TILE_4X4_GREEN: &[u8] = &[
+    18, 0, 10, 8, 56, 4, 125, 180, 4, 52, 6, 64, 50, 19, 16, 0, 0, 0, 15, 248, 144, 118, 110, 46,
+    107, 14, 37, 148, 21, 76, 140, 195, 64,
+];
+
+fn mp4_box(box_type: [u8; 4], payload: &[u8]) -> Vec<u8> {
+    let total = u32::try_from(payload.len() + 8).expect("box fits u32");
+    let mut out = Vec::with_capacity(total as usize);
+    out.extend_from_slice(&total.to_be_bytes());
+    out.extend_from_slice(&box_type);
+    out.extend_from_slice(payload);
+    out
+}
+
+fn mp4_full_box(box_type: [u8; 4], version: u8, flags: u32, payload: &[u8]) -> Vec<u8> {
+    let mut body = Vec::with_capacity(4 + payload.len());
+    let vf = (u32::from(version) << 24) | (flags & 0x00FF_FFFF);
+    body.extend_from_slice(&vf.to_be_bytes());
+    body.extend_from_slice(payload);
+    mp4_box(box_type, &body)
+}
+
+fn box_colr_nclx(primaries: u16, transfer: u16, matrix: u16, full_range: bool) -> Vec<u8> {
+    let mut p = b"nclx".to_vec();
+    p.extend_from_slice(&primaries.to_be_bytes());
+    p.extend_from_slice(&transfer.to_be_bytes());
+    p.extend_from_slice(&matrix.to_be_bytes());
+    p.push(if full_range { 0x80 } else { 0x00 });
+    mp4_box(*b"colr", &p)
+}
+
+fn box_mdcv(max_luminance_10000: u32) -> Vec<u8> {
+    let mut p = vec![0_u8; 16];
+    p.extend_from_slice(&max_luminance_10000.to_be_bytes());
+    p.extend_from_slice(&0_u32.to_be_bytes());
+    mp4_box(*b"mdcv", &p)
+}
+
+fn box_clli(max_cll: u16, max_fall: u16) -> Vec<u8> {
+    let mut p = Vec::with_capacity(4);
+    p.extend_from_slice(&max_cll.to_be_bytes());
+    p.extend_from_slice(&max_fall.to_be_bytes());
+    mp4_box(*b"clli", &p)
+}
+
+fn box_auxc_alpha() -> Vec<u8> {
+    let mut p = b"urn:mpeg:mpegB:cicp:systems:auxiliary:alpha".to_vec();
+    p.push(0);
+    mp4_full_box(*b"auxC", 0, 0, &p)
+}
+
+fn box_av1c(high_bitdepth: bool, monochrome: bool) -> Vec<u8> {
+    let b0 = 0x81_u8;
+    let b1 = 0x00_u8;
+    let mut b2 = 0x00_u8;
+    if high_bitdepth {
+        b2 |= 0x40;
+    }
+    if monochrome {
+        b2 |= 0x10;
+    }
+    mp4_box(*b"av1C", &[b0, b1, b2, 0x00])
+}
+
+const IDENTITY_MATRIX: [i32; 9] = [0x0001_0000, 0, 0, 0, 0x0001_0000, 0, 0, 0, 0x4000_0000];
+const ROTATE_90_MATRIX: [i32; 9] = [0, 0x0001_0000, 0, -0x0001_0000, 0, 0, 0, 0, 0x4000_0000];
+const ROTATE_180_MATRIX: [i32; 9] = [-0x0001_0000, 0, 0, 0, -0x0001_0000, 0, 0, 0, 0x4000_0000];
+const FLIP_H_MATRIX: [i32; 9] = [-0x0001_0000, 0, 0, 0, 0x0001_0000, 0, 0, 0, 0x4000_0000];
+
+#[derive(Clone)]
+struct AvisTestTrack<'a> {
+    track_id: u32,
+    handler: [u8; 4],
+    width: u16,
+    height: u16,
+    timescale: u32,
+    tkhd_duration: u32,
+    matrix: [i32; 9],
+    elst: Option<(u32, u32)>, // (flags, segment_duration)
+    tref_auxl: Option<u32>,
+    tref_prem: Option<u32>,
+    av01_extra_boxes: Vec<Vec<u8>>,
+    samples: Vec<(&'a [u8], u32)>,      // (obu_bytes, stts_delta)
+    ctts: Option<(u8, Vec<i32>)>,       // (version 0 or 1, offsets per sample)
+    use_co64: bool,
+    use_stz2_u8: bool,
+}
+
+impl<'a> AvisTestTrack<'a> {
+    fn color(track_id: u32, width: u16, height: u16, timescale: u32, samples: Vec<(&'a [u8], u32)>) -> Self {
+        Self {
+            track_id,
+            handler: *b"pict",
+            width,
+            height,
+            timescale,
+            tkhd_duration: 0,
+            matrix: IDENTITY_MATRIX,
+            elst: None,
+            tref_auxl: None,
+            tref_prem: None,
+            av01_extra_boxes: vec![box_av1c(false, false)],
+            samples,
+            ctts: None,
+            use_co64: false,
+            use_stz2_u8: false,
+        }
+    }
+
+    fn alpha(
+        track_id: u32,
+        target_track_id: u32,
+        width: u16,
+        height: u16,
+        timescale: u32,
+        samples: Vec<(&'a [u8], u32)>,
+    ) -> Self {
+        Self {
+            track_id,
+            handler: *b"auxv",
+            width,
+            height,
+            timescale,
+            tkhd_duration: 0,
+            matrix: IDENTITY_MATRIX,
+            elst: None,
+            tref_auxl: Some(target_track_id),
+            tref_prem: None,
+            av01_extra_boxes: vec![box_av1c(false, true), box_auxc_alpha()],
+            samples,
+            ctts: None,
+            use_co64: false,
+            use_stz2_u8: false,
+        }
+    }
+}
+
+fn build_avis_trak(track: &AvisTestTrack<'_>, chunk_offsets: &[u64]) -> Vec<u8> {
+    let mut tkhd_p = Vec::new();
+    tkhd_p.extend_from_slice(&0_u32.to_be_bytes()); // creation
+    tkhd_p.extend_from_slice(&0_u32.to_be_bytes()); // modification
+    tkhd_p.extend_from_slice(&track.track_id.to_be_bytes());
+    tkhd_p.extend_from_slice(&0_u32.to_be_bytes()); // reserved
+    tkhd_p.extend_from_slice(&track.tkhd_duration.to_be_bytes());
+    tkhd_p.extend_from_slice(&[0_u8; 8]); // reserved
+    tkhd_p.extend_from_slice(&0_i16.to_be_bytes()); // layer
+    tkhd_p.extend_from_slice(&0_i16.to_be_bytes()); // alt_group
+    tkhd_p.extend_from_slice(&0_i16.to_be_bytes()); // volume
+    tkhd_p.extend_from_slice(&0_u16.to_be_bytes()); // reserved
+    for elem in track.matrix {
+        tkhd_p.extend_from_slice(&elem.to_be_bytes());
+    }
+    tkhd_p.extend_from_slice(&(u32::from(track.width) << 16).to_be_bytes());
+    tkhd_p.extend_from_slice(&(u32::from(track.height) << 16).to_be_bytes());
+    let tkhd = mp4_full_box(*b"tkhd", 0, 3, &tkhd_p);
+
+    let mut trak_body = tkhd;
+
+    if track.tref_auxl.is_some() || track.tref_prem.is_some() {
+        let mut tref_body = Vec::new();
+        if let Some(target) = track.tref_auxl {
+            tref_body.extend_from_slice(&mp4_box(*b"auxl", &target.to_be_bytes()));
+        }
+        if let Some(target) = track.tref_prem {
+            tref_body.extend_from_slice(&mp4_box(*b"prem", &target.to_be_bytes()));
+        }
+        trak_body.extend_from_slice(&mp4_box(*b"tref", &tref_body));
+    }
+
+    if let Some((flags, seg_dur)) = track.elst {
+        let mut elst_p = Vec::new();
+        elst_p.extend_from_slice(&1_u32.to_be_bytes());
+        elst_p.extend_from_slice(&seg_dur.to_be_bytes());
+        elst_p.extend_from_slice(&0_i32.to_be_bytes()); // media_time = 0
+        elst_p.extend_from_slice(&1_i16.to_be_bytes()); // rate = 1.0
+        elst_p.extend_from_slice(&0_i16.to_be_bytes());
+        let elst = mp4_full_box(*b"elst", 0, flags, &elst_p);
+        trak_body.extend_from_slice(&mp4_box(*b"edts", &elst));
+    }
+
+    let mut mdhd_p = Vec::new();
+    mdhd_p.extend_from_slice(&0_u32.to_be_bytes());
+    mdhd_p.extend_from_slice(&0_u32.to_be_bytes());
+    mdhd_p.extend_from_slice(&track.timescale.to_be_bytes());
+    let total_dur: u32 = track.samples.iter().map(|(_, d)| *d).sum();
+    mdhd_p.extend_from_slice(&total_dur.to_be_bytes());
+    mdhd_p.extend_from_slice(&0_u32.to_be_bytes()); // lang + pre_defined
+    let mdhd = mp4_full_box(*b"mdhd", 0, 0, &mdhd_p);
+
+    let mut hdlr_p = Vec::new();
+    hdlr_p.extend_from_slice(&0_u32.to_be_bytes());
+    hdlr_p.extend_from_slice(&track.handler);
+    hdlr_p.extend_from_slice(&[0_u8; 12]);
+    hdlr_p.push(0);
+    let hdlr = mp4_full_box(*b"hdlr", 0, 0, &hdlr_p);
+
+    let stbl = build_avis_stbl(track, chunk_offsets);
+    let minf = mp4_box(*b"minf", &stbl);
+    let mut mdia_body = Vec::new();
+    mdia_body.extend_from_slice(&mdhd);
+    mdia_body.extend_from_slice(&hdlr);
+    mdia_body.extend_from_slice(&minf);
+    let mdia = mp4_box(*b"mdia", &mdia_body);
+    trak_body.extend_from_slice(&mdia);
+    mp4_box(*b"trak", &trak_body)
+}
+
+fn build_avis_stbl(track: &AvisTestTrack<'_>, chunk_offsets: &[u64]) -> Vec<u8> {
+    let mut av01_p = vec![0_u8; 78];
+    av01_p[6..8].copy_from_slice(&1_u16.to_be_bytes()); // data_reference_index
+    av01_p[24..26].copy_from_slice(&track.width.to_be_bytes());
+    av01_p[26..28].copy_from_slice(&track.height.to_be_bytes());
+    av01_p[28..32].copy_from_slice(&0x0048_0000_u32.to_be_bytes());
+    av01_p[32..36].copy_from_slice(&0x0048_0000_u32.to_be_bytes());
+    av01_p[40..42].copy_from_slice(&1_u16.to_be_bytes());
+    av01_p[74..76].copy_from_slice(&24_u16.to_be_bytes());
+    av01_p[76..78].copy_from_slice(&(-1_i16).to_be_bytes());
+    for extra in &track.av01_extra_boxes {
+        av01_p.extend_from_slice(extra);
+    }
+    let av01 = mp4_box(*b"av01", &av01_p);
+    let mut desc_payload = Vec::new();
+    desc_payload.extend_from_slice(&1_u32.to_be_bytes());
+    desc_payload.extend_from_slice(&av01);
+    let sample_desc_box = mp4_full_box(*b"stsd", 0, 0, &desc_payload);
+
+    let mut time_payload = Vec::new();
+    time_payload.extend_from_slice(&u32::try_from(track.samples.len()).unwrap().to_be_bytes());
+    for &(_, delta) in &track.samples {
+        time_payload.extend_from_slice(&1_u32.to_be_bytes());
+        time_payload.extend_from_slice(&delta.to_be_bytes());
+    }
+    let time_to_sample_box = mp4_full_box(*b"stts", 0, 0, &time_payload);
+
+    let mut chunk_map_payload = Vec::new();
+    if track.samples.is_empty() {
+        chunk_map_payload.extend_from_slice(&0_u32.to_be_bytes());
+    } else {
+        chunk_map_payload.extend_from_slice(&1_u32.to_be_bytes());
+        chunk_map_payload.extend_from_slice(&1_u32.to_be_bytes()); // first_chunk = 1
+        chunk_map_payload.extend_from_slice(&1_u32.to_be_bytes()); // 1 sample per chunk
+        chunk_map_payload.extend_from_slice(&1_u32.to_be_bytes()); // sample_desc_index = 1
+    }
+    let chunk_map_box = mp4_full_box(*b"stsc", 0, 0, &chunk_map_payload);
+
+    let size_box = if track.use_stz2_u8 {
+        let mut p = Vec::new();
+        p.extend_from_slice(&[0, 0, 0, 8]); // field_size = 8
+        p.extend_from_slice(&u32::try_from(track.samples.len()).unwrap().to_be_bytes());
+        for &(data, _) in &track.samples {
+            p.push(u8::try_from(data.len()).unwrap());
+        }
+        mp4_full_box(*b"stz2", 0, 0, &p)
+    } else {
+        let mut p = Vec::new();
+        p.extend_from_slice(&0_u32.to_be_bytes()); // variable sizes
+        p.extend_from_slice(&u32::try_from(track.samples.len()).unwrap().to_be_bytes());
+        for &(data, _) in &track.samples {
+            p.extend_from_slice(&u32::try_from(data.len()).unwrap().to_be_bytes());
+        }
+        mp4_full_box(*b"stsz", 0, 0, &p)
+    };
+
+    let offset_box = if track.use_co64 {
+        let mut p = Vec::new();
+        p.extend_from_slice(&u32::try_from(chunk_offsets.len()).unwrap().to_be_bytes());
+        for &off in chunk_offsets {
+            p.extend_from_slice(&off.to_be_bytes());
+        }
+        mp4_full_box(*b"co64", 0, 0, &p)
+    } else {
+        let mut p = Vec::new();
+        p.extend_from_slice(&u32::try_from(chunk_offsets.len()).unwrap().to_be_bytes());
+        for &off in chunk_offsets {
+            p.extend_from_slice(&u32::try_from(off).unwrap().to_be_bytes());
+        }
+        mp4_full_box(*b"stco", 0, 0, &p)
+    };
+
+    let mut stbl_body = Vec::new();
+    stbl_body.extend_from_slice(&sample_desc_box);
+    stbl_body.extend_from_slice(&time_to_sample_box);
+    if let Some((ver, offsets)) = &track.ctts {
+        let mut ctts_p = Vec::new();
+        ctts_p.extend_from_slice(&u32::try_from(offsets.len()).unwrap().to_be_bytes());
+        for &off in offsets {
+            ctts_p.extend_from_slice(&1_u32.to_be_bytes());
+            if *ver == 0 {
+                ctts_p.extend_from_slice(&u32::try_from(off).unwrap().to_be_bytes());
+            } else {
+                ctts_p.extend_from_slice(&off.to_be_bytes());
+            }
+        }
+        stbl_body.extend_from_slice(&mp4_full_box(*b"ctts", *ver, 0, &ctts_p));
+    }
+    stbl_body.extend_from_slice(&chunk_map_box);
+    stbl_body.extend_from_slice(&size_box);
+    stbl_body.extend_from_slice(&offset_box);
+    mp4_box(*b"stbl", &stbl_body)
+}
+
+fn build_avis(tracks: &[AvisTestTrack<'_>], extra_top_boxes: &[Vec<u8>]) -> Vec<u8> {
+    let ftyp = mp4_box(*b"ftyp", b"avis\0\0\0\0msf1miafavifavis");
+    let mut mdat_payload = Vec::new();
+    let mut rel_offsets: Vec<Vec<u64>> = Vec::with_capacity(tracks.len());
+    for track in tracks {
+        let mut offs = Vec::with_capacity(track.samples.len());
+        for &(data, _) in &track.samples {
+            offs.push(u64::try_from(mdat_payload.len()).unwrap());
+            mdat_payload.extend_from_slice(data);
+        }
+        rel_offsets.push(offs);
+    }
+
+    // Two-pass build so chunk offsets point accurately into `mdat` after `moov`.
+    let build_moov = |base: u64| -> Vec<u8> {
+        let mut moov_body = Vec::new();
+        for (track, rels) in tracks.iter().zip(&rel_offsets) {
+            let abs: Vec<u64> = rels.iter().map(|&r| base + r).collect();
+            moov_body.extend_from_slice(&build_avis_trak(track, &abs));
+        }
+        mp4_box(*b"moov", &moov_body)
+    };
+
+    let extra_len: usize = extra_top_boxes.iter().map(Vec::len).sum();
+    let dummy_moov = build_moov(0);
+    let mdat_data_start = u64::try_from(ftyp.len() + extra_len + dummy_moov.len() + 8).unwrap();
+    let final_moov = build_moov(mdat_data_start);
+    assert_eq!(final_moov.len(), dummy_moov.len());
+
+    let mut out = ftyp;
+    for extra in extra_top_boxes {
+        out.extend_from_slice(extra);
+    }
+    out.extend_from_slice(&final_moov);
+    out.extend_from_slice(&mp4_box(*b"mdat", &mdat_payload));
+    out
+}
+
+fn build_minimal_still_avif_meta(item_data: &[u8], width: u32, height: u32) -> (Vec<u8>, Vec<u8>) {
+    let pitm = mp4_full_box(*b"pitm", 0, 0, &1_u16.to_be_bytes());
+    let mut infe_p = Vec::new();
+    infe_p.extend_from_slice(&1_u16.to_be_bytes());
+    infe_p.extend_from_slice(&0_u16.to_be_bytes());
+    infe_p.extend_from_slice(b"av01");
+    infe_p.push(0);
+    let infe = mp4_full_box(*b"infe", 2, 0, &infe_p);
+    let mut iinf_p = 1_u16.to_be_bytes().to_vec();
+    iinf_p.extend_from_slice(&infe);
+    let iinf = mp4_full_box(*b"iinf", 0, 0, &iinf_p);
+
+    let mut ispe_p = Vec::new();
+    ispe_p.extend_from_slice(&width.to_be_bytes());
+    ispe_p.extend_from_slice(&height.to_be_bytes());
+    let ispe = mp4_full_box(*b"ispe", 0, 0, &ispe_p);
+    let ipco = mp4_box(*b"ipco", &ispe);
+    let mut ipma_p = Vec::new();
+    ipma_p.extend_from_slice(&1_u32.to_be_bytes());
+    ipma_p.extend_from_slice(&1_u16.to_be_bytes());
+    ipma_p.push(1);
+    ipma_p.push(1);
+    let ipma = mp4_full_box(*b"ipma", 0, 0, &ipma_p);
+    let mut iprp_body = ipco;
+    iprp_body.extend_from_slice(&ipma);
+    let iprp = mp4_box(*b"iprp", &iprp_body);
+
+    // Store item bytes inline inside `idat` (construction_method = 1) so offsets stay independent.
+    let idat = mp4_box(*b"idat", item_data);
+    let mut iloc_p = Vec::new();
+    iloc_p.push(0x44); // offset_size = 4, length_size = 4
+    iloc_p.push(0x00); // base_offset_size = 0, index_size = 0
+    iloc_p.extend_from_slice(&1_u16.to_be_bytes()); // item_count = 1
+    iloc_p.extend_from_slice(&1_u16.to_be_bytes()); // item_id = 1
+    iloc_p.extend_from_slice(&1_u16.to_be_bytes()); // construction_method = 1 (idat)
+    iloc_p.extend_from_slice(&0_u16.to_be_bytes()); // data_ref_index = 0
+    iloc_p.extend_from_slice(&1_u16.to_be_bytes()); // extent_count = 1
+    iloc_p.extend_from_slice(&0_u32.to_be_bytes()); // offset = 0
+    iloc_p.extend_from_slice(&u32::try_from(item_data.len()).unwrap().to_be_bytes());
+    let iloc = mp4_full_box(*b"iloc", 1, 0, &iloc_p);
+
+    let mut meta_body = Vec::new();
+    meta_body.extend_from_slice(&pitm);
+    meta_body.extend_from_slice(&iinf);
+    meta_body.extend_from_slice(&iprp);
+    meta_body.extend_from_slice(&iloc);
+    meta_body.extend_from_slice(&idat);
+    let meta = mp4_full_box(*b"meta", 0, 0, &meta_body);
+    let ftyp = mp4_box(*b"ftyp", b"avif\0\0\0\0mif1miafavif");
+    let mut full = ftyp;
+    full.extend_from_slice(&meta);
+    (meta, full)
+}
+
+#[test]
+fn avis_multiframe_stts_timing_elst_loops_co64_stz2_and_rewind() {
+    // 3-frame 4x4 AVIS using co64 + stz2(8-bit) and variable stts deltas:
+    // 5 ms (clamped to 10 ms floor), 16 ms (~60 fps preserved), 40 ms.
+    let mut track = AvisTestTrack::color(
+        1,
+        4,
+        4,
+        1_000,
+        vec![
+            (AV1_TILE_4X4_RED, 5),
+            (AV1_TILE_4X4_GREEN, 16),
+            (AV1_SDR_4X4_GRAY, 40),
+        ],
+    );
+    track.tkhd_duration = 122; // 2x elst segment_duration (61) -> 2 total plays.
+    track.elst = Some((1, 61));
+    track.use_co64 = true;
+    track.use_stz2_u8 = true;
+
+    let bytes = build_avis(&[track], &[]);
+    let limits = DecodeLimits::from_memory_ceiling_mib(64);
+
+    // Pure-moov `.avis` without `meta`/`pitm` must still decode statically to frame 0!
+    let static_img = crate::decode::decode_memory(&bytes, limits)
+        .expect("static decode must fall back cleanly to moov frame 0");
+    assert_eq!((static_img.width, static_img.height), (4, 4));
+
+    let mut stream = AnimationStream::open_memory(bytes, limits)
+        .unwrap()
+        .expect("3-frame AVIS must open as animation");
+    assert_eq!(stream.info().source_width, 4);
+    assert_eq!(stream.info().source_height, 4);
+    assert_eq!(stream.info().frame_count, Some(3));
+    assert_eq!(stream.info().loop_policy, LoopPolicy::TotalPlays(2));
+    assert!(!stream.info().first_frame_differs_from_static);
+
+    let exp_red = expected_srgb_to_bt2020_premul([255, 0, 0, 255]);
+    let exp_green = expected_srgb_to_bt2020_premul([0, 255, 0, 255]);
+    let exp_gray = expected_srgb_to_bt2020_premul([200, 200, 200, 255]);
+
+    let fr0 = stream.next_frame().unwrap().unwrap();
+    assert_eq!(fr0.index, 0);
+    assert_eq!(fr0.delay, MIN_FRAME_DELAY);
+    assert_rgba_approx(decode_rgba16f_pixel(&fr0.pixels, 4, 0, 0), exp_red, 0.02);
+
+    let fr1 = stream.next_frame().unwrap().unwrap();
+    assert_eq!(fr1.index, 1);
+    assert_eq!(fr1.delay, Duration::from_millis(16));
+    assert_rgba_approx(decode_rgba16f_pixel(&fr1.pixels, 4, 0, 0), exp_green, 0.02);
+
+    let fr2 = stream.next_frame().unwrap().unwrap();
+    assert_eq!(fr2.index, 2);
+    assert_eq!(fr2.delay, Duration::from_millis(40));
+    assert_rgba_approx(decode_rgba16f_pixel(&fr2.pixels, 4, 0, 0), exp_gray, 0.02);
+
+    assert!(stream.next_frame().unwrap().is_none());
+    assert_eq!(stream.discovered_frame_count(), Some(3));
+
+    // Rewind resets dav1d and replays frame 0 identically.
+    stream.rewind().unwrap();
+    let fr0_again = stream.next_frame().unwrap().unwrap();
+    assert_eq!(fr0_again.index, 0);
+    assert_eq!(fr0_again.delay, fr0.delay);
+    assert_eq!(fr0_again.pixels, fr0.pixels);
+}
+
+#[test]
+fn avis_ctts_v0_and_v1_reorder_presentation_frames_and_durations() {
+    // Decode order: [RED (DTS=0), GREEN (DTS=40), GRAY (DTS=80)].
+    // ctts v1 signed offsets: [+50, -40, +40] -> PTS = [50, 0, 120].
+    // Expected presentation order: GREEN (PTS=0, dur=50), RED (PTS=50, dur=70), GRAY (PTS=120, dur=40).
+    let mut track_v1 = AvisTestTrack::color(
+        1,
+        4,
+        4,
+        1_000,
+        vec![
+            (AV1_TILE_4X4_RED, 40),
+            (AV1_TILE_4X4_GREEN, 40),
+            (AV1_SDR_4X4_GRAY, 40),
+        ],
+    );
+    track_v1.ctts = Some((1, vec![50, -40, 40]));
+
+    let bytes_v1 = build_avis(&[track_v1], &[]);
+    let limits = DecodeLimits::from_memory_ceiling_mib(64);
+    let exp_red = expected_srgb_to_bt2020_premul([255, 0, 0, 255]);
+    let exp_green = expected_srgb_to_bt2020_premul([0, 255, 0, 255]);
+    let exp_gray = expected_srgb_to_bt2020_premul([200, 200, 200, 255]);
+
+    // Static fallback must also decode presentation-order frame 0 (GREEN), not decode-order frame 0 (RED).
+    let static_img = crate::decode::decode_memory(&bytes_v1, limits).unwrap();
+    let static_px = &static_img.store.coarse_pixels()[0..4];
+    assert!(
+        static_px[1] > static_px[0] * 2.0,
+        "expected static moov fallback to decode presentation-order frame 0 (GREEN), got {static_px:?}"
+    );
+
+    let mut stream = AnimationStream::open_memory(bytes_v1, limits)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stream.info().loop_policy, LoopPolicy::Infinite);
+
+    let fr0 = stream.next_frame().unwrap().unwrap();
+    assert_eq!(fr0.delay, Duration::from_millis(50));
+    assert_rgba_approx(decode_rgba16f_pixel(&fr0.pixels, 4, 0, 0), exp_green, 0.02);
+
+    let fr1 = stream.next_frame().unwrap().unwrap();
+    assert_eq!(fr1.delay, Duration::from_millis(70));
+    assert_rgba_approx(decode_rgba16f_pixel(&fr1.pixels, 4, 0, 0), exp_red, 0.02);
+
+    let fr2 = stream.next_frame().unwrap().unwrap();
+    assert_eq!(fr2.delay, Duration::from_millis(40));
+    assert_rgba_approx(decode_rgba16f_pixel(&fr2.pixels, 4, 0, 0), exp_gray, 0.02);
+
+    assert!(stream.next_frame().unwrap().is_none());
+
+    // ctts v0 unsigned offsets: [100, 0, 60] with DTS [0, 40, 80] -> PTS [100, 40, 140].
+    // Presentation order: GREEN (40, dur 60), RED (100, dur 40), GRAY (140, dur 40).
+    let mut track_v0 = AvisTestTrack::color(
+        1,
+        4,
+        4,
+        1_000,
+        vec![
+            (AV1_TILE_4X4_RED, 40),
+            (AV1_TILE_4X4_GREEN, 40),
+            (AV1_SDR_4X4_GRAY, 40),
+        ],
+    );
+    track_v0.ctts = Some((0, vec![100, 0, 60]));
+    let bytes_v0 = build_avis(&[track_v0], &[]);
+    let mut stream_v0 = AnimationStream::open_memory(bytes_v0, limits)
+        .unwrap()
+        .unwrap();
+    let g0 = stream_v0.next_frame().unwrap().unwrap();
+    assert_eq!(g0.delay, Duration::from_millis(60));
+    assert_rgba_approx(decode_rgba16f_pixel(&g0.pixels, 4, 0, 0), exp_green, 0.02);
+    let r1 = stream_v0.next_frame().unwrap().unwrap();
+    assert_eq!(r1.delay, Duration::from_millis(40));
+    assert_rgba_approx(decode_rgba16f_pixel(&r1.pixels, 4, 0, 0), exp_red, 0.02);
+}
+
+#[test]
+fn avis_tkhd_rotation_and_mirror_orient_frames_accurately() {
+    // 4x2 quadrants: TL=(0,0)=Red, TR=(3,0)=Green, BL=(0,1)=Blue, BR=(3,1)=White.
+    let exp_red = expected_srgb_to_bt2020_premul([255, 0, 0, 255]);
+    let exp_green = expected_srgb_to_bt2020_premul([0, 255, 0, 255]);
+    let exp_blue = expected_srgb_to_bt2020_premul([0, 0, 255, 255]);
+    let exp_white = expected_srgb_to_bt2020_premul([255, 255, 255, 255]);
+    let limits = DecodeLimits::from_memory_ceiling_mib(64);
+
+    // 1. 90 CW -> 2x4: (1,0)=Red, (1,3)=Green, (0,0)=Blue, (0,3)=White.
+    let mut rot90 = AvisTestTrack::color(
+        1,
+        4,
+        2,
+        1_000,
+        vec![(AV1_QUADRANTS_4X2, 30), (AV1_QUADRANTS_4X2, 30)],
+    );
+    rot90.matrix = ROTATE_90_MATRIX;
+    let bytes90 = build_avis(&[rot90], &[]);
+    let mut stream90 = AnimationStream::open_memory(bytes90, limits)
+        .unwrap()
+        .unwrap();
+    assert_eq!((stream90.info().source_width, stream90.info().source_height), (2, 4));
+    let fr = stream90.next_frame().unwrap().unwrap();
+    assert_rgba_approx(decode_rgba16f_pixel(&fr.pixels, 2, 1, 0), exp_red, 0.02);
+    assert_rgba_approx(decode_rgba16f_pixel(&fr.pixels, 2, 1, 3), exp_green, 0.02);
+    assert_rgba_approx(decode_rgba16f_pixel(&fr.pixels, 2, 0, 0), exp_blue, 0.02);
+    assert_rgba_approx(decode_rgba16f_pixel(&fr.pixels, 2, 0, 3), exp_white, 0.02);
+
+    // 2. 180 -> 4x2: (3,1)=Red, (0,1)=Green, (3,0)=Blue, (0,0)=White.
+    let mut rot180 = AvisTestTrack::color(
+        1,
+        4,
+        2,
+        1_000,
+        vec![(AV1_QUADRANTS_4X2, 30), (AV1_QUADRANTS_4X2, 30)],
+    );
+    rot180.matrix = ROTATE_180_MATRIX;
+    let mut stream180 = AnimationStream::open_memory(build_avis(&[rot180], &[]), limits)
+        .unwrap()
+        .unwrap();
+    let fr180 = stream180.next_frame().unwrap().unwrap();
+    assert_rgba_approx(decode_rgba16f_pixel(&fr180.pixels, 4, 3, 1), exp_red, 0.02);
+    assert_rgba_approx(decode_rgba16f_pixel(&fr180.pixels, 4, 0, 0), exp_white, 0.02);
+
+    // 3. Horizontal mirror -> 4x2: (3,0)=Red, (0,0)=Green, (3,1)=Blue, (0,1)=White.
+    let mut flip_h = AvisTestTrack::color(
+        1,
+        4,
+        2,
+        1_000,
+        vec![(AV1_QUADRANTS_4X2, 30), (AV1_QUADRANTS_4X2, 30)],
+    );
+    flip_h.matrix = FLIP_H_MATRIX;
+    let mut stream_flip = AnimationStream::open_memory(build_avis(&[flip_h], &[]), limits)
+        .unwrap()
+        .unwrap();
+    let fr_flip = stream_flip.next_frame().unwrap().unwrap();
+    assert_rgba_approx(decode_rgba16f_pixel(&fr_flip.pixels, 4, 3, 0), exp_red, 0.02);
+    assert_rgba_approx(decode_rgba16f_pixel(&fr_flip.pixels, 4, 0, 0), exp_green, 0.02);
+}
+
+#[test]
+fn avis_auxl_alpha_track_decodes_straight_and_premultiplied_with_pts_pairing() {
+    // 2-frame 4x2 color + paired `auxl` alpha track with `ctts` reordering on both tracks
+    // and different timescales (color 1000 vs alpha 2000) to prove PTS-based pairing.
+    let mut color = AvisTestTrack::color(
+        1,
+        4,
+        2,
+        1_000,
+        vec![(AV1_QUADRANTS_4X2, 40), (AV1_QUADRANTS_4X2, 40)],
+    );
+    color.ctts = Some((1, vec![40, -40])); // PTS = [40, 0]
+
+    let mut alpha = AvisTestTrack::alpha(
+        2,
+        1,
+        4,
+        2,
+        2_000,
+        vec![(AV1_ALPHA_4X2_HALF, 80), (AV1_ALPHA_4X2_HALF, 80)],
+    );
+    alpha.ctts = Some((1, vec![80, -80])); // PTS = [80, 0] (in timescale 2000 == [40, 0] in 1000!)
+    alpha.av01_extra_boxes.push(box_colr_nclx(2, 2, 2, true));
+
+    let bytes = build_avis(&[color, alpha], &[]);
+    let limits = DecodeLimits::from_memory_ceiling_mib(64);
+    let mut stream = AnimationStream::open_memory(bytes, limits)
+        .unwrap()
+        .unwrap();
+
+    let exp_tl = expected_srgb_to_bt2020_premul([255, 0, 0, 128]);
+    let exp_br = expected_srgb_to_bt2020_premul([255, 255, 255, 128]);
+
+    let fr0 = stream.next_frame().unwrap().unwrap();
+    assert_rgba_approx(decode_rgba16f_pixel(&fr0.pixels, 4, 0, 0), exp_tl, 0.02);
+    assert_rgba_approx(decode_rgba16f_pixel(&fr0.pixels, 4, 3, 1), exp_br, 0.02);
+
+    let fr1 = stream.next_frame().unwrap().unwrap();
+    assert_rgba_approx(decode_rgba16f_pixel(&fr1.pixels, 4, 0, 0), exp_tl, 0.02);
+    assert!(stream.next_frame().unwrap().is_none());
+
+    // Premultiplied (`tref` -> `prem`) alpha track: Y=128 (sRGB ~0.502), A=128 (~0.502)
+    // unpremultiplies to 1.0 before sRGB EOTF, then premultiplies in linear BT.2020 to ~0.502!
+    let mut prem_color = AvisTestTrack::color(
+        1,
+        4,
+        2,
+        1_000,
+        vec![(AV1_ALPHA_4X2_HALF, 40), (AV1_ALPHA_4X2_HALF, 40)],
+    );
+    prem_color.tref_prem = Some(2);
+    let prem_alpha = AvisTestTrack::alpha(
+        2,
+        1,
+        4,
+        2,
+        1_000,
+        vec![(AV1_ALPHA_4X2_HALF, 40), (AV1_ALPHA_4X2_HALF, 40)],
+    );
+    let mut prem_stream =
+        AnimationStream::open_memory(build_avis(&[prem_color, prem_alpha], &[]), limits)
+            .unwrap()
+            .unwrap();
+    let pfr0 = prem_stream.next_frame().unwrap().unwrap();
+    let px = decode_rgba16f_pixel(&pfr0.pixels, 4, 0, 0);
+    assert_rgba_approx(px, [128.0 / 255.0; 4], 0.02);
+}
+
+#[test]
+fn avis_10bit_pq_and_hlg_preserve_hdr_linear_bt2020_and_monotonic_peak() {
+    let limits = DecodeLimits::from_memory_ceiling_mib(64);
+
+    // PQ sequence: Frame 0 = full-range Y=768 (~1242 nits, ~6.12 linear),
+    // Frame 1 = limited-range Y=768 (~2033 nits, ~10.01 linear, brighter!),
+    // Frame 2 = full-range Y=768 (dimmer than Frame 1, but `source_peak_nits` stays monotonic).
+    let mut pq_track = AvisTestTrack::color(
+        1,
+        4,
+        4,
+        60,
+        vec![
+            (AV1_PQ_10BIT_FULL, 1),
+            (AV1_PQ_10BIT_LIM, 1),
+            (AV1_PQ_10BIT_FULL, 1),
+        ],
+    );
+    pq_track.av01_extra_boxes = vec![
+        box_av1c(true, false),
+        box_mdcv(40_000_000), // 4000 nits
+        box_clli(2000, 500),
+    ];
+    let mut pq_stream = AnimationStream::open_memory(build_avis(&[pq_track], &[]), limits)
+        .unwrap()
+        .unwrap();
+
+    let exp_full_lin = pq_eotf(768.0 / 1023.0) * (PQ_PEAK_NITS / HDR_REFERENCE_WHITE_NITS);
+    let exp_lim_lin = pq_eotf((768.0 - 64.0) / 876.0) * (PQ_PEAK_NITS / HDR_REFERENCE_WHITE_NITS);
+    assert!(exp_full_lin > 1.0 && exp_lim_lin > exp_full_lin);
+
+    let fr0 = pq_stream.next_frame().unwrap().unwrap();
+    assert!(fr0.delay >= Duration::from_millis(16) && fr0.delay <= Duration::from_millis(17));
+    assert_rgba_approx(
+        decode_rgba16f_pixel(&fr0.pixels, 4, 0, 0),
+        [exp_full_lin, exp_full_lin, exp_full_lin, 1.0],
+        0.15,
+    );
+    assert!(fr0.source_peak_nits > HDR_REFERENCE_WHITE_NITS * 4.0);
+
+    let fr1 = pq_stream.next_frame().unwrap().unwrap();
+    assert_rgba_approx(
+        decode_rgba16f_pixel(&fr1.pixels, 4, 0, 0),
+        [exp_lim_lin, exp_lim_lin, exp_lim_lin, 1.0],
+        0.2,
+    );
+    assert!(fr1.source_peak_nits > fr0.source_peak_nits);
+
+    let fr2 = pq_stream.next_frame().unwrap().unwrap();
+    assert!(
+        fr2.source_peak_nits >= fr1.source_peak_nits,
+        "source_peak_nits must remain monotonic across frames"
+    );
+
+    // 10-bit HLG sequence with 1000-nit `mdcv`.
+    let mut hlg_track = AvisTestTrack::color(
+        1,
+        4,
+        4,
+        100,
+        vec![(AV1_HLG_10BIT_FULL, 1), (AV1_HLG_10BIT_FULL, 1)],
+    );
+    hlg_track.av01_extra_boxes = vec![
+        box_av1c(true, false),
+        box_colr_nclx(9, 18, 9, true),
+        box_mdcv(10_000_000), // 1000 nits
+    ];
+    let mut hlg_stream = AnimationStream::open_memory(build_avis(&[hlg_track], &[]), limits)
+        .unwrap()
+        .unwrap();
+    let h0 = hlg_stream.next_frame().unwrap().unwrap();
+    assert_eq!(h0.delay, MIN_FRAME_DELAY); // 1/100 s == 10 ms preserved
+    let h0_px = decode_rgba16f_pixel(&h0.pixels, 4, 0, 0);
+    let hlg_scene = hlg_inverse_oetf(800.0 / 1023.0);
+    let exp_hlg_lin = hlg_scene.powf(hlg_system_gamma(1_000.0)) * (1_000.0 / HDR_REFERENCE_WHITE_NITS);
+    assert!(exp_hlg_lin > 1.0);
+    assert_rgba_approx(h0_px, [exp_hlg_lin, exp_hlg_lin, exp_hlg_lin, 1.0], 0.02);
+    assert!(h0.source_peak_nits > HDR_REFERENCE_WHITE_NITS);
+}
+
+#[test]
+fn avis_static_pitm_alongside_moov_and_static_avif_fast_skip() {
+    let limits = DecodeLimits::from_memory_ceiling_mib(64);
+    let (meta_box, static_avif_bytes) = build_minimal_still_avif_meta(AV1_TILE_4X4_RED, 4, 4);
+
+    // 1. Static single-frame `.avif` (no `moov`) exits immediately with `Ok(None)`
+    // and is marked non-animatable after `decode_file_for_key`.
+    let dir = TestTempDir::new("xl-view-static-avif-probe");
+    let static_path = dir.path().join("still.avif");
+    std::fs::write(&static_path, &static_avif_bytes).unwrap();
+    let key = ImageKey::from_path(&static_path).unwrap();
+    let _still = decode_file_for_key(&key, limits, None, &|| Rendition::Hdr).unwrap();
+    assert!(
+        !can_image_animate(&key, &static_path),
+        "static single-frame AVIF without moov must skip animation worker"
+    );
+    assert!(AnimationStream::open_file(&static_path, limits).unwrap().is_none());
+    assert!(AnimationStream::open_memory(static_avif_bytes, limits).unwrap().is_none());
+
+    // 2. Hybrid `.avis` with BOTH `meta`/`pitm` (RED) AND `moov` sequence (GREEN, GRAY).
+    let track = AvisTestTrack::color(
+        1,
+        4,
+        4,
+        1_000,
+        vec![(AV1_TILE_4X4_GREEN, 30), (AV1_SDR_4X4_GRAY, 30)],
+    );
+    let hybrid = build_avis(&[track], &[meta_box]);
+    let still_hybrid = crate::decode::decode_memory(&hybrid, limits).unwrap();
+    // Static decode displays the `pitm` RED poster.
+    let poster = &still_hybrid.store.coarse_pixels()[0..4];
+    assert!(poster[0] > poster[1] * 2.0, "expected RED pitm poster, got {poster:?}");
+
+    let mut stream = AnimationStream::open_memory(hybrid, limits)
+        .unwrap()
+        .expect("hybrid AVIS with meta+moov must animate");
+    assert!(stream.info().first_frame_differs_from_static);
+    let fr0 = stream.next_frame().unwrap().unwrap();
+    assert_rgba_approx(
+        decode_rgba16f_pixel(&fr0.pixels, 4, 0, 0),
+        expected_srgb_to_bt2020_premul([0, 255, 0, 255]),
+        0.02,
+    );
+}
+
+#[test]
+fn avis_single_frame_elst_once_and_mismatched_alpha_guards() {
+    let limits = DecodeLimits::from_memory_ceiling_mib(64);
+
+    // 1. 1-sample `.avis` settles cleanly to static (`Ok(None)`), while static decode succeeds.
+    let one_frame = build_avis(
+        &[AvisTestTrack::color(1, 4, 4, 1_000, vec![(AV1_TILE_4X4_RED, 40)])],
+        &[],
+    );
+    assert!(AnimationStream::open_memory(one_frame.clone(), limits).unwrap().is_none());
+    let static_one = crate::decode::decode_memory(&one_frame, limits).unwrap();
+    assert_eq!((static_one.width, static_one.height), (4, 4));
+
+    // 2. 0-sample `.avis` settles cleanly to static (`Ok(None)`).
+    let zero_frames = build_avis(&[AvisTestTrack::color(1, 4, 4, 1_000, vec![])], &[]);
+    assert!(AnimationStream::open_memory(zero_frames, limits).unwrap().is_none());
+
+    // 3. `elst` flags=0 (non-repeating) -> LoopPolicy::TotalPlays(1).
+    let mut once_track = AvisTestTrack::color(
+        1,
+        4,
+        4,
+        1_000,
+        vec![(AV1_TILE_4X4_RED, 40), (AV1_TILE_4X4_GREEN, 40)],
+    );
+    once_track.elst = Some((0, 80));
+    once_track.tkhd_duration = 80;
+    let once_stream = AnimationStream::open_memory(build_avis(&[once_track], &[]), limits)
+        .unwrap()
+        .unwrap();
+    assert_eq!(once_stream.info().loop_policy, LoopPolicy::TotalPlays(1));
+
+    // 4. Mismatched alpha/color track sample counts must fail.
+    let color_2 = AvisTestTrack::color(
+        1,
+        4,
+        2,
+        1_000,
+        vec![(AV1_QUADRANTS_4X2, 40), (AV1_QUADRANTS_4X2, 40)],
+    );
+    let alpha_1 = AvisTestTrack::alpha(2, 1, 4, 2, 1_000, vec![(AV1_ALPHA_4X2_HALF, 40)]);
+    let mismatched = build_avis(&[color_2, alpha_1], &[]);
+    assert!(AnimationStream::open_memory(mismatched, limits).is_err());
+}
+
+fn build_crafted_avis_stbl(stbl_children: &[Vec<u8>]) -> Vec<u8> {
+    let ftyp = mp4_box(*b"ftyp", b"avis\0\0\0\0msf1avis");
+    let mut tkhd_p = vec![0_u8; 80];
+    tkhd_p[8..12].copy_from_slice(&1_u32.to_be_bytes());
+    tkhd_p[36..40].copy_from_slice(&0x0001_0000_u32.to_be_bytes());
+    tkhd_p[52..56].copy_from_slice(&0x0001_0000_u32.to_be_bytes());
+    tkhd_p[68..72].copy_from_slice(&0x4000_0000_u32.to_be_bytes());
+    let tkhd = mp4_full_box(*b"tkhd", 0, 3, &tkhd_p);
+
+    let mut mdhd_p = vec![0_u8; 20];
+    mdhd_p[8..12].copy_from_slice(&1_000_u32.to_be_bytes());
+    let mdhd = mp4_full_box(*b"mdhd", 0, 0, &mdhd_p);
+
+    let mut hdlr_p = vec![0_u8; 21];
+    hdlr_p[4..8].copy_from_slice(b"pict");
+    let hdlr = mp4_full_box(*b"hdlr", 0, 0, &hdlr_p);
+
+    let mut av01_p = vec![0_u8; 78];
+    av01_p[24..26].copy_from_slice(&4_u16.to_be_bytes());
+    av01_p[26..28].copy_from_slice(&4_u16.to_be_bytes());
+    let mut desc_p = 1_u32.to_be_bytes().to_vec();
+    desc_p.extend_from_slice(&mp4_box(*b"av01", &av01_p));
+    let sample_desc = mp4_full_box(*b"stsd", 0, 0, &desc_p);
+
+    let mut stbl_body = sample_desc;
+    for b in stbl_children {
+        stbl_body.extend_from_slice(b);
+    }
+    let minf = mp4_box(*b"minf", &mp4_box(*b"stbl", &stbl_body));
+    let mut mdia_body = mdhd;
+    mdia_body.extend_from_slice(&hdlr);
+    mdia_body.extend_from_slice(&minf);
+    let mut trak_body = tkhd;
+    trak_body.extend_from_slice(&mp4_box(*b"mdia", &mdia_body));
+    let moov = mp4_box(*b"moov", &mp4_box(*b"trak", &trak_body));
+    let mut out = ftyp;
+    out.extend_from_slice(&moov);
+    out
+}
+
+#[test]
+fn avis_malformed_dos_tables_reject_without_oom() {
+    let limits = DecodeLimits::from_memory_ceiling_mib(64);
+    let ok_time_table = mp4_full_box(*b"stts", 0, 0, &[0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 40]);
+    let ok_chunk_map = mp4_full_box(
+        *b"stsc",
+        0,
+        0,
+        &[0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 1],
+    );
+    let ok_size_table = mp4_full_box(*b"stsz", 0, 0, &[0, 0, 0, 8, 0, 0, 0, 2]);
+    let ok_offset_table = mp4_full_box(*b"stco", 0, 0, &[0, 0, 0, 1, 0, 0, 0, 0]);
+
+    // 1. Inflated `stsz` sample count (u32::MAX) must fail cleanly without OOM.
+    let bomb_sizes = mp4_full_box(*b"stsz", 0, 0, &[0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF]);
+    assert!(
+        AnimationStream::open_memory(
+            build_crafted_avis_stbl(&[
+                ok_time_table.clone(),
+                ok_chunk_map.clone(),
+                bomb_sizes,
+                ok_offset_table.clone(),
+            ]),
+            limits,
+        )
+        .is_err()
+    );
+
+    // 2. Inflated `stts` cumulative sample_count (u32::MAX in 1 entry) must fail cleanly.
+    let bomb_times = mp4_full_box(
+        *b"stts",
+        0,
+        0,
+        &[0, 0, 0, 1, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 40],
+    );
+    assert!(
+        AnimationStream::open_memory(
+            build_crafted_avis_stbl(&[
+                bomb_times,
+                ok_chunk_map.clone(),
+                ok_size_table.clone(),
+                ok_offset_table.clone(),
+            ]),
+            limits,
+        )
+        .is_err()
+    );
+
+    // 3. Inflated `stsc` entry count on tiny buffer must fail cleanly.
+    let bomb_chunks = mp4_full_box(*b"stsc", 0, 0, &[0x00, 0x03, 0x00, 0x00]);
+    assert!(
+        AnimationStream::open_memory(
+            build_crafted_avis_stbl(&[
+                ok_time_table.clone(),
+                bomb_chunks,
+                ok_size_table.clone(),
+                ok_offset_table,
+            ]),
+            limits,
+        )
+        .is_err()
+    );
+
+    // 4. Truncated `stco` and out-of-bounds `co64` offset must fail cleanly.
+    let trunc_offsets = mp4_full_box(*b"stco", 0, 0, &[0, 0, 0, 10, 0, 0, 0, 0]);
+    assert!(
+        AnimationStream::open_memory(
+            build_crafted_avis_stbl(&[
+                ok_time_table.clone(),
+                ok_chunk_map.clone(),
+                ok_size_table.clone(),
+                trunc_offsets,
+            ]),
+            limits,
+        )
+        .is_err()
+    );
+    let oob_offsets64 = mp4_full_box(
+        *b"co64",
+        0,
+        0,
+        &[0, 0, 0, 1, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0x00],
+    );
+    assert!(
+        AnimationStream::open_memory(
+            build_crafted_avis_stbl(&[ok_time_table, ok_chunk_map, ok_size_table, oob_offsets64]),
+            limits,
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn avis_wide_gamut_display_p3_nclx_and_icc_profiles() {
+    let limits = DecodeLimits::from_memory_ceiling_mib(64);
+    let m_p3 = Primaries::DISPLAY_P3.to_bt2020_matrix().unwrap().unwrap();
+    let exp_p3_red = [m_p3[0][0], m_p3[1][0], m_p3[2][0], 1.0];
+
+    // 1. Display P3 via `colr` `nclx` (primaries=12, transfer=13, matrix=1, full=true)
+    // plus `elst` `flags=1` with `tkhd.duration = u32::MAX` -> `LoopPolicy::Infinite`.
+    let mut p3_nclx = AvisTestTrack::color(
+        1,
+        4,
+        4,
+        1_000,
+        vec![(AV1_TILE_4X4_RED, 25), (AV1_TILE_4X4_GREEN, 25)],
+    );
+    p3_nclx.elst = Some((1, 50));
+    p3_nclx.tkhd_duration = u32::MAX;
+    p3_nclx
+        .av01_extra_boxes
+        .push(box_colr_nclx(12, 13, 1, true));
+    let mut stream_nclx = AnimationStream::open_memory(build_avis(&[p3_nclx], &[]), limits)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stream_nclx.info().loop_policy, LoopPolicy::Infinite);
+    let fr0_nclx = stream_nclx.next_frame().unwrap().unwrap();
+    assert_rgba_approx(decode_rgba16f_pixel(&fr0_nclx.pixels, 4, 0, 0), exp_p3_red, 0.02);
+
+    // 2. Display P3 via embedded ICC profile (`colr` `prof`).
+    let icc_bytes = moxcms::ColorProfile::new_display_p3().encode().unwrap();
+    let mut colr_prof = b"prof".to_vec();
+    colr_prof.extend_from_slice(&icc_bytes);
+    let mut p3_icc = AvisTestTrack::color(
+        1,
+        4,
+        4,
+        1_000,
+        vec![(AV1_TILE_4X4_RED, 25), (AV1_TILE_4X4_GREEN, 25)],
+    );
+    p3_icc
+        .av01_extra_boxes
+        .push(mp4_box(*b"colr", &colr_prof));
+    let mut stream_icc = AnimationStream::open_memory(build_avis(&[p3_icc], &[]), limits)
+        .unwrap()
+        .unwrap();
+    let fr0_icc = stream_icc.next_frame().unwrap().unwrap();
+    assert_rgba_approx(decode_rgba16f_pixel(&fr0_icc.pixels, 4, 0, 0), exp_p3_red, 0.03);
+}
+
+const FLIP_V_MATRIX: [i32; 9] = [0x0001_0000, 0, 0, 0, -0x0001_0000, 0, 0, 0, 0x4000_0000];
+const ROTATE_270_MATRIX: [i32; 9] = [0, -0x0001_0000, 0, 0x0001_0000, 0, 0, 0, 0, 0x4000_0000];
+const TRANSPOSE_MATRIX: [i32; 9] = [0, 0x0001_0000, 0, 0x0001_0000, 0, 0, 0, 0, 0x4000_0000];
+const TRANSVERSE_MATRIX: [i32; 9] = [0, -0x0001_0000, 0, -0x0001_0000, 0, 0, 0, 0, 0x4000_0000];
+
+fn box_clap(
+    width: (u32, u32),
+    height: (u32, u32),
+    horiz_off: (i32, u32),
+    vert_off: (i32, u32),
+) -> Vec<u8> {
+    let mut p = Vec::with_capacity(32);
+    p.extend_from_slice(&width.0.to_be_bytes());
+    p.extend_from_slice(&width.1.to_be_bytes());
+    p.extend_from_slice(&height.0.to_be_bytes());
+    p.extend_from_slice(&height.1.to_be_bytes());
+    p.extend_from_slice(&horiz_off.0.to_be_bytes());
+    p.extend_from_slice(&horiz_off.1.to_be_bytes());
+    p.extend_from_slice(&vert_off.0.to_be_bytes());
+    p.extend_from_slice(&vert_off.1.to_be_bytes());
+    mp4_box(*b"clap", &p)
+}
+
+fn box_auxi_alpha() -> Vec<u8> {
+    let mut p = b"urn:mpeg:mpegB:cicp:systems:auxiliary:alpha".to_vec();
+    p.push(0);
+    mp4_full_box(*b"auxi", 0, 0, &p)
+}
+
+#[test]
+fn avis_clap_crop_alpha_fallback_overflow_and_zero_denom() {
+    let limits = DecodeLimits::from_memory_ceiling_mib(64);
+    // Origin-aligned 2x2 crop of 4x2 quadrants: left = (4 - 2)/2 + (-1) = 0, top = (2 - 2)/2 + 0 = 0.
+    // Captures left half: (0,0)=Red, (1,0)=Red, (0,1)=Blue, (1,1)=Blue.
+    let origin_clap = box_clap((2, 1), (2, 1), (-1, 1), (0, 1));
+
+    // Finding #5: color track carries `clap` while paired `auxl` alpha omits `clap`.
+    let mut color = AvisTestTrack::color(
+        1,
+        4,
+        2,
+        1_000,
+        vec![(AV1_QUADRANTS_4X2, 30), (AV1_QUADRANTS_4X2, 30)],
+    );
+    color.av01_extra_boxes.push(origin_clap);
+    let mut alpha = AvisTestTrack::alpha(
+        2,
+        1,
+        4,
+        2,
+        1_000,
+        vec![(AV1_ALPHA_4X2_HALF, 30), (AV1_ALPHA_4X2_HALF, 30)],
+    );
+    // Also exercise standard ISO/IEC 23008-12 `auxi` box and limited-range alpha (`full_range = false`).
+    alpha.av01_extra_boxes = vec![
+        box_av1c(false, true),
+        box_auxi_alpha(),
+        box_colr_nclx(2, 2, 2, false),
+    ];
+
+    let bytes = build_avis(&[color, alpha], &[]);
+    let lim_alpha = (128.0 - 16.0) / 219.0;
+    let m_bt709 = Primaries::BT709.to_bt2020_matrix().unwrap().unwrap();
+    let exp_red_lim = [
+        m_bt709[0][0] * lim_alpha,
+        m_bt709[1][0] * lim_alpha,
+        m_bt709[2][0] * lim_alpha,
+        lim_alpha,
+    ];
+
+    // Both static fallback (`decode_avis_first_frame_planes`) and `AnimationStream` must crop to 2x2.
+    let static_img = crate::decode::decode_memory(&bytes, limits).unwrap();
+    assert_eq!((static_img.width, static_img.height), (2, 2));
+    assert!((static_img.store.coarse_pixels()[3] - lim_alpha).abs() <= 0.02);
+
+    let mut stream = AnimationStream::open_memory(bytes, limits).unwrap().unwrap();
+    assert_eq!((stream.info().source_width, stream.info().source_height), (2, 2));
+    let fr0 = stream.next_frame().unwrap().unwrap();
+    assert_rgba_approx(decode_rgba16f_pixel(&fr0.pixels, 2, 0, 0), exp_red_lim, 0.02);
+
+    // Finding #1: crafted `clap` with `width_n = u32::MAX, horiz_off_d = u32::MAX` must NOT panic/overflow.
+    let mut overflow_clap_track = AvisTestTrack::color(
+        1,
+        4,
+        2,
+        1_000,
+        vec![(AV1_QUADRANTS_4X2, 30), (AV1_QUADRANTS_4X2, 30)],
+    );
+    overflow_clap_track.av01_extra_boxes.push(box_clap(
+        (u32::MAX, 1),
+        (u32::MAX, 1),
+        (i32::MIN, u32::MAX),
+        (i32::MIN, u32::MAX),
+    ));
+    let mut stream_ovf =
+        AnimationStream::open_memory(build_avis(&[overflow_clap_track], &[]), limits)
+            .unwrap()
+            .unwrap();
+    assert_eq!((stream_ovf.info().source_width, stream_ovf.info().source_height), (4, 2));
+    assert!(stream_ovf.next_frame().unwrap().is_some());
+
+    // Zero denominator in `clap` or zero spacing in `pasp` must fail cleanly.
+    let mut bad_clap = AvisTestTrack::color(
+        1,
+        4,
+        4,
+        1_000,
+        vec![(AV1_TILE_4X4_RED, 30), (AV1_TILE_4X4_GREEN, 30)],
+    );
+    bad_clap
+        .av01_extra_boxes
+        .push(box_clap((2, 0), (2, 1), (0, 1), (0, 1)));
+    assert!(AnimationStream::open_memory(build_avis(&[bad_clap], &[]), limits).is_err());
+
+    let mut bad_pasp = AvisTestTrack::color(
+        1,
+        4,
+        4,
+        1_000,
+        vec![(AV1_TILE_4X4_RED, 30), (AV1_TILE_4X4_GREEN, 30)],
+    );
+    bad_pasp
+        .av01_extra_boxes
+        .push(mp4_box(*b"pasp", &[0, 0, 0, 0, 0, 0, 0, 1]));
+    assert!(AnimationStream::open_memory(build_avis(&[bad_pasp], &[]), limits).is_err());
+}
+
+#[test]
+fn avis_non_reordering_ctts_durations_and_reorder_memory_limit() {
+    let limits = DecodeLimits::from_memory_ceiling_mib(64);
+
+    // Finding #4: uniform `stts` [40, 40, 40] + non-reordering `ctts` [0, 20, 0]
+    // -> PTS [0, 60, 80] -> presentation durations [60 ms, 20 ms, 40 ms].
+    let mut track = AvisTestTrack::color(
+        1,
+        4,
+        4,
+        1_000,
+        vec![
+            (AV1_TILE_4X4_RED, 40),
+            (AV1_TILE_4X4_GREEN, 40),
+            (AV1_SDR_4X4_GRAY, 40),
+        ],
+    );
+    track.ctts = Some((0, vec![0, 20, 0]));
+    let mut stream = AnimationStream::open_memory(build_avis(&[track], &[]), limits)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stream.next_frame().unwrap().unwrap().delay, Duration::from_millis(60));
+    assert_eq!(stream.next_frame().unwrap().unwrap().delay, Duration::from_millis(20));
+    assert_eq!(stream.next_frame().unwrap().unwrap().delay, Duration::from_millis(40));
+    assert!(stream.next_frame().unwrap().is_none());
+
+    // Finding #2: `ctts` reorder buffer enforces `DecodeLimits::memory_ceiling_bytes`
+    // on retained `dav1d::Picture` plane bytes (not just frame count).
+    let samples = vec![(AV1_TILE_4X4_RED, 10); 12];
+    let mut reorder_track = AvisTestTrack::color(1, 4, 4, 1_000, samples);
+    // Samples 0..11 have PTS 1000..1110; sample 11 has PTS 0 -> forces buffering 11 Pictures.
+    reorder_track.ctts = Some((1, vec![1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, -110]));
+    let bytes = build_avis(&[reorder_track], &[]);
+    let tight_limits = DecodeLimits {
+        memory_ceiling_bytes: 4_096,
+    };
+    let mut tight_stream = AnimationStream::open_memory(bytes, tight_limits)
+        .unwrap()
+        .unwrap();
+    let err = tight_stream
+        .next_frame()
+        .expect_err("retaining 11 dav1d pictures must exceed 4 KiB ceiling");
+    assert!(
+        matches!(err, DecodeError::DecoderMemoryLimit { limit: 4_096 }),
+        "expected DecoderMemoryLimit, got {err:?}"
+    );
+}
+
+#[test]
+fn avis_elst_v1_empty_edits_and_aux_urn_budget_cap() {
+    let limits = DecodeLimits::from_memory_ceiling_mib(64);
+
+    // Finding #7: `elst` v1 with an empty edit (media_time = -1, dur = 50) + media edit (media_time = 0, dur = 50)
+    // -> total segment duration = 100; tkhd.duration = 200 -> TotalPlays(2) (not 4).
+    let mut elst_v1_p = Vec::new();
+    elst_v1_p.extend_from_slice(&2_u32.to_be_bytes());
+    elst_v1_p.extend_from_slice(&50_u64.to_be_bytes());
+    elst_v1_p.extend_from_slice(&(-1_i64).to_be_bytes());
+    elst_v1_p.extend_from_slice(&1_i16.to_be_bytes());
+    elst_v1_p.extend_from_slice(&0_i16.to_be_bytes());
+    elst_v1_p.extend_from_slice(&50_u64.to_be_bytes());
+    elst_v1_p.extend_from_slice(&0_i64.to_be_bytes());
+    elst_v1_p.extend_from_slice(&1_i16.to_be_bytes());
+    elst_v1_p.extend_from_slice(&0_i16.to_be_bytes());
+    let edts_v1 = mp4_box(*b"edts", &mp4_full_box(*b"elst", 1, 1, &elst_v1_p));
+
+    // Splice custom `edts` v1 box into a 2-frame track with tkhd_duration = 200.
+    let mut base_track = AvisTestTrack::color(
+        1,
+        4,
+        4,
+        1_000,
+        vec![(AV1_TILE_4X4_RED, 50), (AV1_TILE_4X4_GREEN, 50)],
+    );
+    base_track.tkhd_duration = 200;
+    let ftyp = mp4_box(*b"ftyp", b"avis\0\0\0\0msf1avis");
+    let mut mdat_p = Vec::new();
+    mdat_p.extend_from_slice(AV1_TILE_4X4_RED);
+    mdat_p.extend_from_slice(AV1_TILE_4X4_GREEN);
+    let build_with_edts = |base_off: u64| -> Vec<u8> {
+        let raw_trak = build_avis_trak(
+            &base_track,
+            &[base_off, base_off + u64::try_from(AV1_TILE_4X4_RED.len()).unwrap()],
+        );
+        let mut trak_inner = raw_trak[8..].to_vec();
+        trak_inner.extend_from_slice(&edts_v1);
+        mp4_box(*b"moov", &mp4_box(*b"trak", &trak_inner))
+    };
+    let dummy_moov = build_with_edts(0);
+    let final_moov = build_with_edts(u64::try_from(ftyp.len() + dummy_moov.len() + 8).unwrap());
+    let mut elst_bytes = ftyp;
+    elst_bytes.extend_from_slice(&final_moov);
+    elst_bytes.extend_from_slice(&mp4_box(*b"mdat", &mdat_p));
+    let stream_elst = AnimationStream::open_memory(elst_bytes, limits).unwrap().unwrap();
+    assert_eq!(stream_elst.info().loop_policy, LoopPolicy::TotalPlays(2));
+
+    // Finding #6: oversized invalid-UTF-8 `auxC` payload is capped and charged against `MetaBudget`.
+    let mut huge_invalid = vec![0xFF_u8; 4_096];
+    huge_invalid.push(0);
+    let mut color = AvisTestTrack::color(
+        1,
+        4,
+        2,
+        1_000,
+        vec![(AV1_QUADRANTS_4X2, 30), (AV1_QUADRANTS_4X2, 30)],
+    );
+    color
+        .av01_extra_boxes
+        .push(mp4_full_box(*b"auxC", 0, 0, &huge_invalid));
+    let bytes_aux = build_avis(&[color], &[]);
+    let tiny_budget = DecodeLimits {
+        memory_ceiling_bytes: 2_048,
+    };
+    assert!(matches!(
+        AnimationStream::open_memory(bytes_aux, tiny_budget),
+        Err(DecodeError::DecoderMemoryLimit { .. })
+    ));
+}
+
+#[test]
+fn avis_remaining_tkhd_orientations_and_static_parity() {
+    let limits = DecodeLimits::from_memory_ceiling_mib(64);
+    let exp_red = expected_srgb_to_bt2020_premul([255, 0, 0, 255]);
+    let exp_green = expected_srgb_to_bt2020_premul([0, 255, 0, 255]);
+    let exp_blue = expected_srgb_to_bt2020_premul([0, 0, 255, 255]);
+    let exp_white = expected_srgb_to_bt2020_premul([255, 255, 255, 255]);
+
+    // 4x2 source: TL=Red, TR=Green, BL=Blue, BR=White.
+    let cases = [
+        // FlipVertical -> 4x2: (0,0)=Blue, (3,0)=White, (0,1)=Red, (3,1)=Green.
+        (FLIP_V_MATRIX, (4_u32, 2_u32), (0, 0), exp_blue, (3, 1), exp_green),
+        // Rotate270 -> 2x4: (0,0)=Green, (0,3)=Red, (1,0)=White, (1,3)=Blue.
+        (ROTATE_270_MATRIX, (2_u32, 4_u32), (0, 0), exp_green, (1, 3), exp_blue),
+        // Transpose -> 2x4: (0,0)=Red, (0,3)=Green, (1,0)=Blue, (1,3)=White.
+        (TRANSPOSE_MATRIX, (2_u32, 4_u32), (0, 0), exp_red, (1, 3), exp_white),
+        // Transverse -> 2x4: (0,0)=White, (0,3)=Blue, (1,0)=Green, (1,3)=Red.
+        (TRANSVERSE_MATRIX, (2_u32, 4_u32), (0, 0), exp_white, (1, 3), exp_red),
+    ];
+
+    for (matrix, dims, p_a, exp_a, p_b, exp_b) in cases {
+        let mut track = AvisTestTrack::color(
+            1,
+            4,
+            2,
+            1_000,
+            vec![(AV1_QUADRANTS_4X2, 30), (AV1_QUADRANTS_4X2, 30)],
+        );
+        track.matrix = matrix;
+        let bytes = build_avis(&[track], &[]);
+
+        let static_img = crate::decode::decode_memory(&bytes, limits).unwrap();
+        assert_eq!((static_img.width, static_img.height), dims);
+
+        let mut stream = AnimationStream::open_memory(bytes, limits).unwrap().unwrap();
+        assert_eq!((stream.info().source_width, stream.info().source_height), dims);
+        let fr0 = stream.next_frame().unwrap().unwrap();
+        assert_rgba_approx(decode_rgba16f_pixel(&fr0.pixels, dims.0, p_a.0, p_a.1), exp_a, 0.02);
+        assert_rgba_approx(decode_rgba16f_pixel(&fr0.pixels, dims.0, p_b.0, p_b.1), exp_b, 0.02);
+    }
+}
+
+#[test]
+fn avis_open_file_seek_probe_zero_visible_and_alpha_mismatches() {
+    let limits = DecodeLimits::from_memory_ceiling_mib(64);
+
+    // 1. On-disk `AnimationStream::open_file` with a 64-bit `size32 == 1` `free` box before `moov`
+    // and `size32 == 0` `mdat` at EOF (exercises `file_has_moov_box == true` + seek restoration).
+    let dir = TestTempDir::new("xl-view-avis-open-file");
+    let path = dir.path().join("anim.avis");
+    let track = AvisTestTrack::color(
+        1,
+        4,
+        4,
+        1_000,
+        vec![(AV1_TILE_4X4_RED, 20), (AV1_TILE_4X4_GREEN, 20)],
+    );
+    let mut large_free = Vec::new();
+    large_free.extend_from_slice(&1_u32.to_be_bytes());
+    large_free.extend_from_slice(b"free");
+    large_free.extend_from_slice(&24_u64.to_be_bytes());
+    large_free.extend_from_slice(&[0_u8; 8]);
+    let mut avis_bytes = build_avis(&[track], &[large_free]);
+    // Rewrite final `mdat` size32 to `0` (extends to EOF).
+    let mdat_pos = avis_bytes.windows(4).rposition(|w| w == b"mdat").unwrap() - 4;
+    avis_bytes[mdat_pos..mdat_pos + 4].copy_from_slice(&0_u32.to_be_bytes());
+    std::fs::write(&path, &avis_bytes).unwrap();
+
+    let key = ImageKey::from_path(&path).unwrap();
+    let _static = decode_file_for_key(&key, limits, None, &|| Rendition::Hdr).unwrap();
+    assert!(can_image_animate(&key, &path));
+    let mut file_stream = AnimationStream::open_file(&path, limits).unwrap().unwrap();
+    let f0 = file_stream.next_frame().unwrap().unwrap();
+    let f1 = file_stream.next_frame().unwrap().unwrap();
+    assert_ne!(f0.pixels, f1.pixels);
+    assert!(file_stream.next_frame().unwrap().is_none());
+
+    // 2. 0-visible-frame `.avis` (2 zero-size samples) returns `Ok(None)` cleanly with discovered count 0.
+    let zero_vis = build_avis(
+        &[AvisTestTrack::color(1, 4, 4, 1_000, vec![(&[], 20), (&[], 20)])],
+        &[],
+    );
+    let mut zv_stream = AnimationStream::open_memory(zero_vis, limits).unwrap().unwrap();
+    assert!(zv_stream.next_frame().unwrap().is_none());
+    assert_eq!(zv_stream.discovered_frame_count(), Some(0));
+
+    // 3. Mismatched alpha PTS (color PTS [0, 40], alpha PTS [0, 80]) and mismatched dimensions fail cleanly.
+    let color_pts = AvisTestTrack::color(
+        1,
+        4,
+        2,
+        1_000,
+        vec![(AV1_QUADRANTS_4X2, 40), (AV1_QUADRANTS_4X2, 40)],
+    );
+    let mut alpha_bad_pts = AvisTestTrack::alpha(
+        2,
+        1,
+        4,
+        2,
+        1_000,
+        vec![(AV1_ALPHA_4X2_HALF, 80), (AV1_ALPHA_4X2_HALF, 80)],
+    );
+    let mut bad_pts_stream =
+        AnimationStream::open_memory(build_avis(&[color_pts, alpha_bad_pts.clone()], &[]), limits)
+            .unwrap()
+            .unwrap();
+    assert!(bad_pts_stream.next_frame().unwrap().is_some());
+    assert!(bad_pts_stream.next_frame().is_err());
+
+    alpha_bad_pts.width = 8;
+    let color_dim = AvisTestTrack::color(
+        1,
+        4,
+        2,
+        1_000,
+        vec![(AV1_QUADRANTS_4X2, 40), (AV1_QUADRANTS_4X2, 40)],
+    );
+    assert!(AnimationStream::open_memory(build_avis(&[color_dim, alpha_bad_pts], &[]), limits).is_err());
+}
+
+#[test]
+fn avis_stz2_4bit_nibbles_and_giant_samples_per_chunk() {
+    let limits = DecodeLimits::from_memory_ceiling_mib(64);
+    // `stz2` 4-bit nibble packing for odd (3) and even (2) counts (`AV1_ALPHA_4X2_HALF` is 14 bytes = 0xE).
+    for count in [2_usize, 3_usize] {
+        let mut nibbles = vec![0_u8; count.div_ceil(2)];
+        for i in 0..count {
+            let v = u8::try_from(AV1_ALPHA_4X2_HALF.len()).unwrap();
+            if i % 2 == 0 {
+                nibbles[i / 2] |= v << 4;
+            } else {
+                nibbles[i / 2] |= v & 0x0F;
+            }
+        }
+        let mut stz2_p = vec![0, 0, 0, 4];
+        stz2_p.extend_from_slice(&u32::try_from(count).unwrap().to_be_bytes());
+        stz2_p.extend_from_slice(&nibbles);
+        let stz2_box = mp4_full_box(*b"stz2", 0, 0, &stz2_p);
+        let stts_box = mp4_full_box(
+            *b"stts",
+            0,
+            0,
+            &[0, 0, 0, 1, 0, 0, 0, u8::try_from(count).unwrap(), 0, 0, 0, 20],
+        );
+        // Giant `samples_per_chunk = u32::MAX` must also terminate at `sample_count` without hanging.
+        let giant_stsc = mp4_full_box(
+            *b"stsc",
+            0,
+            0,
+            &[0, 0, 0, 1, 0, 0, 0, 1, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 1],
+        );
+        let mut mdat_body = Vec::new();
+        for _ in 0..count {
+            mdat_body.extend_from_slice(AV1_ALPHA_4X2_HALF);
+        }
+        let dummy = build_crafted_avis_stbl(&[
+            stts_box.clone(),
+            giant_stsc.clone(),
+            stz2_box.clone(),
+            mp4_full_box(*b"stco", 0, 0, &[0, 0, 0, 1, 0, 0, 0, 0]),
+        ]);
+        let mdat_off = u32::try_from(dummy.len() + 8).unwrap();
+        let mut stco_p = 1_u32.to_be_bytes().to_vec();
+        stco_p.extend_from_slice(&mdat_off.to_be_bytes());
+        let mut file = build_crafted_avis_stbl(&[
+            stts_box,
+            giant_stsc,
+            stz2_box,
+            mp4_full_box(*b"stco", 0, 0, &stco_p),
+        ]);
+        file.extend_from_slice(&mp4_box(*b"mdat", &mdat_body));
+        let mut stz2_stream = AnimationStream::open_memory(file, limits).unwrap().unwrap();
+        let mut decoded = 0;
+        while stz2_stream.next_frame().unwrap().is_some() {
+            decoded += 1;
+        }
+        assert_eq!(decoded, count);
+    }
+}
+
+#[test]
+fn avis_rejects_zero_timescale_and_malformed_stsc_ordering() {
+    let limits = DecodeLimits::from_memory_ceiling_mib(64);
+    let ok_time = mp4_full_box(*b"stts", 0, 0, &[0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 40]);
+    let ok_size = mp4_full_box(*b"stsz", 0, 0, &[0, 0, 0, 4, 0, 0, 0, 2]);
+    let ok_off = mp4_full_box(*b"stco", 0, 0, &[0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 4]);
+
+    // 1. `stsc` with `first_chunk == 0` must fail.
+    let zero_chunk_stsc = mp4_full_box(
+        *b"stsc",
+        0,
+        0,
+        &[0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 1],
+    );
+    assert!(
+        AnimationStream::open_memory(
+            build_crafted_avis_stbl(&[ok_time.clone(), zero_chunk_stsc, ok_size.clone(), ok_off.clone()]),
+            limits,
+        )
+        .is_err()
+    );
+
+    // 2. Out-of-order `stsc` chunks (`first_chunk = [2, 1]`) must fail.
+    let mut ooo_p = 2_u32.to_be_bytes().to_vec();
+    ooo_p.extend_from_slice(&[0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 1]);
+    ooo_p.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1]);
+    let ooo_stsc = mp4_full_box(*b"stsc", 0, 0, &ooo_p);
+    assert!(
+        AnimationStream::open_memory(
+            build_crafted_avis_stbl(&[ok_time, ooo_stsc, ok_size, ok_off]),
+            limits,
+        )
+        .is_err()
+    );
+
+    // 3. `mdhd` `timescale == 0` must fail without dividing by zero.
+    let zero_ts = build_avis(
+        &[AvisTestTrack::color(
+            1,
+            4,
+            4,
+            0,
+            vec![(AV1_TILE_4X4_RED, 20), (AV1_TILE_4X4_GREEN, 20)],
+        )],
+        &[],
+    );
+    assert!(AnimationStream::open_memory(zero_ts, limits).is_err());
 }
