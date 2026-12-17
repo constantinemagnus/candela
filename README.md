@@ -1,4 +1,4 @@
-> **Candela** is a multi-format HDR/SDR and animation fork of [andrinbr/xl-view](https://github.com/andrinbr/xl-view) (`multi-format` branch).
+> **Candela** is a multi-format HDR/SDR and animation fork of [andrinbr/xl-view](https://github.com/andrinbr/xl-view) (`candela` branch).
 > See [FORK.md](FORK.md) for the supported formats matrix, animation controls, Arch `PKGBUILD` / Linux installation, and build instructions.
 
 <div align="center">
