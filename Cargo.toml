@@ -45,9 +45,15 @@ egui-phosphor = { version = "0.15.0", default-features = false, features = [
     "subset",
 ] }
 exr = "1.74"
+flate2 = "1.1.11"
+gif = { version = "0.14.2", default-features = false, features = [
+    "raii_no_panic",
+    "std",
+] }
 half = "2.7.1"
 image-webp = "0.2"
 jxl = { version = "=0.8.0", features = ["brotli"] }
+jxr = "0.5.3"
 kamadak-exif = "0.6.2"
 libheif-rs = { version = "3.0", optional = true, default-features = false, features = ["v1_17"] }
 moxcms = { version = "=0.9.3", features = ["extended_range"] }

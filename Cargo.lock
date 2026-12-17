@@ -895,6 +895,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "gif"
+version = "0.14.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ee8cfcc411d9adbbaba82fb72661cc1bcca13e8bba98b364e62b2dba8f960159"
+dependencies = [
+ "weezl",
+]
+
+[[package]]
 name = "glifo"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1136,6 +1145,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "j2k-core"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cc87cbba1b8db392e32554cf48ca9bdb24f6d4eca6a4ee7c96515b1b022adb08"
+dependencies = [
+ "libc",
+ "thiserror 2.0.21",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "jni"
 version = "0.22.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1255,6 +1275,45 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "21c4b7f8957f5ba578b2e28cd5ebbc97dad58a3ad5ff26765da61e8dab8f1cad"
 dependencies = [
  "jxl_simd",
+]
+
+[[package]]
+name = "jxr"
+version = "0.5.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5e679c4f5499f4b02558daa128a79aa64e6808136fd3fc80fa8803afd1684532"
+dependencies = [
+ "jxr-core",
+ "jxr-native",
+ "rayon",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "jxr-core"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6ebbbaa060c5cc23ae03b32d24aeeaf9fe2ed96da319c6f74f8454f249c29845"
+dependencies = [
+ "j2k-core",
+]
+
+[[package]]
+name = "jxr-math"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b24234c8ebcf37523036973859f2cf7cbb931a654ff1d24fcb72e30e1ff0591a"
+
+[[package]]
+name = "jxr-native"
+version = "0.5.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5ccef39b5547cc60b84be2082d88747f23b44b4cfeb3ebb2ad16a46ba28a0170"
+dependencies = [
+ "fearless_simd",
+ "jxr-core",
+ "jxr-math",
+ "rayon",
 ]
 
 [[package]]
@@ -3806,9 +3865,12 @@ dependencies = [
  "egui-phosphor",
  "egui-wgpu",
  "exr",
+ "flate2",
+ "gif",
  "half",
  "image-webp",
  "jxl",
+ "jxr",
  "kamadak-exif",
  "libheif-rs",
  "moxcms",

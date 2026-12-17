@@ -12,16 +12,22 @@ use std::path::Path;
 use super::{DecodeError, DecodeLimits, DecodeResult, ImageKey, Rendition};
 
 mod avif;
+mod bmp;
 mod exr;
 mod gain_map;
+mod gif;
 mod hdr;
 #[cfg(feature = "heic")]
 mod heic;
+mod ico;
 mod isobmff;
 mod jpeg;
+mod jxr;
 mod pipeline;
 mod png;
+mod pnm;
 mod qoi;
+mod svg;
 mod tiff;
 mod webp;
 mod yuv;
@@ -31,7 +37,8 @@ mod yuv;
 /// or extensionless files still open cleanly.
 #[cfg(not(feature = "heic"))]
 pub const SUPPORTED_EXTENSIONS: &[&str] = &[
-    "jxl", "jpg", "jpeg", "png", "webp", "tif", "tiff", "qoi", "exr", "hdr", "avif",
+    "jxl", "jpg", "jpeg", "png", "webp", "tif", "tiff", "qoi", "exr", "hdr", "avif", "jxr", "wdp",
+    "gif", "bmp", "ico", "svg", "svgz", "ppm", "pgm", "pbm", "pam", "pfm",
 ];
 
 /// File extensions recognized for folder navigation, drag-and-drop, and the
@@ -39,7 +46,7 @@ pub const SUPPORTED_EXTENSIONS: &[&str] = &[
 #[cfg(feature = "heic")]
 pub const SUPPORTED_EXTENSIONS: &[&str] = &[
     "jxl", "jpg", "jpeg", "png", "webp", "tif", "tiff", "qoi", "exr", "hdr", "avif", "heic",
-    "heif",
+    "heif", "jxr", "wdp", "gif", "bmp", "ico", "svg", "svgz", "ppm", "pgm", "pbm", "pam", "pfm",
 ];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -54,10 +61,16 @@ pub(super) enum ImageFormat {
     RadianceHdr,
     Avif,
     Heic,
+    Jxr,
+    Gif,
+    Bmp,
+    Ico,
+    Svg,
+    Pnm,
 }
 
 /// Maximum number of leading header bytes inspected for non-ISOBMFF magic bytes.
-const MAGIC_PROBE_BYTES: usize = 64;
+const MAGIC_PROBE_BYTES: usize = 512;
 /// Upper bound on `ftyp` box bytes read during header probing so large brand
 /// lists cannot let HEIC hijack AVIF files.
 const MAX_FTYP_PROBE_BYTES: usize = 1_024;
@@ -99,6 +112,10 @@ fn detect_magic(bytes: &[u8]) -> Option<ImageFormat> {
     {
         return Some(ImageFormat::Tiff);
     }
+    // JPEG XR: Annex-A container (`II\xbc\x01`) or bare T.832 codestream (`WMPHOTO\0`).
+    if bytes.starts_with(b"II\xbc\x01") || bytes.starts_with(b"WMPHOTO\0") {
+        return Some(ImageFormat::Jxr);
+    }
     // QOI: "qoif".
     if bytes.starts_with(b"qoif") {
         return Some(ImageFormat::Qoi);
@@ -111,14 +128,151 @@ fn detect_magic(bytes: &[u8]) -> Option<ImageFormat> {
     if bytes.starts_with(b"#?RADIANCE") || bytes.starts_with(b"#?RGBE") {
         return Some(ImageFormat::RadianceHdr);
     }
-    // ISOBMFF containers: AVIF always takes precedence over HEIC.
+    // GIF: GIF87a or GIF89a.
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some(ImageFormat::Gif);
+    }
+    // BMP: "BM" plus a valid DIB header size at offset 14.
+    if looks_like_bmp(bytes) {
+        return Some(ImageFormat::Bmp);
+    }
+    // ISOBMFF containers: AVIF always takes precedence over HEIC. Checked
+    // before ICO because a 256-byte big-endian `ftyp` box starts with `00 00 01 00`.
     if let Some(kind) = isobmff::sniff_isobmff_brand(bytes) {
         return Some(match kind {
             isobmff::IsobmffKind::Avif => ImageFormat::Avif,
             isobmff::IsobmffKind::Heic => ImageFormat::Heic,
         });
     }
+    // ICO: reserved = 0, type = 1, count >= 1, and at least one directory entry.
+    if bytes.len() >= 22
+        && bytes[0..4] == [0x00, 0x00, 0x01, 0x00]
+        && u16::from_le_bytes([bytes[4], bytes[5]]) >= 1
+    {
+        return Some(ImageFormat::Ico);
+    }
+    // Gzipped SVG (`.svgz`): gzip magic with deflate method byte.
+    if bytes.starts_with(&[0x1F, 0x8B, 0x08]) {
+        return Some(ImageFormat::Svg);
+    }
+    // Text-based headers checked strictly last so binary formats are never misidentified.
+    if looks_like_pnm(bytes) {
+        return Some(ImageFormat::Pnm);
+    }
+    if looks_like_svg(bytes) {
+        return Some(ImageFormat::Svg);
+    }
     None
+}
+
+fn looks_like_bmp(bytes: &[u8]) -> bool {
+    if bytes.len() < 18 || &bytes[0..2] != b"BM" {
+        return false;
+    }
+    let dib_size = u32::from_le_bytes([bytes[14], bytes[15], bytes[16], bytes[17]]);
+    matches!(dib_size, 12 | 16 | 40 | 52 | 56 | 64 | 108 | 124)
+}
+
+/// Byte-level Netpbm/PFM header sniffer (never assumes UTF-8).
+fn looks_like_pnm(bytes: &[u8]) -> bool {
+    if bytes.len() < 3 || bytes[0] != b'P' {
+        return false;
+    }
+    let tag = bytes[1];
+    let sep = bytes[2];
+    match tag {
+        b'7' => {
+            // PAM header starts with `P7\n` or `P7\r\n`.
+            sep == b'\n' || (sep == b'\r' && bytes.get(3) == Some(&b'\n'))
+        }
+        b'1'..=b'6' | b'F' | b'f' => {
+            if !(is_ascii_ws(sep) || (matches!(tag, b'1'..=b'6') && sep == b'#')) {
+                return false;
+            }
+            // Verify the first header token after whitespace/comments starts with an ASCII digit
+            // so arbitrary prose like `"P1 note"` is not misclassified as Netpbm.
+            let scan = &bytes[..bytes.len().min(MAGIC_PROBE_BYTES)];
+            let mut pos = 2;
+            while pos < scan.len() {
+                let b = scan[pos];
+                if is_ascii_ws(b) {
+                    pos += 1;
+                } else if b == b'#' && matches!(tag, b'1'..=b'6') {
+                    while pos < scan.len() && scan[pos] != b'\n' {
+                        pos += 1;
+                    }
+                } else {
+                    return b.is_ascii_digit();
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// Byte-level SVG XML sniffer (never assumes UTF-8 and rejects binary control bytes).
+fn looks_like_svg(bytes: &[u8]) -> bool {
+    let probe = &bytes[..bytes.len().min(MAGIC_PROBE_BYTES)];
+    let probe = probe.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(probe);
+    // Reject NUL or non-whitespace ASCII control bytes so binary data never matches.
+    if probe
+        .iter()
+        .any(|&b| b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r'))
+    {
+        return false;
+    }
+    let start = probe
+        .iter()
+        .position(|&b| !is_ascii_ws(b))
+        .unwrap_or(probe.len());
+    let trimmed = &probe[start..];
+    if !trimmed.starts_with(b"<") {
+        return false;
+    }
+    if starts_with_svg_tag(trimmed) {
+        return true;
+    }
+    if starts_with_ignore_ascii_case(trimmed, b"<?xml")
+        || trimmed.starts_with(b"<!--")
+        || starts_with_ignore_ascii_case(trimmed, b"<!doctype")
+    {
+        for i in 0..trimmed.len() {
+            if trimmed[i] == b'<' && starts_with_svg_tag(&trimmed[i..]) {
+                return true;
+            }
+            if starts_with_ignore_ascii_case(&trimmed[i..], b"<!doctype")
+                && contains_ignore_ascii_case(&trimmed[i..], b"svg")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn starts_with_svg_tag(bytes: &[u8]) -> bool {
+    if bytes.len() < 4 || !starts_with_ignore_ascii_case(bytes, b"<svg") {
+        return false;
+    }
+    bytes
+        .get(4)
+        .is_none_or(|&next| is_ascii_ws(next) || next == b'>' || next == b'/')
+}
+
+fn starts_with_ignore_ascii_case(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.len() >= needle.len() && haystack[..needle.len()].eq_ignore_ascii_case(needle)
+}
+
+fn contains_ignore_ascii_case(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && haystack
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
+const fn is_ascii_ws(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\r' | b'\n' | 0x0B | 0x0C)
 }
 
 fn detect_extension(extension: &str) -> Option<ImageFormat> {
@@ -142,6 +296,23 @@ fn detect_extension(extension: &str) -> Option<ImageFormat> {
         Some(ImageFormat::Avif)
     } else if extension.eq_ignore_ascii_case("heic") || extension.eq_ignore_ascii_case("heif") {
         Some(ImageFormat::Heic)
+    } else if extension.eq_ignore_ascii_case("jxr") || extension.eq_ignore_ascii_case("wdp") {
+        Some(ImageFormat::Jxr)
+    } else if extension.eq_ignore_ascii_case("gif") {
+        Some(ImageFormat::Gif)
+    } else if extension.eq_ignore_ascii_case("bmp") {
+        Some(ImageFormat::Bmp)
+    } else if extension.eq_ignore_ascii_case("ico") {
+        Some(ImageFormat::Ico)
+    } else if extension.eq_ignore_ascii_case("svg") || extension.eq_ignore_ascii_case("svgz") {
+        Some(ImageFormat::Svg)
+    } else if extension.eq_ignore_ascii_case("ppm")
+        || extension.eq_ignore_ascii_case("pgm")
+        || extension.eq_ignore_ascii_case("pbm")
+        || extension.eq_ignore_ascii_case("pam")
+        || extension.eq_ignore_ascii_case("pfm")
+    {
+        Some(ImageFormat::Pnm)
     } else {
         None
     }
@@ -241,6 +412,12 @@ fn decode_non_jxl(
         ImageFormat::Heic => heic::decode(bytes, limits, maximum_retained_bytes)?,
         #[cfg(not(feature = "heic"))]
         ImageFormat::Heic => return Err(heic_feature_disabled_error()),
+        ImageFormat::Jxr => jxr::decode(bytes, limits, maximum_retained_bytes)?,
+        ImageFormat::Gif => gif::decode(bytes, limits, maximum_retained_bytes)?,
+        ImageFormat::Bmp => bmp::decode(bytes, limits, maximum_retained_bytes)?,
+        ImageFormat::Ico => ico::decode(bytes, limits, maximum_retained_bytes)?,
+        ImageFormat::Svg => svg::decode(bytes, limits, maximum_retained_bytes)?,
+        ImageFormat::Pnm => pnm::decode(bytes, limits, maximum_retained_bytes)?,
     };
     pipeline::finalize(raw, limits, maximum_retained_bytes, rendition)
 }
