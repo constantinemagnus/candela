@@ -16,17 +16,17 @@ use dav1d::{Decoder, Error as Dav1dError, Picture, PlanarImageComponent};
 use super::{AnimationFrame, AnimationInfo, LoopPolicy, clamp_jxl_delay_ms};
 use crate::decode::decoders::avif::{
     BitstreamCicp, DecodedPlanes, create_dav1d_decoder, extract_picture_planes, resolve_cicp,
-    resolve_color_and_target, resolve_yuv_matrix,
+    resolve_color_and_target,
 };
 use crate::decode::decoders::isobmff::{
-    AvisSequence, ContentLightLevel, MasteringDisplay, NclxColor, TrackRepeat, TrackSample,
+    AvisSequence, CleanAperture, Crop, ContentLightLevel, MasteringDisplay, NclxColor, TrackRepeat, TrackSample,
     has_moov_box,
 };
 use crate::decode::decoders::pipeline::{
     AlphaMode, FrameColorConverter, Orientation, PixelData, PixelSlice, checked_pixel_count,
     validate_dimensions,
 };
-use crate::decode::decoders::yuv::{AlphaPlane, YuvFrame, YuvLayout, yuv_to_pixel_data};
+use crate::decode::decoders::yuv::YuvLayout;
 use crate::decode::{CANONICAL_BYTES_PER_PIXEL, DecodeError, DecodeLimits};
 use crate::units::{u64_from_usize, usize_from_u32};
 
@@ -368,6 +368,8 @@ pub(super) struct AvisAnimation {
     alpha_stream: Option<AlphaStreamState>,
     alpha_mode: AlphaMode,
     orientation: Orientation,
+    clap: Option<CleanAperture>,
+    alpha_clap: Option<CleanAperture>,
     expected_extents: Option<(u32, u32)>,
     timescale: u32,
     container_nclx: Option<NclxColor>,
@@ -398,7 +400,9 @@ impl AvisAnimation {
 
         let color_track = sequence.color_track;
         let expected_extents = color_track.expected_extents();
-        let (width, height) = expected_extents.unwrap_or((color_track.width, color_track.height));
+        let crop = Crop::resolve(color_track.width, color_track.height, color_track.clap);
+        let (width, height) = (crop.width, crop.height);
+        let alpha_clap = sequence.alpha_track.as_ref().and_then(|track| track.clap);
         validate_dimensions(width, height)?;
 
         let orientation = color_track.orientation;
@@ -472,6 +476,8 @@ impl AvisAnimation {
                 alpha_stream,
                 alpha_mode,
                 orientation,
+                clap: color_track.clap,
+                alpha_clap,
                 expected_extents,
                 timescale: color_track.timescale,
                 container_nclx: color_track.nclx,
@@ -579,23 +585,14 @@ impl AvisAnimation {
         target_h: u32,
     ) -> Result<(Vec<u8>, f32), DecodeError> {
         let resolved_cicp = resolve_cicp(self.container_nclx, color_planes.bitstream_cicp);
-        let yuv_matrix = resolve_yuv_matrix(color_planes.layout, resolved_cicp.matrix)?;
-        let pixel_data = yuv_to_pixel_data(&YuvFrame {
-            width: color_planes.width,
-            height: color_planes.height,
-            bit_depth: color_planes.bit_depth,
-            layout: color_planes.layout,
-            matrix: yuv_matrix,
-            full_range: resolved_cicp.full_range,
-            y: color_planes.y_ref(),
-            u: color_planes.u_ref(),
-            v: color_planes.v_ref(),
-            alpha: alpha_planes.map(|a| AlphaPlane {
-                plane: a.y_ref(),
-                bit_depth: a.bit_depth,
-                full_range: alpha_full_range,
-            }),
-        })?;
+        let crop = Crop::resolve(color_planes.width, color_planes.height, self.clap);
+        let pixel_data = color_planes.region_pixels(
+            crop,
+            resolved_cicp,
+            alpha_planes,
+            alpha_full_range,
+            self.alpha_clap,
+        )?;
 
         let color_channels = if color_planes.layout == YuvLayout::Monochrome {
             1
@@ -648,8 +645,8 @@ impl AvisAnimation {
         };
         converter.convert_frame(
             pixel_slice,
-            color_planes.width,
-            color_planes.height,
+            crop.width,
+            crop.height,
             target_w,
             target_h,
             self.limits,

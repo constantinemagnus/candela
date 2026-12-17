@@ -14,7 +14,7 @@ use super::pipeline::{
 use crate::color::{HDR_REFERENCE_WHITE_NITS, SourceIntensityTarget};
 use crate::decode::{DecodeError, DecodeLimits, LinearUnit};
 use crate::metadata::{parse_exif, parse_xmp};
-use crate::units::u64_from_usize;
+use crate::units::{u64_from_usize, usize_from_u32};
 
 pub(super) fn decode(
     bytes: &[u8],
@@ -39,7 +39,7 @@ pub(super) fn decode(
         intensity_target,
         exif_raw,
         xmp_raw,
-    } = extract_header_metadata(reader.info())?;
+    } = extract_header_metadata(reader.info(), bytes, limits)?;
     let orientation = exif_raw
         .as_deref()
         .map_or_else(Default::default, extract_exif_orientation);
@@ -67,13 +67,7 @@ pub(super) fn decode(
         .map_err(|error| png_error(error, limits))?;
     buf.truncate(output_info.buffer_size());
 
-    // Re-check EXIF/XMP in case chunks appeared between IHDR and the frame end.
-    let exif_raw = exif_raw.or_else(|| reader.info().exif_metadata.as_deref().map(Vec::from));
     let xmp_raw = xmp_raw.or_else(|| extract_xmp_chunk(reader.info()));
-
-    let orientation = exif_raw
-        .as_deref()
-        .map_or(orientation, extract_exif_orientation);
     let exif = exif_raw
         .as_deref()
         .map(|raw| parse_exif(strip_exif_prefix(raw), 0));
@@ -164,8 +158,10 @@ pub(super) struct PngHeaderMetadata {
 /// `cICP` > `iCCP` > `sRGB` > `gAMA` + `cHRM` > default sRGB.
 pub(super) fn extract_header_metadata(
     info: &png::Info<'_>,
+    bytes: &[u8],
+    limits: DecodeLimits,
 ) -> Result<PngHeaderMetadata, DecodeError> {
-    let exif_raw = info.exif_metadata.as_deref().map(Vec::from);
+    let exif_raw = png_exif(info, bytes, limits);
     let xmp_raw = extract_xmp_chunk(info);
 
     if let Some(cicp) = info.coding_independent_code_points {
@@ -174,23 +170,19 @@ pub(super) fn extract_header_metadata(
             cicp.transfer_function,
             cicp.matrix_coefficients,
             cicp.is_video_full_range_image,
-        )?;
-        let mdcv_nits = info
-            .mastering_display_color_volume
-            .filter(|mdcv| mdcv.max_luminance > 0)
-            .map(|mdcv| f64::from(mdcv.max_luminance) / 10_000.0);
-        let clli_nits = info
-            .content_light_level
-            .filter(|clli| clli.max_content_light_level > 0)
-            .map(|clli| f64::from(clli.max_content_light_level) / 10_000.0);
-        let intensity_target =
-            resolve_hdr_intensity_target(cicp.transfer_function, mdcv_nits, clli_nits);
-        return Ok(PngHeaderMetadata {
-            color,
-            intensity_target,
-            exif_raw,
-            xmp_raw,
-        });
+        );
+        match color {
+            Ok(color) => {
+                return Ok(PngHeaderMetadata {
+                    color,
+                    intensity_target: png_intensity_target(info, cicp.transfer_function),
+                    exif_raw,
+                    xmp_raw,
+                });
+            }
+            Err(error) if info.icc_profile.is_none() => return Err(error),
+            Err(_) => {} // An unsupported cICP tuple cannot override iCCP.
+        }
     }
 
     if let Some(icc) = &info.icc_profile {
@@ -270,6 +262,18 @@ pub(super) fn extract_header_metadata(
     })
 }
 
+fn png_intensity_target(info: &png::Info<'_>, transfer: u8) -> SourceIntensityTarget {
+    let mdcv_nits = info
+        .mastering_display_color_volume
+        .filter(|mdcv| mdcv.max_luminance > 0)
+        .map(|mdcv| f64::from(mdcv.max_luminance) / 10_000.0);
+    let clli_nits = info
+        .content_light_level
+        .filter(|clli| clli.max_content_light_level > 0)
+        .map(|clli| f64::from(clli.max_content_light_level) / 10_000.0);
+    resolve_hdr_intensity_target(transfer, mdcv_nits, clli_nits)
+}
+
 fn extract_xmp_chunk(info: &png::Info<'_>) -> Option<Vec<u8>> {
     for chunk in &info.utf8_text {
         if chunk.keyword == "XML:com.adobe.xmp"
@@ -288,4 +292,58 @@ fn png_error(error: png::DecodingError, limits: DecodeLimits) -> DecodeError {
         },
         other => DecodeError::Decoder(Box::new(other)),
     }
+}
+
+fn png_exif(info: &png::Info<'_>, bytes: &[u8], limits: DecodeLimits) -> Option<Vec<u8>> {
+    let max_exif = limits
+        .memory_ceiling_bytes
+        .min(crate::metadata::MAX_METADATA_BYTES);
+    info
+        .exif_metadata
+        .as_deref()
+        .filter(|raw| raw.len() <= max_exif)
+        .map(Vec::from)
+        .or_else(|| find_png_exif_chunk(bytes, max_exif))
+}
+
+/// Scans PNG chunk framing for an `eXIf` chunk (including post-IDAT `eXIf`).
+fn find_png_exif_chunk(bytes: &[u8], max_bytes: usize) -> Option<Vec<u8>> {
+    if bytes.len() < 8 || !bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return None;
+    }
+    let mut pos = 8_usize;
+    while pos.saturating_add(12) <= bytes.len() {
+        let len = usize_from_u32(u32::from_be_bytes([
+            bytes[pos],
+            bytes[pos + 1],
+            bytes[pos + 2],
+            bytes[pos + 3],
+        ]));
+        let chunk_type = &bytes[pos + 4..pos + 8];
+        let data_start = pos + 8;
+        let data_end = data_start.checked_add(len)?;
+        let next_pos = data_end.checked_add(4)?;
+        if next_pos > bytes.len() {
+            return None;
+        }
+        if chunk_type == b"eXIf" {
+            if len > max_bytes {
+                return None;
+            }
+            return Some(bytes[data_start..data_end].to_vec());
+        }
+        if chunk_type == b"IEND" {
+            break;
+        }
+        pos = next_pos;
+    }
+    None
+}
+
+#[test]
+fn trailing_exif_obeys_chunk_bounds_and_budget() {
+    let png = b"\x89PNG\r\n\x1a\n\0\0\0\0IDAT\0\0\0\0\0\0\0\x04eXIfdata\0\0\0\0";
+    assert_eq!(find_png_exif_chunk(png, 4), Some(b"data".to_vec()));
+    assert_eq!(find_png_exif_chunk(png, 3), None);
+    assert_eq!(find_png_exif_chunk(&png[..png.len() - 1], 4), None);
 }

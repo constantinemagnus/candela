@@ -15,14 +15,16 @@ use super::gain_map::{
     AlternateColor, GainMapCandidate, GainMapMetadata, GainMapPixels, parse_tmap_payload,
 };
 use super::isobmff::{
-    AvifContainer, AvisSequence, ContentLightLevel, MasteringDisplay, NclxColor, has_moov_box,
+    AvifContainer, AvisSequence, CleanAperture, Crop, ContentLightLevel, MasteringDisplay, NclxColor, has_moov_box,
     strip_isobmff_exif_header,
 };
 use super::pipeline::{
-    AlphaMode, ColorSpec, Orientation, Primaries, RawImage, allocate_vec,
+    AlphaMode, ColorSpec, Orientation, PixelData, Primaries, RawImage, allocate_vec,
     resolve_hdr_intensity_target, validate_image_memory,
 };
-use super::yuv::{AlphaPlane, PlaneRef, YuvFrame, YuvLayout, YuvMatrix, yuv_to_pixel_data};
+use super::yuv::{
+    AlphaPlane, PlaneRef, YuvFrame, YuvLayout, YuvMatrix, yuv_region, yuv_to_pixel_data,
+};
 use crate::color::SourceIntensityTarget;
 use crate::decode::{DecodeError, DecodeLimits, GainMapSkipReason};
 use crate::metadata::{parse_exif, parse_xmp};
@@ -107,23 +109,15 @@ fn decode_still_container<'a>(
 
     let (container_nclx, container_icc) = container.item_color_boxes(primary.color_id);
     let resolved_cicp = resolve_cicp(container_nclx, color_planes.bitstream_cicp);
-    let yuv_matrix = resolve_yuv_matrix(color_planes.layout, resolved_cicp.matrix)?;
-    let pixels = yuv_to_pixel_data(&YuvFrame {
-        width,
-        height,
-        bit_depth: color_planes.bit_depth,
-        layout: color_planes.layout,
-        matrix: yuv_matrix,
-        full_range: resolved_cicp.full_range,
-        y: color_planes.y_ref(),
-        u: color_planes.u_ref(),
-        v: color_planes.v_ref(),
-        alpha: alpha_planes.as_ref().map(|a| AlphaPlane {
-            plane: a.y_ref(),
-            bit_depth: a.bit_depth,
-            full_range: alpha_full_range,
-        }),
-    })?;
+    let crop = Crop::resolve(width, height, container.item_clap(primary.color_id));
+    let pixels = color_planes.region_pixels(
+        crop,
+        resolved_cicp,
+        alpha_planes.as_ref(),
+        alpha_full_range,
+        alpha_link.and_then(|(id, _)| container.item_clap(id)),
+    )?;
+    let (width, height) = (crop.width, crop.height);
 
     let (color, intensity_target) = resolve_color_and_target(
         container.item_clli(primary.color_id),
@@ -219,23 +213,15 @@ fn decode_avis_first_frame<'a>(
     };
 
     let resolved_cicp = resolve_cicp(color_track.nclx, color_planes.bitstream_cicp);
-    let yuv_matrix = resolve_yuv_matrix(color_planes.layout, resolved_cicp.matrix)?;
-    let pixels = yuv_to_pixel_data(&YuvFrame {
-        width,
-        height,
-        bit_depth: color_planes.bit_depth,
-        layout: color_planes.layout,
-        matrix: yuv_matrix,
-        full_range: resolved_cicp.full_range,
-        y: color_planes.y_ref(),
-        u: color_planes.u_ref(),
-        v: color_planes.v_ref(),
-        alpha: alpha_planes.as_ref().map(|a| AlphaPlane {
-            plane: a.y_ref(),
-            bit_depth: a.bit_depth,
-            full_range: alpha_full_range,
-        }),
-    })?;
+    let crop = Crop::resolve(width, height, color_track.clap);
+    let pixels = color_planes.region_pixels(
+        crop,
+        resolved_cicp,
+        alpha_planes.as_ref(),
+        alpha_full_range,
+        sequence.alpha_track.as_ref().and_then(|track| track.clap),
+    )?;
+    let (width, height) = (crop.width, crop.height);
 
     let (color, intensity_target) = resolve_color_and_target(
         color_track.clli,
@@ -613,6 +599,71 @@ pub(super) struct DecodedPlanes {
 }
 
 impl DecodedPlanes {
+    fn cropped_luma(&self, crop: Crop) -> Result<PlaneRef<'_>, DecodeError> {
+        if crop
+            .x
+            .checked_add(crop.width)
+            .is_none_or(|end| end > self.width)
+            || crop
+                .y
+                .checked_add(crop.height)
+                .is_none_or(|end| end > self.height)
+        {
+            return Err(avif_err("clean aperture outside decoded picture"));
+        }
+        let bytes_per_sample = if self.bit_depth > 8 { 2 } else { 1 };
+        let offset =
+            usize_from_u32(crop.y) * self.y_stride + usize_from_u32(crop.x) * bytes_per_sample;
+        Ok(PlaneRef {
+            bytes: &self.y[offset..],
+            stride_bytes: self.y_stride,
+            width: crop.width,
+            height: crop.height,
+        })
+    }
+
+    pub(super) fn region_pixels(
+        &self,
+        crop: Crop,
+        cicp: BitstreamCicp,
+        alpha: Option<&Self>,
+        alpha_full_range: bool,
+        alpha_clap: Option<CleanAperture>,
+    ) -> Result<PixelData, DecodeError> {
+        let alpha = if let Some(a) = alpha {
+            let region = if alpha_clap.is_some() {
+                Crop::resolve(a.width, a.height, alpha_clap)
+            } else {
+                crop
+            };
+            if (region.width, region.height) != (crop.width, crop.height) {
+                return Err(avif_err("alpha aperture dimensions do not match color"));
+            }
+            Some(AlphaPlane {
+                plane: a.cropped_luma(region)?,
+                bit_depth: a.bit_depth,
+                full_range: alpha_full_range,
+            })
+        } else {
+            None
+        };
+        yuv_region(
+            &YuvFrame {
+                width: crop.width,
+                height: crop.height,
+                bit_depth: self.bit_depth,
+                layout: self.layout,
+                matrix: resolve_yuv_matrix(self.layout, cicp.matrix)?,
+                full_range: cicp.full_range,
+                y: self.cropped_luma(crop)?,
+                u: self.u_ref(),
+                v: self.v_ref(),
+                alpha,
+            },
+            (usize_from_u32(crop.x), usize_from_u32(crop.y)),
+        )
+    }
+
     pub(super) fn y_ref(&self) -> PlaneRef<'_> {
         PlaneRef {
             bytes: &self.y,

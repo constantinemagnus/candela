@@ -3541,3 +3541,104 @@ fn radiance_rejects_bad_runs_and_excess_memory() {
         matches!(super::hdr::decode(header, small, None), Err(DecodeError::OutputMemoryLimit { required, limit: 32 }) if required >= 128)
     );
 }
+
+#[test]
+fn unsupported_png_cicp_uses_display_p3_iccp() {
+    let profile = ColorProfile::new_display_p3().encode().expect("P3 profile");
+    let mut iccp = b"P3\0\0".to_vec();
+    iccp.extend_from_slice(&zlib_stored(&profile));
+    let bytes = encode_png(
+        1,
+        1,
+        PngColorType::Rgb,
+        BitDepth::Eight,
+        &[255, 0, 0],
+        &[(*b"cICP", vec![10, 17, 0, 1]), (*b"iCCP", iccp)],
+    );
+    let decoded = decode_memory(&bytes, limits()).expect("ICC fallback");
+    assert!(matches!(
+        decoded.metadata.color_encoding,
+        SourceColorEncoding::Icc { .. }
+    ));
+    assert_near(canonical_pixel(&decoded, 0, 0)[0], 0.7538, 0.001, "P3 red");
+}
+
+#[test]
+fn narrow_png_preserves_linear_footroom_and_hlg_headroom() {
+    let scene = crate::color::hlg_inverse_oetf(230.0 / 219.0);
+    let hlg =
+        scene.powf(crate::color::hlg_system_gamma(1000.0)) * 1000.0 / HDR_REFERENCE_WHITE_NITS;
+    for (transfer, code, expected) in [(8, 0, -16.0 / 219.0), (18, 246, hlg)] {
+        let bytes = encode_png(
+            1,
+            1,
+            PngColorType::Rgb,
+            BitDepth::Eight,
+            &[code; 3],
+            &[(*b"cICP", vec![9, transfer, 0, 0])],
+        );
+        let decoded = decode_memory(&bytes, limits()).expect("narrow PNG");
+        assert_near(
+            coarse_pixel(&decoded, 0, 0)[0],
+            expected,
+            0.0001,
+            "expanded signal",
+        );
+    }
+}
+
+#[test]
+fn tiff_gray_multiband_respects_associated_and_straight_alpha() {
+    use tiff::tags::ExtraSamples;
+    for (kind, gray) in [
+        (ExtraSamples::AssociatedAlpha, 128),
+        (ExtraSamples::UnassociatedAlpha, 255),
+    ] {
+        let mut bytes = Vec::new();
+        {
+            let mut encoder =
+                tiff::encoder::TiffEncoder::new(Cursor::new(&mut bytes)).expect("TIFF");
+            let mut image = encoder
+                .new_image::<tiff::encoder::colortype::Gray8>(1, 1)
+                .expect("gray");
+            image.extra_samples(&[kind]).expect("alpha");
+            image.write_data(&[gray, 128]).expect("gray + alpha");
+        }
+        let decoded = decode_memory(&bytes, limits()).expect("two samples");
+        for channel in canonical_pixel(&decoded, 0, 0) {
+            assert_near(channel, 128.0 / 255.0, 0.0005, "associated white");
+        }
+    }
+}
+
+#[test]
+fn avif_item_clap_selects_right_column_before_rotation() {
+    let mut builder = TestAvifBuilder::new(1);
+    let size = builder.add_prop(box_ispe(4, 2));
+    let payload: Vec<u8> = [1_i32, 1, 2, 1, 3, 2, 0, 1]
+        .into_iter()
+        .flat_map(i32::to_be_bytes)
+        .collect();
+    let aperture = builder.add_prop(mp4_box(*b"clap", &payload));
+    let rotation = builder.add_prop(box_irot(3));
+    builder.add_item(
+        1,
+        *b"av01",
+        AV1_QUADRANTS_4X2.to_vec(),
+        vec![size, aperture, rotation],
+    );
+    let decoded = decode_memory(&builder.build(), limits()).expect("AVIF clap");
+    assert_eq!((decoded.width, decoded.height), (2, 1));
+    assert_near(
+        canonical_pixel(&decoded, 0, 0)[0],
+        1.0,
+        0.001,
+        "bottom right white",
+    );
+    assert_near(
+        canonical_pixel(&decoded, 1, 0)[1],
+        0.9195,
+        0.001,
+        "top right green",
+    );
+}

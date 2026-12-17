@@ -1281,7 +1281,17 @@ impl ColorProcessor {
         if let Some((offset, scale)) = narrow_range {
             value = (value - offset) * scale;
         }
-        if self.clamp_to_nominal_range {
+        // Expanded linear and HLG signals have valid values outside nominal range.
+        if self.clamp_to_nominal_range
+            && !(narrow_range.is_some()
+                && matches!(
+                    self.kind,
+                    ColorTransformKind::Direct {
+                        transfer: TransferSpec::Linear | TransferSpec::Hlg,
+                        ..
+                    }
+                ))
+        {
             value = value.clamp(0.0, 1.0);
         }
         if unpremultiply {
@@ -1855,7 +1865,10 @@ pub(super) fn pack_premultiplied(rgb: &[f32; 3], alpha: f32) -> Result<Canonical
     pack_already_premultiplied(&premul, alpha)
 }
 
-fn pack_already_premultiplied(rgb: &[f32; 3], alpha: f32) -> Result<CanonicalPixel, DecodeError> {
+pub(super) fn pack_already_premultiplied(
+    rgb: &[f32; 3],
+    alpha: f32,
+) -> Result<CanonicalPixel, DecodeError> {
     let [red, green, blue] = rgb.map(half::f16::from_f32);
     let pixel = [red, green, blue, half::f16::from_f32(alpha)];
     if pixel.iter().all(|value| value.is_finite()) {
@@ -1876,18 +1889,18 @@ pub(super) fn measured_source_peak(observed_peak_linear: f32) -> SourceIntensity
         .expect("measured peaks lie between reference white and 10,000 nits")
 }
 
-struct PixelStats {
+pub(super) struct PixelStats {
     peak: f32,
     histogram: Histogram,
 }
 
 impl PixelStats {
-    const EMPTY: Self = Self {
+    pub(super) const EMPTY: Self = Self {
         peak: 0.0,
         histogram: [0; HISTOGRAM_BINS],
     };
 
-    fn add(&mut self, rgb: &[f32; 3]) {
+    pub(super) fn add(&mut self, rgb: &[f32; 3]) {
         // Negative/NaN channels fold against 0.0 so `value` is always >= 0.0.
         let value = rgb.iter().copied().fold(0.0_f32, f32::max);
         let value = if value.is_finite() { value } else { 0.0 };
@@ -1895,7 +1908,7 @@ impl PixelStats {
         self.histogram[histogram_bin(value)] += 1;
     }
 
-    fn merge(mut self, other: &Self) -> Self {
+    pub(super) fn merge(mut self, other: &Self) -> Self {
         self.peak = self.peak.max(other.peak);
         for (count, other) in self.histogram.iter_mut().zip(other.histogram) {
             *count += other;
@@ -1903,7 +1916,7 @@ impl PixelStats {
         self
     }
 
-    fn presentation_peak(&self) -> f32 {
+    pub(super) fn presentation_peak(&self) -> f32 {
         let glints = self.histogram.iter().sum::<u64>() / 10_000;
         let mut brighter = 0;
         for (bin, count) in self.histogram.iter().enumerate().rev() {
@@ -1996,13 +2009,15 @@ impl<'a> BandPreview<'a> {
 
     /// Accumulates an already-premultiplied linear pixel into the straight-alpha
     /// coarse preview without unpremultiplying before downsampling.
+    // The uploader multiplies straight f32 by alpha before rounding to f16.
+    // Clamping the quotient to f16 here would lose energy at very small alpha.
     fn add_premultiplied(&mut self, position: usize, premul_rgb: &[f32; 3], alpha: f32) {
         if self.downsample == 1 {
             self.preview[position] = if alpha > 0.0 {
                 [
-                    sanitize_for_f16(premul_rgb[0] / alpha),
-                    sanitize_for_f16(premul_rgb[1] / alpha),
-                    sanitize_for_f16(premul_rgb[2] / alpha),
+                    sanitize_float(premul_rgb[0] / alpha),
+                    sanitize_float(premul_rgb[1] / alpha),
+                    sanitize_float(premul_rgb[2] / alpha),
                     alpha,
                 ]
             } else {
@@ -2361,14 +2376,15 @@ impl FrameColorConverter {
             .checked_mul(out_width)
             .ok_or(DecodeError::SizeOverflow)?;
 
-        let peak_linear = canonical
+        let stats = canonical
             .par_chunks_mut(band_pixels)
             .enumerate()
-            .map(|(band, dst_band)| -> Result<f32, DecodeError> {
+            .map(|(band, dst_band)| -> Result<PixelStats, DecodeError> {
                 let start_row = band * rows_per_band;
                 self.convert_band_pixels(
                     pixels,
                     dst_band,
+                    pack_premultiplied,
                     start_row,
                     out_width,
                     out_height,
@@ -2377,15 +2393,9 @@ impl FrameColorConverter {
                     alpha_channel,
                 )
             })
-            .try_reduce(|| 0.0_f32, |left, right| Ok(left.max(right)))?;
+            .try_reduce(|| PixelStats::EMPTY, |left, right| Ok(left.merge(&right)))?;
 
-        #[expect(clippy::cast_possible_truncation)] // Source peak in nits fits f32 cleanly.
-        let source_peak_nits = if self.source_dynamic_range == SourceDynamicRange::Sdr {
-            HDR_REFERENCE_WHITE_NITS
-        } else {
-            measured_source_peak(peak_linear).nits() as f32
-        };
-
+        let source_peak_nits = self.frame_peak(&stats);
         let final_pixels = if target_w != out_w || target_h != out_h {
             downscale_canonical_rgba16f(&canonical, out_w, out_h, target_w, target_h, limits)?
         } else {
@@ -2394,18 +2404,52 @@ impl FrameColorConverter {
         Ok((canonical_to_rgba16f_bytes(&final_pixels, limits)?, source_peak_nits))
     }
 
-    #[expect(clippy::too_many_arguments)]
-    fn convert_band_pixels(
+    // APNG composites in source order and applies orientation only to the finished canvas.
+    pub(super) fn linear_row(
         &self,
         pixels: PixelSlice<'_>,
-        dst_band: &mut [CanonicalPixel],
+        row: &mut [[f32; 4]],
+    ) -> Result<(), DecodeError> {
+        let width = row.len();
+        self.convert_band_pixels(
+            pixels,
+            row,
+            |rgb, alpha| {
+                let [r, g, b] = premultiply(rgb, alpha);
+                Ok([r, g, b, alpha])
+            },
+            0,
+            width,
+            1,
+            width,
+            self.alpha == AlphaMode::Opaque,
+            self.color_channels,
+        )?;
+        Ok(())
+    }
+
+    pub(super) fn frame_peak(&self, stats: &PixelStats) -> f32 {
+        #[expect(clippy::cast_possible_truncation)]
+        if self.source_dynamic_range == SourceDynamicRange::Sdr {
+            HDR_REFERENCE_WHITE_NITS
+        } else {
+            measured_source_peak(stats.presentation_peak()).nits() as f32
+        }
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn convert_band_pixels<T>(
+        &self,
+        pixels: PixelSlice<'_>,
+        dst_band: &mut [T],
+        pack: fn(&[f32; 3], f32) -> Result<T, DecodeError>,
         start_row: usize,
         out_width: usize,
         out_height: usize,
         src_width: usize,
         opaque: bool,
         alpha_channel: usize,
-    ) -> Result<f32, DecodeError> {
+    ) -> Result<PixelStats, DecodeError> {
         match &self.processor.kind {
             ColorTransformKind::Direct {
                 transfer,
@@ -2415,6 +2459,7 @@ impl FrameColorConverter {
             } => self.convert_band_pixels_direct(
                 pixels,
                 dst_band,
+                pack,
                 start_row,
                 out_width,
                 out_height,
@@ -2433,6 +2478,7 @@ impl FrameColorConverter {
             } => self.convert_band_pixels_cms(
                 pixels,
                 dst_band,
+                pack,
                 start_row,
                 out_width,
                 out_height,
@@ -2448,10 +2494,11 @@ impl FrameColorConverter {
     }
 
     #[expect(clippy::too_many_arguments)]
-    fn convert_band_pixels_direct(
+    fn convert_band_pixels_direct<T>(
         &self,
         pixels: PixelSlice<'_>,
-        dst_band: &mut [CanonicalPixel],
+        dst_band: &mut [T],
+        pack: fn(&[f32; 3], f32) -> Result<T, DecodeError>,
         start_row: usize,
         out_width: usize,
         out_height: usize,
@@ -2461,8 +2508,8 @@ impl FrameColorConverter {
         transfer: TransferSpec,
         matrix: Option<&[[f32; 3]; 3]>,
         narrow_range: bool,
-    ) -> Result<f32, DecodeError> {
-        let mut peak = 0.0_f32;
+    ) -> Result<PixelStats, DecodeError> {
+        let mut stats = PixelStats::EMPTY;
         let narrow_params = narrow_range.then(|| pixels.narrow_range_params());
         let unpremultiply = self.processor.associated;
         for (pos_in_band, dst) in dst_band.iter_mut().enumerate() {
@@ -2514,21 +2561,19 @@ impl FrameColorConverter {
             }
             self.processor.normalize(&mut rgb);
             if alpha > 0.0 {
-                let max_channel = rgb.iter().copied().fold(0.0_f32, f32::max);
-                if max_channel.is_finite() {
-                    peak = peak.max(max_channel);
-                }
+                stats.add(&rgb);
             }
-            *dst = pack_premultiplied(&rgb, alpha)?;
+            *dst = pack(&rgb, alpha)?;
         }
-        Ok(peak)
+        Ok(stats)
     }
 
     #[expect(clippy::too_many_arguments)]
-    fn convert_band_pixels_cms(
+    fn convert_band_pixels_cms<T>(
         &self,
         pixels: PixelSlice<'_>,
-        dst_band: &mut [CanonicalPixel],
+        dst_band: &mut [T],
+        pack: fn(&[f32; 3], f32) -> Result<T, DecodeError>,
         start_row: usize,
         out_width: usize,
         out_height: usize,
@@ -2539,8 +2584,8 @@ impl FrameColorConverter {
         input_channels: usize,
         input_range: Option<&RangeInclusive<f32>>,
         narrow_range: bool,
-    ) -> Result<f32, DecodeError> {
-        let mut peak = 0.0_f32;
+    ) -> Result<PixelStats, DecodeError> {
+        let mut stats = PixelStats::EMPTY;
         let narrow_params = narrow_range.then(|| pixels.narrow_range_params());
         let unpremultiply = self.processor.associated;
         let scratch_pixels = dst_band.len().min(CHUNK_PIXELS);
@@ -2610,15 +2655,12 @@ impl FrameColorConverter {
                 let mut rgb = *rgb_slice;
                 self.processor.normalize(&mut rgb);
                 if alpha > 0.0 {
-                    let max_channel = rgb.iter().copied().fold(0.0_f32, f32::max);
-                    if max_channel.is_finite() {
-                        peak = peak.max(max_channel);
-                    }
+                    stats.add(&rgb);
                 }
-                *dst = pack_premultiplied(&rgb, alpha)?;
+                *dst = pack(&rgb, alpha)?;
             }
         }
-        Ok(peak)
+        Ok(stats)
     }
 }
 
@@ -2721,4 +2763,65 @@ pub(super) fn canonical_to_rgba16f_bytes(
         }
     }
     Ok(bytes)
+}
+
+#[test]
+fn coarse_associated_pixels_are_straight_until_upload() {
+    for (alpha, energy) in [(0.5, 0.25), (0.00001, 2.0)] {
+        let mut pixel = [[0.0; 4]];
+        let mut band = BandPreview::new(&mut pixel, 1, 1, false).expect("preview");
+        band.add_premultiplied(0, &[energy; 3], alpha);
+        assert_eq!(
+            pixel[0],
+            [energy / alpha, energy / alpha, energy / alpha, alpha]
+        );
+        assert_eq!(
+            half::f16::from_f32(pixel[0][0] * pixel[0][3]).to_f32(),
+            energy
+        );
+    }
+}
+
+#[test]
+fn downsampled_associated_preview_applies_alpha_once() {
+    let mut pixel = [[0.0; 4]];
+    let mut band = BandPreview::new(&mut pixel, 2, 2, false).expect("preview");
+    band.add_premultiplied(0, &[0.5, 0.0, 0.0], 0.5);
+    band.add_premultiplied(1, &[0.0, 0.25, 0.0], 0.25);
+    band.finish(1);
+    assert_eq!(pixel[0], [2.0 / 3.0, 1.0 / 3.0, 0.0, 0.375]);
+    assert_eq!(pixel[0][0] * pixel[0][3], 0.25);
+    assert_eq!(pixel[0][1] * pixel[0][3], 0.125);
+}
+
+#[test]
+fn animation_converter_filters_pq_glints_before_downscaling() {
+    let converter = FrameColorConverter::new(
+        ColorSpec::from_cicp(9, 16, 0, true).expect("PQ"),
+        AlphaMode::Opaque,
+        Orientation::Identity,
+        resolve_hdr_intensity_target(16, None, None),
+        None,
+        3,
+        true,
+    )
+    .expect("frame converter");
+    let mut samples = vec![0; 10_000 * 3];
+    samples[..3].fill(255);
+    let (bytes, peak) = converter
+        .convert_frame(
+            PixelSlice::U8 {
+                samples: &samples,
+                channels: 3,
+            },
+            100,
+            100,
+            1,
+            1,
+            DecodeLimits::from_memory_ceiling_mib(64),
+        )
+        .expect("downscale");
+    assert_eq!(peak, HDR_REFERENCE_WHITE_NITS);
+    let red = half::f16::from_le_bytes([bytes[0], bytes[1]]).to_f32();
+    assert!((red - 1.0 / HDR_REFERENCE_WHITE_NITS).abs() < 0.00001);
 }

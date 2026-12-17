@@ -970,13 +970,15 @@ fn build_hdrgm_metadata(acc: &HdrgmAccumulator) -> Result<GainMapMetadata, Reaso
         None => [1.0 / 64.0; 3],
     };
     let capacity_min = acc.hdr_capacity_min.unwrap_or(0.0);
-    let capacity_max = acc
-        .hdr_capacity_max
-        .unwrap_or_else(|| gain_max[0].max(gain_max[1]).max(gain_max[2]));
+    let capacity_max = acc.hdr_capacity_max.ok_or(Reason::Malformed)?;
     if !capacity_min.is_finite()
         || !capacity_max.is_finite()
         || capacity_min < 0.0
-        || capacity_max < 0.0
+        || capacity_max <= capacity_min
+        || sdr_offsets
+            .iter()
+            .chain(&hdr_offsets)
+            .any(|&offset| offset < 0.0)
     {
         return Err(Reason::Malformed);
     }
@@ -1379,5 +1381,24 @@ fn decode_makernote_number(
             value.is_finite().then_some(value)
         }
         _ => None,
+    }
+}
+
+#[test]
+fn ultra_hdr_rejects_invalid_capacity_and_offsets() {
+    for attributes in [
+        "",
+        r#"g:HDRCapacityMax="1" g:HDRCapacityMin="1""#,
+        r#"g:HDRCapacityMax="1" g:HDRCapacityMin="2""#,
+        r#"g:HDRCapacityMax="2" g:OffsetSDR="-0.01""#,
+        r#"g:HDRCapacityMax="2" g:OffsetHDR="-0.01""#,
+    ] {
+        let xml = format!(
+            r#"<x xmlns:g="http://ns.adobe.com/hdr-gain-map/1.0/" g:Version="1.0" g:GainMapMax="2" {attributes}/>"#
+        );
+        assert!(
+            matches!(parse_hdrgm_xmp(xml.as_bytes()), Err(Reason::Malformed)),
+            "{attributes}"
+        );
     }
 }

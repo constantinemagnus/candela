@@ -220,6 +220,15 @@ fn yuv_err(message: impl Into<String>) -> DecodeError {
 /// [`PixelData`] (`U8` for 8-bit, `U16` normalized to full `0..=65_535` for
 /// 10/12-bit).
 pub(super) fn yuv_to_pixel_data(frame: &YuvFrame<'_>) -> Result<PixelData, DecodeError> {
+    yuv_region(frame, (0, 0))
+}
+
+// Offsets are in luma pixels. Add them before subsampling to preserve odd crop phase.
+pub(super) fn yuv_region(
+    frame: &YuvFrame<'_>,
+    origin: (usize, usize),
+) -> Result<PixelData, DecodeError> {
+    let (left, top) = origin;
     if frame.width == 0 || frame.height == 0 {
         return Err(DecodeError::InvalidDimensions {
             width: frame.width,
@@ -269,9 +278,9 @@ pub(super) fn yuv_to_pixel_data(frame: &YuvFrame<'_>) -> Result<PixelData, Decod
     if output_u16 {
         let mut out = allocate_vec::<u16>(sample_count, false)?;
         for dy in 0..height {
-            let cy = chroma_coord(dy, frame.layout, true);
+            let cy = chroma_coord(top + dy, frame.layout, true);
             for dx in 0..width {
-                let cx = chroma_coord(dx, frame.layout, false);
+                let cx = chroma_coord(left + dx, frame.layout, false);
                 let y_raw = f32::from(frame.y.sample_u16(dx, dy, high_bit_depth));
                 let u_raw = f32::from(u_plane.sample_u16(cx, cy, high_bit_depth));
                 let v_raw = f32::from(v_plane.sample_u16(cx, cy, high_bit_depth));
@@ -292,9 +301,9 @@ pub(super) fn yuv_to_pixel_data(frame: &YuvFrame<'_>) -> Result<PixelData, Decod
     } else {
         let mut out = allocate_vec::<u8>(sample_count, false)?;
         for dy in 0..height {
-            let cy = chroma_coord(dy, frame.layout, true);
+            let cy = chroma_coord(top + dy, frame.layout, true);
             for dx in 0..width {
-                let cx = chroma_coord(dx, frame.layout, false);
+                let cx = chroma_coord(left + dx, frame.layout, false);
                 let y_raw = f32::from(frame.y.sample_u16(dx, dy, false));
                 let u_raw = f32::from(u_plane.sample_u16(cx, cy, false));
                 let v_raw = f32::from(v_plane.sample_u16(cx, cy, false));

@@ -26,7 +26,7 @@ use crate::color::{
 };
 use crate::decode::decoders::pipeline::{
     AlphaMode, allocate_vec, canonical_to_rgba16f_bytes, checked_pixel_count,
-    downscale_canonical_rgba16f, finite_alpha, input_range, measured_source_peak,
+    downscale_canonical_rgba16f, finite_alpha, input_range, PixelStats, measured_source_peak,
     pack_premultiplied, profile_error, profile_intent, supported_input_range, validate_dimensions,
 };
 use crate::decode::{CANONICAL_BYTES_PER_PIXEL, CanonicalPixel, DecodeError, DecodeLimits};
@@ -294,9 +294,9 @@ impl JxlColorConverter {
         }
         let channels = self.input_channels();
         let opaque = self.alpha_mode == AlphaMode::Opaque;
-        let peak_linear = pixels
+        let stats = pixels
             .par_chunks_mut(CHUNK_PIXELS)
-            .map(|chunk| -> Result<f32, DecodeError> {
+            .map(|chunk| -> Result<PixelStats, DecodeError> {
                 let mut input = allocate_vec::<f32>(chunk.len() * channels, false)?;
                 let mut output = allocate_vec::<f32>(chunk.len() * 3, false)?;
                 for (pixel, samples) in chunk.iter().zip(input.chunks_exact_mut(channels)) {
@@ -318,7 +318,7 @@ impl JxlColorConverter {
                 } else {
                     output.copy_from_slice(&input);
                 }
-                let mut chunk_peak = 0.0_f32;
+                let mut stats = PixelStats::EMPTY;
                 for (pixel, rgb_slice) in chunk.iter_mut().zip(output.as_chunks::<3>().0) {
                     let mut rgb = *rgb_slice;
                     self.normalize(&mut rgb);
@@ -328,22 +328,19 @@ impl JxlColorConverter {
                         finite_alpha(half::f16::from_bits(pixel[3]).to_f32())
                     };
                     if alpha > 0.0 {
-                        let max_ch = rgb.iter().copied().fold(0.0_f32, f32::max);
-                        if max_ch.is_finite() {
-                            chunk_peak = chunk_peak.max(max_ch);
-                        }
+                        stats.add(&rgb);
                     }
                     *pixel = pack_premultiplied(&rgb, alpha)?;
                 }
-                Ok(chunk_peak)
+                Ok(stats)
             })
-            .try_reduce(|| 0.0_f32, |left, right| Ok(left.max(right)))?;
+            .try_reduce(|| PixelStats::EMPTY, |left, right| Ok(left.merge(&right)))?;
 
         #[expect(clippy::cast_possible_truncation)] // Source peak in nits fits f32 cleanly.
         let source_peak_nits = if self.source.dynamic_range == SourceDynamicRange::Sdr {
             HDR_REFERENCE_WHITE_NITS
         } else {
-            measured_source_peak(peak_linear).nits() as f32
+            measured_source_peak(stats.presentation_peak()).nits() as f32
         };
         Ok(source_peak_nits)
     }

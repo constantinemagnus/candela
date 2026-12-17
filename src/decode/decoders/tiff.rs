@@ -26,15 +26,10 @@ pub(super) fn decode(
     limits: DecodeLimits,
     maximum_retained_bytes: Option<u64>,
 ) -> Result<RawImage<'_>, DecodeError> {
-    let mut tiff_limits = Limits::default();
-    tiff_limits.decoding_buffer_size = limits.memory_ceiling_bytes;
-    tiff_limits.ifd_value_size = limits.memory_ceiling_bytes.min(MAX_METADATA_BYTES);
-    tiff_limits.intermediate_buffer_size = limits.memory_ceiling_bytes;
-
     // `Decoder::new` opens IFD 0 (first page on multi-page TIFF).
     let mut decoder = Decoder::new(Cursor::new(bytes))
         .map_err(|error| tiff_error(error, limits))?
-        .with_limits(tiff_limits);
+        .with_limits(tiff_limits(limits));
 
     let (width, height) = decoder
         .dimensions()
@@ -50,12 +45,12 @@ pub(super) fn decode(
         .map_or(Orientation::Identity, Orientation::from_exif);
 
     let extra_samples = decoder.get_tag_u32_vec(Tag::ExtraSamples).ok();
-    let alpha_kind = match extra_samples.as_deref().and_then(|values| values.first()) {
-        // TIFF 6.0 §18: 1 = Associated alpha (premultiplied), 2 = Unassociated alpha.
-        Some(1) => AlphaMode::Associated,
-        _ => AlphaMode::Straight,
+    let color_type = grayscale_alpha_layout(color_type, extra_samples.as_deref(), &mut decoder);
+    let alpha_kind = if matches!(extra_samples.as_deref(), Some([1, ..])) {
+        AlphaMode::Associated
+    } else {
+        AlphaMode::Straight
     };
-
     let icc = decoder.get_tag_u8_vec(Tag::Unknown(TAG_ICC_PROFILE)).ok();
     let xmp = decoder
         .get_tag_u8_vec(Tag::Unknown(TAG_XMP))
@@ -136,6 +131,30 @@ pub(super) fn decode(
         clamp_to_nominal_range: !is_float,
         gain_map: None,
     })
+}
+
+// The TIFF decoder reports two-sample gray as Multiband even with explicit alpha.
+fn grayscale_alpha_layout(
+    color: ColorType,
+    extra: Option<&[u32]>,
+    decoder: &mut Decoder<Cursor<&[u8]>>,
+) -> ColorType {
+    if let ColorType::Multiband { bit_depth, num_samples: 2 } = color
+        && matches!(extra, Some([1 | 2]))
+        && matches!(decoder.get_tag_u32(Tag::PhotometricInterpretation), Ok(0 | 1))
+    {
+        ColorType::GrayA(bit_depth)
+    } else {
+        color
+    }
+}
+
+fn tiff_limits(limits: DecodeLimits) -> Limits {
+    let mut tiff = Limits::default();
+    tiff.decoding_buffer_size = limits.memory_ceiling_bytes;
+    tiff.ifd_value_size = limits.memory_ceiling_bytes.min(MAX_METADATA_BYTES);
+    tiff.intermediate_buffer_size = limits.memory_ceiling_bytes;
+    tiff
 }
 
 fn resolve_tiff_color(icc: Option<Vec<u8>>, is_cmyk: bool, is_float: bool) -> ColorSpec {

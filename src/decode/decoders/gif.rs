@@ -90,7 +90,9 @@ pub(super) fn decode(
         alpha: AlphaMode::Straight,
         is_cmyk: false,
         orientation: Orientation::Identity,
-        color: ColorSpec::srgb(),
+        color: decoder
+            .icc_profile()
+            .map_or_else(ColorSpec::srgb, |icc| ColorSpec::Icc(icc.to_vec())),
         intensity_target: SourceIntensityTarget::REFERENCE_WHITE,
         linear_unit: None,
         exif: None,

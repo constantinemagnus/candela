@@ -10,7 +10,7 @@ use gif::{ColorOutput, DecodeOptions, Decoder, DecodingError, DisposalMethod, Me
 use super::{AnimationFrame, AnimationInfo, LoopPolicy, clamp_gif_delay_cs};
 use crate::color::HDR_REFERENCE_WHITE_NITS;
 use crate::decode::decoders::pipeline::{
-    Primaries, allocate_vec, canonical_to_rgba16f_bytes, checked_pixel_count,
+    AlphaMode, ColorSpec, FrameColorConverter, Orientation, PixelSlice, Primaries, allocate_vec, canonical_to_rgba16f_bytes, checked_pixel_count,
     downscale_canonical_rgba16f, pack_premultiplied, srgb_eotf_f32, validate_dimensions,
 };
 use crate::decode::{CANONICAL_BYTES_PER_PIXEL, CanonicalPixel, DecodeError, DecodeLimits};
@@ -36,6 +36,7 @@ pub(super) struct GifAnimation {
     pending_disposal: Option<PendingDisposal>,
     next_index: u32,
     discovered_frame_count: Option<u32>,
+    icc_converter: Option<FrameColorConverter>,
     srgb_to_bt2020_lut: SrgbToBt2020Lut,
 }
 
@@ -98,6 +99,20 @@ impl GifAnimation {
         let decoder = create_gif_decoder(Arc::clone(&bytes), limits)?;
         let canvas = allocate_vec::<u8>(canvas_bytes, false)?;
         let srgb_to_bt2020_lut = SrgbToBt2020Lut::new()?;
+        let icc_converter = decoder
+            .icc_profile()
+            .map(|icc| {
+                FrameColorConverter::new(
+                    ColorSpec::Icc(icc.to_vec()),
+                    AlphaMode::Straight,
+                    Orientation::Identity,
+                    crate::color::SourceIntensityTarget::REFERENCE_WHITE,
+                    None,
+                    3,
+                    true,
+                )
+            })
+            .transpose()?;
         let info = AnimationInfo {
             source_width: canvas_w,
             source_height: canvas_h,
@@ -118,6 +133,7 @@ impl GifAnimation {
                 pending_disposal: None,
                 next_index: 0,
                 discovered_frame_count: None,
+                icc_converter,
                 srgb_to_bt2020_lut,
             },
         )))
@@ -188,25 +204,41 @@ impl GifAnimation {
         let index = self.next_index;
         self.next_index = self.next_index.saturating_add(1);
 
-        let canonical = self.srgb_to_bt2020_lut.convert_canvas(
-            &self.canvas,
-            self.canvas_w,
-            self.canvas_h,
-            self.limits,
-        )?;
-        let final_pixels = if target_w != self.canvas_w || target_h != self.canvas_h {
-            downscale_canonical_rgba16f(
-                &canonical,
+        let pixels = if let Some(converter) = &self.icc_converter {
+            converter
+                .convert_frame(
+                    PixelSlice::U8 {
+                        samples: &self.canvas,
+                        channels: 4,
+                    },
+                    self.canvas_w,
+                    self.canvas_h,
+                    target_w,
+                    target_h,
+                    self.limits,
+                )?
+                .0
+        } else {
+            let canonical = self.srgb_to_bt2020_lut.convert_canvas(
+                &self.canvas,
                 self.canvas_w,
                 self.canvas_h,
-                target_w,
-                target_h,
                 self.limits,
-            )?
-        } else {
-            canonical
+            )?;
+            let final_pixels = if target_w != self.canvas_w || target_h != self.canvas_h {
+                downscale_canonical_rgba16f(
+                    &canonical,
+                    self.canvas_w,
+                    self.canvas_h,
+                    target_w,
+                    target_h,
+                    self.limits,
+                )?
+            } else {
+                canonical
+            };
+            canonical_to_rgba16f_bytes(&final_pixels, self.limits)?
         };
-        let pixels = canonical_to_rgba16f_bytes(&final_pixels, self.limits)?;
         Ok(Some(AnimationFrame {
             index,
             width: target_w,

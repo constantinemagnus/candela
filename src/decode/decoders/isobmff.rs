@@ -122,6 +122,7 @@ pub(super) struct MasteringDisplay {
 
 #[derive(Clone, Debug)]
 pub(super) enum ItemProperty {
+    Aperture(CleanAperture),
     ImageExtents { width: u32, height: u32 },
     Color(ColorBox),
     ContentLightLevel(ContentLightLevel),
@@ -259,6 +260,13 @@ impl<'a> AvifContainer<'a> {
             } else {
                 None
             }
+        })
+    }
+
+    pub(super) fn item_clap(&self, item_id: u32) -> Option<CleanAperture> {
+        self.item_properties(item_id).into_iter().find_map(|prop| match prop {
+            ItemProperty::Aperture(clap) => Some(*clap),
+            _ => None,
         })
     }
 
@@ -876,6 +884,7 @@ fn parse_ipco(
                 let mut c = Cursor::new(child.payload);
                 ItemProperty::Mirror(c.u8()? & 0x01)
             }
+            b"clap" => ItemProperty::Aperture(parse_clap(child.payload)?),
             b"auxC" => ItemProperty::AuxiliaryType(parse_aux_type_box(child.payload, budget)?),
             _ => ItemProperty::Unknown,
         };
@@ -1168,34 +1177,57 @@ pub(super) struct AvisTrack {
     pub(super) samples: Vec<TrackSample>,
 }
 
-impl AvisTrack {
-    /// Returns the expected unoriented output extents, honoring a valid
-    /// origin-aligned `clap` box if present.
-    pub(super) fn expected_extents(&self) -> Option<(u32, u32)> {
-        if self.width == 0 || self.height == 0 {
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Crop {
+    pub(super) x: u32,
+    pub(super) y: u32,
+    pub(super) width: u32,
+    pub(super) height: u32,
+}
+
+impl Crop {
+    pub(super) fn resolve(width: u32, height: u32, clap: Option<CleanAperture>) -> Self {
+        clap.and_then(|c| c.crop(width, height)).unwrap_or(Self {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        })
+    }
+}
+
+impl CleanAperture {
+    fn crop(self, width: u32, height: u32) -> Option<Crop> {
+        // Keep the half-pixel center exact until the signed offset has been added.
+        fn origin(full: u32, size: u32, n: i32, d: u32) -> Option<u32> {
+            let margin = full.checked_sub(size)?;
+            let numerator = i128::from(margin) * i128::from(d) + 2 * i128::from(n);
+            let denominator = 2 * i128::from(d);
+            if size == 0 || d == 0 || numerator % denominator != 0 {
+                return None;
+            }
+            let start = u32::try_from(numerator / denominator).ok()?;
+            (start <= margin).then_some(start)
+        }
+        if self.width_n.checked_rem(self.width_d)? != 0
+            || self.height_n.checked_rem(self.height_d)? != 0
+        {
             return None;
         }
-        if let Some(clap) = self.clap
-            && clap.width_n % clap.width_d == 0
-            && clap.height_n % clap.height_d == 0
-        {
-            let cw = clap.width_n / clap.width_d;
-            let ch = clap.height_n / clap.height_d;
-            if cw > 0 && ch > 0 && cw <= self.width && ch <= self.height {
-                let horiz_origin_aligned = (i128::from(self.width) - i128::from(cw))
-                    * i128::from(clap.horiz_off_d)
-                    + i128::from(clap.horiz_off_n) * 2
-                    == 0;
-                let vert_origin_aligned = (i128::from(self.height) - i128::from(ch))
-                    * i128::from(clap.vert_off_d)
-                    + i128::from(clap.vert_off_n) * 2
-                    == 0;
-                if horiz_origin_aligned && vert_origin_aligned {
-                    return Some((cw, ch));
-                }
-            }
-        }
-        Some((self.width, self.height))
+        let w = self.width_n / self.width_d;
+        let h = self.height_n / self.height_d;
+        Some(Crop {
+            x: origin(width, w, self.horiz_off_n, self.horiz_off_d)?,
+            y: origin(height, h, self.vert_off_n, self.vert_off_d)?,
+            width: w,
+            height: h,
+        })
+    }
+}
+
+impl AvisTrack {
+    pub(super) fn expected_extents(&self) -> Option<(u32, u32)> {
+        (self.width > 0 && self.height > 0).then_some((self.width, self.height))
     }
 }
 

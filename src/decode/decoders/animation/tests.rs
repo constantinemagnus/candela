@@ -489,9 +489,7 @@ fn apng_compositing_blend_dispose_and_frame0_previous_fallback() {
     let exp_red = expected_srgb_to_bt2020_premul([255, 0, 0, 255]);
     let exp_green = expected_srgb_to_bt2020_premul([0, 255, 0, 255]);
     let exp_blue = expected_srgb_to_bt2020_premul([0, 0, 255, 255]);
-    // Porter-Duff Over in 8-bit encoded space: src_a = 128/255, dst = (0,0,255,255)
-    // out_r = round(255 * 128/255) = 128, out_g = 128, out_b = 255, out_a = 255.
-    let exp_over = expected_srgb_to_bt2020_premul([128, 128, 255, 255]);
+    let exp_over = exp_blue.map(|v| 128.0 / 255.0 + v * (127.0 / 255.0));
 
     let fr0 = stream.next_frame().unwrap().unwrap();
     assert_eq!(fr0.delay, Duration::from_millis(40));
@@ -643,11 +641,10 @@ fn apng_16bit_hdr_pq_preserves_hdr_luminance_and_avoids_u16_overflow() {
     );
 
     let fr1 = stream.next_frame().unwrap().unwrap();
-    let sa = f64::from(half_alpha_u16) / 65_535.0;
-    #[expect(clippy::cast_possible_truncation)]
-    let blended_code = (f64::from(pq_1000_u16) / 65_535.0 * sa
-        + f64::from(pq_500_u16) / 65_535.0 * (1.0 - sa)) as f32;
-    let expected_lin1 = pq_eotf(blended_code) * (PQ_PEAK_NITS / HDR_REFERENCE_WHITE_NITS);
+    let sa = f32::from(half_alpha_u16) / 65_535.0;
+    let foreground =
+        pq_eotf(f32::from(pq_1000_u16) / 65_535.0) * (PQ_PEAK_NITS / HDR_REFERENCE_WHITE_NITS);
+    let expected_lin1 = foreground * sa + expected_lin0 * (1.0 - sa);
     assert!(fr1.source_peak_nits > fr0.source_peak_nits);
     assert_rgba_approx(
         decode_rgba16f_pixel(&fr1.pixels, 1, 0, 0),
@@ -1094,6 +1091,12 @@ fn apng_honors_post_idat_exif_orientation() {
     let iend = bytes.split_off(bytes.len() - 12);
     push_png_chunk(&mut bytes, *b"eXIf", &exif_tiff);
     bytes.extend_from_slice(&iend);
+
+    let still = crate::decode::decode_memory(&bytes, DecodeLimits::from_memory_ceiling_mib(64))
+        .expect("static trailing EXIF");
+    assert_eq!((still.width, still.height), (1, 2));
+    assert!(still.store.coarse_pixels()[0] > 0.62);
+    assert!(still.store.coarse_pixels()[5] > 0.91);
 
     let limits = DecodeLimits::from_memory_ceiling_mib(64);
     let mut stream = AnimationStream::open_memory(bytes, limits).unwrap().unwrap();
@@ -2704,4 +2707,180 @@ fn avis_rejects_zero_timescale_and_malformed_stsc_ordering() {
         &[],
     );
     assert!(AnimationStream::open_memory(zero_ts, limits).is_err());
+}
+
+#[test]
+fn gif_display_p3_icc_matches_static_and_playback() {
+    let red = || GifTestFrame {
+        left: 0,
+        top: 0,
+        width: 1,
+        height: 1,
+        delay: 5,
+        dispose: DisposalMethod::Keep,
+        pixels: vec![[255, 0, 0, 255]],
+    };
+    let mut bytes = build_test_gif(1, 1, Repeat::Infinite, &[red(), red()]);
+    let profile = moxcms::ColorProfile::new_display_p3()
+        .encode()
+        .expect("Display P3");
+    let mut extension = b"\x21\xff\x0bICCRGBG1012".to_vec();
+    for block in profile.chunks(255) {
+        extension.push(u8::try_from(block.len()).expect("GIF block size"));
+        extension.extend_from_slice(block);
+    }
+    extension.push(0);
+    let start = 13 + (6 << (bytes[10] & 7));
+    bytes.splice(start..start, extension);
+    let limits = DecodeLimits::from_memory_ceiling_mib(64);
+    let still = crate::decode::decode_memory(&bytes, limits).expect("GIF");
+    assert!((still.store.coarse_pixels()[0] - 0.7538).abs() < 0.001);
+    let mut stream = AnimationStream::open_memory(bytes, limits)
+        .expect("GIF")
+        .expect("animated");
+    let frame = stream.next_frame().expect("decode").expect("red");
+    assert!((decode_rgba16f_pixel(&frame.pixels, 1, 0, 0)[0] - 0.7538).abs() < 0.001);
+}
+
+#[test]
+fn apng_rejects_isolated_pq_glint_without_clipping_pixels() {
+    let frame = |glints: usize| {
+        let mut raw_pixels = vec![0; 100 * 100 * 3];
+        raw_pixels[..glints * 3].fill(255);
+        ApngTestFrame {
+            width: 100,
+            height: 100,
+            x_offset: 0,
+            y_offset: 0,
+            delay_num: 1,
+            delay_den: 10,
+            dispose_op: 0,
+            blend_op: 0,
+            raw_pixels,
+        }
+    };
+    let bytes = build_apng(&ApngTestSpec {
+        width: 100,
+        height: 100,
+        bit_depth: 8,
+        color_type: 2,
+        num_plays: 1,
+        extra_chunks: &[(*b"cICP", vec![9, 16, 0, 1])],
+        fallback_idat: None,
+        frames: &[frame(1), frame(2)],
+    });
+    let limits = DecodeLimits::from_memory_ceiling_mib(64);
+    let mut stream = AnimationStream::open_memory(bytes, limits)
+        .expect("APNG")
+        .expect("animated");
+    let first = stream.next_frame().expect("decode").expect("glint");
+    assert_eq!(first.source_peak_nits, HDR_REFERENCE_WHITE_NITS);
+    assert!(
+        (decode_rgba16f_pixel(&first.pixels, 100, 0, 0)[0]
+            - PQ_PEAK_NITS / HDR_REFERENCE_WHITE_NITS)
+            .abs()
+            < 0.02
+    );
+    let second = stream
+        .next_frame()
+        .expect("decode")
+        .expect("two highlights");
+    assert!((second.source_peak_nits - PQ_PEAK_NITS).abs() < 0.01);
+}
+
+#[test]
+fn avis_420_odd_clap_aligns_auxl_before_rotation() {
+    // Lossless 6x4 AV1. Y and Cr = 128, Cb = [64,128,192; 192,64,128].
+    // Alpha increases by eight per pixel starting at 32.
+    let color_obu: &[u8] = &[
+        18, 0, 10, 9, 0, 0, 0, 1, 13, 205, 175, 152, 132, 50, 27, 16, 0, 128, 0, 3, 105, 47, 255,
+        255, 255, 168, 145, 138, 127, 71, 149, 100, 229, 90, 86, 146, 157, 121, 86, 146, 173, 154,
+    ];
+    let alpha_obu: &[u8] = &[
+        18, 0, 10, 9, 0, 0, 0, 1, 13, 205, 175, 154, 160, 50, 25, 16, 0, 128, 0, 135, 11, 205, 247,
+        187, 46, 125, 236, 189, 6, 238, 116, 49, 7, 130, 70, 17, 159, 34, 98, 128,
+    ];
+    let mut color = AvisTestTrack::color(1, 6, 4, 1000, vec![(color_obu, 30); 2]);
+    color.matrix = ROTATE_90_MATRIX;
+    color.av01_extra_boxes = vec![
+        mp4_box(*b"av1C", &[0x81, 0, 12, 0]),
+        box_colr_nclx(1, 13, 1, true),
+        box_clap((3, 1), (2, 1), (-1, 2), (0, 1)),
+    ];
+    let mut alpha = AvisTestTrack::alpha(2, 1, 6, 4, 1000, vec![(alpha_obu, 30); 2]);
+    alpha.av01_extra_boxes.push(box_colr_nclx(2, 2, 2, true));
+    let bytes = build_avis(&[color, alpha], &[]);
+    let limits = DecodeLimits::from_memory_ceiling_mib(64);
+    let still = crate::decode::decode_memory(&bytes, limits).expect("static AVIS");
+    assert_eq!((still.width, still.height), (2, 3));
+    let mut stream = AnimationStream::open_memory(bytes, limits)
+        .expect("AVIS")
+        .expect("animated");
+    let frame = stream.next_frame().expect("decode").expect("crop");
+    assert_eq!((frame.width, frame.height), (2, 3));
+    // Source rectangle (1,1)..(4,3), BT.709 full range, rotated clockwise.
+    for (x, y, green, blue, opacity) in [
+        (0, 0, 116, 247, 136),
+        (1, 0, 140, 9, 88),
+        (0, 1, 140, 9, 144),
+        (1, 1, 128, 128, 96),
+        (0, 2, 140, 9, 152),
+        (1, 2, 128, 128, 104),
+    ] {
+        let expected = expected_srgb_to_bt2020_premul([128, green, blue, opacity]);
+        let mut pixel = [0.0; 4];
+        still
+            .store
+            .read_canonical_row_range_rgba_f32(y, x, &mut pixel)
+            .expect("pixel");
+        assert_rgba_approx(pixel, expected, 0.0005);
+        assert_rgba_approx(
+            decode_rgba16f_pixel(&frame.pixels, 2, x, y),
+            expected,
+            0.0005,
+        );
+    }
+}
+
+#[test]
+fn apng_previous_restores_translucent_linear_canvas() {
+    let frame = |rgba: [u8; 4], dispose_op, blend_op| ApngTestFrame {
+        width: 1,
+        height: 1,
+        x_offset: 0,
+        y_offset: 0,
+        delay_num: 1,
+        delay_den: 10,
+        dispose_op,
+        blend_op,
+        raw_pixels: rgba.to_vec(),
+    };
+    let bytes = build_apng(&ApngTestSpec {
+        width: 1,
+        height: 1,
+        bit_depth: 8,
+        color_type: 6,
+        num_plays: 1,
+        extra_chunks: &[(*b"cICP", vec![9, 13, 0, 1])],
+        fallback_idat: None,
+        frames: &[
+            frame([128, 0, 0, 128], 0, 0),
+            frame([0, 255, 0, 128], 2, 1),
+            frame([0, 0, 255, 128], 0, 1),
+        ],
+    });
+    let limits = DecodeLimits::from_memory_ceiling_mib(64);
+    let mut stream = AnimationStream::open_memory(bytes, limits).expect("APNG").expect("animated");
+    let alpha = 128.0 / 255.0;
+    let red = srgb_eotf_f32(alpha) * alpha;
+    let remaining = 1.0 - alpha;
+    let opacity = alpha + alpha * remaining;
+    for expected in [
+        [red, 0.0, 0.0, alpha],
+        [red * remaining, alpha, 0.0, opacity],
+        [red * remaining, 0.0, alpha, opacity],
+    ] {
+        let frame = stream.next_frame().expect("decode").expect("frame");
+        assert_rgba_approx(decode_rgba16f_pixel(&frame.pixels, 1, 0, 0), expected, 0.0003);
+    }
 }
