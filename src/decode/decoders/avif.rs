@@ -8,11 +8,11 @@
 
 use std::io;
 
-use dav1d::pixel::{ColorPrimaries, MatrixCoefficients, TransferCharacteristic, YUVRange};
+use dav1d::pixel::{ColorPrimaries, TransferCharacteristic, YUVRange};
 use dav1d::{Decoder, Error as Dav1dError, Picture, PixelLayout, PlanarImageComponent, Settings};
 
 use super::gain_map::{
-    AlternateColor, GainMapCandidate, GainMapPixels, parse_tmap_payload,
+    AlternateColor, GainMapCandidate, GainMapMetadata, GainMapPixels, parse_tmap_payload,
 };
 use super::isobmff::{
     AvifContainer, AvisSequence, ContentLightLevel, MasteringDisplay, NclxColor, has_moov_box,
@@ -28,10 +28,10 @@ use crate::decode::{DecodeError, DecodeLimits, GainMapSkipReason};
 use crate::metadata::{parse_exif, parse_xmp};
 use crate::units::{u64_from_usize, usize_from_u32};
 
-struct PrimaryAvifItems {
-    color_id: u32,
-    display_id: u32,
-    tmap: Option<(u32, u32)>,
+pub(super) struct PrimaryAvifItems {
+    pub(super) color_id: u32,
+    pub(super) display_id: u32,
+    pub(super) tmap: Option<(u32, u32)>,
 }
 
 pub(super) fn decode(
@@ -332,19 +332,25 @@ fn decode_optional_alpha(
     Ok((Some(decoded_alpha), mode, full_range))
 }
 
-pub(super) fn resolve_yuv_matrix(layout: YuvLayout, matrix_code: u8) -> Result<YuvMatrix, DecodeError> {
+pub(super) fn resolve_yuv_matrix(
+    layout: YuvLayout,
+    matrix_code: u16,
+) -> Result<YuvMatrix, DecodeError> {
     if layout == YuvLayout::Monochrome {
         Ok(YuvMatrix::Bt601)
     } else {
-        YuvMatrix::from_cicp(matrix_code).ok_or_else(|| {
-            DecodeError::UnsupportedColorProfile(format!(
-                "unsupported AVIF matrix coefficients {matrix_code}"
-            ))
-        })
+        u8::try_from(matrix_code)
+            .ok()
+            .and_then(YuvMatrix::from_cicp)
+            .ok_or_else(|| {
+                DecodeError::UnsupportedColorProfile(format!(
+                    "unsupported AVIF matrix coefficients {matrix_code}"
+                ))
+            })
     }
 }
 
-fn resolve_primary_and_tmap(
+pub(super) fn resolve_primary_and_tmap(
     container: &AvifContainer<'_>,
 ) -> Result<PrimaryAvifItems, DecodeError> {
     let primary_id = container.primary_item_id;
@@ -407,15 +413,12 @@ fn resolve_primary_and_tmap(
     })
 }
 
-fn build_tmap_candidate<'a>(
+pub(super) fn tmap_metadata(
     container: &AvifContainer<'_>,
-    file_bytes: &'a [u8],
     tmap_id: u32,
-    gain_map_item_id: u32,
-    base_orientation: Orientation,
-) -> GainMapCandidate<'a> {
+) -> Result<GainMapMetadata, GainMapSkipReason> {
     let Ok(tmap_bytes) = container.read_item_bytes(tmap_id, 65_536) else {
-        return GainMapCandidate::Skipped(GainMapSkipReason::Malformed);
+        return Err(GainMapSkipReason::Malformed);
     };
     let (alt_nclx, alt_icc) = container.item_color_boxes(tmap_id);
     let mut unsupported_alt_primaries = false;
@@ -436,14 +439,24 @@ fn build_tmap_candidate<'a>(
     } else {
         None
     };
-    let metadata = match parse_tmap_payload(&tmap_bytes, alternate_color) {
-        Ok(meta) => meta,
+    let metadata = parse_tmap_payload(&tmap_bytes, alternate_color)?;
+    if !metadata.use_base_color_space && unsupported_alt_primaries {
+        return Err(GainMapSkipReason::UnsupportedProfile);
+    }
+    Ok(metadata)
+}
+
+fn build_tmap_candidate<'a>(
+    container: &AvifContainer<'_>,
+    file_bytes: &'a [u8],
+    tmap_id: u32,
+    gain_map_item_id: u32,
+    base_orientation: Orientation,
+) -> GainMapCandidate<'a> {
+    let metadata = match tmap_metadata(container, tmap_id) {
+        Ok(metadata) => metadata,
         Err(reason) => return GainMapCandidate::Skipped(reason),
     };
-    if !metadata.use_base_color_space && unsupported_alt_primaries {
-        return GainMapCandidate::Skipped(GainMapSkipReason::UnsupportedProfile);
-    }
-
     // Align the gain map into the unoriented base item's coordinate frame:
     // apply `gm_orient` first, then undo `base_orient`.
     let gm_orientation = container.item_orientation(gain_map_item_id);
@@ -514,7 +527,10 @@ fn decode_avif_gain_map(
     let yuv_matrix = if planes.layout == YuvLayout::Monochrome {
         YuvMatrix::Bt601
     } else {
-        YuvMatrix::from_cicp(cicp.matrix).ok_or(GainMapSkipReason::Unsupported)?
+        u8::try_from(cicp.matrix)
+            .ok()
+            .and_then(YuvMatrix::from_cicp)
+            .ok_or(GainMapSkipReason::Unsupported)?
     };
     let frame = YuvFrame {
         width: planes.width,
@@ -529,18 +545,26 @@ fn decode_avif_gain_map(
         alpha: None,
     };
     let pixel_data = yuv_to_pixel_data(&frame).map_err(|_| GainMapSkipReason::Malformed)?;
+    gain_pixels(planes.width, planes.height, pixel_data)?.apply_orientation(align_orientation)
+}
+
+pub(super) fn gain_pixels(
+    width: u32,
+    height: u32,
+    pixel_data: super::pipeline::PixelData,
+) -> Result<GainMapPixels, GainMapSkipReason> {
     let gm_pixels = match pixel_data {
         super::pipeline::PixelData::U8 { samples, channels } => {
             let ch = u8::try_from(channels).map_err(|_| GainMapSkipReason::Malformed)?;
-            GainMapPixels::from_u8(planes.width, planes.height, ch, &samples)?
+            GainMapPixels::from_u8(width, height, ch, &samples)?
         }
         super::pipeline::PixelData::U16 { samples, channels } => {
             let ch = u8::try_from(channels).map_err(|_| GainMapSkipReason::Malformed)?;
-            GainMapPixels::from_u16_bit_depth(planes.width, planes.height, ch, &samples, 16)?
+            GainMapPixels::from_u16_bit_depth(width, height, ch, &samples, 16)?
         }
         super::pipeline::PixelData::F32 { .. } => return Err(GainMapSkipReason::Unsupported),
     };
-    gm_pixels.apply_orientation(align_orientation)
+    Ok(gm_pixels)
 }
 
 fn declared_item_dimensions(
@@ -567,7 +591,7 @@ fn declared_item_dimensions(
 pub(super) struct BitstreamCicp {
     pub(super) primaries: u8,
     pub(super) transfer: u8,
-    pub(super) matrix: u8,
+    pub(super) matrix: u16,
     pub(super) full_range: bool,
 }
 
@@ -1151,16 +1175,8 @@ fn picture_cicp(pic: &Picture) -> BitstreamCicp {
         TransferCharacteristic::HybridLogGamma => 18,
         _ => 2,
     };
-    let matrix = match pic.matrix_coefficients() {
-        MatrixCoefficients::Identity => 0,
-        MatrixCoefficients::BT709 => 1,
-        MatrixCoefficients::BT470M => 4,
-        MatrixCoefficients::BT470BG => 6,
-        MatrixCoefficients::ST240M => 7,
-        MatrixCoefficients::YCgCo => 8,
-        MatrixCoefficients::BT2020NonConstantLuminance => 9,
-        _ => 2,
-    };
+    // The dav1d pixel enum uses CICP discriminants, including unsupported matrices.
+    let matrix = pic.matrix_coefficients() as u16;
     let full_range = pic.color_range() == YUVRange::Full;
     BitstreamCicp {
         primaries,
@@ -1210,7 +1226,11 @@ pub(super) fn resolve_cicp(
     };
     let primaries = pick(container_nclx.map(|n| n.primaries), bitstream.primaries, 1);
     let transfer = pick(container_nclx.map(|n| n.transfer), bitstream.transfer, 13);
-    let matrix = pick(container_nclx.map(|n| n.matrix), bitstream.matrix, 6);
+    let matrix = match container_nclx.map(|n| n.matrix) {
+        Some(2) | None if bitstream.matrix == 2 => 6,
+        Some(2) | None => bitstream.matrix,
+        Some(code) => code,
+    };
     let full_range = container_nclx.map_or(bitstream.full_range, |n| n.full_range);
     BitstreamCicp {
         primaries,
@@ -1236,16 +1256,26 @@ pub(super) fn resolve_color_and_target(
     }
     // YUV -> RGB already expanded limited range to full-range [0, 1].
     let spec = ColorSpec::from_cicp(resolved_cicp.primaries, resolved_cicp.transfer, 0, true)?;
-    let mdcv_nits = container_mdcv
-        .or(bitstream_mdcv)
+    let target = container_hdr_target(
+        resolved_cicp.transfer,
+        container_mdcv.or(bitstream_mdcv),
+        container_clli.or(bitstream_clli),
+    );
+    Ok((spec, target))
+}
+
+pub(super) fn container_hdr_target(
+    transfer: u8,
+    mastering: Option<MasteringDisplay>,
+    content: Option<ContentLightLevel>,
+) -> SourceIntensityTarget {
+    let mdcv_nits = mastering
         .filter(|m| m.max_luminance > 0)
         .map(|m| f64::from(m.max_luminance) / 10_000.0);
-    let clli_nits = container_clli
-        .or(bitstream_clli)
+    let clli_nits = content
         .filter(|c| c.max_cll > 0)
         .map(|c| f64::from(c.max_cll));
-    let target = resolve_hdr_intensity_target(resolved_cicp.transfer, mdcv_nits, clli_nits);
-    Ok((spec, target))
+    resolve_hdr_intensity_target(transfer, mdcv_nits, clli_nits)
 }
 
 fn avif_err(message: impl Into<String>) -> DecodeError {

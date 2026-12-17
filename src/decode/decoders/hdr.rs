@@ -1,13 +1,4 @@
-//! Radiance HDR (`.hdr`) decoder backend powered by `zune-hdr`.
-//!
-//! `zune-hdr` 0.5 does not apply `EXPOSURE`, `PRIMARIES`, or `32-bit_rle_xyze`
-//! color conversion and overwrites duplicate header keys, so we scan the ASCII
-//! header first to accumulate `EXPOSURE` multipliers, detect `PRIMARIES` /
-//! `FORMAT=32-bit_rle_xyze`, and note orientation before decoding pixels.
-
-use zune_core::bytestream::ZCursor;
-use zune_core::options::DecoderOptions;
-use zune_hdr::HdrDecoder;
+//! Radiance RGBE and XYZE, including flat, legacy and planar RLE scanlines.
 
 use super::pipeline::{
     AlphaMode, ColorSpec, Orientation, PixelData, Primaries, RawImage, allocate_vec,
@@ -25,7 +16,8 @@ struct RadianceHeader {
     exposure: f64,
     primaries: Option<Primaries>,
     is_xyze: bool,
-    unsupported_orientation: Option<(String, String)>,
+    width: u32,
+    height: u32,
 }
 
 pub(super) fn decode(
@@ -33,32 +25,11 @@ pub(super) fn decode(
     limits: DecodeLimits,
     maximum_retained_bytes: Option<u64>,
 ) -> Result<RawImage<'_>, DecodeError> {
-    let header_meta = parse_radiance_header(bytes);
-    if let Some((first, second)) = header_meta.unsupported_orientation {
-        return Err(DecodeError::Decoder(Box::new(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            format!(
-                "unsupported Radiance HDR orientation `{first} ... {second} ...` (only `-Y +X` is supported)"
-            ),
-        ))));
-    }
-
-    let options = DecoderOptions::default()
-        .set_max_width(1 << 24)
-        .set_max_height(1 << 24);
-    let mut decoder = HdrDecoder::new_with_options(ZCursor::new(bytes), options);
-    decoder
-        .decode_headers()
-        .map_err(|error| DecodeError::Decoder(Box::new(error)))?;
-
-    let (w, h) = decoder.dimensions().ok_or_else(|| {
-        DecodeError::Decoder(Box::new(std::io::Error::other(
-            "Radiance HDR header did not yield image dimensions",
-        )))
-    })?;
-    let width = u32::try_from(w).map_err(|_| DecodeError::SizeOverflow)?;
-    let height = u32::try_from(h).map_err(|_| DecodeError::SizeOverflow)?;
-
+    let mut input = bytes;
+    let header_meta = parse_radiance_header(&mut input)?;
+    let width = header_meta.width;
+    let height = header_meta.height;
+    let stride = usize_from_u32(width);
     let sample_count = usize_from_u32(width)
         .checked_mul(usize_from_u32(height))
         .and_then(|pixels| pixels.checked_mul(3))
@@ -69,17 +40,34 @@ pub(super) fn decode(
     validate_image_memory(
         width,
         height,
-        u64_from_usize(decode_bytes),
+        u64_from_usize(
+            decode_bytes
+                .checked_add(stride.checked_mul(4).ok_or(DecodeError::SizeOverflow)?)
+                .ok_or(DecodeError::SizeOverflow)?,
+        ),
         limits,
         maximum_retained_bytes,
     )?;
 
     let mut samples = allocate_vec::<f32>(sample_count, false)?;
-    decoder
-        .decode_into(&mut samples)
-        .map_err(|error| DecodeError::Decoder(Box::new(error)))?;
+    let mut row = allocate_vec::<[u8; 4]>(stride, false)?;
+    for output in samples.chunks_exact_mut(stride * 3) {
+        read_scanline(&mut input, &mut row)?;
+        for (rgb, &[r, g, b, e]) in output.as_chunks_mut::<3>().0.iter_mut().zip(&row) {
+            // powi can overflow its reciprocal's denominator below 2^-127.
+            let scale = match e {
+                0 => 0.0,
+                1..=8 => f32::from_bits(1 << (i32::from(e) + 13)),
+                _ => 2.0_f32.powi(i32::from(e) - 136),
+            };
+            rgb.copy_from_slice(&[
+                f32::from(r) * scale,
+                f32::from(g) * scale,
+                f32::from(b) * scale,
+            ]);
+        }
+    }
 
-    // `zune-hdr` decodes raw RGBE/XYZE floats without applying `EXPOSURE`.
     if (header_meta.exposure - 1.0).abs() > 1.0e-7 {
         #[expect(clippy::cast_possible_truncation)] // Exposure scale is applied to f32 pixels.
         let scale = (1.0 / header_meta.exposure) as f32;
@@ -126,19 +114,106 @@ pub(super) fn decode(
     })
 }
 
-fn parse_radiance_header(bytes: &[u8]) -> RadianceHeader {
+fn invalid(message: &'static str) -> DecodeError {
+    DecodeError::Decoder(Box::new(std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        message,
+    )))
+}
+
+fn byte(input: &mut &[u8]) -> Result<u8, DecodeError> {
+    input
+        .split_off_first()
+        .copied()
+        .ok_or_else(|| invalid("truncated Radiance scanline"))
+}
+
+fn read_scanline(input: &mut &[u8], row: &mut [[u8; 4]]) -> Result<(), DecodeError> {
+    if (8..=32767).contains(&row.len())
+        && let [2, 2, hi, lo, rest @ ..] = *input
+        && *hi < 128
+    {
+        if usize::from(u16::from_be_bytes([*hi, *lo])) != row.len() {
+            return Err(invalid("Radiance scanline width mismatch"));
+        }
+        *input = rest;
+        for channel in 0..4 {
+            let mut remaining = &mut *row;
+            while !remaining.is_empty() {
+                let code = byte(input)?;
+                let count = usize::from(if code > 128 { code - 128 } else { code });
+                if count == 0 || count > remaining.len() {
+                    return Err(invalid("invalid Radiance packet length"));
+                }
+                let packet = remaining
+                    .split_off_mut(..count)
+                    .expect("validated packet length");
+                if code > 128 {
+                    let value = byte(input)?;
+                    for pixel in packet {
+                        pixel[channel] = value;
+                    }
+                } else {
+                    for pixel in packet {
+                        pixel[channel] = byte(input)?;
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    let mut pos = 0;
+    let mut shift = 0;
+    while pos < row.len() {
+        let pixel = [byte(input)?, byte(input)?, byte(input)?, byte(input)?];
+        if let [1, 1, 1, count] = pixel {
+            // Successive legacy markers encode little-endian bytes of a run.
+            if pos == 0 || shift >= 32 {
+                return Err(invalid("invalid Radiance repeat marker"));
+            }
+            let run = usize::from(count) << shift;
+            if run > row.len() - pos {
+                return Err(invalid("Radiance repeat exceeds scanline"));
+            }
+            let previous = row[pos - 1];
+            row[pos..pos + run].fill(previous);
+            pos += run;
+            shift += 8;
+        } else {
+            row[pos] = pixel;
+            pos += 1;
+            shift = 0;
+        }
+    }
+    Ok(())
+}
+
+fn parse_radiance_header(input: &mut &[u8]) -> Result<RadianceHeader, DecodeError> {
     let mut header = RadianceHeader {
         exposure: 1.0,
         primaries: None,
         is_xyze: false,
-        unsupported_orientation: None,
+        width: 0,
+        height: 0,
     };
-    let scan = &bytes[..bytes.len().min(MAX_HEADER_SCAN_BYTES)];
-    let mut lines = scan.split(|&byte| byte == b'\n');
-    // Skip magic line (`#?RADIANCE` or `#?RGBE`).
-    let _ = lines.next();
-    for raw_line in lines.by_ref() {
-        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+    let scan = &input[..input.len().min(MAX_HEADER_SCAN_BYTES)];
+    let mut consumed = 0;
+    let mut line = || {
+        let remaining = &scan[consumed..];
+        let len = remaining
+            .iter()
+            .position(|&b| b == b'\n')
+            .ok_or_else(|| invalid("truncated or oversized Radiance header"))?;
+        consumed += len + 1;
+        let raw = &remaining[..len];
+        Ok::<_, DecodeError>(raw.strip_suffix(b"\r").unwrap_or(raw))
+    };
+    if !matches!(line()?, b"#?RADIANCE" | b"#?RGBE") {
+        return Err(invalid("invalid Radiance signature"));
+    }
+    loop {
+        let line = line()?;
         if line.is_empty() {
             break;
         }
@@ -165,23 +240,40 @@ fn parse_radiance_header(bytes: &[u8]) -> RadianceHeader {
             }
         } else if key.eq_ignore_ascii_case("FORMAT") {
             header.is_xyze = value.eq_ignore_ascii_case("32-bit_rle_xyze");
+            if !header.is_xyze && !value.eq_ignore_ascii_case("32-bit_rle_rgbe") {
+                return Err(invalid("unsupported Radiance format"));
+            }
         } else if key.eq_ignore_ascii_case("PRIMARIES")
             && let Some(primaries) = parse_primaries(value)
         {
             header.primaries = Some(primaries);
         }
     }
-    if let Some(raw_resolution) = lines.next() {
-        let resolution = raw_resolution.strip_suffix(b"\r").unwrap_or(raw_resolution);
-        if let Ok(text) = std::str::from_utf8(resolution) {
-            let tokens: Vec<&str> = text.split_whitespace().collect();
-            if tokens.len() >= 4 && (tokens[0] != "-Y" || tokens[2] != "+X") {
-                header.unsupported_orientation =
-                    Some((tokens[0].to_owned(), tokens[2].to_owned()));
-            }
-        }
+    let resolution =
+        std::str::from_utf8(line()?).map_err(|_| invalid("invalid Radiance resolution"))?;
+    let mut fields = resolution.split_ascii_whitespace();
+    let (Some(first), Some(height), Some(second), Some(width), None) = (
+        fields.next(),
+        fields.next(),
+        fields.next(),
+        fields.next(),
+        fields.next(),
+    ) else {
+        return Err(invalid("invalid Radiance resolution"));
+    };
+    if first != "-Y" || second != "+X" {
+        return Err(invalid(
+            "unsupported Radiance HDR orientation (only `-Y +X` is supported)",
+        ));
     }
-    header
+    header.width = width
+        .parse::<u32>()
+        .map_err(|_| invalid("invalid Radiance width"))?;
+    header.height = height
+        .parse::<u32>()
+        .map_err(|_| invalid("invalid Radiance height"))?;
+    *input = &input[consumed..];
+    Ok(header)
 }
 
 fn parse_primaries(value: &str) -> Option<Primaries> {

@@ -1077,7 +1077,13 @@ impl TestAvifBuilder {
     }
 
     fn build(self) -> Vec<u8> {
-        let ftyp = mp4_box(*b"ftyp", b"avif\0\0\0\0mif1miafavif");
+        let heic = self.items.iter().any(|item| item.item_type == *b"hvc1");
+        let brands = if heic {
+            b"heic\0\0\0\0mif1miafheic"
+        } else {
+            b"avif\0\0\0\0mif1miafavif"
+        };
+        let ftyp = mp4_box(*b"ftyp", brands);
         let pitm = mp4_full_box(*b"pitm", 0, 0, &self.primary_id.to_be_bytes());
         let iinf = build_test_iinf(&self.items);
         let iprp = build_test_iprp(&self.ipco_boxes, &self.items);
@@ -1086,6 +1092,11 @@ impl TestAvifBuilder {
         let (iloc, idat) = build_test_iloc_and_idat(&self.items);
 
         let mut meta_children = Vec::new();
+        if heic {
+            let mut handler = [0; 21];
+            handler[4..8].copy_from_slice(b"pict");
+            meta_children.extend_from_slice(&mp4_full_box(*b"hdlr", 0, 0, &handler));
+        }
         meta_children.extend_from_slice(&pitm);
         meta_children.extend_from_slice(&iinf);
         meta_children.extend_from_slice(&iloc);
@@ -1368,8 +1379,7 @@ fn avif_alpha_straight_and_premultiplied() {
     assert_near(p_canon[0], 0.5020, 0.02, "AVIF prem canonical Y");
 }
 
-#[test]
-fn avif_tmap_gain_map_sdr_and_hdr_renditions() {
+fn two_stop_tmap() -> Vec<u8> {
     let mut tmap_payload = vec![0_u8]; // tmap version = 0
     tmap_payload.extend_from_slice(&encode_iso21496_v0(
         true,
@@ -1384,6 +1394,12 @@ fn avif_tmap_gain_map_sdr_and_hdr_renditions() {
         }],
     ));
 
+    tmap_payload
+}
+
+#[test]
+fn avif_tmap_gain_map_sdr_and_hdr_renditions() {
+    let tmap_payload = two_stop_tmap();
     let mut b = TestAvifBuilder::new(1);
     let p_ispe = b.add_prop(box_ispe(4, 4));
     let p_srgb = b.add_prop(box_colr_nclx(1, 13, 1, true));
@@ -3294,4 +3310,234 @@ fn review_regressions_pnm_comments_pam_bw_pfm_scale_ico_and_gif_edge_cases() {
     let dec_zero = decode_memory(&gif_zero_screen, limits()).expect("decode GIF with 0x0 screen");
     assert_eq!((dec_zero.width, dec_zero.height), (2, 1));
     assert_near(coarse_pixel(&dec_zero, 0, 0)[1], 0.9195, 0.005, "GIF 0x0 fallback green");
+}
+
+#[cfg(feature = "heic")]
+fn heic_config_64x64() -> Vec<u8> {
+    mp4_box(
+        *b"hvcC",
+        &[
+            1, 3, 112, 0, 0, 0, 144, 0, 0, 0, 0, 0, 30, 240, 0, 252, 253, 248, 248, 0, 0, 15, 3,
+            96, 0, 1, 0, 24, 64, 1, 12, 1, 255, 255, 3, 112, 0, 0, 3, 0, 144, 0, 0, 3, 0, 0, 3, 0,
+            30, 186, 2, 64, 97, 0, 1, 0, 43, 66, 1, 1, 3, 112, 0, 0, 3, 0, 144, 0, 0, 3, 0, 0, 3,
+            0, 30, 160, 32, 129, 5, 150, 234, 73, 41, 174, 110, 2, 26, 12, 8, 0, 0, 3, 0, 200, 0,
+            0, 3, 0, 8, 64, 98, 0, 1, 0, 7, 68, 1, 193, 114, 176, 34, 64,
+        ],
+    )
+}
+
+#[cfg(feature = "heic")]
+fn white_heic(transfer: u16, matrix: u16, extra: Vec<Vec<u8>>, gain: bool) -> Vec<u8> {
+    // 64x64 white PNG encoded with heif-enc -q 100. Keep only hvcC and the slice.
+    let mut b = TestAvifBuilder::new(1);
+    let ispe = b.add_prop(box_ispe(64, 64));
+    let config = b.add_prop(heic_config_64x64());
+    let slice = [
+        0, 0, 0, 18, 40, 1, 175, 6, 184, 99, 226, 155, 20, 255, 181, 20, 89, 31, 17, 22, 131, 248,
+    ]
+    .to_vec();
+    let color = b.add_prop(box_colr_nclx(9, transfer, matrix, true));
+    let mut props = vec![ispe, config, color];
+    for property in extra {
+        props.push(b.add_prop(property));
+    }
+    b.add_item(1, *b"hvc1", slice.clone(), props);
+    if gain {
+        b.add_item(2, *b"hvc1", slice, vec![ispe, config]);
+        b.add_item(3, *b"tmap", two_stop_tmap(), vec![ispe]);
+        b.add_iref(*b"dimg", 3, vec![1, 2]);
+        b.altr_groups.push(vec![3, 1]);
+    }
+    b.build()
+}
+
+#[cfg(feature = "heic")]
+#[test]
+fn heic_preserves_pq_and_hlg() {
+    for (transfer, range, peak) in [
+        (16, SourceDynamicRange::Pq, 10000.0),
+        (18, SourceDynamicRange::Hlg, 1000.0),
+    ] {
+        let file = white_heic(transfer, 9, vec![], false);
+        let img = decode_memory(&file, limits()).expect("HDR HEIC");
+        assert_eq!(img.source_dynamic_range, range);
+        assert_near(
+            coarse_pixel(&img, 0, 0)[0],
+            peak / 203.0,
+            0.02,
+            "HEIC white",
+        );
+    }
+}
+
+#[cfg(feature = "heic")]
+#[test]
+fn heic_mastering_and_content_light() {
+    let mut mdcv = vec![0; 24];
+    mdcv[16..20].copy_from_slice(&20_000_000_u32.to_be_bytes());
+    let clli = mp4_box(*b"clli", &[4, 176, 0, 80]);
+    let file = white_heic(18, 9, vec![clli.clone(), mp4_box(*b"mdcv", &mdcv)], false);
+    let img = decode_memory(&file, limits()).expect("HLG mastering");
+    assert_near_f64(img.intensity_target.nits(), 2000.0, 0.0, "mdcv");
+    assert_near(
+        coarse_pixel(&img, 0, 0)[0],
+        2000.0 / 203.0,
+        0.005,
+        "HLG white",
+    );
+    let pq =
+        decode_memory(&white_heic(16, 9, vec![clli], false), limits()).expect("PQ content light");
+    assert_near_f64(pq.intensity_target.nits(), 1200.0, 0.0, "clli");
+}
+
+#[cfg(feature = "heic")]
+#[test]
+fn heic_iso_gain_map_renditions() {
+    let file = white_heic(13, 9, vec![], true);
+    let sdr = decode_memory_with_rendition(&file, limits(), Rendition::Sdr).expect("SDR base");
+    assert_eq!(
+        sdr.gain_map,
+        Some(GainMapStatus::Available {
+            base: Rendition::Sdr
+        })
+    );
+    let hdr = decode_memory_with_rendition(&file, limits(), Rendition::Hdr).expect("HDR alternate");
+    assert!(
+        matches!(hdr.gain_map, Some(GainMapStatus::Applied { base: Rendition::Sdr, headroom_stops }) if headroom_stops.to_bits() == 2.0_f32.to_bits()),
+        "{:?}",
+        hdr.gain_map
+    );
+    assert_near(coarse_pixel(&hdr, 0, 0)[0], 4.0, 0.002, "ISO white");
+}
+
+#[cfg(feature = "heic")]
+#[test]
+fn heic_iso_gain_map_item_orientation() {
+    // Black left half, white right half, encoded with heif-enc -q 100.
+    let split = vec![
+        0, 0, 0, 27, 40, 1, 175, 6, 184, 99, 226, 155, 73, 255, 181, 192, 152, 248, 3, 111, 243,
+        188, 33, 136, 199, 164, 171, 255, 58, 25, 120,
+    ];
+    let mut b = TestAvifBuilder::new(1);
+    let ispe = b.add_prop(box_ispe(64, 64));
+    let config = b.add_prop(heic_config_64x64());
+    let color = b.add_prop(box_colr_nclx(9, 13, 9, true));
+    let ccw = b.add_prop(box_irot(1));
+    b.add_item(1, *b"hvc1", split.clone(), vec![ispe, config, color, ccw]);
+    b.add_item(2, *b"hvc1", split, vec![ispe, config]);
+    b.add_item(3, *b"tmap", two_stop_tmap(), vec![ispe]);
+    b.add_iref(*b"dimg", 3, vec![1, 2]);
+    b.altr_groups.push(vec![3, 1]);
+    let file = b.build();
+
+    // In tmap space the top half is white and the right half gains two stops.
+    let sdr = decode_memory_with_rendition(&file, limits(), Rendition::Sdr).expect("SDR base");
+    let hdr = decode_memory_with_rendition(&file, limits(), Rendition::Hdr).expect("HDR alternate");
+    for y in 0..64 {
+        for x in 0..64 {
+            let base = if y < 32 { 1.0 } else { 0.0 };
+            let gain = if x < 32 { 1.0 } else { 4.0 };
+            for channel in 0..3 {
+                assert_near(coarse_pixel(&sdr, x, y)[channel], base, 0.002, "SDR");
+                assert_near(coarse_pixel(&hdr, x, y)[channel], base * gain, 0.002, "HDR");
+            }
+        }
+    }
+}
+
+#[cfg(feature = "heic")]
+#[test]
+fn heic_rejects_unsupported_matrices() {
+    for code in [10, 14] {
+        let err = decode_memory(&white_heic(18, code, vec![], false), limits())
+            .expect_err("unsupported matrix");
+        assert!(
+            matches!(err, DecodeError::UnsupportedColorProfile(ref msg) if msg == &format!("unsupported HEIC matrix coefficients {code}")),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn av1_matrix_fallback_and_rejection() {
+    for code in [2, 10, 14] {
+        let mut data = AV1_HLG_10BIT_FULL.to_vec();
+        data[10] = (code << 2) | 2;
+        let mut b = TestAvifBuilder::new(1);
+        let ispe = b.add_prop(box_ispe(4, 4));
+        b.add_item(1, *b"av01", data, vec![ispe]);
+        let result = decode_memory(&b.build(), limits());
+        if code == 2 {
+            let img = result.expect("unspecified matrix");
+            assert_near(coarse_pixel(&img, 0, 0)[0], 1.2186, 0.02, "neutral HLG");
+        } else {
+            let err = result.expect_err("unsupported matrix");
+            assert!(
+                matches!(err, DecodeError::UnsupportedColorProfile(ref msg) if msg == &format!("unsupported AVIF matrix coefficients {code}")),
+                "{err}"
+            );
+        }
+    }
+}
+
+fn radiance_samples(width: u32, pixels: &[u8]) -> Vec<f32> {
+    let mut file = format!("#?RGBE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X {width}\n").into_bytes();
+    file.extend_from_slice(pixels);
+    let raw = super::hdr::decode(&file, limits(), None).expect("decode Radiance samples");
+    let super::pipeline::PixelData::F32 {
+        samples,
+        channels: 3,
+    } = raw.pixels
+    else {
+        panic!("expected float RGB");
+    };
+    samples
+}
+
+#[test]
+fn radiance_full_exponent_range() {
+    for exponent in 0..=255_u8 {
+        let samples = radiance_samples(1, &[128, 64, 32, exponent]);
+        let expected = if exponent == 0 {
+            0.0
+        } else {
+            2.0_f64.powi(i32::from(exponent) - 129)
+        };
+        for (actual, divisor) in samples.iter().zip([1.0, 2.0, 4.0]) {
+            assert_near_f64(f64::from(*actual), expected / divisor, 0.0, "RGBE exponent");
+        }
+    }
+}
+
+#[test]
+fn radiance_planar_and_legacy_runs() {
+    let planar = [2, 2, 0, 8, 136, 128, 136, 64, 136, 32, 2, 96, 160, 134, 129];
+    let samples = radiance_samples(8, &planar);
+    assert_eq!(samples[0].to_bits(), 94 << 23);
+    assert_eq!(samples[3].to_bits(), 158 << 23);
+    assert_eq!(&samples[6..], [1.0, 0.5, 0.25].repeat(6));
+    let legacy = [128, 64, 32, 129, 1, 1, 1, 0, 1, 1, 1, 1];
+    assert_eq!(radiance_samples(257, &legacy), [1.0, 0.5, 0.25].repeat(257));
+}
+
+#[test]
+fn radiance_rejects_bad_runs_and_excess_memory() {
+    let header = b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 8\n";
+    for (data, message) in [
+        (&[2, 2, 0, 8, 137][..], "invalid Radiance packet length"),
+        (&[2, 2, 0, 8, 136], "truncated Radiance scanline"),
+        (&[1, 1, 1, 1], "invalid Radiance repeat marker"),
+    ] {
+        let file = [header.as_slice(), data].concat();
+        let Err(DecodeError::Decoder(err)) = super::hdr::decode(&file, limits(), None) else {
+            panic!("expected malformed Radiance error");
+        };
+        assert_eq!(err.to_string(), message);
+    }
+    let small = DecodeLimits {
+        memory_ceiling_bytes: 32,
+    };
+    assert!(
+        matches!(super::hdr::decode(header, small, None), Err(DecodeError::OutputMemoryLimit { required, limit: 32 }) if required >= 128)
+    );
 }

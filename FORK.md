@@ -12,14 +12,14 @@ Decoding dispatches by file magic bytes first (with extension fallback), so misn
 | --- | --- | --- | --- | --- |
 | **JPEG XL** | `.jxl` | SDR, PQ, HLG, linear/scRGB, ICC, JXL gain maps | Animated JXL | `jxl` (upstream, pure Rust) |
 | **AVIF / AVIS** | `.avif`, `.avis` | 8/10/12-bit SDR, PQ, HLG, ICC, `clli`/`mdcv`, ISO 21496-1 `tmap` gain maps | Streaming `.avis` (`msf1`) | `dav1d` (requires **`libdav1d`**) |
-| **HEIC / HEIF** | `.heic`, `.heif` | 8/10/12-bit SDR, PQ, HLG, ICC, Apple HDR gain maps | Still | `libheif-rs` (**optional `--features heic`**, requires **`libheif`**) |
+| **HEIC / HEIF** | `.heic`, `.heif` | 8/10/12-bit SDR, PQ, HLG, ICC, ISO and Apple HDR gain maps | Still | `libheif-rs` (**optional `--features heic`**, requires **`libheif`**) |
 | **JPEG** | `.jpg`, `.jpeg` | SDR, ICC, EXIF/XMP, Ultra HDR gain maps (ISO 21496-1 & legacy `hdrgm`) | Still | `zune-jpeg` (pure Rust) |
 | **PNG / APNG** | `.png` | 8/16-bit SDR, `cICP`/`mDCv`/`cLLi` HDR, ICC, sRGB, `gAMA`/`cHRM` | APNG streaming | `png` (pure Rust) |
 | **WebP** | `.webp` | SDR, alpha, ICC, EXIF/XMP | Animated WebP | `image-webp` (pure Rust) |
 | **GIF** | `.gif` | SDR, transparency | Animated GIF | `gif` (pure Rust) |
 | **JPEG XR** | `.jxr`, `.wdp` | 8/16-bit SDR (ICC) and float/fixed scRGB HDR | Still | `jxr` (pure Rust) |
 | **OpenEXR** | `.exr` | Linear HDR float16/float32, chromaticities | Still | `exr` (pure Rust) |
-| **Radiance HDR** | `.hdr` | Linear RGBE HDR | Still | `zune-hdr` (pure Rust) |
+| **Radiance HDR** | `.hdr` | Linear RGBE HDR | Still | Built-in pure Rust RGBE/XYZE parser |
 | **TIFF / BigTIFF** | `.tif`, `.tiff` | Integer & float (linear HDR), Gray/RGB/CMYK, ICC, EXIF/XMP (first IFD) | Still | `tiff` (pure Rust) |
 | **QOI** | `.qoi` | SDR sRGB / linear | Still | `qoi` (pure Rust) |
 | **BMP** | `.bmp` | SDR (DIB headers, bitfields, RLE, ICC) | Still | Built-in (pure Rust) |
@@ -29,7 +29,7 @@ Decoding dispatches by file magic bytes first (with extension fallback), so misn
 
 > **System library notes:**
 > - **`libdav1d`** is required at build time and runtime for AVIF and animated AVIS decoding.
-> - **`libheif`** (≥ 1.17, with an HEVC decoder plugin such as `libde265`) is only required when enabling optional HEIC/HEIF support via `--features heic`.
+> - **`libheif`** (≥ 1.23, with an HEVC decoder plugin such as `libde265`) is only required when enabling optional HEIC/HEIF support via `--features heic`.
 
 ## Animation Controls
 
@@ -48,7 +48,7 @@ Animated GIF, APNG, WebP, JPEG XL, and AVIF (`.avis`) files stream sequentially 
 - Rust toolchain matching [rust-toolchain.toml](rust-toolchain.toml)
 - Native Wayland session and Vulkan driver (same requirements as upstream XL-View)
 - `dav1d` (`libdav1d` + `pkg-config` headers)
-- Optional for HEIC/HEIF: `libheif` (≥ 1.17) and `clang` (for bindgen if needed)
+- Optional for HEIC/HEIF: `libheif` (≥ 1.23) and `clang` (for bindgen if needed)
 
 On Arch Linux:
 

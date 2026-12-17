@@ -12,7 +12,7 @@ depends=(
     'gcc-libs'
     'glibc'
     'hicolor-icon-theme'
-    'libheif'
+    'libheif>=1.23'
     'vulkan-icd-loader'
     'wayland'
 )

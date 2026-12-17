@@ -1,21 +1,21 @@
 //! Opt-in HEIC / HEIF decoder backend powered by `libheif-rs`, including
-//! 8/10/12-bit SDR/PQ/HLG images and Apple HDR gain maps
+//! 8/10/12-bit SDR/PQ/HLG images and ISO and Apple HDR gain maps
 //! (`urn:com:apple:photo:2020:aux:hdrgainmap`).
 
 use std::io;
 
 use libheif_rs::{
-    AuxiliaryImagesFilter, Chroma, ColorPrimaries, ColorProfileNCLX, ColorSpace, HeifContext,
-    Image, ImageHandle, LibHeif, MatrixCoefficients, RgbChroma, TransferCharacteristics,
+    AuxiliaryImagesFilter, Chroma, ColorPrimaries, ColorProfileNCLX, ColorSpace, DecodingOptions,
+    HeifContext, Image, ImageHandle, LibHeif, RgbChroma, TransferCharacteristics,
 };
 
+use super::avif::{container_hdr_target, gain_pixels, resolve_primary_and_tmap, tmap_metadata};
 use super::gain_map::{
     GainMapCandidate, GainMapEquation, GainMapMetadata, GainMapPixels, parse_apple_hdr_headroom,
 };
 use super::isobmff::{AvifContainer, strip_isobmff_exif_header};
 use super::pipeline::{
-    AlphaMode, ColorSpec, Orientation, PixelData, RawImage, allocate_vec,
-    resolve_hdr_intensity_target, validate_image_memory,
+    AlphaMode, ColorSpec, Orientation, PixelData, RawImage, allocate_vec, validate_image_memory,
 };
 use super::yuv::{AlphaPlane, PlaneRef, YuvFrame, YuvLayout, YuvMatrix, yuv_to_pixel_data};
 use crate::color::SourceIntensityTarget;
@@ -32,7 +32,16 @@ pub(super) fn decode(
 ) -> Result<RawImage<'_>, DecodeError> {
     let lib_heif = LibHeif::new();
     let ctx = HeifContext::read_from_bytes(bytes).map_err(heif_err)?;
-    let handle = ctx.primary_image_handle().map_err(heif_err)?;
+    let container = AvifContainer::parse(bytes, limits).ok();
+    let primary = container
+        .as_ref()
+        .and_then(|c| resolve_primary_and_tmap(c).ok());
+    let handle = match &primary {
+        Some(items) if items.display_id != items.color_id => ctx.image_handle(items.color_id),
+        _ => ctx.primary_image_handle(),
+    }
+    .map_err(heif_err)?;
+    let id = handle.item_id();
 
     let width = handle.width();
     let height = handle.height();
@@ -49,9 +58,7 @@ pub(super) fn decode(
     // Decode in `ColorSpace::Undefined` so `libheif` keeps native YCbCr/RGB/Monochrome
     // planes without silently converting PQ/HLG HDR inputs to sRGB.
     // `libheif` applies `irot`/`imir`/`clap` by default (`ignore_transformations == false`).
-    let image = lib_heif
-        .decode(&handle, ColorSpace::Undefined, None)
-        .map_err(heif_err)?;
+    let image = decode_native(&lib_heif, &handle)?;
     let dec_w = image.width();
     let dec_h = image.height();
     validate_image_memory(dec_w, dec_h, extra_bytes, limits, maximum_retained_bytes)?;
@@ -76,7 +83,11 @@ pub(super) fn decode(
 
     let (color, transfer_code) = resolve_heif_color(raw_icc.map(|p| p.data), nclx.as_ref())?;
     let intensity_target = transfer_code.map_or(SourceIntensityTarget::REFERENCE_WHITE, |code| {
-        resolve_hdr_intensity_target(code, None, None)
+        container_hdr_target(
+            code,
+            container.as_ref().and_then(|c| c.item_mdcv(id)),
+            container.as_ref().and_then(|c| c.item_clli(id)),
+        )
     });
 
     // Extract EXIF and XMP metadata blocks for display metadata and Apple HDR
@@ -86,13 +97,31 @@ pub(super) fn decode(
     let exif = primary_exif_tiff.as_deref().map(|tiff| parse_exif(tiff, 0));
     let xmp = primary_xmp_raw.as_deref().map(parse_xmp);
 
-    let gain_map = extract_apple_gain_map(
-        bytes,
-        &handle,
-        primary_xmp_raw.as_deref(),
-        primary_exif_tiff.as_deref(),
-        limits,
-    );
+    let mut orientation = Orientation::Identity;
+    let gain_map = if let (Some(c), Some(items)) = (&container, primary)
+        && let Some((tmap, aux)) = items.tmap
+    {
+        if items.display_id == tmap {
+            orientation = c.item_orientation(tmap);
+        }
+        Some(match tmap_metadata(c, tmap) {
+            Ok(metadata) => GainMapCandidate::Deferred {
+                metadata,
+                decode: Box::new(move |budget, limits| {
+                    decode_iso_gain_map(bytes, aux, budget.min(limits.memory_ceiling_bytes))
+                }),
+            },
+            Err(reason) => GainMapCandidate::Skipped(reason),
+        })
+    } else {
+        extract_apple_gain_map(
+            bytes,
+            &handle,
+            primary_xmp_raw.as_deref(),
+            primary_exif_tiff.as_deref(),
+            limits,
+        )
+    };
 
     Ok(RawImage {
         width: dec_w,
@@ -100,7 +129,7 @@ pub(super) fn decode(
         pixels,
         alpha,
         is_cmyk: false,
-        orientation: Orientation::Identity,
+        orientation,
         color,
         intensity_target,
         linear_unit: None,
@@ -110,6 +139,48 @@ pub(super) fn decode(
         clamp_to_nominal_range: true,
         gain_map,
     })
+}
+
+fn decode_native(lib: &LibHeif, handle: &ImageHandle) -> Result<Image, DecodeError> {
+    let mut options =
+        DecodingOptions::new().ok_or_else(|| heif_msg("HEIC options allocation failed"))?;
+    options.set_output_image_nclx_profile_passthrough(true);
+    lib.decode(handle, ColorSpace::Undefined, Some(options))
+        .map_err(heif_err)
+}
+
+fn decode_iso_gain_map(
+    bytes: &[u8],
+    id: u32,
+    budget: usize,
+) -> Result<GainMapPixels, GainMapSkipReason> {
+    let lib = LibHeif::new();
+    let ctx = HeifContext::read_from_bytes(bytes).map_err(|_| GainMapSkipReason::Malformed)?;
+    let handle = ctx
+        .image_handle(id)
+        .map_err(|_| GainMapSkipReason::Malformed)?;
+    let check_size = |w, h| {
+        let bytes = usize_from_u32(w)
+            .checked_mul(usize_from_u32(h))
+            .and_then(|pixels| pixels.checked_mul(6));
+        if bytes.is_none_or(|size| size > budget) {
+            return Err(GainMapSkipReason::TooLarge);
+        }
+        Ok(())
+    };
+    check_size(handle.width(), handle.height())?;
+    let image = decode_native(&lib, &handle).map_err(|_| GainMapSkipReason::Malformed)?;
+    check_size(image.width(), image.height())?;
+    let nclx = image
+        .color_profile_nclx()
+        .or_else(|| handle.color_profile_nclx());
+    let (pixels, _) = extract_heif_pixels(&image, nclx.as_ref()).map_err(|err| match err {
+        DecodeError::UnsupportedColorProfile(_) => GainMapSkipReason::Unsupported,
+        _ => GainMapSkipReason::Malformed,
+    })?;
+    // ISO tmap combines transformed items. libheif already applied each
+    // item's irot/imir, so the gain map is in the same space as the base.
+    gain_pixels(image.width(), image.height(), pixels)
 }
 
 fn extract_apple_gain_map<'a>(
@@ -289,9 +360,13 @@ fn extract_heif_ycbcr(
         Chroma::C422 => YuvLayout::Yuv422,
         Chroma::C444 => YuvLayout::Yuv444,
     };
-    let matrix_code = nclx.map_or(6, |n| map_heif_matrix(n.matrix_coefficients()));
+    let matrix_code = nclx.map_or(6, |n| n.matrix_coefficients() as u8);
     let full_range = nclx.is_none_or(|n| n.full_range_flag() != 0);
-    let matrix = YuvMatrix::from_cicp(matrix_code).unwrap_or(YuvMatrix::Bt601);
+    let matrix = YuvMatrix::from_cicp(matrix_code).ok_or_else(|| {
+        DecodeError::UnsupportedColorProfile(format!(
+            "unsupported HEIC matrix coefficients {matrix_code}"
+        ))
+    })?;
     let frame = YuvFrame {
         width: y.width,
         height: y.height,
@@ -610,19 +685,6 @@ const fn map_heif_transfer(t: TransferCharacteristics) -> u8 {
         TransferCharacteristics::SMPTE_ST_428_1 => 17,
         TransferCharacteristics::ITU_R_BT_2100_0_HLG => 18,
         _ => 13,
-    }
-}
-
-const fn map_heif_matrix(m: MatrixCoefficients) -> u8 {
-    match m {
-        MatrixCoefficients::RGB_GBR => 0,
-        MatrixCoefficients::ITU_R_BT_709_5 => 1,
-        MatrixCoefficients::US_FCC_T47 => 4,
-        MatrixCoefficients::ITU_R_BT_470_6_System_B_G => 5,
-        MatrixCoefficients::SMPTE_240M => 7,
-        MatrixCoefficients::YCgCo => 8,
-        MatrixCoefficients::ITU_R_BT_2020_2_NonConstantLuminance => 9,
-        _ => 6,
     }
 }
 

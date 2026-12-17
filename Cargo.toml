@@ -63,7 +63,7 @@ image-webp = "0.2"
 jxl = { version = "=0.8.0", features = ["brotli"] }
 jxr = "0.5.3"
 kamadak-exif = "0.6.2"
-libheif-rs = { version = "3.0", optional = true, default-features = false, features = ["v1_17"] }
+libheif-rs = { version = "3.0", optional = true, default-features = false, features = ["v1_23"] }
 moxcms = { version = "=0.9.3", features = ["extended_range"] }
 png = "0.18"
 pollster = "1.0.3"
@@ -90,7 +90,6 @@ winit = { version = "=0.31.0-beta.5", default-features = false, features = [
     "wayland-dlopen",
 ] }
 zune-core = "0.5"
-zune-hdr = "0.5"
 zune-jpeg = "0.5"
 
 [target.'cfg(target_os = "linux")'.dependencies]

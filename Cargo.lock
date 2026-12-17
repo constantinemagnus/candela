@@ -3900,7 +3900,6 @@ dependencies = [
  "winresource",
  "winsafe",
  "zune-core",
- "zune-hdr",
  "zune-jpeg",
 ]
 
@@ -4012,15 +4011,6 @@ name = "zune-core"
 version = "0.5.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3514e5fd6f1c692bc739bae3db0800e91556c305919b06c4d757f69be1da4453"
-
-[[package]]
-name = "zune-hdr"
-version = "0.5.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "34f7d50f1e3f3a95efa12c3c5048ad84e9d7fd8b1bc5faf01fd35b8df1f103e9"
-dependencies = [
- "zune-core",
-]
 
 [[package]]
 name = "zune-inflate"
