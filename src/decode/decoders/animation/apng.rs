@@ -7,7 +7,10 @@ use std::sync::Arc;
 
 use png::{BitDepth, BlendOp, ColorType, Decoder, DisposeOp, Limits, Reader, Transformations};
 
-use super::{AnimationFrame, AnimationInfo, LoopPolicy, clamp_apng_delay};
+use super::{
+    AnimationFrame, AnimationInfo, LoopPolicy, check_memory_budget, clamp_apng_delay,
+    conversion_peak_bytes,
+};
 use crate::color::HDR_REFERENCE_WHITE_NITS;
 use crate::decode::decoders::pipeline::{
     AlphaMode, ColorSpec, FrameColorConverter, PixelSlice, TransferSpec, allocate_vec,
@@ -16,7 +19,7 @@ use crate::decode::decoders::pipeline::{
 };
 use crate::decode::decoders::png::{PngHeaderMetadata, extract_header_metadata};
 use crate::decode::{CANONICAL_BYTES_PER_PIXEL, DecodeError, DecodeLimits, LinearUnit};
-use crate::units::{u64_from_usize, usize_from_u32};
+use crate::units::usize_from_u32;
 
 #[derive(Clone, Copy)]
 struct PendingDisposal {
@@ -30,6 +33,7 @@ struct PendingDisposal {
 pub(super) struct ApngAnimation {
     bytes: Arc<[u8]>,
     limits: DecodeLimits,
+    reader_budget: usize,
     reader: Reader<Cursor<Arc<[u8]>>>,
     canvas_w: u32,
     canvas_h: u32,
@@ -46,12 +50,13 @@ pub(super) struct ApngAnimation {
 }
 
 impl ApngAnimation {
+    #[expect(clippy::too_many_lines)]
     pub(super) fn open(
         bytes: Vec<u8>,
         limits: DecodeLimits,
     ) -> Result<Option<(AnimationInfo, Self)>, DecodeError> {
         let bytes: Arc<[u8]> = Arc::from(bytes);
-        let reader = create_png_reader(Arc::clone(&bytes), limits)?;
+        let reader = create_png_reader(Arc::clone(&bytes), limits, limits.memory_ceiling_bytes)?;
         let Some(actl) = reader.info().animation_control() else {
             return Ok(None);
         };
@@ -80,7 +85,7 @@ impl ApngAnimation {
             .as_deref()
             .map_or_else(Default::default, extract_exif_orientation);
 
-        let (color_type, _) = reader.output_color_type();
+        let (color_type, bit_depth) = reader.output_color_type();
         let is_gray = matches!(color_type, ColorType::Grayscale | ColorType::GrayscaleAlpha);
         let color_channels = if is_gray { 1 } else { 3 };
         let alpha = if matches!(color_type, ColorType::GrayscaleAlpha | ColorType::Rgba) {
@@ -89,16 +94,27 @@ impl ApngAnimation {
             AlphaMode::Opaque
         };
         let count = checked_pixel_count(canvas_w, canvas_h)?;
-        // Canvas, Previous backup, encoded frame, canonical pixels and output bytes.
-        let required = count
-            .checked_mul(2 * size_of::<[f32; 4]>() + 3 * CANONICAL_BYTES_PER_PIXEL)
+        let canvas_bytes = count
+            .checked_mul(size_of::<[f32; 4]>())
             .ok_or(DecodeError::SizeOverflow)?;
-        if required > limits.memory_ceiling_bytes {
-            return Err(DecodeError::OutputMemoryLimit {
-                required: u64_from_usize(required),
-                limit: u64_from_usize(limits.memory_ceiling_bytes),
-            });
-        }
+        let frame_bpp = color_type
+            .samples()
+            .checked_mul(if bit_depth == BitDepth::Sixteen { 2 } else { 1 })
+            .ok_or(DecodeError::SizeOverflow)?;
+        let max_frame_bytes = count.checked_mul(frame_bpp).ok_or(DecodeError::SizeOverflow)?;
+        let canonical_bytes = count
+            .checked_mul(CANONICAL_BYTES_PER_PIXEL)
+            .ok_or(DecodeError::SizeOverflow)?;
+        // Canvas, Previous backup, decoded frame, canonical pixels, and serialized RGBA16F.
+        let canvas_and_output = canvas_bytes
+            .checked_mul(2)
+            .and_then(|b| b.checked_add(canonical_bytes.checked_mul(2)?))
+            .ok_or(DecodeError::SizeOverflow)?;
+        let required = canvas_and_output
+            .checked_add(max_frame_bytes)
+            .ok_or(DecodeError::SizeOverflow)?;
+        check_memory_budget(required, limits.memory_ceiling_bytes)?;
+        let reader_budget = limits.memory_ceiling_bytes.saturating_sub(canvas_and_output);
 
         let linear_unit = matches!(
             color,
@@ -136,6 +152,7 @@ impl ApngAnimation {
             Self {
                 bytes,
                 limits,
+                reader_budget,
                 reader,
                 canvas_w,
                 canvas_h,
@@ -152,6 +169,7 @@ impl ApngAnimation {
         )))
     }
 
+    #[expect(clippy::too_many_lines)]
     pub(super) fn next_frame(
         &mut self,
         target_w: u32,
@@ -194,9 +212,45 @@ impl ApngAnimation {
         } else {
             fc.dispose_op
         };
-        if effective_dispose == DisposeOp::Previous && self.backup.len() < rect.width * rect.height
-        {
-            self.backup = allocate_vec(rect.width * rect.height, false)?;
+        if effective_dispose == DisposeOp::Previous {
+            let rect_pixels = rect
+                .width
+                .checked_mul(rect.height)
+                .ok_or(DecodeError::SizeOverflow)?;
+            if self.backup.len() < rect_pixels {
+                let backup_after = rect_pixels
+                    .max(self.backup.capacity())
+                    .checked_mul(size_of::<[f32; 4]>())
+                    .ok_or(DecodeError::SizeOverflow)?;
+                let canvas_bytes = self
+                    .canvas
+                    .len()
+                    .checked_mul(size_of::<[f32; 4]>())
+                    .ok_or(DecodeError::SizeOverflow)?;
+                let canonical_bytes = self
+                    .canvas
+                    .len()
+                    .checked_mul(CANONICAL_BYTES_PER_PIXEL)
+                    .ok_or(DecodeError::SizeOverflow)?;
+                let target_bytes = checked_pixel_count(target_w, target_h)?
+                    .checked_mul(CANONICAL_BYTES_PER_PIXEL)
+                    .ok_or(DecodeError::SizeOverflow)?;
+                let (out_w, out_h) = self
+                    .orientation
+                    .oriented_dimensions(self.canvas_w, self.canvas_h);
+                let conversion_peak = conversion_peak_bytes(
+                    canonical_bytes,
+                    target_bytes,
+                    (out_w, out_h) != (target_w, target_h),
+                )?;
+                let peak = canvas_bytes
+                    .checked_add(backup_after)
+                    .and_then(|b| b.checked_add(self.frame_buf.capacity()))
+                    .and_then(|b| b.checked_add(conversion_peak))
+                    .ok_or(DecodeError::SizeOverflow)?;
+                check_memory_budget(peak, self.limits.memory_ceiling_bytes)?;
+                self.backup = allocate_vec(rect_pixels, false)?;
+            }
         }
         let channels = output_info.color_type.samples();
         let wide = output_info.bit_depth == BitDepth::Sixteen;
@@ -283,6 +337,31 @@ impl ApngAnimation {
         let (out_w, out_h) = self
             .orientation
             .oriented_dimensions(self.canvas_w, self.canvas_h);
+        let retained = self
+            .canvas
+            .len()
+            .checked_add(self.backup.capacity())
+            .and_then(|n| n.checked_mul(size_of::<[f32; 4]>()))
+            .and_then(|b| b.checked_add(self.frame_buf.capacity()))
+            .ok_or(DecodeError::SizeOverflow)?;
+        let canonical_bytes = self
+            .canvas
+            .len()
+            .checked_mul(CANONICAL_BYTES_PER_PIXEL)
+            .ok_or(DecodeError::SizeOverflow)?;
+        let target_bytes = checked_pixel_count(target_w, target_h)?
+            .checked_mul(CANONICAL_BYTES_PER_PIXEL)
+            .ok_or(DecodeError::SizeOverflow)?;
+        let scaling = (out_w, out_h) != (target_w, target_h);
+        let conversion_peak = conversion_peak_bytes(canonical_bytes, target_bytes, scaling)?;
+        let peak = retained
+            .checked_add(conversion_peak)
+            .ok_or(DecodeError::SizeOverflow)?;
+        check_memory_budget(peak, self.limits.memory_ceiling_bytes)?;
+        let remaining_limits = DecodeLimits {
+            memory_ceiling_bytes: self.limits.memory_ceiling_bytes.saturating_sub(retained),
+        };
+
         let width = usize_from_u32(out_w);
         let mut canonical = allocate_vec(self.canvas.len(), true)?;
         let mut stats = PixelStats::EMPTY;
@@ -297,23 +376,24 @@ impl ApngAnimation {
             *pixel = pack_already_premultiplied(&[red, green, blue], alpha)?;
         }
         let source_peak_nits = self.converter.frame_peak(&stats);
-        if (out_w, out_h) != (target_w, target_h) {
+        if scaling {
             canonical = downscale_canonical_rgba16f(
                 &canonical,
                 out_w,
                 out_h,
                 target_w,
                 target_h,
-                self.limits,
+                remaining_limits,
             )?;
         }
-        let pixels = canonical_to_rgba16f_bytes(&canonical, self.limits)?;
+        let pixels = canonical_to_rgba16f_bytes(&canonical, remaining_limits)?;
 
         Ok((pixels, source_peak_nits))
     }
 
     pub(super) fn rewind(&mut self) -> Result<(), DecodeError> {
-        self.reader = create_png_reader(Arc::clone(&self.bytes), self.limits)?;
+        self.reader =
+            create_png_reader(Arc::clone(&self.bytes), self.limits, self.reader_budget)?;
         self.canvas.fill([0.0; 4]);
         self.pending_disposal = None;
         self.next_index = 0;
@@ -346,12 +426,23 @@ impl ApngAnimation {
             .reader
             .output_buffer_size()
             .ok_or(DecodeError::SizeOverflow)?;
-        if required_buf > self.limits.memory_ceiling_bytes {
-            return Err(DecodeError::OutputMemoryLimit {
-                required: u64_from_usize(required_buf),
-                limit: u64_from_usize(self.limits.memory_ceiling_bytes),
-            });
-        }
+        let canvas_and_backup = self
+            .canvas
+            .len()
+            .checked_add(self.backup.capacity())
+            .and_then(|n| n.checked_mul(size_of::<[f32; 4]>()))
+            .ok_or(DecodeError::SizeOverflow)?;
+        let frame_after = self.frame_buf.capacity().max(required_buf);
+        let canonical_bytes = self
+            .canvas
+            .len()
+            .checked_mul(CANONICAL_BYTES_PER_PIXEL)
+            .ok_or(DecodeError::SizeOverflow)?;
+        let total = canvas_and_backup
+            .checked_add(frame_after)
+            .and_then(|b| b.checked_add(canonical_bytes.checked_mul(2)?))
+            .ok_or(DecodeError::SizeOverflow)?;
+        check_memory_budget(total, self.limits.memory_ceiling_bytes)?;
         if self.frame_buf.len() < required_buf {
             self.frame_buf
                 .try_reserve(required_buf - self.frame_buf.len())
@@ -404,11 +495,12 @@ fn clipped_rect(
 fn create_png_reader(
     bytes: Arc<[u8]>,
     limits: DecodeLimits,
+    budget_bytes: usize,
 ) -> Result<Reader<Cursor<Arc<[u8]>>>, DecodeError> {
     let mut decoder = Decoder::new_with_limits(
         Cursor::new(bytes),
         Limits {
-            bytes: limits.memory_ceiling_bytes,
+            bytes: budget_bytes.max(1),
         },
     );
     decoder.set_transformations(Transformations::EXPAND);

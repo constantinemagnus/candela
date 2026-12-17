@@ -9,15 +9,18 @@ url='https://github.com/constantinemagnus/xl-view'
 license=('GPL-3.0-only')
 depends=(
     'dav1d'
-    'gcc-libs'
     'glibc'
     'hicolor-icon-theme'
+    'libgcc'
     'libheif>=1.23'
+    'libstdc++'
+    'libxkbcommon'
     'vulkan-icd-loader'
     'wayland'
 )
 makedepends=(
     'cargo'
+    'clang'
     'git'
     'pkgconf'
 )

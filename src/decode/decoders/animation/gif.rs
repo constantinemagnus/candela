@@ -7,7 +7,10 @@ use std::sync::Arc;
 
 use gif::{ColorOutput, DecodeOptions, Decoder, DecodingError, DisposalMethod, MemoryLimit, Repeat};
 
-use super::{AnimationFrame, AnimationInfo, LoopPolicy, clamp_gif_delay_cs};
+use super::{
+    AnimationFrame, AnimationInfo, LoopPolicy, check_memory_budget, clamp_gif_delay_cs,
+    conversion_peak_bytes,
+};
 use crate::color::HDR_REFERENCE_WHITE_NITS;
 use crate::decode::decoders::pipeline::{
     AlphaMode, ColorSpec, FrameColorConverter, Orientation, PixelSlice, Primaries, allocate_vec, canonical_to_rgba16f_bytes, checked_pixel_count,
@@ -28,6 +31,7 @@ struct PendingDisposal {
 pub(super) struct GifAnimation {
     bytes: Arc<[u8]>,
     limits: DecodeLimits,
+    decoder_budget: usize,
     decoder: Decoder<Cursor<Arc<[u8]>>>,
     canvas_w: u32,
     canvas_h: u32,
@@ -47,7 +51,8 @@ impl GifAnimation {
     ) -> Result<Option<(AnimationInfo, Self)>, DecodeError> {
         let bytes: Arc<[u8]> = Arc::from(bytes);
         // Probe frame metadata without allocating full pixel buffers.
-        let mut probe = create_gif_decoder(Arc::clone(&bytes), limits)?;
+        let mut probe =
+            create_gif_decoder(Arc::clone(&bytes), limits, limits.memory_ceiling_bytes)?;
         let screen_w = u32::from(probe.width());
         let screen_h = u32::from(probe.height());
         let Some(first) = probe
@@ -85,18 +90,19 @@ impl GifAnimation {
         let canonical_bytes = checked_pixel_count(canvas_w, canvas_h)?
             .checked_mul(CANONICAL_BYTES_PER_PIXEL)
             .ok_or(DecodeError::SizeOverflow)?;
-        // Canvas + backup (worst case) + canonical output must fit the ceiling.
-        let required = canvas_bytes
-            .saturating_mul(2)
-            .saturating_add(canonical_bytes);
-        if required > limits.memory_ceiling_bytes {
-            return Err(DecodeError::OutputMemoryLimit {
-                required: u64_from_usize(required),
-                limit: u64_from_usize(limits.memory_ceiling_bytes),
-            });
-        }
+        // Canvas + backup (worst case) + canonical + serialized output + crate-owned
+        // decoded frame buffer can all be live simultaneously (28 Bpp baseline).
+        let owned_reserved = canvas_bytes
+            .checked_mul(2)
+            .and_then(|bytes| bytes.checked_add(canonical_bytes.checked_mul(2)?))
+            .ok_or(DecodeError::SizeOverflow)?;
+        let required = owned_reserved
+            .checked_add(canvas_bytes)
+            .ok_or(DecodeError::SizeOverflow)?;
+        check_memory_budget(required, limits.memory_ceiling_bytes)?;
+        let decoder_budget = limits.memory_ceiling_bytes.saturating_sub(owned_reserved);
 
-        let decoder = create_gif_decoder(Arc::clone(&bytes), limits)?;
+        let decoder = create_gif_decoder(Arc::clone(&bytes), limits, decoder_budget)?;
         let canvas = allocate_vec::<u8>(canvas_bytes, false)?;
         let srgb_to_bt2020_lut = SrgbToBt2020Lut::new()?;
         let icc_converter = decoder
@@ -125,6 +131,7 @@ impl GifAnimation {
             Self {
                 bytes,
                 limits,
+                decoder_budget,
                 decoder,
                 canvas_w,
                 canvas_h,
@@ -139,6 +146,7 @@ impl GifAnimation {
         )))
     }
 
+    #[expect(clippy::too_many_lines)]
     pub(super) fn next_frame(
         &mut self,
         target_w: u32,
@@ -174,8 +182,32 @@ impl GifAnimation {
             usize_from_u32(self.canvas_h),
         );
 
+        let frame_bytes = frame.buffer.len();
+        let canonical_bytes = checked_pixel_count(self.canvas_w, self.canvas_h)?
+            .checked_mul(CANONICAL_BYTES_PER_PIXEL)
+            .ok_or(DecodeError::SizeOverflow)?;
+        let target_bytes = checked_pixel_count(target_w, target_h)?
+            .checked_mul(CANONICAL_BYTES_PER_PIXEL)
+            .ok_or(DecodeError::SizeOverflow)?;
+        let scaling = target_w != self.canvas_w || target_h != self.canvas_h;
+        let conversion_peak = conversion_peak_bytes(canonical_bytes, target_bytes, scaling)?;
+
         // Save snapshot before blitting if this frame will dispose to Previous.
         if frame.dispose == DisposalMethod::Previous {
+            let needed_backup = rect
+                .width
+                .checked_mul(rect.height)
+                .and_then(|pixels| pixels.checked_mul(4))
+                .ok_or(DecodeError::SizeOverflow)?;
+            let backup_after = self.previous_backup.capacity().max(needed_backup);
+            let peak = self
+                .canvas
+                .len()
+                .checked_add(backup_after)
+                .and_then(|b| b.checked_add(frame_bytes))
+                .and_then(|b| b.checked_add(conversion_peak))
+                .ok_or(DecodeError::SizeOverflow)?;
+            check_memory_budget(peak, self.limits.memory_ceiling_bytes)?;
             save_rect(
                 &self.canvas,
                 usize_from_u32(self.canvas_w),
@@ -204,6 +236,20 @@ impl GifAnimation {
         let index = self.next_index;
         self.next_index = self.next_index.saturating_add(1);
 
+        let live_retained = self
+            .canvas
+            .len()
+            .checked_add(self.previous_backup.capacity())
+            .and_then(|b| b.checked_add(frame_bytes))
+            .ok_or(DecodeError::SizeOverflow)?;
+        let peak = live_retained
+            .checked_add(conversion_peak)
+            .ok_or(DecodeError::SizeOverflow)?;
+        check_memory_budget(peak, self.limits.memory_ceiling_bytes)?;
+        let remaining_limits = DecodeLimits {
+            memory_ceiling_bytes: self.limits.memory_ceiling_bytes.saturating_sub(live_retained),
+        };
+
         let pixels = if let Some(converter) = &self.icc_converter {
             converter
                 .convert_frame(
@@ -215,7 +261,7 @@ impl GifAnimation {
                     self.canvas_h,
                     target_w,
                     target_h,
-                    self.limits,
+                    remaining_limits,
                 )?
                 .0
         } else {
@@ -223,21 +269,21 @@ impl GifAnimation {
                 &self.canvas,
                 self.canvas_w,
                 self.canvas_h,
-                self.limits,
+                remaining_limits,
             )?;
-            let final_pixels = if target_w != self.canvas_w || target_h != self.canvas_h {
+            let final_pixels = if scaling {
                 downscale_canonical_rgba16f(
                     &canonical,
                     self.canvas_w,
                     self.canvas_h,
                     target_w,
                     target_h,
-                    self.limits,
+                    remaining_limits,
                 )?
             } else {
                 canonical
             };
-            canonical_to_rgba16f_bytes(&final_pixels, self.limits)?
+            canonical_to_rgba16f_bytes(&final_pixels, remaining_limits)?
         };
         Ok(Some(AnimationFrame {
             index,
@@ -250,7 +296,7 @@ impl GifAnimation {
     }
 
     pub(super) fn rewind(&mut self) -> Result<(), DecodeError> {
-        self.decoder = create_gif_decoder(Arc::clone(&self.bytes), self.limits)?;
+        self.decoder = create_gif_decoder(Arc::clone(&self.bytes), self.limits, self.decoder_budget)?;
         self.canvas.fill(0);
         self.previous_backup.clear();
         self.pending_disposal = None;
@@ -449,10 +495,11 @@ impl SrgbToBt2020Lut {
 fn create_gif_decoder(
     bytes: Arc<[u8]>,
     limits: DecodeLimits,
+    budget_bytes: usize,
 ) -> Result<Decoder<Cursor<Arc<[u8]>>>, DecodeError> {
     let mut options = DecodeOptions::new();
     options.set_color_output(ColorOutput::RGBA);
-    let memory_limit = NonZeroU64::new(u64_from_usize(limits.memory_ceiling_bytes).max(1))
+    let memory_limit = NonZeroU64::new(u64_from_usize(budget_bytes).max(1))
         .expect("memory limit is clamped to at least 1 byte");
     options.set_memory_limit(MemoryLimit::Bytes(memory_limit));
     options

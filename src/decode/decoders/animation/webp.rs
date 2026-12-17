@@ -45,6 +45,7 @@ impl WebpAnimation {
 
         let (width, height) = decoder.dimensions();
         validate_dimensions(width, height)?;
+        checked_webp_canvas_bytes(width, height)?;
         let num_frames = decoder.num_frames();
         let loop_policy = match decoder.loop_count() {
             LoopCount::Forever => LoopPolicy::Infinite,
@@ -130,6 +131,7 @@ impl WebpAnimation {
         target_w: u32,
         target_h: u32,
     ) -> Result<Option<AnimationFrame>, DecodeError> {
+        checked_webp_canvas_bytes(self.width, self.height)?;
         let duration_ms = match self.decoder.read_frame(&mut self.frame_buf) {
             Ok(duration) => duration,
             Err(DecodingError::NoMoreFrames) => return Ok(None),
@@ -168,6 +170,15 @@ impl WebpAnimation {
     pub(super) const fn frame_count(&self) -> u32 {
         self.num_frames
     }
+}
+
+/// `image-webp 0.2.5` computes its internal canvas allocation as `width * height * 4`
+/// in `u32`; reject dimensions that overflow `u32` before calling `read_frame`.
+pub(super) fn checked_webp_canvas_bytes(width: u32, height: u32) -> Result<u32, DecodeError> {
+    width
+        .checked_mul(height)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or(DecodeError::SizeOverflow)
 }
 
 fn map_webp_error(error: DecodingError, limits: DecodeLimits) -> DecodeError {

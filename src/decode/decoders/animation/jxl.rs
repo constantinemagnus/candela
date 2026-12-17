@@ -19,7 +19,7 @@ use jxl::api::{
 use moxcms::{ColorProfile, DataColorSpace, Layout, TransformF32Executor, TransformOptions};
 use rayon::prelude::*;
 
-use super::{AnimationFrame, AnimationInfo, LoopPolicy, clamp_jxl_delay_ms};
+use super::{AnimationFrame, AnimationInfo, LoopPolicy, check_memory_budget, clamp_jxl_delay_ms};
 use crate::color::{
     BT2020_LUMA_F32, HDR_REFERENCE_WHITE_NITS, PQ_PEAK_NITS, SourceDynamicRange,
     SourceIntensityTarget, hlg_inverse_oetf, hlg_system_gamma, pq_eotf,
@@ -30,7 +30,7 @@ use crate::decode::decoders::pipeline::{
     pack_premultiplied, profile_error, profile_intent, supported_input_range, validate_dimensions,
 };
 use crate::decode::{CANONICAL_BYTES_PER_PIXEL, CanonicalPixel, DecodeError, DecodeLimits};
-use crate::units::{u64_from_usize, usize_from_u32};
+use crate::units::usize_from_u32;
 
 const CHUNK_PIXELS: usize = 65_536;
 const HLG_SIGNAL_MIN: f32 = half::f16::from_f32_const(-0.074).to_f32_const();
@@ -401,6 +401,15 @@ impl JxlAnimationStream {
             .clone();
         let converter =
             JxlColorConverter::new(&output_profile, &embedded_profile, alpha_mode, source)?;
+        let required = jxl_frame_budget(
+            pixel_count,
+            width,
+            height,
+            width,
+            height,
+            converter.input_channels(),
+        )?;
+        check_memory_budget(required, limits.memory_ceiling_bytes)?;
         let pixel_buf = allocate_vec::<CanonicalPixel>(pixel_count, true)?;
 
         let loop_policy = if animation.num_loops == 0 {
@@ -443,6 +452,15 @@ impl JxlAnimationStream {
         if self.finished_pass {
             return Ok(None);
         }
+        let required = jxl_frame_budget(
+            self.pixel_buf.len(),
+            self.width,
+            self.height,
+            target_w,
+            target_h,
+            self.converter.input_channels(),
+        )?;
+        check_memory_budget(required, self.limits.memory_ceiling_bytes)?;
 
         let mut slice = &self.bytes[self.cursor..];
         let event = advance(&mut self.decoder, &mut slice, None, self.limits)?;
@@ -566,16 +584,62 @@ fn validate_jxl_header(
     {
         return Err(DecodeError::UnsupportedAssociatedAlphaEncoding);
     }
-    let frame_bytes = checked_pixel_count(width, height)?
+    let pixel_count = checked_pixel_count(width, height)?;
+    let channels = embedded_profile.channels().clamp(1, 3);
+    let required = jxl_frame_budget(pixel_count, width, height, width, height, channels)?;
+    check_memory_budget(required, limits.memory_ceiling_bytes)?;
+    Ok((width, height, alpha_mode, source, info.extra_channels.len()))
+}
+
+fn jxl_conversion_scratch_bytes(
+    pixel_count: usize,
+    input_channels: usize,
+) -> Result<usize, DecodeError> {
+    if pixel_count == 0 {
+        return Ok(0);
+    }
+    let chunk_pixels = pixel_count.min(CHUNK_PIXELS);
+    let workers = pixel_count
+        .div_ceil(CHUNK_PIXELS)
+        .min(rayon::current_num_threads())
+        .max(1);
+    let floats_per_pixel = input_channels.checked_add(3).ok_or(DecodeError::SizeOverflow)?;
+    workers
+        .checked_mul(chunk_pixels)
+        .and_then(|n| n.checked_mul(floats_per_pixel))
+        .and_then(|n| n.checked_mul(size_of::<f32>()))
+        .ok_or(DecodeError::SizeOverflow)
+}
+
+/// Peak simultaneous bytes across `pixel_buf` + Rayon `f32` conversion scratch
+/// or `pixel_buf` + optional `scaled` + serialized RGBA16F output.
+pub(super) fn jxl_frame_budget(
+    pixel_count: usize,
+    src_w: u32,
+    src_h: u32,
+    target_w: u32,
+    target_h: u32,
+    input_channels: usize,
+) -> Result<usize, DecodeError> {
+    let frame_bytes = pixel_count
         .checked_mul(CANONICAL_BYTES_PER_PIXEL)
         .ok_or(DecodeError::SizeOverflow)?;
-    if frame_bytes.saturating_mul(2) > limits.memory_ceiling_bytes {
-        return Err(DecodeError::OutputMemoryLimit {
-            required: u64_from_usize(frame_bytes.saturating_mul(2)),
-            limit: u64_from_usize(limits.memory_ceiling_bytes),
-        });
-    }
-    Ok((width, height, alpha_mode, source, info.extra_channels.len()))
+    let scratch_bytes = jxl_conversion_scratch_bytes(pixel_count, input_channels)?;
+    let convert_peak = frame_bytes
+        .checked_add(scratch_bytes)
+        .ok_or(DecodeError::SizeOverflow)?;
+    let output_peak = if target_w != src_w || target_h != src_h {
+        let target_bytes = checked_pixel_count(target_w, target_h)?
+            .checked_mul(CANONICAL_BYTES_PER_PIXEL)
+            .ok_or(DecodeError::SizeOverflow)?;
+        // `self.pixel_buf`, `scaled`, and the serialized output all coexist.
+        frame_bytes
+            .checked_add(target_bytes.checked_mul(2).ok_or(DecodeError::SizeOverflow)?)
+            .ok_or(DecodeError::SizeOverflow)?
+    } else {
+        frame_bytes.checked_mul(2).ok_or(DecodeError::SizeOverflow)?
+    };
+    Ok(convert_peak.max(output_peak))
 }
 
 fn advance(

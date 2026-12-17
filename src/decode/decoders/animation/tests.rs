@@ -2884,3 +2884,151 @@ fn apng_previous_restores_translucent_linear_canvas() {
         assert_rgba_approx(decode_rgba16f_pixel(&frame.pixels, 1, 0, 0), expected, 0.0003);
     }
 }
+
+#[test]
+fn gif_and_apng_memory_budget_accounts_for_all_live_buffers() {
+    // 64x64 (4096 px) GIF: canvas (4) + backup (4) + frame (4) + canonical (8) + serialized (8) = 28 Bpp (112 KiB).
+    let gif_px = vec![[255, 0, 0, 255]; 64 * 64];
+    let gif_bytes = build_test_gif(
+        64,
+        64,
+        Repeat::Infinite,
+        &[
+            GifTestFrame {
+                left: 0,
+                top: 0,
+                width: 64,
+                height: 64,
+                delay: 10,
+                dispose: DisposalMethod::Previous,
+                pixels: gif_px.clone(),
+            },
+            GifTestFrame {
+                left: 0,
+                top: 0,
+                width: 64,
+                height: 64,
+                delay: 10,
+                dispose: DisposalMethod::Keep,
+                pixels: gif_px,
+            },
+        ],
+    );
+    let gif_err = AnimationStream::open_memory(
+        gif_bytes,
+        DecodeLimits {
+            memory_ceiling_bytes: 96 * 1024,
+        },
+    );
+    assert!(
+        matches!(gif_err, Err(DecodeError::OutputMemoryLimit { required, .. }) if required >= 112 * 1024),
+        "expected GIF OutputMemoryLimit >= 112 KiB"
+    );
+
+    // 64x64 (4096 px) RGBA8 APNG: canvas (16) + backup (16) + frame (4) + canonical (8) + serialized (8) = 52 Bpp (208 KiB).
+    let make_apng_frame = || ApngTestFrame {
+        width: 64,
+        height: 64,
+        x_offset: 0,
+        y_offset: 0,
+        delay_num: 1,
+        delay_den: 10,
+        dispose_op: 2,
+        blend_op: 0,
+        raw_pixels: vec![255_u8; 64 * 64 * 4],
+    };
+    let apng_bytes = build_apng(&ApngTestSpec {
+        width: 64,
+        height: 64,
+        bit_depth: 8,
+        color_type: 6,
+        num_plays: 0,
+        extra_chunks: &[],
+        fallback_idat: None,
+        frames: &[make_apng_frame(), make_apng_frame()],
+    });
+    let apng_err = AnimationStream::open_memory(
+        apng_bytes,
+        DecodeLimits {
+            memory_ceiling_bytes: 192 * 1024,
+        },
+    );
+    assert!(
+        matches!(apng_err, Err(DecodeError::OutputMemoryLimit { required, .. }) if required >= 208 * 1024),
+        "expected APNG OutputMemoryLimit >= 208 KiB"
+    );
+}
+
+#[test]
+fn webp_canvas_u32_overflow_is_rejected() {
+    assert!(matches!(
+        super::webp::checked_webp_canvas_bytes(65_536, 16_384),
+        Err(DecodeError::SizeOverflow)
+    ));
+    assert!(matches!(
+        super::webp::checked_webp_canvas_bytes((u32::MAX / 4) + 1, 1),
+        Err(DecodeError::SizeOverflow)
+    ));
+    assert_eq!(super::webp::checked_webp_canvas_bytes(1024, 1024).unwrap(), 4_194_304);
+}
+
+#[test]
+fn jxl_frame_budget_includes_scratch_and_downscale_buffers() {
+    // One 65_536-pixel chunk (512 KiB frame) needs 65_536 * 6 * 4 = 1536 KiB f32 scratch -> 2048 KiB total.
+    let single_chunk = super::jxl::jxl_frame_budget(65_536, 256, 256, 256, 256, 3).unwrap();
+    assert!(single_chunk >= 2 * 1024 * 1024, "got {single_chunk}");
+
+    // Downscaling holds source pixel_buf + scaled + serialized simultaneously.
+    let scaled = super::jxl::jxl_frame_budget(1_000_000, 1_000, 1_000, 900, 900, 1).unwrap();
+    let expected_output_peak = 1_000_000 * 8 + 2 * (900 * 900 * 8);
+    assert!(scaled >= expected_output_peak, "got {scaled}, expected >= {expected_output_peak}");
+}
+
+#[test]
+fn avis_memory_budget_and_static_fallback_input_cap() {
+    // 64x64 (4096 px) 8-bit 2-frame AVIS: yuv (3) + interleaved (3) + canonical (8) + serialized (8) = 22 Bpp (90_112) + suffix_min_pts (16).
+    let track = AvisTestTrack::color(
+        1,
+        64,
+        64,
+        1_000,
+        vec![(AV1_TILE_4X4_RED, 50), (AV1_TILE_4X4_GREEN, 50)],
+    );
+    let bytes = build_avis(&[track], &[]);
+    let err = AnimationStream::open_memory(
+        bytes,
+        DecodeLimits {
+            memory_ceiling_bytes: 64 * 1024,
+        },
+    );
+    assert!(
+        matches!(err, Err(DecodeError::OutputMemoryLimit { required, .. }) if required >= 90_128),
+        "expected AVIS OutputMemoryLimit >= 90_128"
+    );
+
+    // Static AVIS fallback must check owned input byte copy against memory_ceiling_bytes.
+    let small_track = AvisTestTrack::color(
+        1,
+        4,
+        4,
+        1_000,
+        vec![(AV1_TILE_4X4_RED, 50), (AV1_TILE_4X4_GREEN, 50)],
+    );
+    let padding = mp4_box(*b"free", &vec![0_u8; 8 * 1024]);
+    let mut padded_avis = build_avis(&[small_track], &[]);
+    padded_avis.extend_from_slice(&padding);
+    let limit = padded_avis.len() - 1;
+    let fallback_err = crate::decode::decoders::decode_memory(
+        &padded_avis,
+        DecodeLimits {
+            memory_ceiling_bytes: limit,
+        },
+    );
+    assert!(
+        matches!(
+            fallback_err,
+            Err(DecodeError::OutputMemoryLimit { .. } | DecodeError::DecoderMemoryLimit { .. })
+        ),
+        "expected static AVIS fallback memory limit error"
+    );
+}

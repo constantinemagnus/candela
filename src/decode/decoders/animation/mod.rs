@@ -15,6 +15,7 @@ use super::{
     verify_source_identity,
 };
 use crate::decode::{DecodeError, DecodeLimits, ImageKey};
+use crate::units::u64_from_usize;
 
 mod apng;
 mod avis;
@@ -23,6 +24,35 @@ mod jxl;
 mod webp;
 
 pub(super) use avis::decode_avis_first_frame_planes;
+
+pub(super) fn check_memory_budget(required: usize, limit: usize) -> Result<(), DecodeError> {
+    if required > limit {
+        Err(DecodeError::OutputMemoryLimit {
+            required: u64_from_usize(required),
+            limit: u64_from_usize(limit),
+        })
+    } else {
+        Ok(())
+    }
+}
+
+/// Peak simultaneous bytes held while converting a `src_bytes` canonical frame
+/// into a serialized `dst_bytes` RGBA16F byte vector (with optional downscale).
+pub(super) fn conversion_peak_bytes(
+    src_bytes: usize,
+    dst_bytes: usize,
+    scaling: bool,
+) -> Result<usize, DecodeError> {
+    let serialized_peak = dst_bytes.checked_mul(2).ok_or(DecodeError::SizeOverflow)?;
+    if scaling {
+        let downscale_peak = src_bytes
+            .checked_add(dst_bytes)
+            .ok_or(DecodeError::SizeOverflow)?;
+        Ok(downscale_peak.max(serialized_peak))
+    } else {
+        Ok(src_bytes.checked_mul(2).ok_or(DecodeError::SizeOverflow)?)
+    }
+}
 
 /// Minimum frame duration floor (`10 ms`, i.e. 100 fps cap) for non-zero tiny delays.
 pub const MIN_FRAME_DELAY: Duration = Duration::from_millis(10);

@@ -3642,3 +3642,353 @@ fn avif_item_clap_selects_right_column_before_rotation() {
         "top right green",
     );
 }
+
+struct RawTiffEntry {
+    tag: u16,
+    field_type: u16,
+    count: u32,
+    value_or_offset: u32,
+}
+
+fn build_raw_tiff_le(entries: &[(u16, u16, &[u8])]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"II");
+    out.extend_from_slice(&42_u16.to_le_bytes());
+    out.extend_from_slice(&8_u32.to_le_bytes());
+    let mut sorted: Vec<_> = entries.iter().collect();
+    sorted.sort_by_key(|(tag, _, _)| *tag);
+    out.extend_from_slice(&u16::try_from(sorted.len()).expect("count").to_le_bytes());
+    let mut next_data_offset = 8 + 2 + sorted.len() * 12 + 4;
+    let mut trailing = Vec::new();
+    let mut parsed = Vec::with_capacity(sorted.len());
+    for &&(tag, field_type, data) in &sorted {
+        let elem_size = match field_type {
+            1 | 2 | 7 => 1,
+            3 => 2,
+            4 | 11 => 4,
+            12 => 8,
+            _ => panic!("unsupported test TIFF type {field_type}"),
+        };
+        let count = u32::try_from(data.len() / elem_size).expect("count");
+        let value_or_offset = if data.len() <= 4 {
+            let mut buf = [0_u8; 4];
+            buf[..data.len()].copy_from_slice(data);
+            u32::from_le_bytes(buf)
+        } else {
+            let off = u32::try_from(next_data_offset).expect("offset");
+            trailing.extend_from_slice(data);
+            next_data_offset += data.len();
+            if !next_data_offset.is_multiple_of(2) {
+                trailing.push(0);
+                next_data_offset += 1;
+            }
+            off
+        };
+        parsed.push(RawTiffEntry {
+            tag,
+            field_type,
+            count,
+            value_or_offset,
+        });
+    }
+    for e in parsed {
+        out.extend_from_slice(&e.tag.to_le_bytes());
+        out.extend_from_slice(&e.field_type.to_le_bytes());
+        out.extend_from_slice(&e.count.to_le_bytes());
+        out.extend_from_slice(&e.value_or_offset.to_le_bytes());
+    }
+    out.extend_from_slice(&0_u32.to_le_bytes());
+    out.extend_from_slice(&trailing);
+    out
+}
+
+fn build_gray_tiff_raw(width: u32, height: u32, bits: u16, sample_format: u16, data: &[u8]) -> Vec<u8> {
+    let w = width.to_le_bytes();
+    let h = height.to_le_bytes();
+    let bps = bits.to_le_bytes();
+    let one = 1_u16.to_le_bytes();
+    let sf = sample_format.to_le_bytes();
+    let byte_count = u32::try_from(data.len()).expect("len").to_le_bytes();
+    // Placeholder strip offset patched after serializing IFD.
+    let strip_off_placeholder = 0_u32.to_le_bytes();
+    let mut tiff = build_raw_tiff_le(&[
+        (256, 4, &w),
+        (257, 4, &h),
+        (258, 3, &bps),
+        (259, 3, &one), // Compression = None
+        (262, 3, &one), // Photometric = BlackIsZero
+        (273, 4, &strip_off_placeholder),
+        (277, 3, &one), // SamplesPerPixel = 1
+        (278, 4, &h),   // RowsPerStrip
+        (279, 4, &byte_count),
+        (339, 3, &sf),
+    ]);
+    let data_offset = u32::try_from(tiff.len()).expect("offset");
+    tiff.extend_from_slice(data);
+    // Patch StripOffsets (tag 273) value_or_offset field in the IFD.
+    let count = usize::from(u16::from_le_bytes([tiff[8], tiff[9]]));
+    for i in 0..count {
+        let off = 10 + i * 12;
+        if u16::from_le_bytes([tiff[off], tiff[off + 1]]) == 273 {
+            tiff[off + 8..off + 12].copy_from_slice(&data_offset.to_le_bytes());
+        }
+    }
+    tiff
+}
+
+#[test]
+fn tiff_ifd0_precheck_rejects_oversized_entries_and_strip_tables() {
+    // Classic TIFF claiming 500 entries exceeds 1 KiB ceiling before Decoder::new.
+    let mut classic = Vec::new();
+    classic.extend_from_slice(b"II");
+    classic.extend_from_slice(&42_u16.to_le_bytes());
+    classic.extend_from_slice(&8_u32.to_le_bytes());
+    classic.extend_from_slice(&500_u16.to_le_bytes());
+    let err = decode_memory(&classic, DecodeLimits { memory_ceiling_bytes: 1_024 })
+        .expect_err("oversized classic IFD count");
+    assert!(matches!(err, DecodeError::DecoderMemoryLimit { limit: 1_024 }));
+
+    // BigTIFF claiming 1_000_000 entries exceeds 4 KiB ceiling.
+    let mut bigtiff = Vec::new();
+    bigtiff.extend_from_slice(b"II");
+    bigtiff.extend_from_slice(&43_u16.to_le_bytes());
+    bigtiff.extend_from_slice(&8_u16.to_le_bytes());
+    bigtiff.extend_from_slice(&0_u16.to_le_bytes());
+    bigtiff.extend_from_slice(&16_u64.to_le_bytes());
+    bigtiff.extend_from_slice(&1_000_000_u64.to_le_bytes());
+    let err = decode_memory(&bigtiff, DecodeLimits { memory_ceiling_bytes: 4_096 })
+        .expect_err("oversized BigTIFF IFD count");
+    assert!(matches!(err, DecodeError::DecoderMemoryLimit { limit: 4_096 }));
+
+    // Classic TIFF with 1 entry: StripOffsets (tag 273) claiming 10_000 offsets (~80 KiB).
+    let mut strips = Vec::new();
+    strips.extend_from_slice(b"II");
+    strips.extend_from_slice(&42_u16.to_le_bytes());
+    strips.extend_from_slice(&8_u32.to_le_bytes());
+    strips.extend_from_slice(&1_u16.to_le_bytes());
+    strips.extend_from_slice(&273_u16.to_le_bytes());
+    strips.extend_from_slice(&4_u16.to_le_bytes()); // LONG
+    strips.extend_from_slice(&10_000_u32.to_le_bytes());
+    strips.extend_from_slice(&0_u32.to_le_bytes());
+    let err = decode_memory(&strips, DecodeLimits { memory_ceiling_bytes: 4_096 })
+        .expect_err("oversized StripOffsets table");
+    assert!(matches!(err, DecodeError::DecoderMemoryLimit { limit: 4_096 }));
+}
+
+#[test]
+fn tiff_skips_oversized_or_wrong_type_icc_and_xmp_tags() {
+    let one_u32 = 1_u32.to_le_bytes();
+    let one_u16 = 1_u16.to_le_bytes();
+    let eight_u16 = 8_u16.to_le_bytes();
+    let pixel = [128_u8];
+    let byte_count = 1_u32.to_le_bytes();
+    let mut tiff = build_raw_tiff_le(&[
+        (256, 4, &one_u32),
+        (257, 4, &one_u32),
+        (258, 3, &eight_u16),
+        (259, 3, &one_u16),
+        (262, 3, &one_u16),
+        (273, 4, &0_u32.to_le_bytes()),
+        (277, 3, &one_u16),
+        (278, 4, &one_u32),
+        (279, 4, &byte_count),
+        (700, 1, b"stub"),      // XMP (patched to > MAX_METADATA_BYTES)
+        (34_675, 7, b"stub"),   // ICC (patched to > MAX_METADATA_BYTES)
+    ]);
+    let data_offset = u32::try_from(tiff.len()).expect("offset");
+    tiff.extend_from_slice(&pixel);
+    let huge = u32::try_from(crate::metadata::MAX_METADATA_BYTES + 1).expect("huge");
+    let count = usize::from(u16::from_le_bytes([tiff[8], tiff[9]]));
+    for i in 0..count {
+        let off = 10 + i * 12;
+        let tag = u16::from_le_bytes([tiff[off], tiff[off + 1]]);
+        if tag == 273 {
+            tiff[off + 8..off + 12].copy_from_slice(&data_offset.to_le_bytes());
+        } else if tag == 700 || tag == 34_675 {
+            tiff[off + 4..off + 8].copy_from_slice(&huge.to_le_bytes());
+        }
+    }
+    let decoded = decode_memory(&tiff, limits()).expect("oversized ICC/XMP skipped cleanly");
+    assert!(decoded.metadata.xmp.is_none());
+}
+
+#[test]
+fn tiff_dual_buffer_budget_counts_f16_u32_f64_conversion() {
+    let (w, h) = (64_u32, 64_u32);
+    let pixels = usize::try_from(w * h).expect("pixels");
+    let u16_tiff = build_gray_tiff_raw(w, h, 16, 1, &vec![0_u8; pixels * 2]);
+    let f16_tiff = build_gray_tiff_raw(w, h, 16, 3, &vec![0_u8; pixels * 2]);
+    let u32_tiff = build_gray_tiff_raw(w, h, 32, 1, &vec![0_u8; pixels * 4]);
+    let f64_tiff = build_gray_tiff_raw(w, h, 64, 3, &vec![0_u8; pixels * 8]);
+
+    let required_for = |bytes: &[u8]| -> u64 {
+        match decode_memory(bytes, DecodeLimits { memory_ceiling_bytes: 16 * 1024 }) {
+            Err(DecodeError::OutputMemoryLimit { required, .. }) => required,
+            other => panic!("expected OutputMemoryLimit, got {other:?}"),
+        }
+    };
+    let u16_req = required_for(&u16_tiff);
+    let f16_req = required_for(&f16_tiff);
+    let u32_req = required_for(&u32_tiff);
+    let f64_req = required_for(&f64_tiff);
+    let pixels_u64 = u64::from(w * h);
+    // U16 has 2 Bpp raw; F16 adds 4 Bpp f32 output (6 Bpp total).
+    assert_eq!(f16_req - u16_req, pixels_u64 * 4);
+    // U32 has 4 Bpp raw + 4 Bpp f32 output (8 Bpp total, +6 Bpp over U16).
+    assert_eq!(u32_req - u16_req, pixels_u64 * 6);
+    // F64 has 8 Bpp raw + 4 Bpp f32 output (12 Bpp total, +10 Bpp over U16).
+    assert_eq!(f64_req - u16_req, pixels_u64 * 10);
+}
+
+#[test]
+fn tiff_unpacks_subbyte_1_2_4_bit_grayscale() {
+    // 1-bit 3x1: MSB bits 1, 0, 1 -> 0xA0 -> normalized 255, 0, 255.
+    let g1 = build_gray_tiff_raw(3, 1, 1, 1, &[0b1010_0000]);
+    let d1 = decode_memory(&g1, limits()).expect("1-bit gray TIFF");
+    assert_near(coarse_pixel(&d1, 0, 0)[0], 1.0, 0.005, "1-bit px 0");
+    assert_near(coarse_pixel(&d1, 1, 0)[0], 0.0, 0.005, "1-bit px 1");
+    assert_near(coarse_pixel(&d1, 2, 0)[0], 1.0, 0.005, "1-bit px 2");
+
+    // 2-bit 4x1: 0, 1, 2, 3 -> 0b00_01_10_11 -> 0, 85, 170, 255.
+    let g2 = build_gray_tiff_raw(4, 1, 2, 1, &[0b0001_1011]);
+    let d2 = decode_memory(&g2, limits()).expect("2-bit gray TIFF");
+    for (x, byte) in [0_u8, 85, 170, 255].into_iter().enumerate() {
+        let x_u32 = u32::try_from(x).expect("x");
+        let lin = super::pipeline::srgb_eotf_f32(f32::from(byte) / 255.0);
+        assert_near(coarse_pixel(&d2, x_u32, 0)[0], lin, 0.005, "2-bit gray");
+    }
+
+    // 4-bit 3x1: 0, 8, 15 -> [0x08, 0xF0] -> 0, 136, 255.
+    let g4 = build_gray_tiff_raw(3, 1, 4, 1, &[0x08, 0xF0]);
+    let d4 = decode_memory(&g4, limits()).expect("4-bit gray TIFF");
+    for (x, byte) in [0_u8, 136, 255].into_iter().enumerate() {
+        let x_u32 = u32::try_from(x).expect("x");
+        let lin = super::pipeline::srgb_eotf_f32(f32::from(byte) / 255.0);
+        assert_near(coarse_pixel(&d4, x_u32, 0)[0], lin, 0.005, "4-bit gray");
+    }
+}
+
+#[test]
+fn tiff_reads_and_interleaves_planar_rgb_and_rgba() {
+    let build_planar = |planes: &[&[u8]], with_alpha: bool| -> Vec<u8> {
+        let w = 2_u32.to_le_bytes();
+        let h = 1_u32.to_le_bytes();
+        let spp = u16::try_from(planes.len()).expect("spp").to_le_bytes();
+        let bps: Vec<u8> = vec![8_u16; planes.len()]
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let one = 1_u16.to_le_bytes();
+        let two = 2_u16.to_le_bytes();
+        let offsets_placeholder = vec![0_u8; planes.len() * 4];
+        let counts: Vec<u8> = planes
+            .iter()
+            .flat_map(|p| u32::try_from(p.len()).expect("len").to_le_bytes())
+            .collect();
+        let mut entries: Vec<(u16, u16, &[u8])> = vec![
+            (256, 4, &w),
+            (257, 4, &h),
+            (258, 3, &bps),
+            (259, 3, &one),
+            (262, 3, &two), // RGB
+            (273, 4, &offsets_placeholder),
+            (277, 3, &spp),
+            (278, 4, &h),
+            (279, 4, &counts),
+            (284, 3, &two), // PlanarConfiguration = Separate
+        ];
+        if with_alpha {
+            entries.push((338, 3, &two)); // ExtraSamples = UnassociatedAlpha
+        }
+        let mut tiff = build_raw_tiff_le(&entries);
+        let mut offsets = Vec::new();
+        for plane in planes {
+            offsets.push(u32::try_from(tiff.len()).expect("off"));
+            tiff.extend_from_slice(plane);
+        }
+        let count = usize::from(u16::from_le_bytes([tiff[8], tiff[9]]));
+        for i in 0..count {
+            let off = 10 + i * 12;
+            if u16::from_le_bytes([tiff[off], tiff[off + 1]]) == 273 {
+                let table_off = usize::try_from(u32::from_le_bytes([
+                    tiff[off + 8],
+                    tiff[off + 9],
+                    tiff[off + 10],
+                    tiff[off + 11],
+                ]))
+                .expect("table_off");
+                for (p, &poff) in offsets.iter().enumerate() {
+                    tiff[table_off + p * 4..table_off + p * 4 + 4]
+                        .copy_from_slice(&poff.to_le_bytes());
+                }
+            }
+        }
+        tiff
+    };
+
+    // Planar RGB: px0 = red (255,0,0), px1 = blue (0,0,255).
+    let rgb = build_planar(&[&[255, 0], &[0, 0], &[0, 255]], false);
+    let dec_rgb = decode_memory(&rgb, limits()).expect("planar RGB TIFF");
+    assert_near(coarse_pixel(&dec_rgb, 0, 0)[0], 0.6274, 0.005, "planar RGB px0 red");
+    assert_near(coarse_pixel(&dec_rgb, 1, 0)[2], 0.8956, 0.005, "planar RGB px1 blue");
+
+    // Planar RGBA: px0 = white @ 50% alpha, px1 = transparent.
+    let rgba = build_planar(&[&[255, 0], &[255, 0], &[255, 0], &[128, 0]], true);
+    let dec_rgba = decode_memory(&rgba, limits()).expect("planar RGBA TIFF");
+    assert_near(coarse_pixel(&dec_rgba, 0, 0)[3], 128.0 / 255.0, 0.005, "planar RGBA px0 alpha");
+    assert_near(coarse_pixel(&dec_rgba, 1, 0)[3], 0.0, 0.001, "planar RGBA px1 alpha");
+}
+
+#[test]
+fn bmp_rle8_and_rle4_reject_premature_eof_and_unpadded_absolute_runs() {
+    let build_rle_bmp = |width: i32, height: i32, bpp: u16, compression: u32, data: &[u8]| -> Vec<u8> {
+        let palette = [
+            0_u8, 0, 255, 0, // 0: red
+            0, 255, 0, 0,    // 1: green
+        ];
+        let pixel_offset = u32::try_from(14 + 40 + palette.len()).expect("off");
+        let file_size = pixel_offset + u32::try_from(data.len()).expect("len");
+        let mut out = Vec::new();
+        out.extend_from_slice(b"BM");
+        out.extend_from_slice(&file_size.to_le_bytes());
+        out.extend_from_slice(&0_u32.to_le_bytes());
+        out.extend_from_slice(&pixel_offset.to_le_bytes());
+        out.extend_from_slice(&40_u32.to_le_bytes());
+        out.extend_from_slice(&width.to_le_bytes());
+        out.extend_from_slice(&height.to_le_bytes());
+        out.extend_from_slice(&1_u16.to_le_bytes());
+        out.extend_from_slice(&bpp.to_le_bytes());
+        out.extend_from_slice(&compression.to_le_bytes());
+        out.extend_from_slice(&u32::try_from(data.len()).expect("img").to_le_bytes());
+        out.extend_from_slice(&[0_u8; 8]);
+        out.extend_from_slice(&2_u32.to_le_bytes()); // biClrUsed
+        out.extend_from_slice(&0_u32.to_le_bytes());
+        out.extend_from_slice(&palette);
+        out.extend_from_slice(data);
+        out
+    };
+
+    // RLE8 missing EOB (ends after EOL).
+    let rle8_no_eob = build_rle_bmp(2, 1, 8, 1, &[2, 0, 0, 0]);
+    assert!(decode_memory(&rle8_no_eob, limits()).is_err());
+
+    // RLE8 odd absolute run (3 bytes) missing required pad byte.
+    let rle8_no_pad = build_rle_bmp(3, 1, 8, 1, &[0, 3, 0, 1, 0]);
+    assert!(decode_memory(&rle8_no_pad, limits()).is_err());
+
+    // RLE8 odd absolute run WITH pad byte + EOB succeeds.
+    let rle8_ok = build_rle_bmp(3, 1, 8, 1, &[0, 3, 0, 1, 0, 0, 0, 1]);
+    assert!(decode_memory(&rle8_ok, limits()).is_ok());
+
+    // RLE4 missing EOB.
+    let rle4_no_eob = build_rle_bmp(2, 1, 4, 2, &[2, 0x01, 0, 0]);
+    assert!(decode_memory(&rle4_no_eob, limits()).is_err());
+
+    // RLE4 odd-byte absolute run (5 nibbles = 3 bytes) missing required pad byte.
+    let rle4_no_pad = build_rle_bmp(5, 1, 4, 2, &[0, 5, 0x01, 0x01, 0x00]);
+    assert!(decode_memory(&rle4_no_pad, limits()).is_err());
+
+    // RLE4 odd-byte absolute run WITH pad byte + EOB succeeds.
+    let rle4_ok = build_rle_bmp(5, 1, 4, 2, &[0, 5, 0x01, 0x01, 0x00, 0x00, 0, 1]);
+    assert!(decode_memory(&rle4_ok, limits()).is_ok());
+}

@@ -13,7 +13,10 @@ use std::sync::Arc;
 
 use dav1d::{Decoder, Error as Dav1dError, Picture, PlanarImageComponent};
 
-use super::{AnimationFrame, AnimationInfo, LoopPolicy, clamp_jxl_delay_ms};
+use super::{
+    AnimationFrame, AnimationInfo, LoopPolicy, check_memory_budget, clamp_jxl_delay_ms,
+    conversion_peak_bytes,
+};
 use crate::decode::decoders::avif::{
     BitstreamCicp, DecodedPlanes, create_dav1d_decoder, extract_picture_planes, resolve_cicp,
     resolve_color_and_target,
@@ -28,7 +31,7 @@ use crate::decode::decoders::pipeline::{
 };
 use crate::decode::decoders::yuv::YuvLayout;
 use crate::decode::{CANONICAL_BYTES_PER_PIXEL, DecodeError, DecodeLimits};
-use crate::units::{u64_from_usize, usize_from_u32};
+use crate::units::usize_from_u32;
 
 /// Maximum number of decoded `dav1d::Picture` frames buffered simultaneously to
 /// satisfy `ctts` presentation-order reordering.
@@ -89,6 +92,7 @@ struct TrackDecoder {
     emit_seq: u32,
     reorder_buf: BTreeMap<(i64, usize, u32), EmittedPicture>,
     retained_bytes: usize,
+    suffix_bytes: usize,
     limits: DecodeLimits,
 }
 
@@ -96,15 +100,28 @@ impl TrackDecoder {
     fn new(
         bytes: Arc<Vec<u8>>,
         samples: Vec<TrackSample>,
+        reserved_bytes: usize,
         limits: DecodeLimits,
         maximum_retained_bytes: Option<u64>,
         n_threads: u32,
     ) -> Result<Self, DecodeError> {
+        let suffix_bytes = samples
+            .len()
+            .checked_mul(size_of::<i64>())
+            .ok_or(DecodeError::SizeOverflow)?;
+        let required = reserved_bytes
+            .checked_add(suffix_bytes)
+            .ok_or(DecodeError::SizeOverflow)?;
+        if required > limits.memory_ceiling_bytes {
+            return Err(DecodeError::DecoderMemoryLimit {
+                limit: limits.memory_ceiling_bytes,
+            });
+        }
         let mut suffix_min_pts = Vec::new();
         suffix_min_pts
             .try_reserve_exact(samples.len())
             .map_err(|source| DecodeError::ScratchAllocation {
-                required: samples.len().saturating_mul(size_of::<i64>()),
+                required: suffix_bytes,
                 source,
             })?;
         suffix_min_pts.resize(samples.len(), i64::MAX);
@@ -126,12 +143,13 @@ impl TrackDecoder {
             emit_seq: 0,
             reorder_buf: BTreeMap::new(),
             retained_bytes: 0,
+            suffix_bytes,
             limits,
         })
     }
 
     const fn retained_bytes(&self) -> usize {
-        self.retained_bytes
+        self.retained_bytes.saturating_add(self.suffix_bytes)
     }
 
     fn rewind(&mut self) {
@@ -161,7 +179,8 @@ impl TrackDecoder {
             .checked_add(plane_bytes)
             .ok_or(DecodeError::SizeOverflow)?;
         let combined_retained = next_retained
-            .checked_add(peer_retained_bytes)
+            .checked_add(self.suffix_bytes)
+            .and_then(|b| b.checked_add(peer_retained_bytes))
             .ok_or(DecodeError::SizeOverflow)?;
         if combined_retained > self.limits.memory_ceiling_bytes {
             return Err(DecodeError::DecoderMemoryLimit {
@@ -384,6 +403,7 @@ pub(super) struct AvisAnimation {
 }
 
 impl AvisAnimation {
+    #[expect(clippy::too_many_lines)]
     pub(super) fn open(
         bytes: Vec<u8>,
         limits: DecodeLimits,
@@ -409,8 +429,21 @@ impl AvisAnimation {
         let (out_w, out_h) = orientation.oriented_dimensions(width, height);
         validate_dimensions(out_w, out_h)?;
 
+        let alpha_samples = sequence
+            .alpha_track
+            .as_ref()
+            .map_or(0, |track| track.samples.len());
         let has_alpha = sequence.alpha_track.is_some();
-        precheck_sequence_memory(&color_track, out_w, out_h, has_alpha, limits)?;
+        precheck_sequence_memory(
+            &color_track,
+            crop.width,
+            crop.height,
+            out_w,
+            out_h,
+            has_alpha,
+            alpha_samples,
+            limits,
+        )?;
 
         let loop_policy = match color_track.repeat {
             TrackRepeat::Default | TrackRepeat::Infinite => LoopPolicy::Infinite,
@@ -424,6 +457,7 @@ impl AvisAnimation {
         let color_decoder = TrackDecoder::new(
             Arc::clone(&shared_bytes),
             color_track.samples,
+            0,
             limits,
             None,
             threads,
@@ -437,6 +471,7 @@ impl AvisAnimation {
             let alpha_decoder = TrackDecoder::new(
                 Arc::clone(&shared_bytes),
                 alpha_track.samples,
+                color_decoder.retained_bytes(),
                 limits,
                 None,
                 threads,
@@ -512,6 +547,17 @@ impl AvisAnimation {
             return Ok(None);
         };
 
+        let color_copy_peak = self
+            .color_decoder
+            .retained_bytes()
+            .checked_add(alpha_retained)
+            .and_then(|b| b.checked_add(color_emitted.plane_bytes.checked_mul(2)?))
+            .ok_or(DecodeError::SizeOverflow)?;
+        if color_copy_peak > self.limits.memory_ceiling_bytes {
+            return Err(DecodeError::DecoderMemoryLimit {
+                limit: self.limits.memory_ceiling_bytes,
+            });
+        }
         let color_planes = extract_picture_planes(
             &color_emitted.picture,
             self.expected_extents,
@@ -519,17 +565,30 @@ impl AvisAnimation {
         )?;
         let color_pts = color_emitted.pts;
         let color_duration = color_emitted.duration;
+        drop(color_emitted);
+
         let color_retained = self
             .color_decoder
             .retained_bytes()
-            .saturating_add(color_emitted.plane_bytes);
+            .checked_add(color_planes.plane_bytes())
+            .ok_or(DecodeError::SizeOverflow)?;
         let (alpha_planes, alpha_full_range) = if let Some(alpha) = &mut self.alpha_stream {
             let alpha_emitted = alpha.pair_for_color(color_pts, self.timescale, color_retained)?;
+            let alpha_copy_peak = color_retained
+                .checked_add(alpha.retained_bytes())
+                .and_then(|b| b.checked_add(alpha_emitted.plane_bytes.checked_mul(2)?))
+                .ok_or(DecodeError::SizeOverflow)?;
+            if alpha_copy_peak > self.limits.memory_ceiling_bytes {
+                return Err(DecodeError::DecoderMemoryLimit {
+                    limit: self.limits.memory_ceiling_bytes,
+                });
+            }
             let planes = extract_picture_planes(
                 &alpha_emitted.picture,
                 alpha.expected_extents,
                 self.limits,
             )?;
+            drop(alpha_emitted);
             if planes.width != color_planes.width || planes.height != color_planes.height {
                 return Err(avis_err(
                     "AVIS alpha frame dimensions do not match color frame",
@@ -542,7 +601,6 @@ impl AvisAnimation {
         } else {
             (None, true)
         };
-        drop(color_emitted);
 
         let (pixels, frame_peak_nits) = self.convert_frame_planes(
             &color_planes,
@@ -576,6 +634,7 @@ impl AvisAnimation {
         }))
     }
 
+    #[expect(clippy::too_many_lines)]
     fn convert_frame_planes(
         &mut self,
         color_planes: &DecodedPlanes,
@@ -586,6 +645,63 @@ impl AvisAnimation {
     ) -> Result<(Vec<u8>, f32), DecodeError> {
         let resolved_cicp = resolve_cicp(self.container_nclx, color_planes.bitstream_cicp);
         let crop = Crop::resolve(color_planes.width, color_planes.height, self.clap);
+        let color_channels = if color_planes.layout == YuvLayout::Monochrome {
+            1
+        } else {
+            3
+        };
+        let total_channels = color_channels + usize::from(alpha_planes.is_some());
+        let bps = if color_planes.bit_depth > 8
+            || alpha_planes.is_some_and(|alpha| alpha.bit_depth > 8)
+        {
+            2_usize
+        } else {
+            1_usize
+        };
+        let reorder_and_suffix = self
+            .color_decoder
+            .retained_bytes()
+            .checked_add(
+                self.alpha_stream
+                    .as_ref()
+                    .map_or(0, AlphaStreamState::retained_bytes),
+            )
+            .ok_or(DecodeError::SizeOverflow)?;
+        let planes_bytes = color_planes
+            .plane_bytes()
+            .checked_add(alpha_planes.map_or(0, DecodedPlanes::plane_bytes))
+            .ok_or(DecodeError::SizeOverflow)?;
+        let interleaved_bytes = checked_pixel_count(crop.width, crop.height)?
+            .checked_mul(total_channels)
+            .and_then(|n| n.checked_mul(bps))
+            .ok_or(DecodeError::SizeOverflow)?;
+        let (out_w, out_h) = self.orientation.oriented_dimensions(crop.width, crop.height);
+        let canonical_bytes = checked_pixel_count(out_w, out_h)?
+            .checked_mul(CANONICAL_BYTES_PER_PIXEL)
+            .ok_or(DecodeError::SizeOverflow)?;
+        let target_bytes = checked_pixel_count(target_w, target_h)?
+            .checked_mul(CANONICAL_BYTES_PER_PIXEL)
+            .ok_or(DecodeError::SizeOverflow)?;
+        let conversion_peak = conversion_peak_bytes(
+            canonical_bytes,
+            target_bytes,
+            (target_w, target_h) != (out_w, out_h),
+        )?;
+        let live_before_convert = reorder_and_suffix
+            .checked_add(planes_bytes)
+            .and_then(|b| b.checked_add(interleaved_bytes))
+            .ok_or(DecodeError::SizeOverflow)?;
+        let total_peak = live_before_convert
+            .checked_add(conversion_peak)
+            .ok_or(DecodeError::SizeOverflow)?;
+        check_memory_budget(total_peak, self.limits.memory_ceiling_bytes)?;
+        let remaining_limits = DecodeLimits {
+            memory_ceiling_bytes: self
+                .limits
+                .memory_ceiling_bytes
+                .saturating_sub(live_before_convert),
+        };
+
         let pixel_data = color_planes.region_pixels(
             crop,
             resolved_cicp,
@@ -593,12 +709,6 @@ impl AvisAnimation {
             alpha_full_range,
             self.alpha_clap,
         )?;
-
-        let color_channels = if color_planes.layout == YuvLayout::Monochrome {
-            1
-        } else {
-            3
-        };
         let key = ConverterKey {
             cicp: resolved_cicp,
             clli: color_planes.clli,
@@ -649,7 +759,7 @@ impl AvisAnimation {
             crop.height,
             target_w,
             target_h,
-            self.limits,
+            remaining_limits,
         )
     }
 
@@ -672,13 +782,14 @@ impl AvisAnimation {
 /// container has a `moov` sequence without a primary `meta` `pitm` item.
 pub(in crate::decode::decoders) fn decode_avis_first_frame_planes(
     bytes: &[u8],
-    sequence: &AvisSequence,
+    sequence: &mut AvisSequence,
     limits: DecodeLimits,
     maximum_retained_bytes: Option<u64>,
 ) -> Result<(DecodedPlanes, Option<DecodedPlanes>), DecodeError> {
     if sequence.color_track.samples.is_empty() {
         return Err(avis_err("AVIS sequence contains no samples"));
     }
+    check_memory_budget(bytes.len(), limits.memory_ceiling_bytes)?;
     let mut owned = Vec::new();
     owned
         .try_reserve_exact(bytes.len())
@@ -687,35 +798,52 @@ pub(in crate::decode::decoders) fn decode_avis_first_frame_planes(
             source,
         })?;
     owned.extend_from_slice(bytes);
+    let owned_len = owned.len();
     let shared_bytes = Arc::new(owned);
     let threads = u32::try_from(rayon::current_num_threads().clamp(1, 8)).unwrap_or(1);
+    let expected_extents = sequence.color_track.expected_extents();
+    let color_timescale = sequence.color_track.timescale;
+    let color_samples = std::mem::take(&mut sequence.color_track.samples);
     let mut color_decoder = TrackDecoder::new(
         Arc::clone(&shared_bytes),
-        sequence.color_track.samples.clone(),
+        color_samples,
+        owned_len,
         limits,
         maximum_retained_bytes,
         threads,
     )?;
     let color_emitted = color_decoder
-        .next_picture(0)?
+        .next_picture(owned_len)?
         .ok_or_else(|| avis_err("AVIS sequence produced no visible frames"))?;
-    let expected_extents = sequence.color_track.expected_extents();
+    let color_copy_peak = owned_len
+        .checked_add(color_decoder.retained_bytes())
+        .and_then(|b| b.checked_add(color_emitted.plane_bytes.checked_mul(2)?))
+        .ok_or(DecodeError::SizeOverflow)?;
+    if color_copy_peak > limits.memory_ceiling_bytes {
+        return Err(DecodeError::DecoderMemoryLimit {
+            limit: limits.memory_ceiling_bytes,
+        });
+    }
     let color_planes =
         extract_picture_planes(&color_emitted.picture, expected_extents, limits)?;
     let color_pts = color_emitted.pts;
-    let color_retained = color_emitted.plane_bytes;
     drop(color_emitted);
     drop(color_decoder);
 
-    let alpha_planes = if let Some(alpha_track) = &sequence.alpha_track {
+    let alpha_planes = if let Some(alpha_track) = &mut sequence.alpha_track {
         let alpha_extents = if alpha_track.clap.is_some() {
             alpha_track.expected_extents()
         } else {
             expected_extents.or_else(|| alpha_track.expected_extents())
         };
+        let reserved = owned_len
+            .checked_add(color_planes.plane_bytes())
+            .ok_or(DecodeError::SizeOverflow)?;
+        let alpha_samples = std::mem::take(&mut alpha_track.samples);
         let alpha_decoder = TrackDecoder::new(
             Arc::clone(&shared_bytes),
-            alpha_track.samples.clone(),
+            alpha_samples,
+            reserved,
             limits,
             maximum_retained_bytes,
             threads,
@@ -727,11 +855,16 @@ pub(in crate::decode::decoders) fn decode_avis_first_frame_planes(
             expected_extents: alpha_extents,
             held: None,
         };
-        let alpha_emitted = alpha_state.pair_for_color(
-            color_pts,
-            sequence.color_track.timescale,
-            color_retained,
-        )?;
+        let alpha_emitted = alpha_state.pair_for_color(color_pts, color_timescale, reserved)?;
+        let alpha_copy_peak = reserved
+            .checked_add(alpha_state.retained_bytes())
+            .and_then(|b| b.checked_add(alpha_emitted.plane_bytes.checked_mul(2)?))
+            .ok_or(DecodeError::SizeOverflow)?;
+        if alpha_copy_peak > limits.memory_ceiling_bytes {
+            return Err(DecodeError::DecoderMemoryLimit {
+                limit: limits.memory_ceiling_bytes,
+            });
+        }
         let planes = extract_picture_planes(&alpha_emitted.picture, alpha_extents, limits)?;
         if planes.width != color_planes.width || planes.height != color_planes.height {
             return Err(avis_err(
@@ -746,11 +879,15 @@ pub(in crate::decode::decoders) fn decode_avis_first_frame_planes(
     Ok((color_planes, alpha_planes))
 }
 
+#[expect(clippy::too_many_arguments)]
 fn precheck_sequence_memory(
     color_track: &crate::decode::decoders::isobmff::AvisTrack,
+    crop_w: u32,
+    crop_h: u32,
     out_w: u32,
     out_h: u32,
     has_alpha: bool,
+    alpha_samples: usize,
     limits: DecodeLimits,
 ) -> Result<(), DecodeError> {
     let high_bit_depth = color_track
@@ -762,19 +899,25 @@ fn precheck_sequence_memory(
         .checked_mul(channels)
         .and_then(|v| v.checked_mul(bps))
         .ok_or(DecodeError::SizeOverflow)?;
+    let interleaved_bytes = checked_pixel_count(crop_w, crop_h)?
+        .checked_mul(channels)
+        .and_then(|v| v.checked_mul(bps))
+        .ok_or(DecodeError::SizeOverflow)?;
     let canonical_bytes = checked_pixel_count(out_w, out_h)?
         .checked_mul(CANONICAL_BYTES_PER_PIXEL)
         .ok_or(DecodeError::SizeOverflow)?;
-    let required = yuv_bytes
-        .checked_add(canonical_bytes)
+    let suffix_bytes = color_track
+        .samples
+        .len()
+        .checked_add(alpha_samples)
+        .and_then(|n| n.checked_mul(size_of::<i64>()))
         .ok_or(DecodeError::SizeOverflow)?;
-    if required > limits.memory_ceiling_bytes {
-        return Err(DecodeError::OutputMemoryLimit {
-            required: u64_from_usize(required),
-            limit: u64_from_usize(limits.memory_ceiling_bytes),
-        });
-    }
-    Ok(())
+    let required = yuv_bytes
+        .checked_add(interleaved_bytes)
+        .and_then(|b| b.checked_add(canonical_bytes.checked_mul(2)?))
+        .and_then(|b| b.checked_add(suffix_bytes))
+        .ok_or(DecodeError::SizeOverflow)?;
+    check_memory_budget(required, limits.memory_ceiling_bytes)
 }
 
 fn map_dav1d_error(error: Dav1dError, limits: DecodeLimits) -> DecodeError {

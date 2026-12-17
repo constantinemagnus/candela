@@ -45,9 +45,9 @@ pub(super) fn decode(
         Ok(container) => decode_still_container(&container, bytes, limits, maximum_retained_bytes),
         Err(still_err) => {
             if has_moov_box(bytes)
-                && let Some(sequence) = AvisSequence::parse(bytes, limits)?
+                && let Some(mut sequence) = AvisSequence::parse(bytes, limits)?
             {
-                return decode_avis_first_frame(bytes, &sequence, limits, maximum_retained_bytes);
+                return decode_avis_first_frame(bytes, &mut sequence, limits, maximum_retained_bytes);
             }
             Err(still_err)
         }
@@ -161,7 +161,7 @@ fn decode_still_container<'a>(
 
 fn decode_avis_first_frame<'a>(
     bytes: &'a [u8],
-    sequence: &AvisSequence,
+    sequence: &mut AvisSequence,
     limits: DecodeLimits,
     maximum_retained_bytes: Option<u64>,
 ) -> Result<RawImage<'a>, DecodeError> {
@@ -185,6 +185,7 @@ fn decode_avis_first_frame<'a>(
         limits,
         maximum_retained_bytes,
     )?;
+    let color_track = &sequence.color_track;
     let width = color_planes.width;
     let height = color_planes.height;
     let (out_w, out_h) = orientation.oriented_dimensions(width, height);
@@ -599,6 +600,13 @@ pub(super) struct DecodedPlanes {
 }
 
 impl DecodedPlanes {
+    pub(super) fn plane_bytes(&self) -> usize {
+        self.y
+            .len()
+            .saturating_add(self.u.len())
+            .saturating_add(self.v.len())
+    }
+
     fn cropped_luma(&self, crop: Crop) -> Result<PlaneRef<'_>, DecodeError> {
         if crop
             .x

@@ -797,6 +797,7 @@ fn decode_rle8(
     let mut pos = 0_usize;
     let mut col = 0_usize;
     let mut row = 0_usize;
+    let mut terminated = false;
 
     while pos + 1 < pixel_data.len() {
         let count = usize::from(pixel_data[pos]);
@@ -818,11 +819,12 @@ fn decode_rle8(
                     // End of line.
                     col = 0;
                     row = row.saturating_add(1);
-                    if row >= height {
-                        break;
-                    }
                 }
-                1 => break, // End of bitmap.
+                1 => {
+                    // End of bitmap.
+                    terminated = true;
+                    break;
+                }
                 2 => {
                     // Delta escape.
                     if pos + 1 >= pixel_data.len() {
@@ -835,7 +837,7 @@ fn decode_rle8(
                 literal_count => {
                     let run_len = usize::from(literal_count);
                     let padded = run_len + (run_len & 1);
-                    if pos.saturating_add(run_len) > pixel_data.len() {
+                    if pos.checked_add(padded).is_none_or(|end| end > pixel_data.len()) {
                         return Err(invalid_bmp("truncated RLE8 absolute run"));
                     }
                     for &idx in &pixel_data[pos..pos + run_len] {
@@ -847,10 +849,13 @@ fn decode_rle8(
                         }
                         col = col.saturating_add(1);
                     }
-                    pos = pos.saturating_add(padded);
+                    pos += padded;
                 }
             }
         }
+    }
+    if !terminated {
+        return Err(invalid_bmp("truncated RLE8 stream: missing end-of-bitmap"));
     }
     Ok(())
 }
@@ -869,6 +874,7 @@ fn decode_rle4(
     let mut pos = 0_usize;
     let mut col = 0_usize;
     let mut row = 0_usize;
+    let mut terminated = false;
 
     while pos + 1 < pixel_data.len() {
         let count = usize::from(pixel_data[pos]);
@@ -891,11 +897,11 @@ fn decode_rle4(
                 0 => {
                     col = 0;
                     row = row.saturating_add(1);
-                    if row >= height {
-                        break;
-                    }
                 }
-                1 => break,
+                1 => {
+                    terminated = true;
+                    break;
+                }
                 2 => {
                     if pos + 1 >= pixel_data.len() {
                         return Err(invalid_bmp("truncated RLE4 delta escape"));
@@ -908,7 +914,7 @@ fn decode_rle4(
                     let run_len = usize::from(literal_count);
                     let data_bytes = run_len.div_ceil(2);
                     let padded = data_bytes + (data_bytes & 1);
-                    if pos.saturating_add(data_bytes) > pixel_data.len() {
+                    if pos.checked_add(padded).is_none_or(|end| end > pixel_data.len()) {
                         return Err(invalid_bmp("truncated RLE4 absolute run"));
                     }
                     for i in 0..run_len {
@@ -922,10 +928,13 @@ fn decode_rle4(
                         }
                         col = col.saturating_add(1);
                     }
-                    pos = pos.saturating_add(padded);
+                    pos += padded;
                 }
             }
         }
+    }
+    if !terminated {
+        return Err(invalid_bmp("truncated RLE4 stream: missing end-of-bitmap"));
     }
     Ok(())
 }
