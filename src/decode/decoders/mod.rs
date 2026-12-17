@@ -81,38 +81,52 @@ pub(super) enum ImageFormat {
 
 /// Maximum number of leading header bytes inspected for non-ISOBMFF magic bytes.
 const MAGIC_PROBE_BYTES: usize = 512;
-/// Upper bound on `ftyp` box bytes read during header probing so large brand
-/// lists cannot let HEIC hijack AVIF files.
+/// Initial upper bound on `ftyp` box bytes read during header probing before
+/// escalating on a truncated box with no definitive AVIF brand.
 const MAX_FTYP_PROBE_BYTES: usize = 1_024;
+/// Upper bound on extended `ftyp` brand scanning when no `DecodeLimits` is given
+/// (e.g. `is_supported_image_file`).
+const MAX_FTYP_EXTENDED_PROBE_BYTES: usize = crate::metadata::MAX_METADATA_BYTES;
+/// Chunk size used when extending an incomplete `ftyp` or text-prologue probe.
+const PROBE_READ_CHUNK_BYTES: usize = 8_192;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MagicProbe {
+    Matched(ImageFormat),
+    /// The probe reached the end of the currently buffered prefix while still
+    /// inside an incomplete `ftyp`, PNM header, or SVG XML prologue.
+    Incomplete,
+    Unmatched,
+}
 
 /// Identifies an image format from its leading bytes, with an optional path
 /// extension fallback for edge cases.
 pub(super) fn detect_format(header: &[u8], path_hint: Option<&Path>) -> Option<ImageFormat> {
-    if let Some(format) = detect_magic(header) {
+    if let MagicProbe::Matched(format) = probe_magic(header, false) {
         return Some(format);
     }
     let extension = path_hint?.extension()?.to_str()?;
     detect_extension(extension)
 }
 
-fn detect_magic(bytes: &[u8]) -> Option<ImageFormat> {
+fn probe_magic(bytes: &[u8], has_more: bool) -> MagicProbe {
     // JPEG XL: bare codestream (FF 0A) or ISOBMFF container signature box.
     if bytes.starts_with(&[0xFF, 0x0A])
         || bytes.starts_with(b"\0\0\0\x0cJXL \r\n\x87\n")
     {
-        return Some(ImageFormat::Jxl);
+        return MagicProbe::Matched(ImageFormat::Jxl);
     }
     // PNG: 8-byte signature.
     if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
-        return Some(ImageFormat::Png);
+        return MagicProbe::Matched(ImageFormat::Png);
     }
     // JPEG: SOI marker (FF D8 FF).
     if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        return Some(ImageFormat::Jpeg);
+        return MagicProbe::Matched(ImageFormat::Jpeg);
     }
     // WebP: RIFF....WEBP.
     if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        return Some(ImageFormat::WebP);
+        return MagicProbe::Matched(ImageFormat::WebP);
     }
     // TIFF / BigTIFF: II 42/43 or MM 42/43.
     if bytes.starts_with(b"II\x2a\x00")
@@ -120,59 +134,63 @@ fn detect_magic(bytes: &[u8]) -> Option<ImageFormat> {
         || bytes.starts_with(b"II\x2b\x00")
         || bytes.starts_with(b"MM\x00\x2b")
     {
-        return Some(ImageFormat::Tiff);
+        return MagicProbe::Matched(ImageFormat::Tiff);
     }
     // JPEG XR: Annex-A container (`II\xbc\x01`) or bare T.832 codestream (`WMPHOTO\0`).
     if bytes.starts_with(b"II\xbc\x01") || bytes.starts_with(b"WMPHOTO\0") {
-        return Some(ImageFormat::Jxr);
+        return MagicProbe::Matched(ImageFormat::Jxr);
     }
     // QOI: "qoif".
     if bytes.starts_with(b"qoif") {
-        return Some(ImageFormat::Qoi);
+        return MagicProbe::Matched(ImageFormat::Qoi);
     }
     // OpenEXR: 0x76 0x2f 0x31 0x01.
     if bytes.starts_with(&[0x76, 0x2F, 0x31, 0x01]) {
-        return Some(ImageFormat::OpenExr);
+        return MagicProbe::Matched(ImageFormat::OpenExr);
     }
     // Radiance HDR: "#?RADIANCE" or "#?RGBE".
     if bytes.starts_with(b"#?RADIANCE") || bytes.starts_with(b"#?RGBE") {
-        return Some(ImageFormat::RadianceHdr);
+        return MagicProbe::Matched(ImageFormat::RadianceHdr);
     }
     // GIF: GIF87a or GIF89a.
     if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        return Some(ImageFormat::Gif);
+        return MagicProbe::Matched(ImageFormat::Gif);
     }
     // BMP: "BM" plus a valid DIB header size at offset 14.
     if looks_like_bmp(bytes) {
-        return Some(ImageFormat::Bmp);
+        return MagicProbe::Matched(ImageFormat::Bmp);
     }
     // ISOBMFF containers: AVIF always takes precedence over HEIC. Checked
     // before ICO because a 256-byte big-endian `ftyp` box starts with `00 00 01 00`.
-    if let Some(kind) = isobmff::sniff_isobmff_brand(bytes) {
-        return Some(match kind {
-            isobmff::IsobmffKind::Avif => ImageFormat::Avif,
-            isobmff::IsobmffKind::Heic => ImageFormat::Heic,
-        });
+    match isobmff::probe_isobmff_brand(bytes, has_more) {
+        isobmff::IsobmffProbe::Avif => return MagicProbe::Matched(ImageFormat::Avif),
+        isobmff::IsobmffProbe::Heic => return MagicProbe::Matched(ImageFormat::Heic),
+        isobmff::IsobmffProbe::Incomplete => return MagicProbe::Incomplete,
+        isobmff::IsobmffProbe::NotIsobmff => {}
     }
     // ICO: reserved = 0, type = 1, count >= 1, and at least one directory entry.
     if bytes.len() >= 22
         && bytes[0..4] == [0x00, 0x00, 0x01, 0x00]
         && u16::from_le_bytes([bytes[4], bytes[5]]) >= 1
     {
-        return Some(ImageFormat::Ico);
+        return MagicProbe::Matched(ImageFormat::Ico);
     }
     // Gzipped SVG (`.svgz`): gzip magic with deflate method byte.
     if bytes.starts_with(&[0x1F, 0x8B, 0x08]) {
-        return Some(ImageFormat::Svg);
+        return MagicProbe::Matched(ImageFormat::Svg);
     }
     // Text-based headers checked strictly last so binary formats are never misidentified.
-    if looks_like_pnm(bytes) {
-        return Some(ImageFormat::Pnm);
+    match pnm::probe_header(bytes) {
+        pnm::PnmProbe::Matched => return MagicProbe::Matched(ImageFormat::Pnm),
+        pnm::PnmProbe::Incomplete if has_more => return MagicProbe::Incomplete,
+        pnm::PnmProbe::Incomplete | pnm::PnmProbe::Invalid => {}
     }
-    if looks_like_svg(bytes) {
-        return Some(ImageFormat::Svg);
+    match svg::probe_xml_prologue(bytes) {
+        svg::SvgProbe::Matched => return MagicProbe::Matched(ImageFormat::Svg),
+        svg::SvgProbe::Incomplete if has_more => return MagicProbe::Incomplete,
+        svg::SvgProbe::Incomplete | svg::SvgProbe::Invalid => {}
     }
-    None
+    MagicProbe::Unmatched
 }
 
 fn looks_like_bmp(bytes: &[u8]) -> bool {
@@ -181,108 +199,6 @@ fn looks_like_bmp(bytes: &[u8]) -> bool {
     }
     let dib_size = u32::from_le_bytes([bytes[14], bytes[15], bytes[16], bytes[17]]);
     matches!(dib_size, 12 | 16 | 40 | 52 | 56 | 64 | 108 | 124)
-}
-
-/// Byte-level Netpbm/PFM header sniffer (never assumes UTF-8).
-fn looks_like_pnm(bytes: &[u8]) -> bool {
-    if bytes.len() < 3 || bytes[0] != b'P' {
-        return false;
-    }
-    let tag = bytes[1];
-    let sep = bytes[2];
-    match tag {
-        b'7' => {
-            // PAM header starts with `P7\n` or `P7\r\n`.
-            sep == b'\n' || (sep == b'\r' && bytes.get(3) == Some(&b'\n'))
-        }
-        b'1'..=b'6' | b'F' | b'f' => {
-            if !(is_ascii_ws(sep) || (matches!(tag, b'1'..=b'6') && sep == b'#')) {
-                return false;
-            }
-            // Verify the first header token after whitespace/comments starts with an ASCII digit
-            // so arbitrary prose like `"P1 note"` is not misclassified as Netpbm.
-            let scan = &bytes[..bytes.len().min(MAGIC_PROBE_BYTES)];
-            let mut pos = 2;
-            while pos < scan.len() {
-                let b = scan[pos];
-                if is_ascii_ws(b) {
-                    pos += 1;
-                } else if b == b'#' && matches!(tag, b'1'..=b'6') {
-                    while pos < scan.len() && scan[pos] != b'\n' {
-                        pos += 1;
-                    }
-                } else {
-                    return b.is_ascii_digit();
-                }
-            }
-            false
-        }
-        _ => false,
-    }
-}
-
-/// Byte-level SVG XML sniffer (never assumes UTF-8 and rejects binary control bytes).
-fn looks_like_svg(bytes: &[u8]) -> bool {
-    let probe = &bytes[..bytes.len().min(MAGIC_PROBE_BYTES)];
-    let probe = probe.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(probe);
-    // Reject NUL or non-whitespace ASCII control bytes so binary data never matches.
-    if probe
-        .iter()
-        .any(|&b| b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r'))
-    {
-        return false;
-    }
-    let start = probe
-        .iter()
-        .position(|&b| !is_ascii_ws(b))
-        .unwrap_or(probe.len());
-    let trimmed = &probe[start..];
-    if !trimmed.starts_with(b"<") {
-        return false;
-    }
-    if starts_with_svg_tag(trimmed) {
-        return true;
-    }
-    if starts_with_ignore_ascii_case(trimmed, b"<?xml")
-        || trimmed.starts_with(b"<!--")
-        || starts_with_ignore_ascii_case(trimmed, b"<!doctype")
-    {
-        for i in 0..trimmed.len() {
-            if trimmed[i] == b'<' && starts_with_svg_tag(&trimmed[i..]) {
-                return true;
-            }
-            if starts_with_ignore_ascii_case(&trimmed[i..], b"<!doctype")
-                && contains_ignore_ascii_case(&trimmed[i..], b"svg")
-            {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn starts_with_svg_tag(bytes: &[u8]) -> bool {
-    if bytes.len() < 4 || !starts_with_ignore_ascii_case(bytes, b"<svg") {
-        return false;
-    }
-    bytes
-        .get(4)
-        .is_none_or(|&next| is_ascii_ws(next) || next == b'>' || next == b'/')
-}
-
-fn starts_with_ignore_ascii_case(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack.len() >= needle.len() && haystack[..needle.len()].eq_ignore_ascii_case(needle)
-}
-
-fn contains_ignore_ascii_case(haystack: &[u8], needle: &[u8]) -> bool {
-    !needle.is_empty()
-        && haystack
-            .windows(needle.len())
-            .any(|window| window.eq_ignore_ascii_case(needle))
-}
-
-const fn is_ascii_ws(b: u8) -> bool {
-    matches!(b, b' ' | b'\t' | b'\r' | b'\n' | 0x0B | 0x0C)
 }
 
 fn detect_extension(extension: &str) -> Option<ImageFormat> {
@@ -335,11 +251,15 @@ fn detect_extension(extension: &str) -> Option<ImageFormat> {
 /// Returns a typed error for I/O, malformed input, unsupported content, or a
 /// configured resource limit.
 pub fn decode_file(path: &Path, limits: DecodeLimits) -> DecodeResult {
-    let format = probe_file_format(path)?;
+    let mut file = open_file(path)?;
+    let (header, format) =
+        probe_file_and_detect(&mut file, path, limits.memory_ceiling_bytes, true)?;
+    let format = format.ok_or_else(unsupported_format_error)?;
     if format == ImageFormat::Jxl {
+        drop(file);
         return super::jxl::decode_file(path, limits);
     }
-    let bytes = read_file_bounded(path, limits)?;
+    let bytes = read_remaining_bounded(file, header, path, limits)?;
     decode_non_jxl(format, &bytes, limits, None, &|| Rendition::Hdr)
 }
 
@@ -386,9 +306,13 @@ pub(super) fn decode_file_for_key(
         source,
     };
     verify_source_identity(key, &file.metadata().map_err(metadata_error)?)?;
-    let header = read_header_bytes(&mut file, &key.normalized_path)?;
-    let format = detect_format(&header, Some(&key.normalized_path))
-        .ok_or_else(unsupported_format_error)?;
+    let (header, format) = probe_file_and_detect(
+        &mut file,
+        &key.normalized_path,
+        limits.memory_ceiling_bytes,
+        true,
+    )?;
+    let format = format.ok_or_else(unsupported_format_error)?;
     if format == ImageFormat::Jxl {
         record_animatable_format(key, true);
         drop(file);
@@ -439,10 +363,11 @@ fn decode_non_jxl(
     pipeline::finalize(raw, limits, maximum_retained_bytes, rendition)
 }
 
+#[cfg(test)]
 fn probe_file_format(path: &Path) -> Result<ImageFormat, DecodeError> {
     let mut file = open_file(path)?;
-    let header = read_header_bytes(&mut file, path)?;
-    detect_format(&header, Some(path)).ok_or_else(unsupported_format_error)
+    let (_, format) = probe_file_and_detect(&mut file, path, MAX_FTYP_EXTENDED_PROBE_BYTES, false)?;
+    format.ok_or_else(unsupported_format_error)
 }
 
 /// Returns whether `path` is a readable regular file whose leading magic bytes
@@ -455,10 +380,8 @@ pub fn is_supported_image_file(path: &Path) -> bool {
     if !file.metadata().is_ok_and(|meta| meta.is_file()) {
         return false;
     }
-    let Ok(header) = read_header_bytes(&mut file, path) else {
-        return false;
-    };
-    detect_format(&header, Some(path)).is_some()
+    probe_file_and_detect(&mut file, path, MAX_FTYP_EXTENDED_PROBE_BYTES, false)
+        .is_ok_and(|(_, format)| format.is_some())
 }
 
 fn open_file(path: &Path) -> Result<File, DecodeError> {
@@ -468,31 +391,98 @@ fn open_file(path: &Path) -> Result<File, DecodeError> {
     })
 }
 
-fn read_header_bytes(file: &mut File, path: &Path) -> Result<Vec<u8>, DecodeError> {
+/// Reads the minimal leading prefix needed to classify `file` consistently with
+/// in-memory probing, extending beyond 512 B for long `ftyp` brand lists, PNM
+/// comment headers, and SVG XML prologues up to bounded caps.
+fn probe_file_and_detect(
+    file: &mut File,
+    path: &Path,
+    max_ftyp_bytes: usize,
+    enforce_ftyp_limit: bool,
+) -> Result<(Vec<u8>, Option<ImageFormat>), DecodeError> {
     let mut header = read_exact_or_eof(file, MAGIC_PROBE_BYTES, path)?;
-    if header.len() >= 12 && &header[4..8] == b"ftyp" {
-        let size32 = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
-        let declared = if size32 == 1 {
-            if header.len() >= 16 {
-                let large = u64::from_be_bytes(
-                    header[8..16].try_into().expect("8-byte ISOBMFF largesize"),
-                );
-                usize::try_from(large).unwrap_or(MAX_FTYP_PROBE_BYTES)
-            } else {
-                MAGIC_PROBE_BYTES
+    let mut eof = header.len() < MAGIC_PROBE_BYTES;
+    let max_prologue_bytes = pnm::MAX_HEADER_BYTES.max(svg::MAX_PROLOGUE_PROBE_BYTES);
+
+    loop {
+        if let Some(declared_ftyp) = declared_ftyp_size(&header) {
+            match isobmff::probe_isobmff_brand(&header, !eof) {
+                isobmff::IsobmffProbe::Avif => return Ok((header, Some(ImageFormat::Avif))),
+                isobmff::IsobmffProbe::Heic => return Ok((header, Some(ImageFormat::Heic))),
+                isobmff::IsobmffProbe::NotIsobmff => {}
+                isobmff::IsobmffProbe::Incomplete => {
+                    let cap = declared_ftyp.min(max_ftyp_bytes);
+                    if header.len() >= cap {
+                        if enforce_ftyp_limit && declared_ftyp > max_ftyp_bytes {
+                            return Err(DecodeError::DecoderMemoryLimit {
+                                limit: max_ftyp_bytes,
+                            });
+                        }
+                        break;
+                    }
+                    let next_target = if header.len() < MAX_FTYP_PROBE_BYTES {
+                        cap.min(MAX_FTYP_PROBE_BYTES)
+                    } else {
+                        header.len().saturating_add(PROBE_READ_CHUNK_BYTES).min(cap)
+                    };
+                    let extra = read_exact_or_eof(file, next_target - header.len(), path)?;
+                    if extra.is_empty() {
+                        eof = true;
+                    } else {
+                        if extra.len() < next_target - header.len() {
+                            eof = true;
+                        }
+                        header.extend_from_slice(&extra);
+                    }
+                    continue;
+                }
             }
-        } else if size32 == 0 {
-            MAX_FTYP_PROBE_BYTES
-        } else {
-            size32 as usize
-        };
-        let target = declared.min(MAX_FTYP_PROBE_BYTES);
-        if target > header.len() {
-            let extra = read_exact_or_eof(file, target - header.len(), path)?;
-            header.extend_from_slice(&extra);
+        }
+
+        match probe_magic(&header, !eof) {
+            MagicProbe::Matched(format) => return Ok((header, Some(format))),
+            MagicProbe::Unmatched => break,
+            MagicProbe::Incomplete => {
+                if eof || header.len() >= max_prologue_bytes {
+                    break;
+                }
+                let want = (max_prologue_bytes - header.len()).min(PROBE_READ_CHUNK_BYTES);
+                let extra = read_exact_or_eof(file, want, path)?;
+                if extra.is_empty() {
+                    eof = true;
+                } else {
+                    if extra.len() < want {
+                        eof = true;
+                    }
+                    header.extend_from_slice(&extra);
+                }
+            }
         }
     }
-    Ok(header)
+
+    let format = detect_format(&header, Some(path));
+    Ok((header, format))
+}
+
+fn declared_ftyp_size(header: &[u8]) -> Option<usize> {
+    if header.len() < 12 || &header[4..8] != b"ftyp" {
+        return None;
+    }
+    let size32 = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+    if size32 == 1 {
+        if header.len() >= 16 {
+            let large = u64::from_be_bytes(
+                header[8..16].try_into().expect("8-byte ISOBMFF largesize"),
+            );
+            Some(usize::try_from(large).unwrap_or(usize::MAX))
+        } else {
+            Some(MAX_FTYP_PROBE_BYTES)
+        }
+    } else if size32 == 0 {
+        Some(usize::MAX)
+    } else {
+        Some(size32 as usize)
+    }
 }
 
 fn read_exact_or_eof(file: &mut File, count: usize, path: &Path) -> Result<Vec<u8>, DecodeError> {
@@ -513,11 +503,6 @@ fn read_exact_or_eof(file: &mut File, count: usize, path: &Path) -> Result<Vec<u
     }
     buf.truncate(read);
     Ok(buf)
-}
-
-fn read_file_bounded(path: &Path, limits: DecodeLimits) -> Result<Vec<u8>, DecodeError> {
-    let file = open_file(path)?;
-    read_remaining_bounded(file, Vec::new(), path, limits)
 }
 
 fn read_remaining_bounded(

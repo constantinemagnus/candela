@@ -18,42 +18,64 @@ const MAX_TRACK_SAMPLES: usize = 262_144;
 const MAX_TABLE_ENTRIES: usize = 262_144;
 const MAX_TOP_LEVEL_BOXES: usize = 4_096;
 const MAX_AUX_URN_BYTES: usize = 1_024;
+const MAX_MIME_CONTENT_TYPE_BYTES: usize = 1_024;
 
 pub(super) const ALPHA_AUX_URN: &str = "urn:mpeg:mpegB:cicp:systems:auxiliary:alpha";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum IsobmffKind {
+pub(super) enum IsobmffProbe {
     Avif,
     Heic,
+    /// The `ftyp` box is truncated (`has_more == true` and `bytes.len() < declared_size`)
+    /// and has not yet revealed a definitive `avif` brand.
+    Incomplete,
+    NotIsobmff,
 }
 
-/// Sniffs an ISOBMFF `ftyp` box to classify AVIF vs. HEIC/HEIF without ever
-/// letting HEIC hijack AVIF files.
-pub(super) fn sniff_isobmff_brand(bytes: &[u8]) -> Option<IsobmffKind> {
-    if bytes.len() < 16 || &bytes[4..8] != b"ftyp" {
-        return None;
+/// Probes an ISOBMFF `ftyp` box, distinguishing a truncated prefix with only
+/// generic `mif1`/`msf1`/`miaf` (or incomplete) brands from a complete box so
+/// file and memory probing agree on long brand lists (>1,024 B).
+pub(super) fn probe_isobmff_brand(bytes: &[u8], has_more: bool) -> IsobmffProbe {
+    if bytes.len() < 8 || &bytes[4..8] != b"ftyp" {
+        return IsobmffProbe::NotIsobmff;
+    }
+    if bytes.len() < 16 {
+        return if has_more {
+            IsobmffProbe::Incomplete
+        } else {
+            IsobmffProbe::NotIsobmff
+        };
     }
     let size32 = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
     let (header_len, declared_size) = if size32 == 1 {
         if bytes.len() < 24 {
-            return None;
+            return if has_more {
+                IsobmffProbe::Incomplete
+            } else {
+                IsobmffProbe::NotIsobmff
+            };
         }
-        let large = u64::from_be_bytes(bytes[8..16].try_into().ok()?);
+        let Ok(large_bytes) = bytes[8..16].try_into() else {
+            return IsobmffProbe::NotIsobmff;
+        };
+        let large = u64::from_be_bytes(large_bytes);
         if large < 24 {
-            return None;
+            return IsobmffProbe::NotIsobmff;
         }
         (16_usize, usize::try_from(large).unwrap_or(usize::MAX))
     } else if size32 == 0 {
-        (8_usize, bytes.len())
+        (8_usize, if has_more { usize::MAX } else { bytes.len() })
     } else {
         let size = size32 as usize;
         if size < 16 {
-            return None;
+            return IsobmffProbe::NotIsobmff;
         }
         (8_usize, size)
     };
     let inspect_end = declared_size.min(bytes.len());
-    let major = bytes.get(header_len..header_len + 4)?;
+    let Some(major) = bytes.get(header_len..header_len + 4) else {
+        return IsobmffProbe::NotIsobmff;
+    };
 
     let mut is_avif = is_avif_brand(major);
     let mut is_heic = is_heic_brand(major);
@@ -73,13 +95,16 @@ pub(super) fn sniff_isobmff_brand(bytes: &[u8]) -> Option<IsobmffKind> {
     }
 
     // AVIF always takes precedence so generic `mif1`/`miaf` brands never route
-    // an AVIF file to HEIC.
+    // an AVIF file to HEIC. When the `ftyp` box is still truncated and no AVIF
+    // brand has appeared yet, keep reading before committing to HEIC.
     if is_avif {
-        Some(IsobmffKind::Avif)
+        IsobmffProbe::Avif
+    } else if has_more && bytes.len() < declared_size {
+        IsobmffProbe::Incomplete
     } else if is_heic || is_mif {
-        Some(IsobmffKind::Heic)
+        IsobmffProbe::Heic
     } else {
-        None
+        IsobmffProbe::NotIsobmff
     }
 }
 
@@ -207,7 +232,7 @@ impl<'a> AvifContainer<'a> {
             let child = child?;
             match &child.box_type {
                 b"pitm" => primary_item_id = Some(parse_pitm(child.payload)?),
-                b"iinf" => parse_iinf(child.payload, &mut items)?,
+                b"iinf" => parse_iinf(child.payload, &mut items, &mut budget)?,
                 b"iloc" => parse_iloc(child.payload, &mut locations, &mut budget)?,
                 b"idat" => idat = Some(child.payload),
                 b"iprp" => parse_iprp(child.payload, &mut properties, &mut property_map, &mut budget)?,
@@ -650,19 +675,19 @@ impl<'a> Cursor<'a> {
         Ok((version, flags))
     }
 
-    fn cstring(&mut self) -> String {
+    fn cstring_bytes(&mut self) -> &'a [u8] {
         let end = self
             .0
             .iter()
             .position(|&b| b == 0)
             .unwrap_or(self.0.len());
-        let text = String::from_utf8_lossy(&self.0[..end]).into_owned();
+        let slice = &self.0[..end];
         self.0 = if end < self.0.len() {
             &self.0[end + 1..]
         } else {
             &[]
         };
-        text
+        slice
     }
 }
 
@@ -676,7 +701,11 @@ fn parse_pitm(payload: &[u8]) -> Result<u32, DecodeError> {
     }
 }
 
-fn parse_iinf(payload: &[u8], items: &mut HashMap<u32, ItemInfo>) -> Result<(), DecodeError> {
+fn parse_iinf(
+    payload: &[u8],
+    items: &mut HashMap<u32, ItemInfo>,
+    budget: &mut MetaBudget,
+) -> Result<(), DecodeError> {
     let mut c = Cursor::new(payload);
     let (version, _) = c.full_box_header()?;
     let count = if version == 0 {
@@ -708,12 +737,16 @@ fn parse_iinf(payload: &[u8], items: &mut HashMap<u32, ItemInfo>) -> Result<(), 
         let _protection_index = ic.u16()?;
         let type_bytes = ic.take(4)?;
         let item_type = [type_bytes[0], type_bytes[1], type_bytes[2], type_bytes[3]];
-        let _item_name = ic.cstring();
+        let _item_name = ic.cstring_bytes();
         let content_type = if item_type == *b"mime" && !ic.0.is_empty() {
-            Some(ic.cstring())
+            let raw = ic.cstring_bytes();
+            Some(alloc_lossy_string(raw, MAX_MIME_CONTENT_TYPE_BYTES, budget)?)
         } else {
             None
         };
+        if !items.contains_key(&item_id) {
+            reserve_map_entry(items, budget)?;
+        }
         items.insert(
             item_id,
             ItemInfo {
@@ -746,6 +779,86 @@ impl MetaBudget {
         self.used = next;
         Ok(())
     }
+}
+
+fn reserve_vec<T>(
+    vec: &mut Vec<T>,
+    additional: usize,
+    budget: &mut MetaBudget,
+) -> Result<(), DecodeError> {
+    if vec.capacity().saturating_sub(vec.len()) >= additional {
+        return Ok(());
+    }
+    let prev_cap = vec.capacity();
+    let min_new_cap = vec
+        .len()
+        .checked_add(additional)
+        .ok_or(DecodeError::SizeOverflow)?;
+    let est_new_cap = prev_cap.saturating_mul(2).max(min_new_cap);
+    let est_growth = est_new_cap
+        .saturating_sub(prev_cap)
+        .checked_mul(size_of::<T>())
+        .ok_or(DecodeError::SizeOverflow)?;
+    budget.charge(est_growth)?;
+    vec.try_reserve(additional)
+        .map_err(|source| DecodeError::ScratchAllocation {
+            required: est_growth,
+            source,
+        })?;
+    let actual_cap = vec.capacity();
+    if actual_cap > est_new_cap {
+        let extra = (actual_cap - est_new_cap)
+            .checked_mul(size_of::<T>())
+            .ok_or(DecodeError::SizeOverflow)?;
+        budget.charge(extra)?;
+    }
+    Ok(())
+}
+
+fn reserve_map_entry<K: Eq + std::hash::Hash, V>(
+    map: &mut HashMap<K, V>,
+    budget: &mut MetaBudget,
+) -> Result<(), DecodeError> {
+    if map.len() < map.capacity() {
+        return Ok(());
+    }
+    // Hashbrown stores `(K, V)` plus a 1-byte control tag per slot.
+    let slot_bytes = size_of::<(K, V)>().saturating_add(1);
+    let prev_cap = map.capacity();
+    let est_new_cap = prev_cap.saturating_mul(2).max(4);
+    let est_growth = est_new_cap
+        .saturating_sub(prev_cap)
+        .checked_mul(slot_bytes)
+        .ok_or(DecodeError::SizeOverflow)?;
+    budget.charge(est_growth)?;
+    map.try_reserve(1)
+        .map_err(|source| DecodeError::ScratchAllocation {
+            required: est_growth,
+            source,
+        })?;
+    Ok(())
+}
+
+fn alloc_lossy_string(
+    bytes: &[u8],
+    max_bytes: usize,
+    budget: &mut MetaBudget,
+) -> Result<String, DecodeError> {
+    let capped = &bytes[..bytes.len().min(max_bytes)];
+    let worst_case_utf8 = capped
+        .len()
+        .checked_mul(3)
+        .ok_or(DecodeError::SizeOverflow)?;
+    budget.charge(worst_case_utf8)?;
+    let text = String::from_utf8_lossy(capped);
+    let mut out = String::new();
+    out.try_reserve_exact(text.len())
+        .map_err(|source| DecodeError::ScratchAllocation {
+            required: text.len(),
+            source,
+        })?;
+    out.push_str(&text);
+    Ok(out)
 }
 
 fn parse_iloc(
@@ -824,6 +937,9 @@ fn parse_iloc(
             let length = c.uint_n(length_size)?;
             extents.push(ItemExtent { offset, length });
         }
+        if !locations.contains_key(&item_id) {
+            reserve_map_entry(locations, budget)?;
+        }
         locations.insert(
             item_id,
             ItemLocation {
@@ -888,6 +1004,7 @@ fn parse_ipco(
             b"auxC" => ItemProperty::AuxiliaryType(parse_aux_type_box(child.payload, budget)?),
             _ => ItemProperty::Unknown,
         };
+        reserve_vec(properties, 1, budget)?;
         properties.push(prop);
     }
     Ok(())
@@ -947,22 +1064,8 @@ fn parse_mdcv_box(payload: &[u8]) -> Result<MasteringDisplay, DecodeError> {
 fn parse_aux_type_box(payload: &[u8], budget: &mut MetaBudget) -> Result<String, DecodeError> {
     let mut c = Cursor::new(payload);
     let _ = c.full_box_header()?;
-    let end = c.0.iter().position(|&b| b == 0).unwrap_or(c.0.len());
-    let capped = &c.0[..end.min(MAX_AUX_URN_BYTES)];
-    let worst_case_utf8 = capped
-        .len()
-        .checked_mul(3)
-        .ok_or(DecodeError::SizeOverflow)?;
-    budget.charge(worst_case_utf8)?;
-    let text = String::from_utf8_lossy(capped);
-    let mut out = String::new();
-    out.try_reserve_exact(text.len())
-        .map_err(|source| DecodeError::ScratchAllocation {
-            required: text.len(),
-            source,
-        })?;
-    out.push_str(&text);
-    Ok(out)
+    let raw = c.cstring_bytes();
+    alloc_lossy_string(raw, MAX_AUX_URN_BYTES, budget)
 }
 
 fn parse_ipma(
@@ -991,16 +1094,11 @@ fn parse_ipma(
         {
             return Err(format_err("AVIF ipma associations truncated"));
         }
-        let alloc_bytes = assoc_count
-            .checked_mul(size_of::<usize>())
-            .ok_or(DecodeError::SizeOverflow)?;
-        budget.charge(alloc_bytes)?;
+        if !property_map.contains_key(&item_id) {
+            reserve_map_entry(property_map, budget)?;
+        }
         let list = property_map.entry(item_id).or_default();
-        list.try_reserve(assoc_count)
-            .map_err(|source| DecodeError::ScratchAllocation {
-                required: alloc_bytes,
-                source,
-            })?;
+        reserve_vec(list, assoc_count, budget)?;
         for _ in 0..assoc_count {
             let index = if large_index {
                 usize::from(c.u16()? & 0x7FFF)
@@ -1039,17 +1137,12 @@ fn parse_iref(
         {
             return Err(format_err("AVIF iref targets truncated"));
         }
-        let alloc_bytes = ref_count
-            .checked_mul(size_of::<u32>())
-            .ok_or(DecodeError::SizeOverflow)?;
-        budget.charge(alloc_bytes)?;
-        let entry = references.entry((child.box_type, from_id)).or_default();
-        entry
-            .try_reserve(ref_count)
-            .map_err(|source| DecodeError::ScratchAllocation {
-                required: alloc_bytes,
-                source,
-            })?;
+        let key = (child.box_type, from_id);
+        if !references.contains_key(&key) {
+            reserve_map_entry(references, budget)?;
+        }
+        let entry = references.entry(key).or_default();
+        reserve_vec(entry, ref_count, budget)?;
         for _ in 0..ref_count {
             let to_id = if version == 0 {
                 u32::from(rc.u16()?)
@@ -1099,6 +1192,7 @@ fn parse_grpl(
         for _ in 0..count {
             entities.push(c.u32()?);
         }
+        reserve_vec(alt_groups, 1, budget)?;
         alt_groups.push(entities);
     }
     Ok(())

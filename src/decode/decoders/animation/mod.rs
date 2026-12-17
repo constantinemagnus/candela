@@ -11,7 +11,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use super::{
-    ImageFormat, detect_format, open_file, read_header_bytes, read_remaining_bounded,
+    ImageFormat, detect_format, open_file, probe_file_and_detect, read_remaining_bounded,
     verify_source_identity,
 };
 use crate::decode::{DecodeError, DecodeLimits, ImageKey};
@@ -230,8 +230,9 @@ impl AnimationStream {
         };
         let mut file = open_file(path)?;
         verify_source_identity(key, &file.metadata().map_err(metadata_error)?)?;
-        let header = read_header_bytes(&mut file, path)?;
-        let Some(format) = detect_format(&header, Some(path)) else {
+        let (header, Some(format)) =
+            probe_file_and_detect(&mut file, path, limits.memory_ceiling_bytes, true)?
+        else {
             return Ok(None);
         };
         if !matches!(
@@ -262,8 +263,9 @@ impl AnimationStream {
     /// Returns a [`DecodeError`] on I/O, malformed stream, or limit violations.
     pub fn open_file(path: &Path, limits: DecodeLimits) -> Result<Option<Self>, DecodeError> {
         let mut file = open_file(path)?;
-        let header = read_header_bytes(&mut file, path)?;
-        let Some(format) = detect_format(&header, Some(path)) else {
+        let (header, Some(format)) =
+            probe_file_and_detect(&mut file, path, limits.memory_ceiling_bytes, true)?
+        else {
             return Ok(None);
         };
         if !matches!(

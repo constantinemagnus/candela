@@ -3992,3 +3992,357 @@ fn bmp_rle8_and_rle4_reject_premature_eof_and_unpadded_absolute_runs() {
     let rle4_ok = build_rle_bmp(5, 1, 4, 2, &[0, 5, 0x01, 0x01, 0x00, 0x00, 0, 1]);
     assert!(decode_memory(&rle4_ok, limits()).is_ok());
 }
+
+// ---------------------------------------------------------------------------
+// Slice 3A regression tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn p3_l1_long_ftyp_file_and_memory_probes_agree() {
+    // Build a >1,024-byte `ftyp` box with generic `mif1` major brand and `avif`
+    // compatible brand placed beyond byte 2,048.
+    let mut ftyp = Vec::new();
+    let pad_brands = 600_usize; // 600 * 4 = 2,400 bytes of padding brands
+    let total_size = u32::try_from(16 + pad_brands * 4 + 4).expect("ftyp size");
+    ftyp.extend_from_slice(&total_size.to_be_bytes());
+    ftyp.extend_from_slice(b"ftyp");
+    ftyp.extend_from_slice(b"mif1");
+    ftyp.extend_from_slice(&0_u32.to_be_bytes());
+    for _ in 0..pad_brands {
+        ftyp.extend_from_slice(b"miaf");
+    }
+    ftyp.extend_from_slice(b"avif");
+
+    assert_eq!(detect_format(&ftyp, None), Some(ImageFormat::Avif));
+
+    // A truncated 1,024-byte prefix with `has_more = true` must be inconclusive,
+    // not prematurely committed to HEIC.
+    assert_eq!(
+        super::isobmff::probe_isobmff_brand(&ftyp[..1_024], true),
+        super::isobmff::IsobmffProbe::Incomplete
+    );
+
+    let dir = TestTempDir::new("p3-l1-long-ftyp");
+    let path = dir.path().join("extensionless");
+    std::fs::write(&path, &ftyp).expect("write ftyp");
+    assert!(super::is_supported_image_file(&path));
+
+    // File probe via `probe_file_and_detect` must classify as AVIF, matching memory.
+    let mut file = std::fs::File::open(&path).expect("open ftyp");
+    let (_, probed) = super::probe_file_and_detect(&mut file, &path, 64 * 1024, true)
+        .expect("probe file");
+    assert_eq!(probed, Some(ImageFormat::Avif));
+
+    // Decoding the file must NOT fail with the HEIC-disabled error; it must dispatch
+    // to AVIF (and report missing `meta` box).
+    let file_err = decode_file(&path, limits()).expect_err("stub avif fails decode");
+    let mem_err = decode_memory(&ftyp, limits()).expect_err("stub avif fails decode");
+    let file_msg = file_err.to_string();
+    let mem_msg = mem_err.to_string();
+    assert!(!file_msg.contains("HEIC"), "file dispatched to HEIC: {file_msg}");
+    assert_eq!(file_msg, mem_msg);
+}
+
+#[test]
+fn p3_l2_pnm_probe_handles_comments_beyond_512_bytes() {
+    let mut ppm = Vec::new();
+    ppm.extend_from_slice(b"P6\n# ");
+    ppm.extend(std::iter::repeat_n(b'c', 1_200));
+    ppm.extend_from_slice(b"\n1 1\n255\n");
+    ppm.extend_from_slice(&[255, 0, 0]);
+
+    assert_eq!(
+        super::pnm::probe_header(&ppm[..512]),
+        super::pnm::PnmProbe::Incomplete
+    );
+    assert_eq!(detect_format(&ppm, None), Some(ImageFormat::Pnm));
+    assert!(decode_memory(&ppm, limits()).is_ok());
+
+    let dir = TestTempDir::new("p3-l2-pnm-comment");
+    let path = dir.path().join("no_ext");
+    std::fs::write(&path, &ppm).expect("write ppm");
+    assert!(super::is_supported_image_file(&path));
+    assert!(decode_file(&path, limits()).is_ok());
+
+    // Invalid token after long comment must still be rejected as Invalid (not Incomplete).
+    let mut not_ppm = Vec::new();
+    not_ppm.extend_from_slice(b"P6\n# ");
+    not_ppm.extend(std::iter::repeat_n(b'x', 800));
+    not_ppm.extend_from_slice(b"\nnot_a_number\n");
+    assert_eq!(
+        super::pnm::probe_header(&not_ppm),
+        super::pnm::PnmProbe::Invalid
+    );
+    assert_eq!(detect_format(&not_ppm, None), None);
+}
+
+#[test]
+fn p3_l3_svg_probe_handles_long_comment_without_doctype() {
+    let comment = "a".repeat(1_200);
+    let svg = format!(
+        "<?xml version=\"1.0\"?><!-- {comment} --><svg xmlns=\"http://www.w3.org/2000/svg\" width=\"2\" height=\"2\"><rect width=\"2\" height=\"2\" fill=\"red\"/></svg>"
+    );
+    let bytes = svg.as_bytes();
+    assert_eq!(
+        super::svg::probe_xml_prologue(&bytes[..512]),
+        super::svg::SvgProbe::Incomplete
+    );
+    assert_eq!(detect_format(bytes, None), Some(ImageFormat::Svg));
+    assert!(decode_memory(bytes, limits()).is_ok());
+
+    let dir = TestTempDir::new("p3-l3-svg-comment");
+    let path = dir.path().join("no_ext");
+    std::fs::write(&path, bytes).expect("write svg");
+    assert!(super::is_supported_image_file(&path));
+    assert!(decode_file(&path, limits()).is_ok());
+
+    // Long comment followed by non-SVG root must still be rejected.
+    let xml = format!("<!-- {comment} --><html><body>hi</body></html>");
+    assert_eq!(detect_format(xml.as_bytes(), None), None);
+}
+
+#[test]
+fn p3b_h1_svg_pattern_and_filter_allocation_bounds() {
+    let tight = DecodeLimits {
+        memory_ceiling_bytes: 2 * 1024 * 1024,
+    };
+
+    // Valid small <pattern> renders cleanly.
+    let valid_pattern = r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16">
+        <defs><pattern id="p" width="4" height="4" patternUnits="userSpaceOnUse">
+            <rect width="2" height="2" fill="red"/>
+        </pattern></defs>
+        <rect width="16" height="16" fill="url(#p)"/>
+    </svg>"#;
+    assert!(decode_memory(valid_pattern.as_bytes(), tight).is_ok());
+
+    // Valid small <filter> renders cleanly.
+    let valid_filter = r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16">
+        <defs><filter id="f"><feGaussianBlur stdDeviation="1"/></filter></defs>
+        <rect width="16" height="16" fill="blue" filter="url(#f)"/>
+    </svg>"#;
+    assert!(decode_memory(valid_filter.as_bytes(), tight).is_ok());
+
+    // Over-budget transformed <pattern> (4096x4096 * 4 = 64 MiB > 2 MiB) is rejected.
+    let huge_pattern = r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16">
+        <defs><pattern id="p" width="4096" height="4096" patternUnits="userSpaceOnUse">
+            <rect width="1" height="1" fill="red"/>
+        </pattern></defs>
+        <rect width="16" height="16" fill="url(#p)"/>
+    </svg>"#;
+    let err = decode_memory(huge_pattern.as_bytes(), tight).expect_err("huge pattern rejected");
+    assert!(
+        matches!(err, DecodeError::DecoderMemoryLimit { .. } | DecodeError::SizeOverflow),
+        "unexpected error: {err:?}"
+    );
+
+    // Over-budget scaled <pattern> via patternTransform is also rejected.
+    let scaled_pattern = r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16">
+        <defs><pattern id="p" width="4" height="4" patternUnits="userSpaceOnUse" patternTransform="scale(1024)">
+            <rect width="1" height="1" fill="red"/>
+        </pattern></defs>
+        <rect width="16" height="16" fill="url(#p)"/>
+    </svg>"#;
+    let err = decode_memory(scaled_pattern.as_bytes(), tight).expect_err("scaled pattern rejected");
+    assert!(
+        matches!(err, DecodeError::DecoderMemoryLimit { .. } | DecodeError::SizeOverflow),
+        "unexpected error: {err:?}"
+    );
+
+    // Over-budget <filter> layer (256x256 canvas with 5x filter region = 1280x1280 * 4 = 6.25 MiB)
+    // is rejected under a 2 MiB ceiling.
+    let huge_filter = r#"<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256">
+        <defs><filter id="f" x="-200%" y="-200%" width="500%" height="500%">
+            <feGaussianBlur stdDeviation="1"/>
+        </filter></defs>
+        <rect width="256" height="256" fill="green" filter="url(#f)"/>
+    </svg>"#;
+    let err = decode_memory(huge_filter.as_bytes(), tight).expect_err("huge filter rejected");
+    assert!(
+        matches!(err, DecodeError::DecoderMemoryLimit { .. } | DecodeError::SizeOverflow),
+        "unexpected error: {err:?}"
+    );
+}
+
+#[test]
+fn p3b_h2_jxr_oversized_tile_directory_rejected_pre_parse() {
+    // Minimal bare T.832 codestream claiming 4096x4096 tiles in frequency mode
+    // with `index_table_present = 1` (67,108,864 entries = 512 MiB Vec), while
+    // only containing a ~8 KiB header + startcode.
+    let cols_minus_1: u16 = 4095;
+    let rows_minus_1: u16 = 4095;
+    let mut cs = Vec::new();
+    cs.extend_from_slice(b"WMPHOTO\0");
+    cs.push(0x10); // RESERVED_B = 1
+    cs.push(0x80 | 0x40 | 0x04); // tiling | frequency_mode | index_table_present
+    cs.push(0x80); // short_header = 1
+    cs.push(0x70); // RGB, 8-bit
+    cs.extend_from_slice(&0xFFFF_u16.to_be_bytes()); // width_minus1
+    cs.extend_from_slice(&0xFFFF_u16.to_be_bytes()); // height_minus1
+    // 12-bit cols_minus_1 + 12-bit rows_minus_1
+    cs.push(u8::try_from(cols_minus_1 >> 4).expect("12-bit"));
+    cs.push(u8::try_from(((cols_minus_1 & 0x0F) << 4) | (rows_minus_1 >> 8)).expect("12-bit"));
+    cs.push(u8::try_from(rows_minus_1 & 0xFF).expect("12-bit"));
+    // Tile widths & heights (1 byte each since short_header = 1)
+    cs.extend(std::iter::repeat_n(1_u8, usize::from(cols_minus_1) + usize::from(rows_minus_1)));
+    // IMAGE_PLANE_HEADER first byte: internal_color=0, scaled=0, bands_present=0 (All -> 4 bands)
+    cs.push(0x00);
+    // INDEX_TABLE_STARTCODE = 0x0001
+    cs.extend_from_slice(&[0x00, 0x01]);
+
+    let err = super::jxr::prevalidate_tile_directory(&cs, limits())
+        .expect_err("oversized tile table must be rejected before JxrView::parse");
+    assert!(
+        err.to_string().contains("tile packet index table exceeds input bounds"),
+        "unexpected error: {err}"
+    );
+
+    // Also verify the memory-ceiling check when enough 0xFF 1-byte VLWs are present
+    // in the input slice (16x16 = 256 tiles * 4 bands = 1024 entries = 8 KiB Vec<u64>).
+    let mut mem_cs = Vec::new();
+    mem_cs.extend_from_slice(b"WMPHOTO\0");
+    mem_cs.push(0x10);
+    mem_cs.push(0x80 | 0x40 | 0x04);
+    mem_cs.push(0x80);
+    mem_cs.push(0x70);
+    mem_cs.extend_from_slice(&255_u16.to_be_bytes());
+    mem_cs.extend_from_slice(&255_u16.to_be_bytes());
+    let c1: u16 = 15;
+    let r1: u16 = 15;
+    mem_cs.push(u8::try_from(c1 >> 4).expect("12-bit"));
+    mem_cs.push(u8::try_from(((c1 & 0x0F) << 4) | (r1 >> 8)).expect("12-bit"));
+    mem_cs.push(u8::try_from(r1 & 0xFF).expect("12-bit"));
+    mem_cs.extend(std::iter::repeat_n(1_u8, 30));
+    mem_cs.push(0x00); // All (4 bands)
+    mem_cs.extend_from_slice(&[0x00, 0x01]);
+    mem_cs.extend(std::iter::repeat_n(0xFF_u8, 1_024));
+
+    let tiny = DecodeLimits {
+        memory_ceiling_bytes: 4_096,
+    };
+    let err = super::jxr::prevalidate_tile_directory(&mem_cs, tiny)
+        .expect_err("tile table exceeding memory ceiling must be rejected");
+    assert!(matches!(err, DecodeError::DecoderMemoryLimit { limit: 4_096 }));
+    assert!(super::jxr::prevalidate_tile_directory(&mem_cs, limits()).is_ok());
+}
+
+#[test]
+fn p3b_m1_m2_isobmff_meta_budget_caps_iinf_and_empty_records() {
+    fn make_box(fourcc: [u8; 4], payload: &[u8]) -> Vec<u8> {
+        let len = u32::try_from(8 + payload.len()).expect("box len");
+        let mut out = Vec::with_capacity(8 + payload.len());
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(&fourcc);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    // M1: `iinf` with many MIME entries (each with invalid UTF-8 bytes that expand 3x).
+    let mut iinf_payload = vec![0, 0, 0, 0]; // version 0, flags 0
+    let entry_count: u16 = 200;
+    iinf_payload.extend_from_slice(&entry_count.to_be_bytes());
+    for id in 1..=entry_count {
+        let mut infe = vec![2, 0, 0, 0]; // version 2
+        infe.extend_from_slice(&id.to_be_bytes());
+        infe.extend_from_slice(&0_u16.to_be_bytes());
+        infe.extend_from_slice(b"mime");
+        infe.push(0); // empty item_name
+        infe.extend(std::iter::repeat_n(0xFF_u8, 64)); // 64 invalid UTF-8 bytes -> 192 worst-case
+        infe.push(0);
+        iinf_payload.extend_from_slice(&make_box(*b"infe", &infe));
+    }
+    let pitm = make_box(*b"pitm", &[0, 0, 0, 0, 0, 1]);
+    let mut meta_payload = vec![0, 0, 0, 0];
+    meta_payload.extend_from_slice(&pitm);
+    meta_payload.extend_from_slice(&make_box(*b"iinf", &iinf_payload));
+    let meta = make_box(*b"meta", &meta_payload);
+
+    let tiny = DecodeLimits {
+        memory_ceiling_bytes: 1_024,
+    };
+    assert!(matches!(
+        super::isobmff::AvifContainer::parse(&meta, tiny),
+        Err(DecodeError::DecoderMemoryLimit { .. })
+    ));
+
+    // M2: `iloc` with many zero-extent items (enclosing HashMap entries must be charged).
+    let mut iloc_payload = vec![0, 0, 0, 0]; // version 0
+    iloc_payload.push(0); // offset_size=0, length_size=0
+    iloc_payload.push(0); // base_offset_size=0
+    let iloc_count: u16 = 500;
+    iloc_payload.extend_from_slice(&iloc_count.to_be_bytes());
+    for id in 1..=iloc_count {
+        iloc_payload.extend_from_slice(&id.to_be_bytes());
+        iloc_payload.extend_from_slice(&0_u16.to_be_bytes()); // data_ref_index
+        iloc_payload.extend_from_slice(&0_u16.to_be_bytes()); // extent_count = 0
+    }
+    let mut meta2 = vec![0, 0, 0, 0];
+    meta2.extend_from_slice(&pitm);
+    meta2.extend_from_slice(&make_box(*b"iloc", &iloc_payload));
+    assert!(matches!(
+        super::isobmff::AvifContainer::parse(&make_box(*b"meta", &meta2), tiny),
+        Err(DecodeError::DecoderMemoryLimit { .. })
+    ));
+
+    // M2: `ipco` with many empty/unknown property boxes.
+    let mut ipco_payload = Vec::new();
+    for _ in 0..500 {
+        ipco_payload.extend_from_slice(&make_box(*b"xxxx", &[]));
+    }
+    let mut meta3 = vec![0, 0, 0, 0];
+    meta3.extend_from_slice(&pitm);
+    meta3.extend_from_slice(&make_box(*b"iprp", &make_box(*b"ipco", &ipco_payload)));
+    assert!(matches!(
+        super::isobmff::AvifContainer::parse(&make_box(*b"meta", &meta3), tiny),
+        Err(DecodeError::DecoderMemoryLimit { .. })
+    ));
+
+    // M2: `grpl` with many empty `altr` groups.
+    let mut grpl_payload = Vec::new();
+    for gid in 1..=500_u32 {
+        let mut altr = vec![0, 0, 0, 0];
+        altr.extend_from_slice(&gid.to_be_bytes());
+        altr.extend_from_slice(&0_u32.to_be_bytes()); // count = 0
+        grpl_payload.extend_from_slice(&make_box(*b"altr", &altr));
+    }
+    let mut meta4 = vec![0, 0, 0, 0];
+    meta4.extend_from_slice(&pitm);
+    meta4.extend_from_slice(&make_box(*b"grpl", &grpl_payload));
+    assert!(matches!(
+        super::isobmff::AvifContainer::parse(&make_box(*b"meta", &meta4), tiny),
+        Err(DecodeError::DecoderMemoryLimit { .. })
+    ));
+}
+
+#[cfg(feature = "heic")]
+#[test]
+fn p3b_heic_preflight_security_limits_and_depth_budgeting() {
+    // H3: Tiny transformed crop (16x16) over a huge coded `ispe` (4096x4096)
+    // must be rejected when coded dimensions exceed `memory_ceiling_bytes`.
+    let tight = DecodeLimits {
+        memory_ceiling_bytes: 2 * 1024 * 1024,
+    };
+    let err = super::heic::check_heic_preflight(16, 16, 4096, 4096, 4, tight, None)
+        .expect_err("oversized ispe coded dimensions must be rejected");
+    assert!(matches!(err, DecodeError::OutputMemoryLimit { .. }));
+    assert!(super::heic::check_heic_preflight(16, 16, 16, 16, 4, tight, None).is_ok());
+
+    // M3: `SecurityLimits` caps `max_color_profile_size`, `max_memory_block_size`,
+    // `max_total_memory`, and `max_image_size_pixels` without setting 0 (unlimited).
+    let sec = super::heic::build_security_limits(512 * 1024, Some(100_000));
+    assert!(sec.max_color_profile_size() > 0 && sec.max_color_profile_size() <= 512 * 1024);
+    assert!(sec.max_memory_block_size() > 0 && sec.max_memory_block_size() <= 512 * 1024);
+    assert!(sec.max_total_memory() > 0 && sec.max_total_memory() <= 512 * 1024);
+    assert!(sec.max_image_size_pixels() > 0 && sec.max_image_size_pixels() <= 100_000);
+
+    // Also bounded by `MAX_METADATA_BYTES` when memory ceiling is larger.
+    let sec_big = super::heic::build_security_limits(512 * 1024 * 1024, None);
+    let max_meta = u32::try_from(crate::metadata::MAX_METADATA_BYTES).expect("u32");
+    assert!(sec_big.max_color_profile_size() > 0 && sec_big.max_color_profile_size() <= max_meta);
+
+    // M4: 8-bit color (4 ch) with >8-bit alpha (e.g. 10-bit) promotes to u16 (8 B/px).
+    assert_eq!(super::heic::output_storage_bytes(100, 100, 4, 8).expect("bytes"), 40_000);
+    assert_eq!(super::heic::output_storage_bytes(100, 100, 4, 10).expect("bytes"), 80_000);
+    assert_eq!(super::heic::output_storage_bytes(100, 100, 3, 8).expect("bytes"), 30_000);
+    assert_eq!(super::heic::output_storage_bytes(100, 100, 2, 12).expect("bytes"), 40_000);
+}

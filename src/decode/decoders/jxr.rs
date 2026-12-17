@@ -34,6 +34,7 @@ pub(super) fn decode(
     limits: DecodeLimits,
     maximum_retained_bytes: Option<u64>,
 ) -> Result<RawImage<'_>, DecodeError> {
+    prevalidate_tile_directory(bytes, limits)?;
     let view = JxrView::parse(bytes).map_err(|error| map_jxr_error(error, limits))?;
     let info = view.info();
     let (width, height) = info.dimensions();
@@ -574,4 +575,245 @@ fn unsupported_jxr(message: &str) -> DecodeError {
         io::ErrorKind::Unsupported,
         message.to_owned(),
     )))
+}
+
+fn invalid_jxr(message: &str) -> DecodeError {
+    DecodeError::Decoder(Box::new(io::Error::new(
+        io::ErrorKind::InvalidData,
+        message.to_owned(),
+    )))
+}
+
+/// Pre-validates the Annex-A IFD and T.832 tile-packet offset table count and
+/// bounds *before* `JxrView::parse`, because `jxr-native 0.5.3` calls
+/// `Vec::with_capacity(count)` in `tail.rs::parse_index` before verifying that
+/// the index table fits in the input slice or within `DecodeLimits`.
+pub(super) fn prevalidate_tile_directory(
+    bytes: &[u8],
+    limits: DecodeLimits,
+) -> Result<(), DecodeError> {
+    if bytes.starts_with(b"WMPHOTO\0") {
+        return validate_codestream_tiles(bytes, limits);
+    }
+    if bytes.len() < 8 || bytes[..4] != [b'I', b'I', 0xBC, 0x01] {
+        // Let `JxrView::parse` return its standard signature/truncation error.
+        return Ok(());
+    }
+    let ifd_offset = usize_from_u32(u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]));
+    if !ifd_offset.is_multiple_of(2) {
+        return Ok(());
+    }
+    let Some(count_bytes) = bytes.get(ifd_offset..ifd_offset.saturating_add(2)) else {
+        return Ok(());
+    };
+    let count = usize::from(u16::from_le_bytes([count_bytes[0], count_bytes[1]]));
+    if count == 0 {
+        return Ok(());
+    }
+    let table_start = ifd_offset.saturating_add(2);
+    let table_bytes = count.checked_mul(12).ok_or(DecodeError::SizeOverflow)?;
+    let Some(table_end) = table_start.checked_add(table_bytes) else {
+        return Ok(());
+    };
+    if table_end > bytes.len() {
+        return Ok(());
+    }
+    // `jxr-native::annex_a::parse_directory` allocates `Vec<DirectoryEntry>` (16 B each).
+    if count.saturating_mul(16) > limits.memory_ceiling_bytes {
+        return Err(DecodeError::DecoderMemoryLimit {
+            limit: limits.memory_ceiling_bytes,
+        });
+    }
+
+    let mut image_offset = None;
+    let mut image_count = None;
+    let mut alpha_offset = None;
+    let mut alpha_count = None;
+    for i in 0..count {
+        let off = table_start + i * 12;
+        let tag = u16::from_le_bytes([bytes[off], bytes[off + 1]]);
+        let elem_type = u16::from_le_bytes([bytes[off + 2], bytes[off + 3]]);
+        let elem_count = u32::from_le_bytes([
+            bytes[off + 4],
+            bytes[off + 5],
+            bytes[off + 6],
+            bytes[off + 7],
+        ]);
+        let value = u32::from_le_bytes([
+            bytes[off + 8],
+            bytes[off + 9],
+            bytes[off + 10],
+            bytes[off + 11],
+        ]);
+        let scalar = || {
+            if elem_count != 1 {
+                return None;
+            }
+            match elem_type {
+                1 => Some(value & 0xFF),
+                3 => Some(value & 0xFFFF),
+                4 => Some(value),
+                _ => None,
+            }
+        };
+        match tag {
+            0xBCC0 => image_offset = scalar(),
+            0xBCC1 => image_count = scalar(),
+            0xBCC2 => alpha_offset = scalar(),
+            0xBCC3 => alpha_count = scalar(),
+            _ => {}
+        }
+    }
+
+    if let (Some(off), Some(cnt)) = (image_offset, image_count) {
+        let off = usize_from_u32(off);
+        let cnt = usize_from_u32(cnt);
+        let len = if cnt == 0 {
+            bytes.len().saturating_sub(off)
+        } else {
+            cnt
+        };
+        if let Some(cs) = checked_annex_a_slice(bytes, off, len) {
+            validate_codestream_tiles(cs, limits)?;
+        }
+    }
+    if let (Some(off), Some(cnt)) = (alpha_offset, alpha_count)
+        && !(off == 0 && cnt == 0)
+    {
+        let off = usize_from_u32(off);
+        let cnt = usize_from_u32(cnt);
+        let len = if cnt == bytes.len() && off > 0 && off < cnt {
+            cnt - off
+        } else {
+            cnt
+        };
+        if let Some(cs) = checked_annex_a_slice(bytes, off, len) {
+            validate_codestream_tiles(cs, limits)?;
+        }
+    }
+    Ok(())
+}
+
+fn checked_annex_a_slice(bytes: &[u8], offset: usize, length: usize) -> Option<&[u8]> {
+    if let Some(end) = offset.checked_add(length)
+        && end <= bytes.len()
+    {
+        return Some(&bytes[offset..end]);
+    }
+    // Mirror `jxr-native`'s odd-length even-rounded Annex-A codestream tolerance.
+    if length.is_multiple_of(2)
+        && bytes
+            .len()
+            .checked_sub(offset)
+            .and_then(|avail| avail.checked_add(1))
+            == Some(length)
+    {
+        return Some(&bytes[offset..]);
+    }
+    None
+}
+
+fn validate_codestream_tiles(cs: &[u8], limits: DecodeLimits) -> Result<(), DecodeError> {
+    if cs.len() < 12 || !cs.starts_with(b"WMPHOTO\0") {
+        return Ok(());
+    }
+    // `RESERVED_B` must be 1; otherwise `jxr-native` rejects before allocating.
+    if (cs[8] >> 4) != 1 {
+        return Ok(());
+    }
+    let tiling = (cs[9] & 0x80) != 0;
+    let frequency_mode = (cs[9] & 0x40) != 0;
+    let index_table_present = (cs[9] & 0x04) != 0;
+    let short_header = (cs[10] & 0x80) != 0;
+    let windowing = (cs[10] & 0x20) != 0;
+
+    let mut pos = 12_usize + if short_header { 4 } else { 8 };
+    if pos > cs.len() {
+        return Ok(());
+    }
+
+    let (columns_minus_one, rows_minus_one) = if tiling {
+        let Some(tile_hdr) = cs.get(pos..pos + 3) else {
+            return Ok(());
+        };
+        let cols = (usize::from(tile_hdr[0]) << 4) | (usize::from(tile_hdr[1]) >> 4);
+        let rows = (usize::from(tile_hdr[1] & 0x0F) << 8) | usize::from(tile_hdr[2]);
+        let tile_vec_bytes = cols
+            .saturating_add(rows)
+            .checked_mul(size_of::<u16>())
+            .ok_or(DecodeError::SizeOverflow)?;
+        if tile_vec_bytes > limits.memory_ceiling_bytes {
+            return Err(DecodeError::DecoderMemoryLimit {
+                limit: limits.memory_ceiling_bytes,
+            });
+        }
+        pos += 3;
+        let entry_bytes = if short_header { 1 } else { 2 };
+        let tile_sizes_bytes = cols.saturating_add(rows).saturating_mul(entry_bytes);
+        let Some(next) = pos.checked_add(tile_sizes_bytes) else {
+            return Ok(());
+        };
+        if next > cs.len() {
+            return Ok(());
+        }
+        pos = next;
+        (cols, rows)
+    } else {
+        (0, 0)
+    };
+
+    if windowing {
+        let Some(next) = pos.checked_add(3) else {
+            return Ok(());
+        };
+        if next > cs.len() {
+            return Ok(());
+        }
+        pos = next;
+    }
+
+    if !index_table_present {
+        return Ok(());
+    }
+
+    // First byte of `IMAGE_PLANE_HEADER` is right after the byte-aligned `IMAGE_HEADER`.
+    let Some(&plane_byte) = cs.get(pos) else {
+        return Ok(());
+    };
+    let bands_per_tile = if frequency_mode {
+        match plane_byte & 0x0F {
+            0 => 4_usize, // All
+            1 => 3,       // NoFlexbits
+            2 => 2,       // NoHighPass
+            3 => 1,       // DcOnly
+            _ => return Ok(()),
+        }
+    } else {
+        1
+    };
+
+    let tile_count = (columns_minus_one + 1)
+        .checked_mul(rows_minus_one + 1)
+        .ok_or(DecodeError::SizeOverflow)?;
+    let entry_count = tile_count
+        .checked_mul(bands_per_tile)
+        .ok_or(DecodeError::SizeOverflow)?;
+
+    // At least 1 byte of plane header + 2-byte `INDEX_TABLE_STARTCODE` + >=1 byte per VLW entry.
+    let min_index_bytes = entry_count.checked_add(3).ok_or(DecodeError::SizeOverflow)?;
+    if min_index_bytes > cs.len().saturating_sub(pos) {
+        return Err(invalid_jxr(
+            "JPEG XR tile packet index table exceeds input bounds",
+        ));
+    }
+
+    let table_alloc_bytes = entry_count
+        .checked_mul(size_of::<u64>())
+        .ok_or(DecodeError::SizeOverflow)?;
+    if table_alloc_bytes > limits.memory_ceiling_bytes {
+        return Err(DecodeError::DecoderMemoryLimit {
+            limit: limits.memory_ceiling_bytes,
+        });
+    }
+    Ok(())
 }

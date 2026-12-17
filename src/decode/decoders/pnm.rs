@@ -16,7 +16,63 @@ use crate::color::{HDR_REFERENCE_WHITE_NITS, SourceIntensityTarget};
 use crate::decode::{DecodeError, DecodeLimits, LinearUnit};
 use crate::units::{u64_from_usize, usize_from_u32};
 
-const MAX_HEADER_BYTES: usize = 64 * 1024;
+pub(super) const MAX_HEADER_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum PnmProbe {
+    Matched,
+    /// The probe ended inside valid header whitespace/comments before reaching
+    /// the first width token and has not yet hit `MAX_HEADER_BYTES`.
+    Incomplete,
+    Invalid,
+}
+
+/// Byte-level Netpbm/PFM header probe shared with format sniffing (never assumes UTF-8).
+pub(super) fn probe_header(bytes: &[u8]) -> PnmProbe {
+    if bytes.is_empty() {
+        return PnmProbe::Invalid;
+    }
+    if bytes[0] != b'P' {
+        return PnmProbe::Invalid;
+    }
+    if bytes.len() < 3 {
+        return PnmProbe::Invalid;
+    }
+    let tag = bytes[1];
+    let sep = bytes[2];
+    match tag {
+        b'7' => {
+            // PAM header starts with `P7\n` or `P7\r\n`.
+            if sep == b'\n' || (sep == b'\r' && bytes.get(3) == Some(&b'\n')) {
+                PnmProbe::Matched
+            } else {
+                PnmProbe::Invalid
+            }
+        }
+        b'1'..=b'6' | b'F' | b'f' => {
+            let allow_comments = matches!(tag, b'1'..=b'6');
+            if !(is_pnm_ws(sep) || (allow_comments && sep == b'#')) {
+                return PnmProbe::Invalid;
+            }
+            // Verify the first header token after whitespace/comments starts with an ASCII digit
+            // so arbitrary prose like `"P1 note"` is not misclassified as Netpbm.
+            let mut cursor = HeaderCursor::new(bytes, 2);
+            cursor.skip_ws_and_optional_comments(allow_comments);
+            if cursor.pos < cursor.limit {
+                if bytes[cursor.pos].is_ascii_digit() {
+                    PnmProbe::Matched
+                } else {
+                    PnmProbe::Invalid
+                }
+            } else if bytes.len() < MAX_HEADER_BYTES {
+                PnmProbe::Incomplete
+            } else {
+                PnmProbe::Invalid
+            }
+        }
+        _ => PnmProbe::Invalid,
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PnmMagic {
@@ -514,11 +570,15 @@ impl<'a> HeaderCursor<'a> {
     }
 
     fn skip_ws_and_comments(&mut self) {
+        self.skip_ws_and_optional_comments(true);
+    }
+
+    fn skip_ws_and_optional_comments(&mut self, allow_comments: bool) {
         while self.pos < self.limit {
             let b = self.bytes[self.pos];
             if is_pnm_ws(b) {
                 self.pos += 1;
-            } else if b == b'#' {
+            } else if allow_comments && b == b'#' {
                 while self.pos < self.limit && self.bytes[self.pos] != b'\n' {
                     self.pos += 1;
                 }
