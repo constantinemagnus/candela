@@ -59,7 +59,7 @@ sudo pacman -S --needed dav1d libheif wayland vulkan-icd-loader pkgconf
 ### Build from Source
 
 ```console
-git clone -b multi-format https://github.com/constantinemagnus/xl-view.git candela
+git clone -b multi-format https://github.com/constantinemagnus/candela.git candela
 cd candela
 
 # Default build (includes AVIF via libdav1d; excludes HEIC)

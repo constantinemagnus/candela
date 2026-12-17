@@ -33,9 +33,9 @@
     </p>
   </description>
   <launchable type="desktop-id">io.github.constantinemagnus.candela.desktop</launchable>
-  <url type="homepage">https://github.com/constantinemagnus/xl-view</url>
-  <url type="bugtracker">https://github.com/constantinemagnus/xl-view/issues</url>
-  <url type="vcs-browser">https://github.com/constantinemagnus/xl-view</url>
+  <url type="homepage">https://github.com/constantinemagnus/candela</url>
+  <url type="bugtracker">https://github.com/constantinemagnus/candela/issues</url>
+  <url type="vcs-browser">https://github.com/constantinemagnus/candela</url>
   <provides>
     <mediatype>image/jxl</mediatype>
     <mediatype>image/jpeg</mediatype>
