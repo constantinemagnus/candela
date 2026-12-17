@@ -6,11 +6,15 @@
 //! RGBA16F pixels (`8` bytes/pixel) ready for direct in-place GPU upload.
 
 use std::ffi::OsStr;
+use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
-use super::{ImageFormat, detect_format, open_file, read_header_bytes, read_remaining_bounded};
-use crate::decode::{DecodeError, DecodeLimits};
+use super::{
+    ImageFormat, detect_format, open_file, read_header_bytes, read_remaining_bounded,
+    verify_source_identity,
+};
+use crate::decode::{DecodeError, DecodeLimits, ImageKey};
 
 mod apng;
 mod avis;
@@ -182,6 +186,45 @@ pub struct AnimationStream {
 }
 
 impl AnimationStream {
+    /// Opens an animation stream for a previously identified [`ImageKey`],
+    /// verifying source identity before and after reading so a replaced file or
+    /// retargeted symlink cannot overwrite the installed static image.
+    ///
+    /// # Errors
+    /// Returns a [`DecodeError`] on I/O, source change, malformed stream, or limit violations.
+    pub fn open_for_key(key: &ImageKey, limits: DecodeLimits) -> Result<Option<Self>, DecodeError> {
+        let path = &key.normalized_path;
+        let metadata_error = |source| DecodeError::SourceMetadata {
+            path: path.clone(),
+            source,
+        };
+        let mut file = open_file(path)?;
+        verify_source_identity(key, &file.metadata().map_err(metadata_error)?)?;
+        let header = read_header_bytes(&mut file, path)?;
+        let Some(format) = detect_format(&header, Some(path)) else {
+            return Ok(None);
+        };
+        if !matches!(
+            format,
+            ImageFormat::Gif
+                | ImageFormat::Png
+                | ImageFormat::WebP
+                | ImageFormat::Jxl
+                | ImageFormat::Avif
+        ) {
+            return Ok(None);
+        }
+        // Static single-frame `.avif` files have no top-level `moov` box; check
+        // top-level box headers via seek so probing skips reading `mdat`.
+        if format == ImageFormat::Avif && !super::isobmff::file_has_moov_box(&mut file, path)? {
+            return Ok(None);
+        }
+        let bytes = read_remaining_bounded(file, header, path, limits)?;
+        let after = fs::metadata(path).map_err(metadata_error)?;
+        verify_source_identity(key, &after)?;
+        Self::open_format_memory(format, bytes, limits)
+    }
+
     /// Opens an animation stream from disk if the file is an animated GIF,
     /// APNG, WebP, or JXL. Returns `Ok(None)` for static or non-animatable files.
     ///

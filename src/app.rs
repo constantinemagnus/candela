@@ -44,7 +44,7 @@ use crate::ui::{Notice, UiRuntime};
 use xl_view::color::HDR_REFERENCE_WHITE_NITS;
 use xl_view::decode::{DecodeCompletion, DecodeCoordinator, DecodeLimits, ImageKey};
 use xl_view::memory::total_system_memory_bytes;
-use xl_view::units::{BYTES_PER_MIB, mib_to_bytes, milliseconds};
+use xl_view::units::{BYTES_PER_MIB, mib_to_bytes, milliseconds, u64_from_usize};
 
 mod animation;
 mod decoded_cache;
@@ -53,7 +53,7 @@ mod info;
 mod input;
 mod session;
 
-use self::animation::{AnimationController, AnimationTick};
+use self::animation::{AnimationController, AnimationTick, RING_MAX_BYTES};
 use self::decoded_cache::automatic_decoded_cache_bytes;
 use self::files::{
     FilePickerResult, FolderDirection, FolderPosition, FolderReadError, NeighborPaths,
@@ -78,6 +78,9 @@ const KEYBOARD_PAN_STEP_PIXELS: f64 = 64.0;
 const EXPOSURE_STEP_STOPS: f32 = 0.25;
 // Each wheel line multiplies the zoom by exp(0.18), about 1.2.
 const WHEEL_LOG_ZOOM_PER_LINE: f64 = 0.18;
+const MAX_SURFACE_TIMEOUT_RETRIES: u8 = 5;
+const INITIAL_SURFACE_TIMEOUT_RETRY_DELAY: Duration = Duration::from_millis(16);
+const MAX_SURFACE_TIMEOUT_RETRY_DELAY: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PinchDirection {
@@ -117,6 +120,8 @@ struct Application {
     last_drag_position: Option<PhysicalPosition<f64>>,
     modifiers: ModifiersState,
     pending_drop: Option<PendingDrop>,
+    present_retry_deadline: Option<Instant>,
+    present_timeout_retries: u8,
     pinch_fit_block: Option<PinchDirection>,
     primary_click: PrimaryClickTracker,
     session: ImageSession,
@@ -189,8 +194,9 @@ impl Application {
     }
 
     fn select_path(&mut self, path: PathBuf, direction: Option<FolderDirection>) {
-        self.animation.stop();
-        self.session.set_animation_info(None);
+        // Keep the current animation running until a replacement image actually
+        // commits in `install_image`, so failed opens/decodes/GPU installs
+        // never permanently disable the previously displayed animation.
         match self.session.select_path(path, direction) {
             SelectionEffect::Install(install) => self.install_image(install),
             SelectionEffect::Pending | SelectionEffect::StatusChanged => {
@@ -222,6 +228,7 @@ impl Application {
 
         let retain_decoded_image = self.gpu.is_none();
         self.session.commit_install(install, retain_decoded_image);
+        self.clear_present_retry();
         self.animation.stop();
         if self.gpu.is_some()
             && let (Some(key), Some(path)) = (
@@ -241,12 +248,17 @@ impl Application {
         self.sync_image_rendition();
     }
 
+    fn clear_present_retry(&mut self) {
+        self.present_retry_deadline = None;
+        self.present_timeout_retries = 0;
+    }
+
     fn apply_animation_tick(&mut self, tick: AnimationTick) {
         if let Some((generation, info)) = tick.needs_gpu_target {
-            let query = self
-                .gpu
-                .as_ref()
-                .map(|gpu| gpu.query_animation_target(info.source_width, info.source_height));
+            let cpu_frame_cap = u64_from_usize(RING_MAX_BYTES);
+            let query = self.gpu.as_ref().map(|gpu| {
+                gpu.query_animation_target(info.source_width, info.source_height, cpu_frame_cap)
+            });
             match query {
                 Some(Ok((target_w, target_h))) => {
                     self.animation
@@ -254,6 +266,7 @@ impl Application {
                 }
                 Some(Err(error)) => {
                     tracing::warn!(%error, "failed to compute GPU animation target; keeping static frame");
+                    self.clear_present_retry();
                     self.animation.stop();
                     self.session.set_animation_info(None);
                 }
@@ -263,15 +276,29 @@ impl Application {
         if let Some(frame) = tick.upload_frame
             && let Some(gpu) = self.gpu.as_mut()
         {
-            match gpu.present_animation_frame(
+            let (logical_w, logical_h) = frame.logical_dimensions();
+            let result = gpu.present_animation_frame(
                 &frame.pixels,
                 frame.width,
                 frame.height,
+                logical_w,
+                logical_h,
                 frame.source_peak_nits,
-            ) {
-                Ok(()) => self.animation.mark_present_pending(),
+            );
+            // Drop the upload lease right after GPU upload completes so large
+            // non-retained frames (e.g. 4K) immediately release their CPU budget.
+            drop(frame);
+            match result {
+                Ok(dimensions_changed) => {
+                    self.animation.mark_present_pending();
+                    if dimensions_changed {
+                        self.session.set_animation_dimensions(logical_w, logical_h);
+                        self.update_window_title();
+                    }
+                }
                 Err(error) => {
                     tracing::warn!(%error, "failed to upload animation frame; stopping animation");
+                    self.clear_present_retry();
                     self.animation.stop();
                     self.session.set_animation_info(None);
                     if self.info_visible {
@@ -976,8 +1003,10 @@ impl Application {
                 .unwrap_or(false);
         let now = Instant::now();
         self.animation.set_minimized(minimized, now);
-        if !minimized {
-            self.animation.note_presented(now);
+        if minimized {
+            self.clear_present_retry();
+        } else {
+            self.present_timeout_retries = 0;
         }
         if let Some(gpu) = self.gpu.as_mut()
             && let Err(error) = gpu.resize(size)
@@ -1067,8 +1096,14 @@ impl Application {
             return;
         };
         self.note_display_refresh(refresh);
+        self.present_timeout_retries = 0;
+        if self.animation.is_pending_present()
+            && !refresh.render_changed
+            && let Some(window) = self.window.as_ref()
+        {
+            window.request_redraw();
+        }
         let now = Instant::now();
-        self.animation.note_presented(now);
         self.note_pointer_activity(now);
     }
 
@@ -1288,7 +1323,19 @@ impl Application {
             }
             Ok(outcome) => {
                 if outcome.presented {
+                    self.present_retry_deadline = None;
+                    self.present_timeout_retries = 0;
                     self.animation.note_presented(Instant::now());
+                } else if outcome.surface_timeout
+                    && self.animation.is_pending_present()
+                    && !self.animation.is_hidden()
+                    && self.present_timeout_retries < MAX_SURFACE_TIMEOUT_RETRIES
+                {
+                    let delay = surface_timeout_retry_delay(self.present_timeout_retries);
+                    self.present_timeout_retries = self.present_timeout_retries.saturating_add(1);
+                    self.present_retry_deadline = Some(Instant::now() + delay);
+                } else if !outcome.surface_timeout {
+                    self.present_retry_deadline = None;
                 }
                 if outcome.presented
                     && let Some((path, opening)) = self.session.finish_presentation()
@@ -1352,6 +1399,14 @@ impl Application {
             gpu.image_finished_diagnostics_report(),
         ))
     }
+}
+
+fn surface_timeout_retry_delay(attempt: u8) -> Duration {
+    let shift = u32::from(attempt.min(4));
+    let factor = 1_u32 << shift;
+    INITIAL_SURFACE_TIMEOUT_RETRY_DELAY
+        .saturating_mul(factor)
+        .min(MAX_SURFACE_TIMEOUT_RETRY_DELAY)
 }
 
 fn fullscreen_cursor_hide_deadline(
@@ -1519,6 +1574,17 @@ impl ApplicationHandler for Application {
             size.width == 0 || size.height == 0 || window.is_minimized().unwrap_or(false)
         });
         self.animation.set_minimized(minimized, now);
+        if self.animation.is_hidden() || !self.animation.is_pending_present() {
+            self.clear_present_retry();
+        } else if self
+            .present_retry_deadline
+            .is_some_and(|deadline| now >= deadline)
+        {
+            self.present_retry_deadline = None;
+            if let Some(window) = self.window.as_ref() {
+                window.request_redraw();
+            }
+        }
         let animation_tick = self.animation.poll(now);
         self.apply_animation_tick(animation_tick);
         if self
@@ -1548,10 +1614,14 @@ impl ApplicationHandler for Application {
             self.cursor_hide_deadline,
             self.ui.as_ref().and_then(UiRuntime::deadline),
         );
-        let next_deadline = [next_deadline, self.animation.deadline()]
-            .into_iter()
-            .flatten()
-            .min();
+        let next_deadline = [
+            next_deadline,
+            self.animation.deadline(),
+            self.present_retry_deadline,
+        ]
+        .into_iter()
+        .flatten()
+        .min();
 
         #[cfg(target_os = "linux")]
         let monitor_poll_needed = self.window.as_ref().is_some_and(|window| {
@@ -1603,10 +1673,13 @@ impl ApplicationHandler for Application {
             WindowEvent::Focused(focused) => self.handle_focus_changed(event_loop, focused),
             WindowEvent::Occluded(occluded) => {
                 self.animation.set_occluded(occluded, Instant::now());
-                if !occluded
-                    && let Some(window) = self.window.as_ref()
-                {
-                    window.request_redraw();
+                if occluded {
+                    self.clear_present_retry();
+                } else {
+                    self.present_timeout_retries = 0;
+                    if let Some(window) = self.window.as_ref() {
+                        window.request_redraw();
+                    }
                 }
             }
             WindowEvent::DragEntered { id, .. } => self.begin_file_drop(event_loop, id),
@@ -1724,6 +1797,8 @@ pub(super) fn run(cli: &Cli) -> Result<(), AppError> {
         last_drag_position: None,
         modifiers: ModifiersState::empty(),
         pending_drop: None,
+        present_retry_deadline: None,
+        present_timeout_retries: 0,
         pinch_fit_block: None,
         primary_click: PrimaryClickTracker::default(),
         // No surface exists yet, so gain map images start as their SDR image

@@ -1280,6 +1280,108 @@ fn cached_images_of_the_other_rendition_are_dropped_and_decoded_again() {
     assert!(!session.decoded_cache.contains(&key));
 }
 
+#[test]
+fn failed_navigation_and_rejected_install_preserve_committed_animation_summary() {
+    let queue = FakeDecodeQueue::new(DecodeQueueDisposition::Queued);
+    let queue_state = Arc::clone(&queue.state);
+    let mut session = ImageSession::with_decode_queue(256 * 1024 * 1024, queue);
+    let (path, key, image) = decoded_fixture();
+
+    assert!(matches!(
+        session.select_path(path.clone(), None),
+        SelectionEffect::Pending
+    ));
+    let generation = queue_state.lock().unwrap().demands[0].2;
+    let DecodeEffect::Install(install) = session.handle_decode_completion(DecodeCompletion {
+        decode_time: Duration::from_millis(5),
+        key: key.clone(),
+        path: path.clone(),
+        purpose: DecodePurpose::Demand {
+            selection_generation: generation,
+        },
+        result: Ok(Arc::clone(&image)),
+    }) else {
+        panic!("initial image should install");
+    };
+    session.commit_install(install, false);
+    session.set_animation_info(Some("Frame 1 / 4 (50 ms) · Playing".to_owned()));
+
+    let has_animation_row = |s: &ImageSession| {
+        s.loaded_image().is_some_and(|loaded| {
+            loaded
+                .sections
+                .iter()
+                .flat_map(|section| section.rows.iter())
+                .any(|row| {
+                    matches!(
+                        row,
+                        crate::ui::InfoRow::Text(label, value)
+                            if label == "Animation" && value.contains("Playing")
+                    )
+                })
+        })
+    };
+    assert!(has_animation_row(&session));
+
+    // 1. Navigating to a missing path fails ImageKey::from_path -> committed image & animation row survive.
+    let missing = path.with_file_name("does-not-exist-candela.jxl");
+    assert!(matches!(
+        session.select_path(missing, Some(FolderDirection::Next)),
+        SelectionEffect::StatusChanged
+    ));
+    assert!(error_notice(&mut session).is_some());
+    assert_eq!(session.current_key(), Some(&key));
+    assert!(has_animation_row(&session));
+
+    // 2. Navigating to an unreadable/corrupt file whose decode fails -> committed image & animation row survive.
+    let other_path = fixture_path("test_pattern-sRGB.jxl");
+    let other_key = ImageKey::from_path(&other_path).unwrap();
+    assert!(matches!(
+        session.select_path(other_path.clone(), Some(FolderDirection::Next)),
+        SelectionEffect::Pending
+    ));
+    let next_gen = queue_state.lock().unwrap().demands.last().unwrap().2;
+    assert!(matches!(
+        session.handle_decode_completion(DecodeCompletion {
+            decode_time: Duration::from_millis(2),
+            key: other_key.clone(),
+            path: other_path.clone(),
+            purpose: DecodePurpose::Demand {
+                selection_generation: next_gen,
+            },
+            result: Err(DecodeError::InvalidDimensions {
+                width: 0,
+                height: 0,
+            }),
+        }),
+        DecodeEffect::StatusChanged
+    ));
+    assert!(error_notice(&mut session).is_some());
+    assert_eq!(session.current_key(), Some(&key));
+    assert!(has_animation_row(&session));
+
+    // 3. Rejecting a GPU install preserves the previously committed image & animation row.
+    assert!(matches!(
+        session.select_path(other_path.clone(), Some(FolderDirection::Next)),
+        SelectionEffect::Pending
+    ));
+    let reject_gen = queue_state.lock().unwrap().demands.last().unwrap().2;
+    let DecodeEffect::Install(bad_install) = session.handle_decode_completion(DecodeCompletion {
+        decode_time: Duration::from_millis(2),
+        key: other_key,
+        path: other_path,
+        purpose: DecodePurpose::Demand {
+            selection_generation: reject_gen,
+        },
+        result: Ok(image),
+    }) else {
+        panic!("expected install ready for rejection test");
+    };
+    session.reject_install(&bad_install);
+    assert_eq!(session.current_key(), Some(&key));
+    assert!(has_animation_row(&session));
+}
+
 /// The text of the error notice waiting for the UI.
 fn error_notice(session: &mut ImageSession) -> Option<String> {
     session

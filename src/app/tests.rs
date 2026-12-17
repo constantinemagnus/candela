@@ -87,3 +87,13 @@ fn dropped_file_waits_for_both_drop_confirmation_and_transfer_data() {
         Some(PendingDropData::Unsupported)
     ));
 }
+
+#[test]
+fn surface_timeout_retry_delay_backs_off_within_bounds() {
+    assert_eq!(surface_timeout_retry_delay(0), Duration::from_millis(16));
+    assert_eq!(surface_timeout_retry_delay(1), Duration::from_millis(32));
+    assert_eq!(surface_timeout_retry_delay(2), Duration::from_millis(64));
+    assert_eq!(surface_timeout_retry_delay(3), Duration::from_millis(128));
+    assert_eq!(surface_timeout_retry_delay(4), MAX_SURFACE_TIMEOUT_RETRY_DELAY);
+    assert_eq!(surface_timeout_retry_delay(99), MAX_SURFACE_TIMEOUT_RETRY_DELAY);
+}

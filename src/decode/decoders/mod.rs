@@ -445,6 +445,22 @@ fn probe_file_format(path: &Path) -> Result<ImageFormat, DecodeError> {
     detect_format(&header, Some(path)).ok_or_else(unsupported_format_error)
 }
 
+/// Returns whether `path` is a readable regular file whose leading magic bytes
+/// (or extension fallback) match a supported image format.
+#[must_use]
+pub fn is_supported_image_file(path: &Path) -> bool {
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    if !file.metadata().is_ok_and(|meta| meta.is_file()) {
+        return false;
+    }
+    let Ok(header) = read_header_bytes(&mut file, path) else {
+        return false;
+    };
+    detect_format(&header, Some(path)).is_some()
+}
+
 fn open_file(path: &Path) -> Result<File, DecodeError> {
     File::open(path).map_err(|source| DecodeError::Read {
         path: path.to_owned(),

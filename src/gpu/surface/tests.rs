@@ -1914,3 +1914,35 @@ fn gain_map_images_use_their_sdr_base_until_the_surface_is_hdr() {
     assert_eq!(gain_map_rendition(OutputMode::Pq, false), Rendition::Hdr);
     assert_eq!(gain_map_rendition(OutputMode::Pq, true), Rendition::Hdr);
 }
+
+#[test]
+fn animation_activation_updates_logical_dimensions_and_refits_view_when_poster_differs() {
+    let viewport = PhysicalSize::new(1024, 768);
+    let mut dimensions = (512, 512);
+    let mut view = ViewTransform::fit(PhysicalSize::new(512, 512), viewport);
+    view.pan_by(40.0, -20.0);
+
+    // Matching dimensions preserve existing zoom/pan.
+    assert!(!reconcile_animation_logical_dimensions(
+        &mut dimensions,
+        &mut view,
+        512,
+        512,
+        viewport,
+    ));
+    assert_eq!(dimensions, (512, 512));
+
+    // Hybrid AVIS with widescreen animation track updates logical dimensions and refits view.
+    assert!(reconcile_animation_logical_dimensions(
+        &mut dimensions,
+        &mut view,
+        1920,
+        1080,
+        viewport,
+    ));
+    assert_eq!(dimensions, (1920, 1080));
+    let expected = ViewTransform::fit(PhysicalSize::new(1920, 1080), viewport);
+    assert!((view.scale() - expected.scale()).abs() < 1.0e-9);
+    assert!((view.center().x - expected.center().x).abs() < 1.0e-9);
+    assert!((view.center().y - expected.center().y).abs() < 1.0e-9);
+}

@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use winit::dpi::PhysicalSize;
 use winit::window::Window;
 
-use super::animation::{AnimationUploadState, compute_animation_texture_dimensions};
+use super::animation::{AnimationUploadState, negotiate_animation_target_dimensions};
 use super::diagnostics::{self, ImageDiagnostics, ImageWorkDiagnostics};
 #[cfg(target_os = "linux")]
 use super::display_target::HdrUnavailableReason;
@@ -155,6 +155,7 @@ pub(crate) struct DisplayRefresh {
 pub(crate) struct RenderOutcome {
     pub(crate) display_refresh: DisplayRefresh,
     pub(crate) presented: bool,
+    pub(crate) surface_timeout: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -689,42 +690,66 @@ impl GpuState {
     }
 
     /// Computes the `(width, height)` animation upload dimensions respecting
-    /// `max_texture_dimension_2d` and `gpu_memory_limit_bytes` without mutating
-    /// static GPU resources. Fails if no image is currently loaded.
+    /// `max_texture_dimension_2d`, `gpu_memory_limit_bytes` (including the
+    /// coexisting static `coarse_texture` during swap), and `max_cpu_frame_bytes`
+    /// without mutating static GPU resources. Fails if no image is currently loaded.
     pub fn query_animation_target(
         &self,
         source_width: u32,
         source_height: u32,
+        max_cpu_frame_bytes: u64,
     ) -> Result<(u32, u32), GpuOperationError> {
-        if self.image.loaded().is_none() {
+        let Some(image) = self.image.loaded() else {
             return Err(io::Error::other("cannot start animation without a loaded image").into());
-        }
+        };
+        let current_size = image.bindings.coarse_texture.size();
         let max_dim = self.device.limits().max_texture_dimension_2d;
-        compute_animation_texture_dimensions(
+        negotiate_animation_target_dimensions(
             source_width,
             source_height,
+            (current_size.width, current_size.height),
+            image.coarse_gpu_bytes,
             max_dim,
             self.gpu_memory_limit_bytes,
+            max_cpu_frame_bytes,
         )
         .map_err(Into::into)
     }
 
     /// Atomically activates single-texture animation mode on the first frame
-    /// (allocating/swapping `coarse_texture`, uploading frame pixels before
-    /// binding, dropping `TileCache`/`ViewportResampler`, and rebuilding the
-    /// bind group once) and updates `coarse_texture` in-place on subsequent frames.
+    /// (validating inputs, freeing tile/resampler caches before allocating any
+    /// replacement `coarse_texture`, uploading frame pixels before binding,
+    /// updating logical canvas dimensions/view if the animation track differs
+    /// from the static poster, and rebuilding the bind group) and updates
+    /// `coarse_texture` in-place on subsequent frames.
+    ///
+    /// Returns `Ok(true)` when activation updated the image's logical dimensions.
     pub fn present_animation_frame(
         &mut self,
         pixels: &[u8],
         width: u32,
         height: u32,
+        logical_width: u32,
+        logical_height: u32,
         source_peak_nits: f32,
-    ) -> Result<(), GpuOperationError> {
-        let Some(image) = self.image.loaded_mut() else {
-            return Err(io::Error::other("cannot upload animation frame without a loaded image").into());
-        };
+    ) -> Result<bool, GpuOperationError> {
+        if self.image.loaded().is_none() {
+            return Err(
+                io::Error::other("cannot upload animation frame without a loaded image").into(),
+            );
+        }
         let mut activated_now = false;
-        if let Some(upload) = image.animation_upload.as_mut() {
+        let mut dimensions_changed = false;
+        let already_active = self
+            .image
+            .loaded()
+            .is_some_and(|image| image.animation_upload.is_some());
+        if already_active {
+            let image = self.image.loaded_mut().expect("checked loaded above");
+            let upload = image
+                .animation_upload
+                .as_mut()
+                .expect("checked animation_upload active above");
             upload.upload_frame(
                 &self.workers,
                 &image.bindings.coarse_texture,
@@ -734,12 +759,30 @@ impl GpuState {
             )?;
         } else {
             let mut upload = AnimationUploadState::new(&self.device, width, height)?;
-            let current_size = image.bindings.coarse_texture.size();
-            if current_size.width != width || current_size.height != height {
+            upload.validate_frame(pixels, width, height)?;
+
+            let needs_new_texture = {
+                let image = self.image.loaded().expect("checked loaded above");
+                let current_size = image.bindings.coarse_texture.size();
+                current_size.width != width || current_size.height != height
+            };
+
+            // Release static tile/resampler GPU allocations before creating any
+            // replacement animation texture so the swap stays within `gpu_memory_limit_bytes`
+            // while keeping the old `coarse_texture` bound until upload finishes.
+            {
+                let image = self.image.loaded_mut().expect("checked loaded above");
+                image.bindings.tile_cache = TileCache::fallback(&self.device);
+                image.bindings.viewport_resampler = ViewportResampler::fallback(&self.device, 0);
+            }
+            if needs_new_texture {
+                self.rebuild_image_bind_group();
                 let new_texture = upload.create_texture(&self.device);
                 upload.upload_frame(&self.workers, &new_texture, pixels, width, height)?;
+                let image = self.image.loaded_mut().expect("checked loaded above");
                 image.bindings.coarse_texture = new_texture;
             } else {
+                let image = self.image.loaded_mut().expect("checked loaded above");
                 upload.upload_frame(
                     &self.workers,
                     &image.bindings.coarse_texture,
@@ -748,8 +791,15 @@ impl GpuState {
                     height,
                 )?;
             }
-            image.bindings.tile_cache = TileCache::fallback(&self.device);
-            image.bindings.viewport_resampler = ViewportResampler::fallback(&self.device, 0);
+
+            let viewport = PhysicalSize::new(self.config.width, self.config.height);
+            let image = self.image.loaded_mut().expect("checked loaded above");
+            dimensions_changed = update_animation_logical_dimensions(
+                image,
+                logical_width,
+                logical_height,
+                viewport,
+            );
             image.coarse_gpu_bytes = upload.gpu_bytes();
             image.base_gpu_budget_bytes = upload.gpu_bytes();
             image.coarse_mip_levels = upload.mip_levels();
@@ -758,9 +808,12 @@ impl GpuState {
             activated_now = true;
         }
         let mut peak_changed = false;
-        if source_peak_nits.is_finite() && source_peak_nits > image.source_peak_nits {
-            image.source_peak_nits = source_peak_nits;
-            peak_changed = true;
+        {
+            let image = self.image.loaded_mut().expect("checked loaded above");
+            if source_peak_nits.is_finite() && source_peak_nits > image.source_peak_nits {
+                image.source_peak_nits = source_peak_nits;
+                peak_changed = true;
+            }
         }
         if activated_now {
             self.rebuild_image_bind_group();
@@ -769,7 +822,7 @@ impl GpuState {
             self.update_params();
         }
         self.window.request_redraw();
-        Ok(())
+        Ok(dimensions_changed)
     }
 
     pub fn resize(&mut self, size: PhysicalSize<u32>) -> Result<(), GpuOperationError> {
@@ -1075,10 +1128,18 @@ impl GpuState {
         let (surface_texture, suboptimal) = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(texture) => (texture, false),
             wgpu::CurrentSurfaceTexture::Suboptimal(texture) => (texture, true),
-            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
+            wgpu::CurrentSurfaceTexture::Timeout => {
                 return Ok(RenderOutcome {
                     display_refresh,
                     presented: false,
+                    surface_timeout: true,
+                });
+            }
+            wgpu::CurrentSurfaceTexture::Occluded => {
+                return Ok(RenderOutcome {
+                    display_refresh,
+                    presented: false,
+                    surface_timeout: false,
                 });
             }
             wgpu::CurrentSurfaceTexture::Outdated => {
@@ -1087,6 +1148,7 @@ impl GpuState {
                 return Ok(RenderOutcome {
                     display_refresh,
                     presented: false,
+                    surface_timeout: false,
                 });
             }
             wgpu::CurrentSurfaceTexture::Lost => {
@@ -1095,6 +1157,7 @@ impl GpuState {
                 return Ok(RenderOutcome {
                     display_refresh,
                     presented: false,
+                    surface_timeout: false,
                 });
             }
             wgpu::CurrentSurfaceTexture::Validation => {
@@ -1145,6 +1208,7 @@ impl GpuState {
         Ok(RenderOutcome {
             display_refresh,
             presented: true,
+            surface_timeout: false,
         })
     }
 
@@ -1425,6 +1489,42 @@ impl GpuState {
         self.queue
             .write_buffer(&self.presentation.params_buffer, 0, params.as_flattened());
     }
+}
+
+fn reconcile_animation_logical_dimensions(
+    dimensions: &mut (u32, u32),
+    view_transform: &mut ViewTransform,
+    logical_width: u32,
+    logical_height: u32,
+    viewport: PhysicalSize<u32>,
+) -> bool {
+    if logical_width == 0
+        || logical_height == 0
+        || *dimensions == (logical_width, logical_height)
+    {
+        return false;
+    }
+    *dimensions = (logical_width, logical_height);
+    *view_transform = ViewTransform::fit(
+        PhysicalSize::new(logical_width, logical_height),
+        viewport,
+    );
+    true
+}
+
+fn update_animation_logical_dimensions(
+    image: &mut ImageState,
+    logical_width: u32,
+    logical_height: u32,
+    viewport: PhysicalSize<u32>,
+) -> bool {
+    reconcile_animation_logical_dimensions(
+        &mut image.dimensions,
+        &mut image.view_transform,
+        logical_width,
+        logical_height,
+        viewport,
+    )
 }
 
 fn create_image_state(

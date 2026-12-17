@@ -3,7 +3,10 @@
 
 use std::collections::VecDeque;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::ops::Deref;
+use std::path::Path;
+#[cfg(test)]
+use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -16,8 +19,8 @@ use xl_view::units::mib_to_usize_bytes;
 
 use crate::diagnostics::panic_payload_message;
 
-/// Total CPU memory budget shared across the decoded ring buffer, currently
-/// displayed frame, backward-step history, and redo stack (`64 MiB`).
+/// Total CPU memory budget shared across the decoded ring buffer, in-flight
+/// upload frame, retained current/history/redo frames, and async rewind (`64 MiB`).
 pub(super) const RING_MAX_BYTES: usize = mib_to_usize_bytes(64);
 const MAX_RING_FRAMES: usize = 8;
 const MAX_HISTORY_FRAMES: usize = 4;
@@ -32,6 +35,84 @@ pub(super) enum PlaybackState {
     FinishedAtEnd,
 }
 
+/// Metadata retained for the frame currently displayed on the GPU.
+///
+/// For large frames (e.g. 4K at ~63 MiB) where retaining a CPU copy alongside
+/// the next ring frame would exceed [`RING_MAX_BYTES`], only this lightweight
+/// metadata is kept after upload while the raw pixel buffer is released.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct CurrentFrameMeta {
+    pub(super) index: u32,
+    pub(super) delay: Duration,
+    #[expect(dead_code)] // Preserved for diagnostics/parity checks alongside metadata.
+    pub(super) source_peak_nits: f32,
+}
+
+impl CurrentFrameMeta {
+    const fn from_frame(frame: &AnimationFrame) -> Self {
+        Self {
+            index: frame.index,
+            delay: frame.delay,
+            source_peak_nits: frame.source_peak_nits,
+        }
+    }
+}
+
+struct InFlightRelease {
+    shared: Arc<(Mutex<SharedState>, Condvar)>,
+    generation: u64,
+    bytes: usize,
+}
+
+impl Drop for InFlightRelease {
+    fn drop(&mut self) {
+        let (mutex, wake) = self.shared.as_ref();
+        let mut state = lock_unpoisoned(mutex);
+        if state.generation == self.generation {
+            state.in_flight_bytes = state.in_flight_bytes.saturating_sub(self.bytes);
+            wake.notify_one();
+        }
+    }
+}
+
+/// One decoded frame leased to the UI thread for in-place GPU upload.
+///
+/// When the frame is too large to keep in `current_pixels` after upload, its
+/// bytes remain charged to `SharedState::in_flight_bytes` until this lease is
+/// dropped (immediately after GPU upload completes), preventing the worker from
+/// transiently exceeding [`RING_MAX_BYTES`].
+pub(super) struct UploadFrameLease {
+    frame: Arc<AnimationFrame>,
+    logical_dimensions: (u32, u32),
+    _in_flight: Option<InFlightRelease>,
+}
+
+impl std::fmt::Debug for UploadFrameLease {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("UploadFrameLease")
+            .field("index", &self.frame.index)
+            .field("width", &self.frame.width)
+            .field("height", &self.frame.height)
+            .field("logical_dimensions", &self.logical_dimensions)
+            .finish_non_exhaustive()
+    }
+}
+
+impl UploadFrameLease {
+    pub(super) const fn logical_dimensions(&self) -> (u32, u32) {
+        self.logical_dimensions
+    }
+}
+
+impl Deref for UploadFrameLease {
+    type Target = AnimationFrame;
+
+    fn deref(&self) -> &Self::Target {
+        &self.frame
+    }
+}
+
 /// Actions returned by [`AnimationController`] for `Application` to apply to
 /// the GPU and info sidebar.
 #[derive(Debug)]
@@ -39,7 +120,7 @@ pub(super) struct AnimationTick {
     /// Set once when an animated file is probed and needs read-only GPU target dimensions.
     pub(super) needs_gpu_target: Option<(u64, AnimationInfo)>,
     /// Set when a newly presented frame should be uploaded in-place to the GPU.
-    pub(super) upload_frame: Option<Arc<AnimationFrame>>,
+    pub(super) upload_frame: Option<UploadFrameLease>,
     /// Set when the `"Animation"` row in the info sidebar changed.
     pub(super) info_row_changed: bool,
     /// Current `"Animation"` row value (or `None` to remove it).
@@ -56,6 +137,8 @@ impl AnimationTick {
 }
 
 enum AnimationSource {
+    Key(ImageKey),
+    #[cfg(test)]
     File(PathBuf),
     #[cfg(test)]
     Memory(Vec<u8>),
@@ -67,6 +150,18 @@ enum AnimationSource {
 struct TestCustomStream {
     frames: Vec<AnimationFrame>,
     index: usize,
+    on_next_frame: Option<Box<dyn FnMut(usize) + Send>>,
+}
+
+#[cfg(test)]
+impl TestCustomStream {
+    fn new(frames: Vec<AnimationFrame>) -> Self {
+        Self {
+            frames,
+            index: 0,
+            on_next_frame: None,
+        }
+    }
 }
 
 struct ActiveJob {
@@ -77,6 +172,7 @@ struct ActiveJob {
 #[derive(Clone, Copy, Debug)]
 struct SeekRequest {
     generation: u64,
+    seq: u64,
     target_frame: u32,
     reset_loop_counter: bool,
 }
@@ -92,6 +188,9 @@ enum StreamEnd {
 #[derive(Default)]
 struct SharedState {
     generation: u64,
+    /// Monotonic sequence bumped on every seek or session reset so stale EOFs
+    /// and superseded backward seeks cannot overwrite newer work.
+    seek_seq: u64,
     shutdown: bool,
     worker_sleeping: bool,
     job: Option<ActiveJob>,
@@ -100,15 +199,19 @@ struct SharedState {
     seek_request: Option<SeekRequest>,
     ring: VecDeque<Arc<AnimationFrame>>,
     ring_bytes: usize,
-    /// Bytes retained on the UI thread (`current_frame + history + redo`) so
+    /// Bytes retained on the UI thread (`current_pixels + history + redo`) so
     /// the worker enforces one shared [`RING_MAX_BYTES`] budget.
     local_retained_bytes: usize,
+    /// Bytes currently leased to the UI thread for an in-progress GPU upload
+    /// of a non-retained large frame.
+    in_flight_bytes: usize,
     end: StreamEnd,
     discovered_frame_count: Option<u32>,
 }
 
 impl SharedState {
     fn clear_session_data(&mut self) {
+        self.seek_seq = self.seek_seq.wrapping_add(1);
         self.job = None;
         self.probed_info = None;
         self.gpu_target = None;
@@ -116,9 +219,26 @@ impl SharedState {
         self.ring.clear();
         self.ring_bytes = 0;
         self.local_retained_bytes = 0;
+        self.in_flight_bytes = 0;
         self.end = StreamEnd::Active;
         self.discovered_frame_count = None;
     }
+
+    const fn total_retained_bytes(&self) -> usize {
+        self.ring_bytes
+            .saturating_add(self.local_retained_bytes)
+            .saturating_add(self.in_flight_bytes)
+    }
+}
+
+struct PoppedFrame {
+    frame: Arc<AnimationFrame>,
+    retain_pixels: bool,
+    in_flight: Option<InFlightRelease>,
+}
+
+const fn can_retain_current_pixels(frame_bytes: usize) -> bool {
+    frame_bytes.saturating_mul(2) <= RING_MAX_BYTES
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -163,12 +283,18 @@ pub(super) struct AnimationController {
     shared: Arc<(Mutex<SharedState>, Condvar)>,
     worker: Option<JoinHandle<()>>,
     generation: u64,
+    seek_seq: u64,
     info: Option<AnimationInfo>,
     gpu_target_confirmed: bool,
     playback: PlaybackState,
     visibility: VisibilityState,
     next_frame_at: Option<Instant>,
-    current_frame: Option<Arc<AnimationFrame>>,
+    current_frame: Option<CurrentFrameMeta>,
+    /// Retained pixel buffer for `current_frame` when `frame_bytes * 2 <= RING_MAX_BYTES`.
+    current_pixels: Option<Arc<AnimationFrame>>,
+    /// True when a manual step updated `current_pixels` while suspended and
+    /// needs one GPU upload once visibility/presentation resumes.
+    pending_upload_current: bool,
     /// Recently shown frames prior to `current_frame` (most recent at back).
     history: VecDeque<Arc<AnimationFrame>>,
     history_bytes: usize,
@@ -195,12 +321,15 @@ impl AnimationController {
             shared,
             worker: Some(worker),
             generation: 0,
+            seek_seq: 0,
             info: None,
             gpu_target_confirmed: false,
             playback: PlaybackState::Inactive,
             visibility: VisibilityState::default(),
             next_frame_at: None,
             current_frame: None,
+            current_pixels: None,
+            pending_upload_current: false,
             history: VecDeque::new(),
             history_bytes: 0,
             redo: Vec::new(),
@@ -214,13 +343,14 @@ impl AnimationController {
     /// Starts probing an installed image for animation using the format already
     /// detected during static decoding. True non-animatable formats incur zero
     /// extra disk I/O and do not wake the worker; misnamed animated files still
-    /// animate.
+    /// animate. Carries [`ImageKey`] into the worker so a replaced file cannot
+    /// overwrite the installed static image.
     pub(super) fn start_for_image(&mut self, key: &ImageKey, path: &Path) {
         self.stop();
         if !can_image_animate(key, path) {
             return;
         }
-        self.start_source(AnimationSource::File(path.to_path_buf()));
+        self.start_source(AnimationSource::Key(key.clone()));
     }
 
     #[cfg(test)]
@@ -250,6 +380,7 @@ impl AnimationController {
         state.generation = state.generation.wrapping_add(1);
         let generation = state.generation;
         state.clear_session_data();
+        self.seek_seq = state.seek_seq;
         state.job = Some(ActiveJob { generation, source });
         self.generation = generation;
         wake.notify_one();
@@ -264,6 +395,7 @@ impl AnimationController {
             state.generation = state.generation.wrapping_add(1);
             self.generation = state.generation;
             state.clear_session_data();
+            self.seek_seq = state.seek_seq;
             wake.notify_one();
         }
         self.clear_local_state();
@@ -276,6 +408,8 @@ impl AnimationController {
         self.visibility.pending_present = false;
         self.next_frame_at = None;
         self.current_frame = None;
+        self.current_pixels = None;
+        self.pending_upload_current = false;
         self.history.clear();
         self.history_bytes = 0;
         self.redo.clear();
@@ -315,14 +449,19 @@ impl AnimationController {
         self.playback != PlaybackState::Inactive && self.info.is_some()
     }
 
+    pub(super) const fn is_pending_present(&self) -> bool {
+        self.visibility.pending_present
+    }
+
+    pub(super) const fn is_hidden(&self) -> bool {
+        self.visibility.occluded || self.visibility.minimized
+    }
+
     pub(super) fn set_occluded(&mut self, occluded: bool, now: Instant) {
         if self.visibility.occluded == occluded {
             return;
         }
         self.visibility.occluded = occluded;
-        if !occluded {
-            self.visibility.pending_present = false;
-        }
         self.sync_visibility_resume(now);
     }
 
@@ -331,9 +470,6 @@ impl AnimationController {
             return;
         }
         self.visibility.minimized = minimized;
-        if !minimized {
-            self.visibility.pending_present = false;
-        }
         self.sync_visibility_resume(now);
     }
 
@@ -344,8 +480,8 @@ impl AnimationController {
         }
     }
 
-    /// Clears presentation gating once a frame has been presented (or on surface
-    /// visibility resume), snapping stale deadlines so playback resumes smoothly.
+    /// Clears presentation gating once a frame has actually been presented,
+    /// snapping stale deadlines so playback resumes smoothly.
     pub(super) fn note_presented(&mut self, now: Instant) {
         if !self.visibility.pending_present {
             return;
@@ -353,7 +489,8 @@ impl AnimationController {
         self.visibility.pending_present = false;
         if self.playback == PlaybackState::Playing
             && !self.is_suspended()
-            && let Some(frame) = &self.current_frame
+            && !self.step_wait.is_waiting()
+            && let Some(frame) = self.current_frame
             && self.next_frame_at.is_some_and(|deadline| deadline <= now)
         {
             self.next_frame_at = Some(now + frame.delay);
@@ -368,7 +505,9 @@ impl AnimationController {
         if self.visibility.occluded || self.visibility.minimized {
             self.next_frame_at = None;
         } else if self.playback == PlaybackState::Playing
-            && let Some(frame) = &self.current_frame
+            && !self.visibility.pending_present
+            && !self.step_wait.is_waiting()
+            && let Some(frame) = self.current_frame
         {
             self.next_frame_at = Some(now + frame.delay);
         }
@@ -376,9 +515,13 @@ impl AnimationController {
 
     /// Next wakeup deadline for `ControlFlow::WaitUntil`, or `None` when idle,
     /// paused, finished, occluded, minimized, waiting for presentation, or
-    /// waiting passively on worker I/O.
+    /// waiting passively on worker I/O / async seek.
     pub(super) fn deadline(&self) -> Option<Instant> {
-        if self.playback != PlaybackState::Playing || self.is_suspended() {
+        if self.playback != PlaybackState::Playing
+            || self.is_suspended()
+            || self.step_wait.is_waiting()
+            || self.current_frame.is_none()
+        {
             return None;
         }
         self.next_frame_at
@@ -395,13 +538,12 @@ impl AnimationController {
             PlaybackState::Playing => {
                 self.playback = PlaybackState::Paused;
                 self.next_frame_at = None;
-                self.step_wait = StepWait::None;
             }
             PlaybackState::Paused => {
                 self.playback = PlaybackState::Playing;
-                self.step_wait = StepWait::None;
                 if !self.is_suspended()
-                    && let Some(frame) = &self.current_frame
+                    && !self.step_wait.is_waiting()
+                    && let Some(frame) = self.current_frame
                 {
                     self.next_frame_at = Some(now + frame.delay);
                 }
@@ -409,6 +551,7 @@ impl AnimationController {
             PlaybackState::FinishedAtEnd => {
                 self.playback = PlaybackState::Playing;
                 self.next_frame_at = None;
+                self.pending_upload_current = false;
                 self.step_wait = StepWait::Seek(0);
                 self.request_async_seek(0, true);
             }
@@ -423,27 +566,71 @@ impl AnimationController {
         }
         self.playback = PlaybackState::Paused;
         self.next_frame_at = None;
+
+        // If an async rewind/seek is already in flight, resolve forward
+        // stepping relative to its target and supersede the obsolete seek.
+        if let Some(pending_target) = self.step_wait.seek_target() {
+            let next_target = pending_target.saturating_add(1);
+            let next_target = if self
+                .total_frames()
+                .is_some_and(|total| total > 0 && next_target >= total)
+            {
+                0
+            } else {
+                next_target
+            };
+            self.pending_upload_current = false;
+            self.step_wait = StepWait::Seek(next_target);
+            self.request_async_seek(next_target, false);
+            return self.build_tick(None, None);
+        }
+
         self.step_wait = StepWait::None;
 
         if let Some(frame) = self.pop_redo() {
-            self.commit_presented_frame(Arc::clone(&frame));
-            return self.build_tick(None, Some(frame));
+            self.commit_retained_frame(frame);
+            if self.is_suspended() {
+                self.pending_upload_current = true;
+                return self.build_tick(None, None);
+            }
+            self.pending_upload_current = false;
+            let lease = self.lease_retained_current();
+            return self.build_tick(None, lease);
         }
-        let (frame, eof, single_frame) = self.pop_ring_frame();
+
+        if self.is_suspended() {
+            self.pending_upload_current = false;
+            let (has_frame, eof, single_frame) = self.peek_ring_status();
+            if single_frame {
+                return self.deactivate_single_frame();
+            }
+            if !has_frame && eof {
+                self.step_wait = StepWait::Seek(0);
+                self.request_async_seek(0, true);
+            } else {
+                self.step_wait = StepWait::ForwardStep;
+            }
+            return self.build_tick(None, None);
+        }
+
+        let (popped, eof, single_frame) = self.pop_ring_frame();
         if single_frame {
             return self.deactivate_single_frame();
         }
-        if let Some(frame) = frame {
-            self.commit_presented_frame(Arc::clone(&frame));
-            return self.build_tick(None, Some(frame));
+        if let Some(popped) = popped {
+            self.pending_upload_current = false;
+            let lease = self.commit_popped_frame(popped, false);
+            return self.build_tick(None, Some(lease));
         }
         if eof {
             // Wrap cleanly back to frame 0 when manually stepping past the end.
+            self.pending_upload_current = false;
             self.step_wait = StepWait::Seek(0);
             self.request_async_seek(0, true);
             return self.build_tick(None, None);
         }
         // Wait asynchronously for the worker to deliver the next frame.
+        self.pending_upload_current = false;
         self.step_wait = StepWait::ForwardStep;
         self.build_tick(None, None)
     }
@@ -458,18 +645,27 @@ impl AnimationController {
         self.playback = PlaybackState::Paused;
         self.next_frame_at = None;
 
-        let Some(current) = self.current_frame.clone() else {
+        let Some(current) = self.current_frame else {
             return AnimationTick::EMPTY;
         };
 
         // Fast path: previous frame is already in the bounded recent-history window.
         if let Some(previous) = self.history.pop_back() {
             self.history_bytes = self.history_bytes.saturating_sub(previous.memory_bytes());
-            self.push_redo(current);
-            self.current_frame = Some(Arc::clone(&previous));
+            if let Some(current_px) = self.current_pixels.take() {
+                self.push_redo(current_px);
+            }
+            self.current_frame = Some(CurrentFrameMeta::from_frame(&previous));
+            self.current_pixels = Some(previous);
             self.step_wait = StepWait::None;
             self.sync_local_retained_bytes();
-            return self.build_tick(None, Some(previous));
+            if self.is_suspended() {
+                self.pending_upload_current = true;
+                return self.build_tick(None, None);
+            }
+            self.pending_upload_current = false;
+            let lease = self.lease_retained_current();
+            return self.build_tick(None, lease);
         }
 
         // Compute target index (wrapping from frame 0 to last frame if count known).
@@ -483,6 +679,7 @@ impl AnimationController {
         };
 
         // Asynchronous cancellable rewind on the worker thread.
+        self.pending_upload_current = false;
         self.step_wait = StepWait::Seek(target);
         self.request_async_seek(target, false);
         self.build_tick(None, None)
@@ -536,6 +733,16 @@ impl AnimationController {
             self.discovered_frame_count = Some(count);
         }
 
+        if self.pending_upload_current {
+            if self.is_suspended() {
+                return self.build_tick(None, None);
+            }
+            self.pending_upload_current = false;
+            if let Some(lease) = self.lease_retained_current() {
+                return self.build_tick(None, Some(lease));
+            }
+        }
+
         if self.current_frame.is_none() || self.step_wait.is_waiting() {
             return self.poll_initial_or_step(now);
         }
@@ -543,26 +750,46 @@ impl AnimationController {
     }
 
     fn poll_initial_or_step(&mut self, now: Instant) -> AnimationTick {
-        let (frame, eof, single) = self.pop_ring_frame();
+        if self.is_suspended() {
+            let (has_frame, eof, single) = self.peek_ring_status();
+            if single {
+                return self.deactivate_single_frame();
+            }
+            if !has_frame && eof {
+                self.step_wait = StepWait::None;
+                if self.playback == PlaybackState::Playing {
+                    self.playback = PlaybackState::FinishedAtEnd;
+                    self.next_frame_at = None;
+                }
+            }
+            return self.build_tick(None, None);
+        }
+
+        if self.step_wait == StepWait::ForwardStep
+            && let Some(frame) = self.pop_redo()
+        {
+            self.step_wait = StepWait::None;
+            self.commit_retained_frame(frame);
+            let lease = self.lease_retained_current();
+            return self.build_tick(None, lease);
+        }
+
+        let (popped, eof, single) = self.pop_ring_frame();
         if single {
             return self.deactivate_single_frame();
         }
-        if let Some(frame) = frame {
+        if let Some(popped) = popped {
             let is_initial = self.current_frame.is_none();
             let was_seek = self.step_wait.seek_target().is_some();
             self.step_wait = StepWait::None;
-            if is_initial || was_seek {
-                self.current_frame = Some(Arc::clone(&frame));
-                self.sync_local_retained_bytes();
-            } else {
-                self.commit_presented_frame(Arc::clone(&frame));
-            }
+            let delay = popped.frame.delay;
+            let lease = self.commit_popped_frame(popped, is_initial || was_seek);
             if self.playback == PlaybackState::Playing && !self.is_suspended() {
-                self.next_frame_at = Some(now + frame.delay);
+                self.next_frame_at = Some(now + delay);
             }
             // Frame 0 always uploads so `gpu.present_animation_frame` performs
             // the atomic single-texture activation without blank flashes.
-            return self.build_tick(None, Some(frame));
+            return self.build_tick(None, Some(lease));
         }
         if eof {
             // Clear pending step/seek unconditionally (even while Paused) so
@@ -587,19 +814,22 @@ impl AnimationController {
         let scheduled = self.next_frame_at.unwrap_or(now);
 
         if let Some(frame) = self.pop_redo() {
-            self.next_frame_at = Some(next_frame_deadline(scheduled, now, frame.delay));
-            self.commit_presented_frame(Arc::clone(&frame));
-            return self.build_tick(None, Some(frame));
+            let delay = frame.delay;
+            self.next_frame_at = Some(next_frame_deadline(scheduled, now, delay));
+            self.commit_retained_frame(frame);
+            let lease = self.lease_retained_current();
+            return self.build_tick(None, lease);
         }
 
-        let (frame, eof, single) = self.pop_ring_frame();
+        let (popped, eof, single) = self.pop_ring_frame();
         if single {
             return self.deactivate_single_frame();
         }
-        if let Some(frame) = frame {
-            self.next_frame_at = Some(next_frame_deadline(scheduled, now, frame.delay));
-            self.commit_presented_frame(Arc::clone(&frame));
-            return self.build_tick(None, Some(frame));
+        if let Some(popped) = popped {
+            let delay = popped.frame.delay;
+            self.next_frame_at = Some(next_frame_deadline(scheduled, now, delay));
+            let lease = self.commit_popped_frame(popped, false);
+            return self.build_tick(None, Some(lease));
         }
 
         if eof {
@@ -638,29 +868,53 @@ impl AnimationController {
         self.history_bytes = 0;
         self.redo.clear();
         self.redo_bytes = 0;
-        let current_bytes = self
-            .current_frame
-            .as_ref()
-            .map_or(0, |frame| frame.memory_bytes());
+        // Drop retained pixel buffer while keeping `current_frame` metadata so
+        // async rewind has the full 64 MiB shared CPU cap available.
+        self.current_pixels = None;
         let (mutex, wake) = self.shared.as_ref();
         let mut state = lock_unpoisoned(mutex);
         if state.generation != self.generation {
             return;
         }
+        state.seek_seq = state.seek_seq.wrapping_add(1);
+        let seq = state.seek_seq;
+        self.seek_seq = seq;
         state.ring.clear();
         state.ring_bytes = 0;
-        state.local_retained_bytes = current_bytes;
+        state.local_retained_bytes = 0;
         state.end = StreamEnd::Active;
         state.seek_request = Some(SeekRequest {
             generation: self.generation,
+            seq,
             target_frame,
             reset_loop_counter,
         });
         wake.notify_one();
     }
 
-    fn pop_ring_frame(&mut self) -> (Option<Arc<AnimationFrame>>, bool, bool) {
-        let (mutex, wake) = self.shared.as_ref();
+    fn peek_ring_status(&mut self) -> (bool, bool, bool) {
+        let (mutex, _) = self.shared.as_ref();
+        let state = lock_unpoisoned(mutex);
+        if state.generation != self.generation {
+            return (false, false, false);
+        }
+        if let Some(count) = state.discovered_frame_count {
+            self.discovered_frame_count = Some(count);
+        }
+        if state.end == StreamEnd::SingleFrame
+            || self.discovered_frame_count.is_some_and(|count| count <= 1)
+        {
+            return (false, true, true);
+        }
+        if state.seek_seq != self.seek_seq {
+            return (false, false, false);
+        }
+        let eof = state.end == StreamEnd::Eof && state.seek_request.is_none();
+        (!state.ring.is_empty(), eof, false)
+    }
+
+    fn pop_ring_frame(&mut self) -> (Option<PoppedFrame>, bool, bool) {
+        let (mutex, _) = self.shared.as_ref();
         let mut state = lock_unpoisoned(mutex);
         if state.generation != self.generation {
             return (None, false, false);
@@ -673,29 +927,105 @@ impl AnimationController {
         {
             return (None, true, true);
         }
-        let eof = state.end == StreamEnd::Eof;
+        if state.seek_seq != self.seek_seq {
+            return (None, false, false);
+        }
+        let eof = state.end == StreamEnd::Eof && state.seek_request.is_none();
         if let Some(frame) = state.ring.pop_front() {
-            state.ring_bytes = state.ring_bytes.saturating_sub(frame.memory_bytes());
-            wake.notify_one();
-            (Some(frame), eof, false)
+            let bytes = frame.memory_bytes();
+            let retain_pixels = can_retain_current_pixels(bytes);
+            // Atomically transfer ownership of the popped frame's bytes from
+            // `ring_bytes` before releasing the mutex, preventing the worker
+            // from admitting an over-budget decode in the handoff window.
+            state.ring_bytes = state.ring_bytes.saturating_sub(bytes);
+            let in_flight = if retain_pixels {
+                state.local_retained_bytes = state.local_retained_bytes.saturating_add(bytes);
+                None
+            } else {
+                state.in_flight_bytes = state.in_flight_bytes.saturating_add(bytes);
+                Some(InFlightRelease {
+                    shared: Arc::clone(&self.shared),
+                    generation: self.generation,
+                    bytes,
+                })
+            };
+            (
+                Some(PoppedFrame {
+                    frame,
+                    retain_pixels,
+                    in_flight,
+                }),
+                eof,
+                false,
+            )
         } else {
             (None, eof, false)
         }
     }
 
-    fn commit_presented_frame(&mut self, next: Arc<AnimationFrame>) {
-        if let Some(previous) = self.current_frame.replace(next) {
-            self.push_history(previous);
+    fn logical_dimensions(&self, fallback: &AnimationFrame) -> (u32, u32) {
+        self.info.map_or((fallback.width, fallback.height), |info| {
+            (info.source_width, info.source_height)
+        })
+    }
+
+    fn lease_retained_current(&self) -> Option<UploadFrameLease> {
+        let frame = self.current_pixels.as_ref()?;
+        Some(UploadFrameLease {
+            logical_dimensions: self.logical_dimensions(frame),
+            frame: Arc::clone(frame),
+            _in_flight: None,
+        })
+    }
+
+    fn commit_popped_frame(&mut self, popped: PoppedFrame, replace_without_history: bool) -> UploadFrameLease {
+        let logical_dimensions = self.logical_dimensions(&popped.frame);
+        self.current_frame = Some(CurrentFrameMeta::from_frame(&popped.frame));
+        if popped.retain_pixels {
+            if replace_without_history {
+                self.current_pixels = Some(Arc::clone(&popped.frame));
+            } else if let Some(previous) = self.current_pixels.replace(Arc::clone(&popped.frame)) {
+                self.push_history(previous);
+            }
+        } else {
+            // Large frame (e.g. 4K ~63 MiB): keep metadata only after upload so
+            // the worker can pre-decode the next frame within the 64 MiB cap.
+            self.current_pixels = None;
+            self.history.clear();
+            self.history_bytes = 0;
+            self.redo.clear();
+            self.redo_bytes = 0;
+        }
+        self.sync_local_retained_bytes();
+        UploadFrameLease {
+            frame: popped.frame,
+            logical_dimensions,
+            _in_flight: popped.in_flight,
+        }
+    }
+
+    fn commit_retained_frame(&mut self, next: Arc<AnimationFrame>) {
+        self.current_frame = Some(CurrentFrameMeta::from_frame(&next));
+        if can_retain_current_pixels(next.memory_bytes()) {
+            if let Some(previous) = self.current_pixels.replace(next) {
+                self.push_history(previous);
+            }
+        } else {
+            self.current_pixels = None;
+            self.history.clear();
+            self.history_bytes = 0;
+            self.redo.clear();
+            self.redo_bytes = 0;
         }
         self.sync_local_retained_bytes();
     }
 
     fn history_redo_budget(&self, incoming_bytes: usize) -> usize {
         let current_bytes = self
-            .current_frame
+            .current_pixels
             .as_ref()
             .map_or(0, |frame| frame.memory_bytes());
-        // Reserve space for `current_frame` plus at least 1 pre-decoded ring
+        // Reserve space for `current_pixels` plus at least 1 pre-decoded ring
         // frame so `current + history + redo + ring` stays within `RING_MAX_BYTES`.
         RING_MAX_BYTES
             .saturating_sub(current_bytes)
@@ -764,7 +1094,7 @@ impl AnimationController {
 
     fn local_retained_bytes(&self) -> usize {
         let current_bytes = self
-            .current_frame
+            .current_pixels
             .as_ref()
             .map_or(0, |frame| frame.memory_bytes());
         current_bytes
@@ -823,7 +1153,7 @@ impl AnimationController {
     fn build_tick(
         &mut self,
         needs_gpu_target: Option<(u64, AnimationInfo)>,
-        upload_frame: Option<Arc<AnimationFrame>>,
+        upload_frame: Option<UploadFrameLease>,
     ) -> AnimationTick {
         let info_row = self.format_info_row();
         let info_row_changed = info_row != self.last_info_row;
@@ -844,8 +1174,8 @@ impl AnimationController {
     }
 
     #[cfg(test)]
-    pub(super) fn current_frame(&self) -> Option<&Arc<AnimationFrame>> {
-        self.current_frame.as_ref()
+    pub(super) fn current_frame(&self) -> Option<CurrentFrameMeta> {
+        self.current_frame
     }
 
     #[cfg(test)]
@@ -856,7 +1186,8 @@ impl AnimationController {
 
     #[cfg(test)]
     pub(super) fn total_retained_bytes(&self) -> usize {
-        self.ring_bytes().saturating_add(self.local_retained_bytes())
+        let (mutex, _) = self.shared.as_ref();
+        lock_unpoisoned(mutex).total_retained_bytes()
     }
 
     #[cfg(test)]
@@ -879,15 +1210,17 @@ impl Drop for AnimationController {
 }
 
 /// Computes the bounded ahead-of-playback frame capacity for `frame_bytes`
-/// under `max_bytes`. Allows a 1-frame ring when `frame_bytes > max_bytes / 2`
-/// (1 pre-decoded ring frame + `current_frame` is already double-buffered), and
-/// caps at `8` frames for small animations.
+/// under `max_bytes`. Returns `0` when a single frame exceeds `max_bytes`,
+/// `1` when one frame fits (e.g. 4K at ~63 MiB under 64 MiB), and caps at `8`
+/// frames for small animations.
 pub(super) fn ring_frame_capacity(frame_bytes: usize, max_bytes: usize) -> usize {
     if frame_bytes == 0 {
         return MAX_RING_FRAMES;
     }
-    let min_frames = if frame_bytes > max_bytes / 2 { 1 } else { 2 };
-    (max_bytes / frame_bytes).clamp(min_frames, MAX_RING_FRAMES)
+    if frame_bytes > max_bytes {
+        return 0;
+    }
+    (max_bytes / frame_bytes).clamp(1, MAX_RING_FRAMES)
 }
 
 /// Drift-free deadline stepping: advances from `scheduled` by `delay` unless
@@ -928,6 +1261,9 @@ impl WorkerStream {
             Self::Real(stream) => stream.next_frame(),
             #[cfg(test)]
             Self::Custom(stream) => {
+                if let Some(hook) = stream.on_next_frame.as_mut() {
+                    hook(stream.index);
+                }
                 let frame = stream.frames.get(stream.index).cloned();
                 if frame.is_some() {
                     stream.index += 1;
@@ -968,6 +1304,9 @@ fn run_worker(
         };
 
         let opened = match source {
+            AnimationSource::Key(key) => AnimationStream::open_for_key(&key, limits)
+                .map(|opt| opt.map(|s| (s.info(), WorkerStream::Real(Box::new(s))))),
+            #[cfg(test)]
             AnimationSource::File(path) => AnimationStream::open_file(&path, limits)
                 .map(|opt| opt.map(|s| (s.info(), WorkerStream::Real(Box::new(s))))),
             #[cfg(test)]
@@ -1070,7 +1409,7 @@ fn wait_for_gpu_target(
 
 enum WorkerStep {
     Stop,
-    DecodeNext,
+    DecodeNext { seq: u64 },
     Seek(SeekRequest),
 }
 
@@ -1088,18 +1427,19 @@ fn wait_for_stream_slot(
         }
         if let Some(req) = state.seek_request.take()
             && req.generation == generation
+            && req.seq == state.seek_seq
         {
             return WorkerStep::Seek(req);
         }
-        let total_retained = state.ring_bytes.saturating_add(state.local_retained_bytes);
-        // Always permit 1 pre-decoded frame when the ring is empty so even a
-        // huge frame makes progress, while enforcing `RING_MAX_BYTES` across
-        // `ring + current + history + redo` for all subsequent buffered frames.
-        let over_budget =
-            !state.ring.is_empty() && total_retained.saturating_add(frame_bytes) > RING_MAX_BYTES;
-        let ring_full = state.ring.len() >= ring_cap || over_budget;
+        let total_retained = state.total_retained_bytes();
+        // Enforce `RING_MAX_BYTES` strictly across `ring + local_retained + in_flight`
+        // with no empty-ring exemption.
+        let over_budget = total_retained.saturating_add(frame_bytes) > RING_MAX_BYTES;
+        let ring_full = ring_cap == 0 || state.ring.len() >= ring_cap || over_budget;
         if !ring_full && state.end == StreamEnd::Active {
-            return WorkerStep::DecodeNext;
+            return WorkerStep::DecodeNext {
+                seq: state.seek_seq,
+            };
         }
         state = wake
             .wait(state)
@@ -1126,7 +1466,7 @@ fn stream_animation_loop(
     let mut frames_in_pass: u32 = 0;
 
     loop {
-        match wait_for_stream_slot(shared, generation, ring_cap, frame_bytes) {
+        let work_seq = match wait_for_stream_slot(shared, generation, ring_cap, frame_bytes) {
             WorkerStep::Stop => return,
             WorkerStep::Seek(req) => {
                 if req.reset_loop_counter {
@@ -1135,6 +1475,7 @@ fn stream_animation_loop(
                 match perform_cancellable_seek(
                     shared,
                     generation,
+                    req.seq,
                     stream,
                     req.target_frame,
                     notify_ready,
@@ -1145,21 +1486,35 @@ fn stream_animation_loop(
                 }
                 continue;
             }
-            WorkerStep::DecodeNext => {}
-        }
+            WorkerStep::DecodeNext { seq } => seq,
+        };
 
         match stream.next_frame() {
             Ok(Some(frame)) => {
                 frames_in_pass = frames_in_pass.saturating_add(1);
-                if !publish_decoded_frame(shared, generation, frame, stream.discovered_frame_count(), notify_ready) {
+                if !publish_decoded_frame(
+                    shared,
+                    generation,
+                    work_seq,
+                    frame,
+                    stream.discovered_frame_count(),
+                    notify_ready,
+                ) {
                     return;
                 }
             }
             Ok(None) => {
                 let discovered = stream.discovered_frame_count();
                 if frames_in_pass == 0 || discovered.is_some_and(|count| count <= 1) {
-                    mark_stream_end(shared, generation, StreamEnd::SingleFrame, discovered.or(Some(frames_in_pass)));
-                    notify_ready(generation);
+                    if mark_stream_end(
+                        shared,
+                        generation,
+                        work_seq,
+                        StreamEnd::SingleFrame,
+                        discovered.or(Some(frames_in_pass)),
+                    ) {
+                        notify_ready(generation);
+                    }
                     return;
                 }
                 completed_plays = completed_plays.saturating_add(1);
@@ -1171,8 +1526,9 @@ fn stream_animation_loop(
                     frames_in_pass = 0;
                     if let Err(error) = stream.rewind() {
                         tracing::warn!(%error, "failed to rewind animation stream");
-                        mark_stream_end(shared, generation, StreamEnd::Eof, discovered);
-                        notify_ready(generation);
+                        if mark_stream_end(shared, generation, work_seq, StreamEnd::Eof, discovered) {
+                            notify_ready(generation);
+                        }
                     } else if let Some(count) = discovered {
                         let (mutex, _) = shared.as_ref();
                         let mut state = lock_unpoisoned(mutex);
@@ -1180,15 +1536,21 @@ fn stream_animation_loop(
                             state.discovered_frame_count = Some(count);
                         }
                     }
-                } else {
-                    mark_stream_end(shared, generation, StreamEnd::Eof, discovered);
+                } else if mark_stream_end(shared, generation, work_seq, StreamEnd::Eof, discovered) {
                     notify_ready(generation);
                 }
             }
             Err(error) => {
                 tracing::warn!(%error, "animation frame decode failed; pausing animation");
-                mark_stream_end(shared, generation, StreamEnd::Eof, stream.discovered_frame_count());
-                notify_ready(generation);
+                if mark_stream_end(
+                    shared,
+                    generation,
+                    work_seq,
+                    StreamEnd::Eof,
+                    stream.discovered_frame_count(),
+                ) {
+                    notify_ready(generation);
+                }
             }
         }
     }
@@ -1198,6 +1560,7 @@ fn stream_animation_loop(
 fn publish_decoded_frame(
     shared: &Arc<(Mutex<SharedState>, Condvar)>,
     generation: u64,
+    work_seq: u64,
     frame: AnimationFrame,
     discovered: Option<u32>,
     notify_ready: &ReadyCallback,
@@ -1205,25 +1568,46 @@ fn publish_decoded_frame(
     let single_frame = discovered.is_some_and(|count| count <= 1);
     let frame = Arc::new(frame);
     let actual_bytes = frame.memory_bytes();
-    let pushed = {
-        let (mutex, _) = shared.as_ref();
-        let mut state = lock_unpoisoned(mutex);
-        if state.shutdown || state.generation != generation {
-            return false;
+    if !single_frame && actual_bytes > RING_MAX_BYTES {
+        tracing::warn!(
+            actual_bytes,
+            limit = RING_MAX_BYTES,
+            "decoded animation frame exceeds shared CPU cap; pausing animation"
+        );
+        if mark_stream_end(shared, generation, work_seq, StreamEnd::Eof, discovered) {
+            notify_ready(generation);
         }
-        if state.seek_request.is_some() {
-            false
-        } else {
-            if let Some(count) = discovered {
-                state.discovered_frame_count = Some(count);
+        return false;
+    }
+
+    let (mutex, wake) = shared.as_ref();
+    let pushed = {
+        let mut state = lock_unpoisoned(mutex);
+        loop {
+            if state.shutdown || state.generation != generation {
+                return false;
+            }
+            if state.seek_seq != work_seq || state.seek_request.is_some() {
+                break false;
             }
             if single_frame {
+                if let Some(count) = discovered {
+                    state.discovered_frame_count = Some(count);
+                }
                 state.end = StreamEnd::SingleFrame;
-            } else {
+                break true;
+            }
+            if state.total_retained_bytes().saturating_add(actual_bytes) <= RING_MAX_BYTES {
+                if let Some(count) = discovered {
+                    state.discovered_frame_count = Some(count);
+                }
                 state.ring_bytes = state.ring_bytes.saturating_add(actual_bytes);
                 state.ring.push_back(frame);
+                break true;
             }
-            true
+            state = wake
+                .wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
     };
     if pushed {
@@ -1233,19 +1617,27 @@ fn publish_decoded_frame(
 }
 
 /// Rewinds `stream` and advances to `target_frame`, checking for cancellation or
-/// a superseding seek request between every frame so large animations never
+/// a superseding seek sequence between every frame so large animations never
 /// block navigation or rapid stepping.
 fn perform_cancellable_seek(
     shared: &Arc<(Mutex<SharedState>, Condvar)>,
     generation: u64,
+    req_seq: u64,
     stream: &mut WorkerStream,
     target_frame: u32,
     notify_ready: &ReadyCallback,
 ) -> SeekOutcome {
     if let Err(error) = stream.rewind() {
         tracing::warn!(%error, "failed to rewind animation for seek");
-        mark_stream_end(shared, generation, StreamEnd::Eof, stream.discovered_frame_count());
-        notify_ready(generation);
+        if mark_stream_end(
+            shared,
+            generation,
+            req_seq,
+            StreamEnd::Eof,
+            stream.discovered_frame_count(),
+        ) {
+            notify_ready(generation);
+        }
         return SeekOutcome::SupersededOrEof;
     }
 
@@ -1257,67 +1649,130 @@ fn perform_cancellable_seek(
             if state.shutdown || state.generation != generation {
                 return SeekOutcome::Canceled;
             }
-            if state.seek_request.is_some() {
+            if state.seek_seq != req_seq || state.seek_request.is_some() {
                 return SeekOutcome::SupersededOrEof;
             }
         }
         match stream.next_frame() {
             Ok(Some(frame)) => {
                 if current == target_frame {
-                    let frame = Arc::new(frame);
-                    let bytes = frame.memory_bytes();
-                    let delivered = {
-                        let (mutex, _) = shared.as_ref();
-                        let mut state = lock_unpoisoned(mutex);
-                        if state.shutdown || state.generation != generation {
-                            return SeekOutcome::Canceled;
-                        }
-                        if state.seek_request.is_some() {
-                            false
-                        } else {
-                            state.ring.clear();
-                            state.ring_bytes = bytes;
-                            state.ring.push_back(frame);
-                            state.end = StreamEnd::Active;
-                            true
-                        }
-                    };
-                    if delivered {
-                        notify_ready(generation);
-                        return SeekOutcome::Delivered(current);
-                    }
-                    return SeekOutcome::SupersededOrEof;
+                    return deliver_seek_frame(
+                        shared,
+                        generation,
+                        req_seq,
+                        frame,
+                        current,
+                        stream.discovered_frame_count(),
+                        notify_ready,
+                    );
                 }
                 current = current.saturating_add(1);
             }
             Ok(None) => {
-                mark_stream_end(shared, generation, StreamEnd::Eof, stream.discovered_frame_count());
-                notify_ready(generation);
+                if mark_stream_end(
+                    shared,
+                    generation,
+                    req_seq,
+                    StreamEnd::Eof,
+                    stream.discovered_frame_count(),
+                ) {
+                    notify_ready(generation);
+                }
                 return SeekOutcome::SupersededOrEof;
             }
             Err(error) => {
                 tracing::warn!(%error, "animation seek decode failed");
-                mark_stream_end(shared, generation, StreamEnd::Eof, stream.discovered_frame_count());
-                notify_ready(generation);
+                if mark_stream_end(
+                    shared,
+                    generation,
+                    req_seq,
+                    StreamEnd::Eof,
+                    stream.discovered_frame_count(),
+                ) {
+                    notify_ready(generation);
+                }
                 return SeekOutcome::SupersededOrEof;
             }
         }
     }
 }
 
+fn deliver_seek_frame(
+    shared: &Arc<(Mutex<SharedState>, Condvar)>,
+    generation: u64,
+    req_seq: u64,
+    frame: AnimationFrame,
+    frame_index: u32,
+    discovered: Option<u32>,
+    notify_ready: &ReadyCallback,
+) -> SeekOutcome {
+    let frame = Arc::new(frame);
+    let bytes = frame.memory_bytes();
+    if bytes > RING_MAX_BYTES {
+        tracing::warn!(
+            bytes,
+            limit = RING_MAX_BYTES,
+            "rewound animation frame exceeds shared CPU cap"
+        );
+        if mark_stream_end(shared, generation, req_seq, StreamEnd::Eof, discovered) {
+            notify_ready(generation);
+        }
+        return SeekOutcome::SupersededOrEof;
+    }
+    let (mutex, wake) = shared.as_ref();
+    let delivered = {
+        let mut state = lock_unpoisoned(mutex);
+        loop {
+            if state.shutdown || state.generation != generation {
+                return SeekOutcome::Canceled;
+            }
+            if state.seek_seq != req_seq || state.seek_request.is_some() {
+                break false;
+            }
+            // Clear any stale ring contents before checking the shared budget
+            // (including any in-flight GPU upload lease).
+            state.ring.clear();
+            state.ring_bytes = 0;
+            if state.total_retained_bytes().saturating_add(bytes) <= RING_MAX_BYTES {
+                state.ring_bytes = bytes;
+                state.ring.push_back(frame);
+                state.end = StreamEnd::Active;
+                break true;
+            }
+            state = wake
+                .wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    };
+    if delivered {
+        notify_ready(generation);
+        SeekOutcome::Delivered(frame_index)
+    } else {
+        SeekOutcome::SupersededOrEof
+    }
+}
+
 fn mark_stream_end(
     shared: &Arc<(Mutex<SharedState>, Condvar)>,
     generation: u64,
+    work_seq: u64,
     end: StreamEnd,
     discovered: Option<u32>,
-) {
+) -> bool {
     let (mutex, _) = shared.as_ref();
     let mut state = lock_unpoisoned(mutex);
-    if !state.shutdown && state.generation == generation {
+    if !state.shutdown
+        && state.generation == generation
+        && state.seek_seq == work_seq
+        && state.seek_request.is_none()
+    {
         if let Some(count) = discovered {
             state.discovered_frame_count = Some(count);
         }
         state.end = end;
+        true
+    } else {
+        false
     }
 }
 
@@ -1417,14 +1872,19 @@ mod tests {
             ring_frame_capacity(mib_to_usize_bytes(16), RING_MAX_BYTES),
             4
         );
-        // 4K (~64 MiB) and 8K (~256 MiB) frames -> 1 pre-decoded ring frame.
+        // 4K (~63.28 MiB) and exact 64 MiB frames -> 1 pre-decoded ring frame.
+        assert_eq!(
+            ring_frame_capacity(3_840 * 2_160 * CANONICAL_BYTES_PER_PIXEL, RING_MAX_BYTES),
+            1
+        );
         assert_eq!(
             ring_frame_capacity(mib_to_usize_bytes(64), RING_MAX_BYTES),
             1
         );
+        // Unscaled 8K (~256 MiB) exceeds 64 MiB single-frame cap -> 0 (must downscale).
         assert_eq!(
             ring_frame_capacity(mib_to_usize_bytes(256), RING_MAX_BYTES),
-            1
+            0
         );
     }
 
@@ -1459,7 +1919,7 @@ mod tests {
                     loop_policy: LoopPolicy::Infinite,
                     first_frame_differs_from_static: false,
                 },
-                TestCustomStream { frames, index: 0 },
+                TestCustomStream::new(frames),
             ))
         });
 
@@ -1535,10 +1995,7 @@ mod tests {
                     loop_policy: LoopPolicy::Infinite,
                     first_frame_differs_from_static: false,
                 },
-                TestCustomStream {
-                    frames: Vec::new(),
-                    index: 0,
-                },
+                TestCustomStream::new(Vec::new()),
             ))
         });
 
@@ -1603,10 +2060,7 @@ mod tests {
                     loop_policy: LoopPolicy::TotalPlays(1),
                     first_frame_differs_from_static: false,
                 },
-                TestCustomStream {
-                    frames: vec![mk(0), mk(1)],
-                    index: 0,
-                },
+                TestCustomStream::new(vec![mk(0), mk(1)]),
             ))
         });
 
@@ -1855,5 +2309,369 @@ mod tests {
             controller.deadline(),
             Some(later + Duration::from_millis(50))
         );
+    }
+
+    #[test]
+    fn four_k_animation_stays_under_64_mib_cap_without_downscaling() {
+        let (tx, rx) = mpsc::channel();
+        let limits = DecodeLimits::from_memory_ceiling_mib(256);
+        let mut controller = AnimationController::spawn(limits, move |generation| {
+            let _ = tx.send(generation);
+        })
+        .unwrap();
+
+        // 3840x2160 RGBA16F = 63.28 MiB/frame (fits in 64 MiB single-frame cap).
+        let frame_bytes = 3_840 * 2_160 * CANONICAL_BYTES_PER_PIXEL;
+        assert!(frame_bytes <= RING_MAX_BYTES);
+        controller.start_for_custom(move || {
+            let frames = (0..3_u32)
+                .map(|index| AnimationFrame {
+                    index,
+                    width: 3_840,
+                    height: 2_160,
+                    delay: Duration::from_millis(20),
+                    source_peak_nits: 203.0,
+                    pixels: vec![u8::try_from(index).unwrap(); frame_bytes],
+                })
+                .collect();
+            Some((
+                AnimationInfo {
+                    source_width: 3_840,
+                    source_height: 2_160,
+                    frame_count: Some(3),
+                    loop_policy: LoopPolicy::Infinite,
+                    first_frame_differs_from_static: false,
+                },
+                TestCustomStream::new(frames),
+            ))
+        });
+
+        let mut now = Instant::now();
+        let info = wait_for_probe_and_confirm(&mut controller, &rx, now);
+        assert_eq!((info.source_width, info.source_height), (3_840, 2_160));
+
+        let tick0 = wait_until_condition(&mut controller, &rx, now, |_, tick| {
+            tick.upload_frame.is_some()
+        });
+        let lease0 = tick0.upload_frame.unwrap();
+        assert_eq!((lease0.width, lease0.height), (3_840, 2_160));
+        assert_eq!(lease0.logical_dimensions(), (3_840, 2_160));
+        // While GPU upload lease is held, worker must not decode a second 63.28 MiB frame.
+        std::thread::sleep(Duration::from_millis(15));
+        assert_eq!(controller.ring_bytes(), 0);
+        assert_eq!(controller.total_retained_bytes(), frame_bytes);
+        assert!(controller.total_retained_bytes() <= RING_MAX_BYTES);
+        drop(lease0);
+
+        // Once lease drops, worker pre-decodes frame 1 within the 64 MiB cap.
+        wait_until_condition(&mut controller, &rx, now, |ctrl, _| {
+            ctrl.ring_bytes() == frame_bytes
+        });
+        assert_eq!(controller.total_retained_bytes(), frame_bytes);
+
+        now += Duration::from_millis(25);
+        let tick1 = wait_until_condition(&mut controller, &rx, now, |_, tick| {
+            tick.upload_frame.is_some()
+        });
+        assert_eq!(tick1.upload_frame.as_ref().unwrap().index, 1);
+        assert!(controller.total_retained_bytes() <= RING_MAX_BYTES);
+        drop(tick1);
+
+        // Async rewind on 4K frame also honors the strict 64 MiB cap.
+        let _ = controller.step_backward();
+        let rewind_tick = wait_until_condition(&mut controller, &rx, now, |_, tick| {
+            tick.upload_frame.is_some()
+        });
+        assert_eq!(rewind_tick.upload_frame.as_ref().unwrap().index, 0);
+        assert!(controller.total_retained_bytes() <= RING_MAX_BYTES);
+    }
+
+    #[test]
+    fn stale_eof_does_not_cancel_newer_async_rewind() {
+        let (tx, rx) = mpsc::channel();
+        let limits = DecodeLimits::from_memory_ceiling_mib(64);
+        let mut controller = AnimationController::spawn(limits, move |generation| {
+            let _ = tx.send(generation);
+        })
+        .unwrap();
+
+        let (eof_reached_tx, eof_reached_rx) = mpsc::channel();
+        let (eof_release_tx, eof_release_rx) = mpsc::channel();
+        let mut gated_once = false;
+
+        controller.start_for_custom(move || {
+            let mk = |index| AnimationFrame {
+                index,
+                width: 2,
+                height: 2,
+                delay: Duration::from_millis(20),
+                source_peak_nits: 203.0,
+                pixels: vec![u8::try_from(index).unwrap(); 32],
+            };
+            let mut stream = TestCustomStream::new(vec![mk(0), mk(1)]);
+            stream.on_next_frame = Some(Box::new(move |idx| {
+                if idx == 2 && !gated_once {
+                    gated_once = true;
+                    let _ = eof_reached_tx.send(());
+                    let _ = eof_release_rx.recv();
+                }
+            }));
+            Some((
+                AnimationInfo {
+                    source_width: 2,
+                    source_height: 2,
+                    frame_count: Some(2),
+                    loop_policy: LoopPolicy::TotalPlays(1),
+                    first_frame_differs_from_static: false,
+                },
+                stream,
+            ))
+        });
+
+        let now = Instant::now();
+        let _ = wait_for_probe_and_confirm(&mut controller, &rx, now);
+        // Wait until worker is paused right before returning EOF on pass 0.
+        eof_reached_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("worker should reach EOF gate");
+
+        // Consume frames 0 and 1, then request async rewind to frame 0 while EOF is still in flight.
+        wait_until_condition(&mut controller, &rx, now, |ctrl, _| {
+            ctrl.current_frame().is_some_and(|frame| frame.index == 0)
+        });
+        let _ = controller.step_forward();
+        assert_eq!(controller.current_frame().unwrap().index, 1);
+
+        // Drain history so `,` triggers async rewind to frame 0.
+        controller.history.clear();
+        controller.history_bytes = 0;
+        let _ = controller.step_backward();
+        assert!(controller.is_waiting_for_step());
+
+        // Release stale EOF from work_seq 0; controller must keep waiting and deliver frame 0.
+        let _ = eof_release_tx.send(());
+        wait_until_condition(&mut controller, &rx, now, |ctrl, tick| {
+            tick.upload_frame.is_some()
+                && ctrl.current_frame().is_some_and(|frame| frame.index == 0)
+        });
+        assert!(!controller.is_waiting_for_step());
+    }
+
+    #[test]
+    fn reversing_step_direction_during_rewind_supersedes_obsolete_seek() {
+        let (tx, rx) = mpsc::channel();
+        let limits = DecodeLimits::from_memory_ceiling_mib(64);
+        let mut controller = AnimationController::spawn(limits, move |generation| {
+            let _ = tx.send(generation);
+        })
+        .unwrap();
+
+        let gate_armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let gate_armed_worker = Arc::clone(&gate_armed);
+        let (rewind_entered_tx, rewind_entered_rx) = mpsc::channel();
+        let (rewind_release_tx, rewind_release_rx) = mpsc::channel();
+
+        controller.start_for_custom(move || {
+            let frames = (0..8_u32)
+                .map(|index| AnimationFrame {
+                    index,
+                    width: 2,
+                    height: 2,
+                    delay: Duration::from_millis(20),
+                    source_peak_nits: 203.0,
+                    pixels: vec![u8::try_from(index).unwrap(); 32],
+                })
+                .collect();
+            let mut stream = TestCustomStream::new(frames);
+            stream.on_next_frame = Some(Box::new(move |idx| {
+                if idx == 0
+                    && gate_armed_worker.swap(false, std::sync::atomic::Ordering::SeqCst)
+                {
+                    let _ = rewind_entered_tx.send(());
+                    let _ = rewind_release_rx.recv();
+                }
+            }));
+            Some((
+                AnimationInfo {
+                    source_width: 2,
+                    source_height: 2,
+                    frame_count: Some(8),
+                    loop_policy: LoopPolicy::Infinite,
+                    first_frame_differs_from_static: false,
+                },
+                stream,
+            ))
+        });
+
+        let now = Instant::now();
+        let _ = wait_for_probe_and_confirm(&mut controller, &rx, now);
+        wait_until_condition(&mut controller, &rx, now, |ctrl, _| {
+            ctrl.current_frame().is_some_and(|frame| frame.index == 0)
+        });
+
+        for expected in 1..=6_u32 {
+            let tick = controller.step_forward();
+            if tick.upload_frame.is_none() {
+                wait_until_condition(&mut controller, &rx, now, |ctrl, _| {
+                    ctrl.current_frame()
+                        .is_some_and(|frame| frame.index == expected)
+                });
+            }
+        }
+        assert_eq!(controller.current_frame().unwrap().index, 6);
+
+        // Exhaust history so `,` initiates async rewind to frame 5.
+        controller.history.clear();
+        controller.history_bytes = 0;
+        gate_armed.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = controller.step_backward();
+        rewind_entered_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("worker should enter gated rewind");
+
+        // Reverse direction before rewind completes: `,` (target 5) -> `.` (target 6) -> `.` (target 7).
+        let _ = controller.step_forward();
+        let _ = controller.step_forward();
+        let _ = rewind_release_tx.send(());
+
+        let delivered = wait_until_condition(&mut controller, &rx, now, |_, tick| {
+            tick.upload_frame.is_some()
+        });
+        assert_eq!(delivered.upload_frame.as_ref().unwrap().index, 7);
+        assert_eq!(controller.current_frame().unwrap().index, 7);
+    }
+
+    #[test]
+    fn visibility_restore_during_restart_seek_does_not_schedule_expired_deadline() {
+        let (tx, rx) = mpsc::channel();
+        let limits = DecodeLimits::from_memory_ceiling_mib(64);
+        let mut controller = AnimationController::spawn(limits, move |generation| {
+            let _ = tx.send(generation);
+        })
+        .unwrap();
+
+        let gate_armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let gate_armed_worker = Arc::clone(&gate_armed);
+        let (seek_entered_tx, seek_entered_rx) = mpsc::channel();
+        let (seek_release_tx, seek_release_rx) = mpsc::channel();
+
+        controller.start_for_custom(move || {
+            let mk = |index| AnimationFrame {
+                index,
+                width: 2,
+                height: 2,
+                delay: Duration::from_millis(20),
+                source_peak_nits: 203.0,
+                pixels: vec![u8::try_from(index).unwrap(); 32],
+            };
+            let mut stream = TestCustomStream::new(vec![mk(0), mk(1)]);
+            stream.on_next_frame = Some(Box::new(move |idx| {
+                if idx == 0
+                    && gate_armed_worker.swap(false, std::sync::atomic::Ordering::SeqCst)
+                {
+                    let _ = seek_entered_tx.send(());
+                    let _ = seek_release_rx.recv();
+                }
+            }));
+            Some((
+                AnimationInfo {
+                    source_width: 2,
+                    source_height: 2,
+                    frame_count: Some(2),
+                    loop_policy: LoopPolicy::TotalPlays(1),
+                    first_frame_differs_from_static: false,
+                },
+                stream,
+            ))
+        });
+
+        let mut now = Instant::now();
+        let _ = wait_for_probe_and_confirm(&mut controller, &rx, now);
+        wait_until_condition(&mut controller, &rx, now, |ctrl, _| {
+            ctrl.current_frame().is_some_and(|frame| frame.index == 0)
+        });
+        now += Duration::from_millis(25);
+        wait_until_condition(&mut controller, &rx, now, |ctrl, _| {
+            ctrl.current_frame().is_some_and(|frame| frame.index == 1)
+        });
+        now += Duration::from_millis(25);
+        wait_until_condition(&mut controller, &rx, now, |ctrl, _| {
+            ctrl.playback_state() == PlaybackState::FinishedAtEnd
+        });
+
+        // Press Space to restart, gate rewind, and toggle minimized while seek is pending.
+        gate_armed.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = controller.toggle_playback(now);
+        seek_entered_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("worker should enter restart seek");
+
+        controller.set_minimized(true, now);
+        controller.set_minimized(false, now);
+        assert_eq!(controller.deadline(), None);
+
+        // Even well after the previous frame's delay, deadline stays None (no busy loop).
+        let later = now + Duration::from_secs(1);
+        assert!(controller.poll(later).upload_frame.is_none());
+        assert_eq!(controller.deadline(), None);
+
+        let _ = seek_release_tx.send(());
+        wait_until_condition(&mut controller, &rx, later, |ctrl, tick| {
+            tick.upload_frame.is_some()
+                && ctrl.current_frame().is_some_and(|frame| frame.index == 0)
+        });
+        assert!(controller.deadline().is_some());
+    }
+
+    #[test]
+    fn visibility_suspension_and_pending_present_gate_initial_and_step_uploads() {
+        let (tx, rx) = mpsc::channel();
+        let limits = DecodeLimits::from_memory_ceiling_mib(64);
+        let mut controller = AnimationController::spawn(limits, move |generation| {
+            let _ = tx.send(generation);
+        })
+        .unwrap();
+
+        let now = Instant::now();
+        controller.set_minimized(true, now);
+        controller.start_for_memory(make_solid_gif(4, 5, Repeat::Infinite));
+        let _ = wait_for_probe_and_confirm(&mut controller, &rx, now);
+        wait_until_condition(&mut controller, &rx, now, |ctrl, _| ctrl.ring_bytes() > 0);
+        // Frame 0 is decoded in ring, but must not upload while minimized.
+        assert!(controller.poll(now).upload_frame.is_none());
+        assert!(controller.current_frame().is_none());
+
+        controller.set_minimized(false, now);
+        let tick0 = controller.poll(now);
+        assert_eq!(tick0.upload_frame.as_ref().unwrap().index, 0);
+        controller.mark_present_pending();
+
+        // While presentation is pending, manual steps must not emit GPU uploads
+        // even after the next frame is already buffered in the ring.
+        let step1 = controller.step_forward();
+        assert!(step1.upload_frame.is_none());
+        wait_until_condition(&mut controller, &rx, now, |ctrl, _| ctrl.ring_bytes() > 0);
+        assert!(controller.poll(now).upload_frame.is_none());
+
+        // Clearing pending_present via actual presentation allows the deferred step upload.
+        controller.note_presented(now);
+        let tick1 = controller.poll(now);
+        assert_eq!(tick1.upload_frame.as_ref().unwrap().index, 1);
+    }
+
+    #[test]
+    fn open_for_key_rejects_replaced_file_revision() {
+        let dir = crate::test_utils::TestTempDir::new("xl-view-anim-key-change");
+        let path = dir.path().join("sample.gif");
+        std::fs::write(&path, make_solid_gif(2, 4, Repeat::Infinite)).unwrap();
+        let key = ImageKey::from_path(&path).unwrap();
+
+        // Replace file with a different-length GIF before opening animation stream.
+        std::fs::write(&path, make_solid_gif(5, 4, Repeat::Infinite)).unwrap();
+        let limits = DecodeLimits::from_memory_ceiling_mib(64);
+        let err = AnimationStream::open_for_key(&key, limits)
+            .err()
+            .expect("replaced file must be rejected by ImageKey identity check");
+        assert!(matches!(err, xl_view::decode::DecodeError::SourceChanged { .. }));
     }
 }

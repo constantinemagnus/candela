@@ -49,7 +49,7 @@ pub use decoders::{
     AnimationFrame, AnimationInfo, AnimationStream, LEGACY_FALLBACK_DELAY, LoopPolicy,
     MIN_FRAME_DELAY, SUPPORTED_EXTENSIONS, can_image_animate, can_path_animate, clamp_apng_delay,
     clamp_gif_delay_cs, clamp_jxl_delay_ms, clamp_webp_delay_ms, decode_file, decode_memory,
-    decode_memory_with_rendition,
+    decode_memory_with_rendition, is_supported_image_file,
 };
 
 pub const TILE_SIZE: u32 = 512;

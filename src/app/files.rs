@@ -150,10 +150,18 @@ pub(super) fn absolute_path(path: &Path) -> PathBuf {
     std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
+/// Checks whether an explicitly selected or dropped path is a supported image,
+/// accepting both recognized extensions and extensionless/misnamed files whose
+/// magic bytes match a supported decoder. Folder navigation keeps extension-only
+/// filtering via [`is_supported_image_path`].
+fn is_selectable_image_path(path: &Path) -> bool {
+    is_supported_image_path(path) || xl_view::decode::is_supported_image_file(path)
+}
+
 pub(super) fn first_image_path(paths: &[PathBuf]) -> Option<PathBuf> {
     paths
         .iter()
-        .find(|path| is_supported_image_path(path))
+        .find(|path| is_selectable_image_path(path))
         .cloned()
 }
 
@@ -164,15 +172,20 @@ pub(super) fn select_image_file(
     let chooser = FileDialog::new()
         .set_parent(window)
         .set_title("Open image")
-        .add_filter("Images", xl_view::decode::SUPPORTED_EXTENSIONS);
+        .add_filter("Images", xl_view::decode::SUPPORTED_EXTENSIONS)
+        .add_filter("All files", &["*"]);
     let chooser = if let Some(folder) = current_folder {
         chooser.set_directory(folder)
     } else {
         chooser
     };
 
-    match chooser.pick_file() {
-        Some(path) if is_supported_image_path(&path) => FilePickerResult::Selected(path),
+    classify_picked_file(chooser.pick_file())
+}
+
+fn classify_picked_file(picked: Option<PathBuf>) -> FilePickerResult {
+    match picked {
+        Some(path) if is_selectable_image_path(&path) => FilePickerResult::Selected(path),
         Some(path) => FilePickerResult::Unsupported(path),
         None => FilePickerResult::Canceled,
     }
@@ -379,6 +392,51 @@ mod tests {
         ];
         assert_eq!(first_image_path(&paths), Some(PathBuf::from("first.JXL")));
         assert_eq!(first_image_path(&[PathBuf::from("notes.txt")]), None);
+    }
+
+    #[test]
+    fn explicit_selection_accepts_extensionless_and_misnamed_images() {
+        let dir = TestTempDir::new("xl-view-magic-selection");
+        let plain_txt = dir.path().join("notes.txt");
+        let extensionless_png = dir.path().join("photo_no_ext");
+        let misnamed_gif = dir.path().join("image.bin");
+        let regular_jxl = dir.path().join("known.jxl");
+
+        std::fs::write(&plain_txt, b"plain text file, not an image").unwrap();
+        std::fs::write(&extensionless_png, [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A])
+            .unwrap();
+        std::fs::write(&misnamed_gif, b"GIF89a\x01\x00\x01\x00").unwrap();
+        std::fs::write(&regular_jxl, []).unwrap();
+
+        // Drag-and-drop / open-document skips plain text and accepts magic-detected images.
+        assert_eq!(
+            first_image_path(&[plain_txt.clone(), extensionless_png.clone()]),
+            Some(extensionless_png.clone())
+        );
+        assert_eq!(
+            first_image_path(&[plain_txt.clone(), misnamed_gif.clone()]),
+            Some(misnamed_gif.clone())
+        );
+        assert_eq!(first_image_path(std::slice::from_ref(&plain_txt)), None);
+
+        // File picker classification accepts magic-detected images and rejects plain text.
+        assert!(matches!(
+            classify_picked_file(Some(extensionless_png.clone())),
+            FilePickerResult::Selected(path) if path == extensionless_png
+        ));
+        assert!(matches!(
+            classify_picked_file(Some(misnamed_gif.clone())),
+            FilePickerResult::Selected(path) if path == misnamed_gif
+        ));
+        assert!(matches!(
+            classify_picked_file(Some(plain_txt.clone())),
+            FilePickerResult::Unsupported(path) if path == plain_txt
+        ));
+
+        // Folder navigation retains extension-only filtering.
+        let neighbors = neighboring_image_paths(&regular_jxl).unwrap();
+        assert_eq!(neighbors.previous, None);
+        assert_eq!(neighbors.next, None);
     }
 
     #[test]

@@ -1069,6 +1069,15 @@ impl ImageSession {
         }
     }
 
+    pub(super) fn set_animation_dimensions(&mut self, width: u32, height: u32) {
+        if width > 0
+            && height > 0
+            && let Some(image) = self.loaded_image.as_mut()
+        {
+            image.dimensions = (width, height);
+        }
+    }
+
     pub(super) fn shutdown(&mut self) {
         self.decode_queue.shutdown();
     }
