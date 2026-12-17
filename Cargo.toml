@@ -8,6 +8,14 @@ license.workspace = true
 description = "A minimalist HDR image viewer optimized for large images"
 repository.workspace = true
 publish = false
+default-run = "candela"
+
+[lib]
+name = "xl_view"
+
+[[bin]]
+name = "candela"
+path = "src/main.rs"
 
 [package.metadata.winresource]
 ProductName = "XL-View"

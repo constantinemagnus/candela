@@ -10,10 +10,8 @@
   </developer>
   <description>
     <p>
-      XL-View is a native multi-format HDR and SDR still-image viewer for Linux,
-      Windows, and macOS. It supports JPEG XL, JPEG, PNG, WebP, TIFF, QOI,
-      OpenEXR, Radiance HDR, AVIF, HEIC/HEIF, JPEG XR, GIF, BMP, ICO, SVG/SVGZ,
-      and Netpbm/PFM, and handles large images such as panoramas.
+      XL-View is a native HDR still-image viewer for Linux, Windows, and macOS.
+      It targets JPEG XL and handles large images such as panoramas.
     </p>
     <ul>
       <li>HDR output: present images through BT.2100 PQ on HDR displays or sRGB on SDR displays. HDR images are tone-mapped when they exceed the display's available brightness range.</li>
@@ -38,30 +36,6 @@
   <url type="vcs-browser">https://github.com/andrinbr/xl-view</url>
   <provides>
     <mediatype>image/jxl</mediatype>
-    <mediatype>image/jpeg</mediatype>
-    <mediatype>image/png</mediatype>
-    <mediatype>image/webp</mediatype>
-    <mediatype>image/tiff</mediatype>
-    <mediatype>image/qoi</mediatype>
-    <mediatype>image/x-exr</mediatype>
-    <mediatype>image/vnd.radiance</mediatype>
-    <mediatype>image/avif</mediatype>
-    <mediatype>image/heic</mediatype>
-    <mediatype>image/heif</mediatype>
-    <mediatype>image/jxr</mediatype>
-    <mediatype>image/vnd.ms-photo</mediatype>
-    <mediatype>image/gif</mediatype>
-    <mediatype>image/bmp</mediatype>
-    <mediatype>image/vnd.microsoft.icon</mediatype>
-    <mediatype>image/x-icon</mediatype>
-    <mediatype>image/svg+xml</mediatype>
-    <mediatype>image/svg+xml-compressed</mediatype>
-    <mediatype>image/x-portable-pixmap</mediatype>
-    <mediatype>image/x-portable-graymap</mediatype>
-    <mediatype>image/x-portable-bitmap</mediatype>
-    <mediatype>image/x-portable-anymap</mediatype>
-    <mediatype>image/x-portable-arbitrarymap</mediatype>
-    <mediatype>image/x-pfm</mediatype>
   </provides>
   <recommends>
     <control>keyboard</control>

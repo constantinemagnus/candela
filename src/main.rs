@@ -19,8 +19,8 @@ use std::process::ExitCode;
 use clap::Parser;
 
 #[cfg(target_os = "linux")]
-const APPLICATION_ID: &str = "io.github.andrinbr.xl-view";
-const APPLICATION_NAME: &str = "XL-View";
+const APPLICATION_ID: &str = "io.github.constantinemagnus.candela";
+const APPLICATION_NAME: &str = "Candela";
 
 fn main() -> ExitCode {
     #[cfg(target_os = "windows")]

@@ -10,7 +10,7 @@ use crate::APPLICATION_NAME;
 use crate::error::{AppError, RuntimeError};
 use crate::gpu::GpuInitializationError;
 
-const DEFAULT_LOG_FILTER: &str = "xl_view=info";
+const DEFAULT_LOG_FILTER: &str = "candela=info,xl_view=info";
 
 pub fn initialize_logging() {
     let (filter, invalid_filter) = match std::env::var(EnvFilter::DEFAULT_ENV) {
@@ -67,7 +67,7 @@ pub fn report_fatal(error: &AppError) {
             );
         }
     } else {
-        eprintln!("xl-view: {error}");
+        eprintln!("candela: {error}");
     }
 }
 
@@ -158,8 +158,8 @@ pub fn install_panic_hook() {
         let message = panic_payload_message(panic_info.payload());
 
         let report = format!(
-            "xl-view stopped because of an internal error at {location}: {message}. \
-             Set RUST_LOG=xl_view=debug and report the diagnostic log."
+            "candela stopped because of an internal error at {location}: {message}. \
+             Set RUST_LOG=candela=debug,xl_view=debug and report the diagnostic log."
         );
         if tracing::enabled!(tracing::Level::ERROR) {
             tracing::error!(category = "panic", %location, panic_message = %message, "{report}");

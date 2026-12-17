@@ -1,0 +1,93 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.constantinemagnus.candela</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-only</project_license>
+  <name>Candela</name>
+  <summary>Multi-format HDR and SDR image viewer for large images</summary>
+  <developer id="io.github.constantinemagnus">
+    <name>Constantine Magnus</name>
+  </developer>
+  <description>
+    <p>
+      Candela is a multi-format HDR and SDR image viewer for Linux, Windows, and
+      macOS, forked from XL-View by Andrin Brunner. It supports JPEG XL, JPEG,
+      PNG/APNG, WebP, TIFF, QOI, OpenEXR, Radiance HDR, AVIF/AVIS, optional
+      HEIC/HEIF, JPEG XR, GIF, BMP, ICO, SVG/SVGZ, and Netpbm/PFM, with
+      bounded-memory animation playback and smooth handling of large images such
+      as panoramas.
+    </p>
+    <ul>
+      <li>HDR output: present images through BT.2100 PQ on HDR displays or sRGB on SDR displays, with tone mapping when images exceed display brightness</li>
+      <li>Multi-format decoding: open SDR, HDR, gain-map, and animated images across 16 image formats through a unified linear BT.2020 pipeline</li>
+      <li>Bounded-memory animations: play animated GIF, APNG, WebP, JPEG XL, and AVIF (.avis) with Space, comma, and period playback controls</li>
+      <li>Responsive large-image viewing: open panoramas and other large images without blocking the UI, with smooth panning and sharp scaling</li>
+      <li>Image cache and preloading: keep recent images in memory and preload adjacent files for faster browsing</li>
+      <li>Info sidebar and histogram: inspect image, output, EXIF, and brightness details, and adjust exposure and background</li>
+      <li>Display diagnostics: show a test pattern and runtime/display information</li>
+    </ul>
+    <p>
+      Candela uses Vulkan and requires a native Wayland session on Linux. There
+      is no X11 fallback. HDR output additionally requires an HDR-capable
+      display and compositor HDR and Wayland color-management support.
+    </p>
+  </description>
+  <launchable type="desktop-id">io.github.constantinemagnus.candela.desktop</launchable>
+  <url type="homepage">https://github.com/constantinemagnus/xl-view</url>
+  <url type="bugtracker">https://github.com/constantinemagnus/xl-view/issues</url>
+  <url type="vcs-browser">https://github.com/constantinemagnus/xl-view</url>
+  <provides>
+    <mediatype>image/jxl</mediatype>
+    <mediatype>image/jpeg</mediatype>
+    <mediatype>image/png</mediatype>
+    <mediatype>image/apng</mediatype>
+    <mediatype>image/webp</mediatype>
+    <mediatype>image/tiff</mediatype>
+    <mediatype>image/qoi</mediatype>
+    <mediatype>image/x-exr</mediatype>
+    <mediatype>image/vnd.radiance</mediatype>
+    <mediatype>image/avif</mediatype>
+    <mediatype>image/avif-sequence</mediatype>
+    <mediatype>image/heic</mediatype>
+    <mediatype>image/heif</mediatype>
+    <mediatype>image/jxr</mediatype>
+    <mediatype>image/vnd.ms-photo</mediatype>
+    <mediatype>image/gif</mediatype>
+    <mediatype>image/bmp</mediatype>
+    <mediatype>image/vnd.microsoft.icon</mediatype>
+    <mediatype>image/x-icon</mediatype>
+    <mediatype>image/svg+xml</mediatype>
+    <mediatype>image/svg+xml-compressed</mediatype>
+    <mediatype>image/x-portable-pixmap</mediatype>
+    <mediatype>image/x-portable-graymap</mediatype>
+    <mediatype>image/x-portable-bitmap</mediatype>
+    <mediatype>image/x-portable-anymap</mediatype>
+    <mediatype>image/x-portable-arbitrarymap</mediatype>
+    <mediatype>image/x-pfm</mediatype>
+  </provides>
+  <recommends>
+    <control>keyboard</control>
+    <control>pointing</control>
+  </recommends>
+  <requires>
+    <display_length compare="ge">768</display_length>
+  </requires>
+  <branding>
+    <color type="primary" scheme_preference="light">#c0ebf7</color>
+    <color type="primary" scheme_preference="dark">#0d4f73</color>
+  </branding>
+  <screenshots>
+    <screenshot type="default">
+      <image>https://raw.githubusercontent.com/andrinbr/xl-view/v0.6.0/docs/screenshots/xl-view-example-image.png</image>
+      <caption>A large HDR panorama with the info sidebar open</caption>
+    </screenshot>
+  </screenshots>
+  <content_rating type="oars-1.1" />
+  <releases>
+    <release version="0.6.0" date="2026-12-17">
+      <description>
+        <p>Multi-format HDR and SDR image viewer fork of XL-View 0.6.0 with streaming animation playback and Linux desktop integration.</p>
+      </description>
+    </release>
+  </releases>
+</component>

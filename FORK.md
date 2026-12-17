@@ -1,0 +1,110 @@
+# Candela (Fork of XL-View)
+
+**Candela** (`io.github.constantinemagnus.candela`) is a multi-format HDR/SDR and animated image viewer forked from [XL-View](https://github.com/andrinbr/xl-view) by Andrin Brunner and contributors.
+
+All credit for the core HDR presentation pipeline, tiled large-image rendering, resampling, Wayland color management, and user interface goes to the upstream **XL-View** project. Candela remains licensed under **GPL-3.0-only** (see [LICENSE](LICENSE) and [COPYRIGHT](COPYRIGHT)) and builds on top of XL-View with multi-format decoding, HDR gain maps across formats, bounded-memory animation playback, and Linux/Arch packaging.
+
+## Supported Formats
+
+Decoding dispatches by file magic bytes first (with extension fallback), so misnamed or extensionless files still open cleanly. All formats finalize into XL-View's canonical premultiplied linear-light BT.2020 RGBA16F pipeline.
+
+| Format | Extensions | Color / HDR / Gain Maps | Animation | Backend / System Deps |
+| --- | --- | --- | --- | --- |
+| **JPEG XL** | `.jxl` | SDR, PQ, HLG, linear/scRGB, ICC, JXL gain maps | Animated JXL | `jxl` (upstream, pure Rust) |
+| **AVIF / AVIS** | `.avif`, `.avis` | 8/10/12-bit SDR, PQ, HLG, ICC, `clli`/`mdcv`, ISO 21496-1 `tmap` gain maps | Streaming `.avis` (`msf1`) | `dav1d` (requires **`libdav1d`**) |
+| **HEIC / HEIF** | `.heic`, `.heif` | 8/10/12-bit SDR, PQ, HLG, ICC, Apple HDR gain maps | Still | `libheif-rs` (**optional `--features heic`**, requires **`libheif`**) |
+| **JPEG** | `.jpg`, `.jpeg` | SDR, ICC, EXIF/XMP, Ultra HDR gain maps (ISO 21496-1 & legacy `hdrgm`) | Still | `zune-jpeg` (pure Rust) |
+| **PNG / APNG** | `.png` | 8/16-bit SDR, `cICP`/`mDCv`/`cLLi` HDR, ICC, sRGB, `gAMA`/`cHRM` | APNG streaming | `png` (pure Rust) |
+| **WebP** | `.webp` | SDR, alpha, ICC, EXIF/XMP | Animated WebP | `image-webp` (pure Rust) |
+| **GIF** | `.gif` | SDR, transparency | Animated GIF | `gif` (pure Rust) |
+| **JPEG XR** | `.jxr`, `.wdp` | 8/16-bit SDR (ICC) and float/fixed scRGB HDR | Still | `jxr` (pure Rust) |
+| **OpenEXR** | `.exr` | Linear HDR float16/float32, chromaticities | Still | `exr` (pure Rust) |
+| **Radiance HDR** | `.hdr` | Linear RGBE HDR | Still | `zune-hdr` (pure Rust) |
+| **TIFF / BigTIFF** | `.tif`, `.tiff` | Integer & float (linear HDR), Gray/RGB/CMYK, ICC, EXIF/XMP (first IFD) | Still | `tiff` (pure Rust) |
+| **QOI** | `.qoi` | SDR sRGB / linear | Still | `qoi` (pure Rust) |
+| **BMP** | `.bmp` | SDR (DIB headers, bitfields, RLE, ICC) | Still | Built-in (pure Rust) |
+| **ICO** | `.ico` | SDR (selects highest-resolution/depth entry, PNG & BMP payloads) | Still | Built-in (pure Rust) |
+| **SVG / SVGZ** | `.svg`, `.svgz` | Vector rasterization to SDR sRGB | Still | `resvg` (pure Rust) |
+| **Netpbm / PFM** | `.ppm`, `.pgm`, `.pbm`, `.pam`, `.pfm` | SDR (`P1`–`P7`) & linear float HDR (`PF`/`Pf`) | Still | Built-in (pure Rust) |
+
+> **System library notes:**
+> - **`libdav1d`** is required at build time and runtime for AVIF and animated AVIS decoding.
+> - **`libheif`** (≥ 1.17, with an HEVC decoder plugin such as `libde265`) is only required when enabling optional HEIC/HEIF support via `--features heic`.
+
+## Animation Controls
+
+Animated GIF, APNG, WebP, JPEG XL, and AVIF (`.avis`) files stream sequentially through a bounded-memory frame buffer without decoding every frame into RAM upfront. All standard viewer shortcuts from [README.md](README.md#controls) remain unchanged, plus:
+
+| Key | Action |
+| --- | --- |
+| `Space` | Play / pause animation |
+| `,` | Step backward one frame (pauses playback) |
+| `.` | Step forward one frame (pauses playback) |
+
+## Building & Installing
+
+### Prerequisites (Linux)
+
+- Rust toolchain matching [rust-toolchain.toml](rust-toolchain.toml)
+- Native Wayland session and Vulkan driver (same requirements as upstream XL-View)
+- `dav1d` (`libdav1d` + `pkg-config` headers)
+- Optional for HEIC/HEIF: `libheif` (≥ 1.17) and `clang` (for bindgen if needed)
+
+On Arch Linux:
+
+```console
+sudo pacman -S --needed dav1d libheif wayland vulkan-icd-loader pkgconf
+```
+
+### Build from Source
+
+```console
+git clone -b multi-format https://github.com/constantinemagnus/xl-view.git candela
+cd candela
+
+# Default build (includes AVIF via libdav1d; excludes HEIC)
+cargo build --release --locked
+
+# Full build with HEIC/HEIF support (requires libheif)
+cargo build --release --locked --features heic
+
+# Run
+./target/release/candela path/to/image.avif
+```
+
+### Local Desktop Integration (Linux)
+
+Install `candela`, the `io.github.constantinemagnus.candela` desktop entry, AppStream metainfo, and hicolor icons into `~/.local`:
+
+```console
+./packaging/linux/install-local.sh
+```
+
+### Arch Linux (`PKGBUILD`)
+
+Build and install `candela-git` (built with `--features heic`, providing `candela`):
+
+```console
+cd packaging/arch
+makepkg -si
+```
+
+## Upstream Rebase Strategy
+
+Candela is structured to keep rebases onto upstream `andrinbr/xl-view` mechanical and low-conflict:
+
+- **Library vs. binary split:** `[lib] name = "xl_view"` in [Cargo.toml](Cargo.toml) stays untouched so every `use xl_view::` import remains identical to upstream, while `[[bin]] name = "candela"` builds the `candela` executable with Wayland `app_id = "io.github.constantinemagnus.candela"`.
+- **Self-contained fork modules:** Multi-format decoders live under `src/decode/decoders/`, and animation playback lives in `src/app/animation.rs` and `src/gpu/animation.rs`, wired into upstream code via minimal hooks.
+- **Sibling packaging files:** Linux desktop/AppStream files (`packaging/linux/io.github.constantinemagnus.candela.*`) and `packaging/arch/PKGBUILD` sit alongside upstream's `packaging/linux/io.github.andrinbr.xl-view.*`, keeping upstream packaging files at zero diff against `main`.
+- **Frozen upstream core files:** The following upstream files are kept strictly untouched so upstream GPU/UI/JXL improvements rebase cleanly:
+  - `src/gpu/presentation.rs`
+  - `src/gpu/shaders/presentation.wgsl`
+  - `src/gpu/tiles.rs`
+  - `src/gpu/resampling.rs`
+  - `src/gpu/mip.rs`
+  - `src/gpu/upload.rs`
+  - `src/ui/*`
+  - `src/decode/jxl.rs`
+  - `src/decode/gain_map.rs`
+  - `deny.toml`
+  - (`src/decode/coordinator.rs` carries only a single-line decoder dispatch hook.)

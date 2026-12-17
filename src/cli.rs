@@ -5,7 +5,7 @@ use clap::{Parser, ValueEnum};
 const DEFAULT_GPU_MEMORY_MIB: u64 = 1024;
 
 #[derive(Debug, Parser)]
-#[command(version, about)]
+#[command(name = "candela", version, about)]
 pub struct Cli {
     /// Image to open.
     pub image: Option<PathBuf>,

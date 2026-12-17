@@ -2,12 +2,12 @@
 Type=Application
 Name=XL-View
 GenericName=Image Viewer
-Comment=A minimalist multi-format HDR and SDR image viewer optimized for large images
+Comment=A minimalist HDR image viewer optimized for large images
 Exec=xl-view %f
 Icon=io.github.andrinbr.xl-view
 Terminal=false
 Categories=Graphics;Viewer;
-MimeType=image/jxl;image/jpeg;image/png;image/webp;image/tiff;image/qoi;image/x-exr;image/vnd.radiance;image/avif;image/heic;image/heif;image/jxr;image/vnd.ms-photo;image/gif;image/bmp;image/vnd.microsoft.icon;image/x-icon;image/svg+xml;image/svg+xml-compressed;image/x-portable-pixmap;image/x-portable-graymap;image/x-portable-bitmap;image/x-portable-anymap;image/x-portable-arbitrarymap;image/x-pfm;
-Keywords=JPEG XL;JXL;JPEG;PNG;WebP;TIFF;QOI;OpenEXR;EXR;Radiance;HDR;AVIF;HEIC;HEIF;JXR;GIF;BMP;ICO;SVG;Netpbm;PFM;image;viewer;
+MimeType=image/jxl;
+Keywords=JPEG XL;JXL;HDR;image;viewer;
 StartupNotify=true
 StartupWMClass=io.github.andrinbr.xl-view
