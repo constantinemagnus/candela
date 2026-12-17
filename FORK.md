@@ -1,8 +1,8 @@
 # Candela (Fork of XL-View)
 
-**Candela** (`io.github.constantinemagnus.candela`) is a multi-format HDR/SDR and animated image viewer forked from [XL-View](https://github.com/andrinbr/xl-view) by Andrin Brunner and contributors.
+**Candela** (`io.github.constantinemagnus.candela`) is a candela HDR/SDR and animated image viewer forked from [XL-View](https://github.com/andrinbr/xl-view) by Andrin Brunner and contributors.
 
-All credit for the core HDR presentation pipeline, tiled large-image rendering, resampling, Wayland color management, and user interface goes to the upstream **XL-View** project. Candela remains licensed under **GPL-3.0-only** (see [LICENSE](LICENSE) and [COPYRIGHT](COPYRIGHT)) and builds on top of XL-View with multi-format decoding, HDR gain maps across formats, bounded-memory animation playback, and Linux/Arch packaging.
+All credit for the core HDR presentation pipeline, tiled large-image rendering, resampling, Wayland color management, and user interface goes to the upstream **XL-View** project. Candela remains licensed under **GPL-3.0-only** (see [LICENSE](LICENSE) and [COPYRIGHT](COPYRIGHT)) and builds on top of XL-View with candela decoding, HDR gain maps across formats, bounded-memory animation playback, and Linux/Arch packaging.
 
 ## Supported Formats
 
@@ -59,7 +59,7 @@ sudo pacman -S --needed dav1d libheif wayland vulkan-icd-loader pkgconf
 ### Build from Source
 
 ```console
-git clone -b multi-format https://github.com/constantinemagnus/candela.git candela
+git clone -b candela https://github.com/constantinemagnus/candela.git candela
 cd candela
 
 # Default build (includes AVIF via libdav1d; excludes HEIC)

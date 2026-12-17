@@ -1,7 +1,7 @@
 # Maintainer: Constantine Magnus <https://github.com/constantinemagnus>
 
 pkgname=candela-git
-pkgver=0.6.0.r0.g0000000
+pkgver=r42.g307d278
 pkgrel=1
 pkgdesc='Multi-format HDR and SDR image viewer with animation playback (fork of XL-View)'
 arch=('x86_64' 'aarch64')
@@ -31,7 +31,7 @@ optdepends=(
 provides=('candela')
 conflicts=('candela')
 options=('!lto')
-source=('candela::git+https://github.com/constantinemagnus/candela.git#branch=multi-format')
+source=('candela::git+https://github.com/constantinemagnus/candela.git#branch=candela')
 sha256sums=('SKIP')
 
 pkgver() {
