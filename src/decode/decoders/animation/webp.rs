@@ -37,10 +37,12 @@ impl WebpAnimation {
         limits: DecodeLimits,
     ) -> Result<Option<(AnimationInfo, Self)>, DecodeError> {
         let metadata = read_metadata(&bytes, limits)?;
-        let orientation = metadata.exif.map_or_else(Default::default, extract_exif_orientation);
+        let orientation = metadata
+            .exif
+            .map_or_else(Default::default, extract_exif_orientation);
         let icc = metadata.icc.map(<[u8]>::to_vec);
-        let mut decoder = WebPDecoder::new(Cursor::new(bytes))
-            .map_err(|error| webp_error(error, limits))?;
+        let mut decoder =
+            WebPDecoder::new(Cursor::new(bytes)).map_err(|error| webp_error(error, limits))?;
         decoder.set_memory_limit(limits.memory_ceiling_bytes);
 
         if !decoder.is_animated() || decoder.num_frames() <= 1 {

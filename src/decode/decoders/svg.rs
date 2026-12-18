@@ -80,7 +80,9 @@ pub(super) fn probe_xml_prologue(bytes: &[u8]) -> SvgProbe {
         if starts_with_svg_tag(rest) {
             return SvgProbe::Matched;
         }
-        if rest.len() < 4 && starts_with_prefix_of_any(rest, &[b"<svg", b"<?xml", b"<!--", b"<!doctype"]) {
+        if rest.len() < 4
+            && starts_with_prefix_of_any(rest, &[b"<svg", b"<?xml", b"<!--", b"<!doctype"])
+        {
             return incomplete;
         }
         if rest.starts_with(b"<!--") {
@@ -157,7 +159,9 @@ fn contains_ignore_ascii_case(haystack: &[u8], needle: &[u8]) -> bool {
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack.windows(needle.len()).position(|window| window == needle)
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
 }
 
 const fn is_ascii_ws(b: u8) -> bool {
@@ -190,7 +194,8 @@ pub(super) fn decode(
         return Err(invalid_svg("SVG document has invalid dimensions"));
     }
 
-    let (raster_w, raster_h) = clamp_raster_dimensions(src_w, src_h, limits, maximum_retained_bytes)?;
+    let (raster_w, raster_h) =
+        clamp_raster_dimensions(src_w, src_h, limits, maximum_retained_bytes)?;
 
     #[expect(clippy::cast_precision_loss)] // SVG transform scale in f32.
     let transform = tiny_skia::Transform::from_scale(
@@ -305,9 +310,7 @@ fn clamp_raster_dimensions(
 
 #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 fn rounded_dim(value: f64) -> u32 {
-    value
-        .ceil()
-        .clamp(1.0, f64::from(MAX_SVG_RASTER_DIMENSION)) as u32
+    value.ceil().clamp(1.0, f64::from(MAX_SVG_RASTER_DIMENSION)) as u32
 }
 
 fn fits_memory_limits(
@@ -480,7 +483,8 @@ fn walk_paint(
     };
     let rect = pattern.rect();
     #[expect(clippy::cast_precision_loss)]
-    let pat_ts = tiny_skia::Transform::from_scale(pw as f32 / rect.width(), ph as f32 / rect.height());
+    let pat_ts =
+        tiny_skia::Transform::from_scale(pw as f32 / rect.width(), ph as f32 / rect.height());
     let Some(pat_needed) = tiny_skia::IntRect::from_xywh(0, 0, pw, ph) else {
         return Ok(());
     };
@@ -559,7 +563,11 @@ fn walk_group(
     let Some(inv_rest) = rest.invert() else {
         return Ok(());
     };
-    let Some(max_bbox) = ctx.max_bbox.to_rect().transform(inv_rest).and_then(|r| r.round_out())
+    let Some(max_bbox) = ctx
+        .max_bbox
+        .to_rect()
+        .transform(inv_rest)
+        .and_then(|r| r.round_out())
     else {
         return Ok(());
     };
@@ -573,7 +581,9 @@ fn walk_group(
     };
     let layer_ts = inv_rest.pre_concat(transform);
 
-    let Some(ibbox) = compute_group_layer_bbox(group, layer_ts, has_filters, max_bbox, needed_bbox, budget)? else {
+    let Some(ibbox) =
+        compute_group_layer_bbox(group, layer_ts, has_filters, max_bbox, needed_bbox, budget)?
+    else {
         return Ok(());
     };
 
@@ -582,7 +592,8 @@ fn walk_group(
 
     let result = (|| {
         #[expect(clippy::cast_precision_loss)]
-        let shift_ts = tiny_skia::Transform::from_translate(-(ibbox.x() as f32), -(ibbox.y() as f32));
+        let shift_ts =
+            tiny_skia::Transform::from_translate(-(ibbox.x() as f32), -(ibbox.y() as f32));
         let child_ts = shift_ts.pre_concat(layer_ts);
         if let (Some(child_max), Some(child_needed)) = (
             max_bbox.translate(-ibbox.x(), -ibbox.y()),
@@ -609,7 +620,8 @@ fn walk_group(
             }
             if let Some(mask) = group.mask() {
                 budget.enter(layer_bytes)?;
-                let mask_res = walk_group_children(mask.root(), child_ctx, child_ts, depth + 1, budget);
+                let mask_res =
+                    walk_group_children(mask.root(), child_ctx, child_ts, depth + 1, budget);
                 budget.leave(layer_bytes);
                 mask_res?;
             }
@@ -635,7 +647,10 @@ fn compute_group_layer_bbox(
     needed_bbox: tiny_skia::IntRect,
     budget: &EffectBudget,
 ) -> Result<Option<tiny_skia::IntRect>, DecodeError> {
-    let Some(bbox) = group.layer_bounding_box().and_then(|b| b.transform(layer_ts)) else {
+    let Some(bbox) = group
+        .layer_bounding_box()
+        .and_then(|b| b.transform(layer_ts))
+    else {
         return Ok(None);
     };
     if !bbox.width().is_finite() || !bbox.height().is_finite() {

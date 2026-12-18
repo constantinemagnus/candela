@@ -14,7 +14,8 @@ pub(super) fn decode(
     limits: DecodeLimits,
     maximum_retained_bytes: Option<u64>,
 ) -> Result<RawImage<'_>, DecodeError> {
-    let header = qoi::decode_header(bytes).map_err(|error| DecodeError::Decoder(Box::new(error)))?;
+    let header =
+        qoi::decode_header(bytes).map_err(|error| DecodeError::Decoder(Box::new(error)))?;
     let width = header.width;
     let height = header.height;
     let (channels, alpha) = match header.channels {

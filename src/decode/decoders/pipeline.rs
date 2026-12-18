@@ -74,9 +74,21 @@ const BRADFORD: [[f64; 3]; 3] = [
 
 /// Inverse Bradford matrix (LMS -> CIE XYZ).
 const BRADFORD_INV: [[f64; 3]; 3] = [
-    [0.986_992_905_466_712_3, -0.147_054_256_420_990_13, 0.159_962_651_663_731_25],
-    [0.432_305_269_723_394_56, 0.518_360_271_536_777_6, 0.049_291_228_212_855_6],
-    [-0.008_528_664_575_177_328, 0.040_042_821_654_084_87, 0.968_486_695_787_550_2],
+    [
+        0.986_992_905_466_712_3,
+        -0.147_054_256_420_990_13,
+        0.159_962_651_663_731_25,
+    ],
+    [
+        0.432_305_269_723_394_56,
+        0.518_360_271_536_777_6,
+        0.049_291_228_212_855_6,
+    ],
+    [
+        -0.008_528_664_575_177_328,
+        0.040_042_821_654_084_87,
+        0.968_486_695_787_550_2,
+    ],
 ];
 
 /// EXIF / TIFF orientation values 1..=8.
@@ -235,9 +247,9 @@ pub(super) enum PixelData {
 impl PixelData {
     pub(super) const fn channels(&self) -> usize {
         match self {
-            Self::U8 { channels, .. }
-            | Self::U16 { channels, .. }
-            | Self::F32 { channels, .. } => *channels,
+            Self::U8 { channels, .. } | Self::U16 { channels, .. } | Self::F32 { channels, .. } => {
+                *channels
+            }
         }
     }
 
@@ -409,8 +421,14 @@ impl Primaries {
             mat3_mul(bradford, rgb_to_xyz)
         };
         let to_bt2020 = mat3_mul(XYZ_D65_TO_BT2020, adapted);
-        if to_bt2020.as_flattened().iter().any(|value| !value.is_finite()) {
-            return Err(profile_error("chromaticities produced a non-finite color matrix"));
+        if to_bt2020
+            .as_flattened()
+            .iter()
+            .any(|value| !value.is_finite())
+        {
+            return Err(profile_error(
+                "chromaticities produced a non-finite color matrix",
+            ));
         }
         Ok(Some(to_bt2020.map(|row| row.map(|value| value as f32))))
     }
@@ -426,8 +444,14 @@ pub(super) fn xyz_to_bt2020_matrix(white: [f64; 2]) -> Result<[[f32; 3]; 3], Dec
         let bradford = bradford_adaptation(white_xyz, XYZ_D65)?;
         mat3_mul(XYZ_D65_TO_BT2020, bradford)
     };
-    if to_bt2020.as_flattened().iter().any(|value| !value.is_finite()) {
-        return Err(profile_error("white point produced a non-finite XYZ matrix"));
+    if to_bt2020
+        .as_flattened()
+        .iter()
+        .any(|value| !value.is_finite())
+    {
+        return Err(profile_error(
+            "white point produced a non-finite XYZ matrix",
+        ));
     }
     Ok(to_bt2020.map(|row| row.map(|value| value as f32)))
 }
@@ -807,10 +831,9 @@ pub(super) fn finalize(
     let retained = estimated_memory_cost_bytes(out_w, out_h)?;
     let scratch = estimated_conversion_scratch_bytes(out_w, out_h)?;
     let image_bytes = retained.saturating_add(scratch);
-    let gain_map_budget = usize::try_from(
-        u64_from_usize(limits.memory_ceiling_bytes).saturating_sub(image_bytes),
-    )
-    .unwrap_or(usize::MAX);
+    let gain_map_budget =
+        usize::try_from(u64_from_usize(limits.memory_ceiling_bytes).saturating_sub(image_bytes))
+            .unwrap_or(usize::MAX);
 
     let (color_channels, is_gray) = validate_raw_pixels(&raw)?;
 
@@ -1510,18 +1533,12 @@ fn convert_band_direct(
             finite_alpha(raw.pixels.sample_f32(src_index, alpha_channel))
         };
         let mut rgb = if naive_cmyk {
-            let c = processor
-                .prepare_sample(raw.pixels.sample_f32(src_index, 0), alpha, None, unpremultiply)
-                .clamp(0.0, 1.0);
-            let m = processor
-                .prepare_sample(raw.pixels.sample_f32(src_index, 1), alpha, None, unpremultiply)
-                .clamp(0.0, 1.0);
-            let y = processor
-                .prepare_sample(raw.pixels.sample_f32(src_index, 2), alpha, None, unpremultiply)
-                .clamp(0.0, 1.0);
-            let k = processor
-                .prepare_sample(raw.pixels.sample_f32(src_index, 3), alpha, None, unpremultiply)
-                .clamp(0.0, 1.0);
+            let [c, m, y, k] = [0, 1, 2, 3].map(|channel| {
+                let sample = raw.pixels.sample_f32(src_index, channel);
+                processor
+                    .prepare_sample(sample, alpha, None, unpremultiply)
+                    .clamp(0.0, 1.0)
+            });
             let inv_k = 1.0 - k;
             [
                 transfer.to_linear((1.0 - c) * inv_k),
@@ -1682,12 +1699,9 @@ fn convert_band_cms(
                 let pos_in_band = band_pixel_base + offset;
                 let dx = pos_in_band % geometry.out_width;
                 let dy = geometry.start_row + pos_in_band / geometry.out_width;
-                let (sx, sy) = raw.orientation.source_coords(
-                    dx,
-                    dy,
-                    geometry.out_width,
-                    geometry.out_height,
-                );
+                let (sx, sy) =
+                    raw.orientation
+                        .source_coords(dx, dy, geometry.out_width, geometry.out_height);
                 // CMS already targeted linear gain-map application space; apply
                 // gain map here, then convert to linear BT.2020/D65.
                 rgb = gain_map.apply_pixel(rgb, sx, sy, geometry.src_width, geometry.src_height);
@@ -1860,7 +1874,10 @@ fn premultiply(rgb: &[f32; 3], alpha: f32) -> [f32; 3] {
     }
 }
 
-pub(super) fn pack_premultiplied(rgb: &[f32; 3], alpha: f32) -> Result<CanonicalPixel, DecodeError> {
+pub(super) fn pack_premultiplied(
+    rgb: &[f32; 3],
+    alpha: f32,
+) -> Result<CanonicalPixel, DecodeError> {
     let premul = premultiply(rgb, alpha);
     pack_already_premultiplied(&premul, alpha)
 }
@@ -2168,20 +2185,19 @@ fn rgb_to_xyz_matrix(primaries: Primaries) -> Result<[[f64; 3]; 3], DecodeError>
     // dividing by `primary.y`, supporting CIE XYZ primaries where `r.y == 0`
     // and `b.y == 0`.
     let coords = [primaries.red, primaries.green, primaries.blue];
-    if coords
-        .as_flattened()
-        .iter()
-        .any(|value| !value.is_finite())
-    {
+    if coords.as_flattened().iter().any(|value| !value.is_finite()) {
         return Err(profile_error("invalid chromaticity coordinates"));
     }
     let w = xy_to_xyz(primaries.white)?;
     let [r, g, b] = coords.map(|[x, y]| [x, y, 1.0 - x - y]);
     let basis = [[r[0], g[0], b[0]], [r[1], g[1], b[1]], [r[2], g[2], b[2]]];
-    let inv = mat3_inv(basis)
-        .ok_or_else(|| profile_error("degenerate RGB primaries chromaticities"))?;
+    let inv =
+        mat3_inv(basis).ok_or_else(|| profile_error("degenerate RGB primaries chromaticities"))?;
     let scale = mat3_mul_vec3_f64(inv, w);
-    if scale.iter().any(|value| !value.is_finite() || *value <= 0.0) {
+    if scale
+        .iter()
+        .any(|value| !value.is_finite() || *value <= 0.0)
+    {
         return Err(profile_error("invalid RGB white point for primaries"));
     }
     Ok([
@@ -2191,10 +2207,16 @@ fn rgb_to_xyz_matrix(primaries: Primaries) -> Result<[[f64; 3]; 3], DecodeError>
     ])
 }
 
-fn bradford_adaptation(src_white: [f64; 3], dst_white: [f64; 3]) -> Result<[[f64; 3]; 3], DecodeError> {
+fn bradford_adaptation(
+    src_white: [f64; 3],
+    dst_white: [f64; 3],
+) -> Result<[[f64; 3]; 3], DecodeError> {
     let src_cone = mat3_mul_vec3_f64(BRADFORD, src_white);
     let dst_cone = mat3_mul_vec3_f64(BRADFORD, dst_white);
-    if src_cone.iter().any(|value| value.abs() <= 1.0e-12 || !value.is_finite()) {
+    if src_cone
+        .iter()
+        .any(|value| value.abs() <= 1.0e-12 || !value.is_finite())
+    {
         return Err(profile_error("invalid chromatic adaptation white point"));
     }
     let diag = [
@@ -2369,9 +2391,7 @@ impl FrameColorConverter {
         let src_width = usize_from_u32(src_w);
         let opaque = self.alpha == AlphaMode::Opaque;
         let alpha_channel = self.color_channels;
-        let rows_per_band = out_height
-            .div_ceil(conversion_workers(out_w, out_h))
-            .max(1);
+        let rows_per_band = out_height.div_ceil(conversion_workers(out_w, out_h)).max(1);
         let band_pixels = rows_per_band
             .checked_mul(out_width)
             .ok_or(DecodeError::SizeOverflow)?;
@@ -2401,7 +2421,10 @@ impl FrameColorConverter {
         } else {
             canonical
         };
-        Ok((canonical_to_rgba16f_bytes(&final_pixels, limits)?, source_peak_nits))
+        Ok((
+            canonical_to_rgba16f_bytes(&final_pixels, limits)?,
+            source_peak_nits,
+        ))
     }
 
     // APNG composites in source order and applies orientation only to the finished canvas.
@@ -2515,7 +2538,9 @@ impl FrameColorConverter {
         for (pos_in_band, dst) in dst_band.iter_mut().enumerate() {
             let dx = pos_in_band % out_width;
             let dy = start_row + pos_in_band / out_width;
-            let (sx, sy) = self.orientation.source_coords(dx, dy, out_width, out_height);
+            let (sx, sy) = self
+                .orientation
+                .source_coords(dx, dy, out_width, out_height);
             let src_index = sy * src_width + sx;
             let alpha = if opaque {
                 1.0
@@ -2606,7 +2631,9 @@ impl FrameColorConverter {
                 let pos_in_band = base + offset;
                 let dx = pos_in_band % out_width;
                 let dy = start_row + pos_in_band / out_width;
-                let (sx, sy) = self.orientation.source_coords(dx, dy, out_width, out_height);
+                let (sx, sy) = self
+                    .orientation
+                    .source_coords(dx, dy, out_width, out_height);
                 let src_index = sy * src_width + sx;
                 let alpha = if opaque {
                     1.0
@@ -2692,10 +2719,8 @@ pub(super) fn downscale_canonical_rgba16f(
     let dst_width = usize_from_u32(dst_w);
     let dst_height = usize_from_u32(dst_h);
 
-    output
-        .par_chunks_mut(dst_width)
-        .enumerate()
-        .try_for_each(|(dy, dst_row)| -> Result<(), DecodeError> {
+    output.par_chunks_mut(dst_width).enumerate().try_for_each(
+        |(dy, dst_row)| -> Result<(), DecodeError> {
             let y0 = (dy * src_height) / dst_height;
             let y1 = (((dy + 1) * src_height).div_ceil(dst_height))
                 .max(y0 + 1)
@@ -2733,7 +2758,8 @@ pub(super) fn downscale_canonical_rgba16f(
                 *dst_pixel = pack_already_premultiplied(&premul, alpha)?;
             }
             Ok(())
-        })?;
+        },
+    )?;
     Ok(output)
 }
 

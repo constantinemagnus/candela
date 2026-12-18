@@ -440,8 +440,8 @@ fn decode_pfm(
         return Err(invalid_pnm("PFM dimensions must be non-zero"));
     }
     let scale_token = cursor.next_token()?;
-    let scale_str = std::str::from_utf8(scale_token)
-        .map_err(|_| invalid_pnm("non-UTF-8 PFM scale token"))?;
+    let scale_str =
+        std::str::from_utf8(scale_token).map_err(|_| invalid_pnm("non-UTF-8 PFM scale token"))?;
     let scale: f32 = scale_str
         .parse()
         .map_err(|_| invalid_pnm("invalid PFM scale value"))?;

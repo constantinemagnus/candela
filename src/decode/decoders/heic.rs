@@ -71,9 +71,21 @@ pub(super) fn decode(
     let dec_h = image.height();
     let (plane_w, plane_h, channels, max_bpc) = decoded_output_spec(&image)?;
     let actual_extra_bytes = output_storage_bytes(plane_w, plane_h, channels, max_bpc)?;
-    validate_image_memory(dec_w, dec_h, actual_extra_bytes, limits, maximum_retained_bytes)?;
+    validate_image_memory(
+        dec_w,
+        dec_h,
+        actual_extra_bytes,
+        limits,
+        maximum_retained_bytes,
+    )?;
     if plane_w != dec_w || plane_h != dec_h {
-        validate_image_memory(plane_w, plane_h, actual_extra_bytes, limits, maximum_retained_bytes)?;
+        validate_image_memory(
+            plane_w,
+            plane_h,
+            actual_extra_bytes,
+            limits,
+            maximum_retained_bytes,
+        )?;
     }
 
     let meta_budget = limits.memory_ceiling_bytes.min(MAX_METADATA_BYTES);
@@ -213,14 +225,16 @@ fn extract_apple_gain_map<'a>(
     mut remaining_meta: usize,
     limits: DecodeLimits,
 ) -> Option<GainMapCandidate<'a>> {
-    let aux_handles = primary_handle.auxiliary_images(AuxiliaryImagesFilter::OMIT_ALPHA.omit_depth());
+    let aux_handles =
+        primary_handle.auxiliary_images(AuxiliaryImagesFilter::OMIT_ALPHA.omit_depth());
     let gm_handle = aux_handles.into_iter().find(|h| {
         h.auxiliary_type()
             .is_ok_and(|urn| urn == APPLE_HDR_GAIN_MAP_URN)
     })?;
 
     let (_, aux_xmp) = extract_metadata_blocks(&gm_handle, &mut remaining_meta);
-    let Some(headroom) = parse_apple_hdr_headroom(aux_xmp.as_deref(), primary_xmp, primary_exif_tiff)
+    let Some(headroom) =
+        parse_apple_hdr_headroom(aux_xmp.as_deref(), primary_xmp, primary_exif_tiff)
     else {
         return Some(GainMapCandidate::Skipped(GainMapSkipReason::Malformed));
     };
@@ -300,10 +314,7 @@ fn decode_apple_gain_map_pixels(
         .or_else(|_| lib_heif.decode(&aux_handle, ColorSpace::Undefined, None))
         .map_err(|_| GainMapSkipReason::Malformed)?;
     let planes = image.planes();
-    let y_plane = planes
-        .y
-        .or(planes.r)
-        .ok_or(GainMapSkipReason::Malformed)?;
+    let y_plane = planes.y.or(planes.r).ok_or(GainMapSkipReason::Malformed)?;
     let gw = y_plane.width;
     let gh = y_plane.height;
     let bpc = y_plane.bits_per_pixel.max(8);
@@ -368,7 +379,9 @@ fn extract_heif_pixels(
     let has_alpha = alpha_plane.is_some();
 
     match cs {
-        ColorSpace::YCbCr(chroma) => extract_heif_ycbcr(&planes, chroma, nclx, alpha_plane, has_alpha),
+        ColorSpace::YCbCr(chroma) => {
+            extract_heif_ycbcr(&planes, chroma, nclx, alpha_plane, has_alpha)
+        }
         ColorSpace::Monochrome => extract_heif_monochrome(&planes, nclx, alpha_plane, has_alpha),
         ColorSpace::Rgb(RgbChroma::C444) => extract_heif_planar_rgb(&planes, has_alpha),
         ColorSpace::Rgb(chroma) => extract_heif_interleaved_rgb(&planes, chroma),
@@ -383,9 +396,18 @@ fn extract_heif_ycbcr(
     alpha_plane: Option<AlphaPlane<'_>>,
     has_alpha: bool,
 ) -> Result<(PixelData, bool), DecodeError> {
-    let y = planes.y.as_ref().ok_or_else(|| heif_msg("HEIC YCbCr missing Y plane"))?;
-    let cb = planes.cb.as_ref().ok_or_else(|| heif_msg("HEIC YCbCr missing Cb plane"))?;
-    let cr = planes.cr.as_ref().ok_or_else(|| heif_msg("HEIC YCbCr missing Cr plane"))?;
+    let y = planes
+        .y
+        .as_ref()
+        .ok_or_else(|| heif_msg("HEIC YCbCr missing Y plane"))?;
+    let cb = planes
+        .cb
+        .as_ref()
+        .ok_or_else(|| heif_msg("HEIC YCbCr missing Cb plane"))?;
+    let cr = planes
+        .cr
+        .as_ref()
+        .ok_or_else(|| heif_msg("HEIC YCbCr missing Cr plane"))?;
     let layout = match chroma {
         Chroma::C420 => YuvLayout::Yuv420,
         Chroma::C422 => YuvLayout::Yuv422,
@@ -485,13 +507,34 @@ pub(super) fn validate_plane_bounds(
     Ok(())
 }
 
+fn checked_plane_depth(plane: &libheif_rs::Plane<&[u8]>) -> Result<u8, DecodeError> {
+    let depth = plane.bits_per_pixel.max(8);
+    validate_plane_bounds(
+        plane.width,
+        plane.height,
+        plane.stride,
+        if depth > 8 { 2 } else { 1 },
+        plane.data.len(),
+    )?;
+    Ok(depth)
+}
+
 fn extract_heif_planar_rgb(
     planes: &libheif_rs::Planes<&[u8]>,
     has_alpha: bool,
 ) -> Result<(PixelData, bool), DecodeError> {
-    let red = planes.r.as_ref().ok_or_else(|| heif_msg("HEIC planar RGB missing R plane"))?;
-    let green = planes.g.as_ref().ok_or_else(|| heif_msg("HEIC planar RGB missing G plane"))?;
-    let blue = planes.b.as_ref().ok_or_else(|| heif_msg("HEIC planar RGB missing B plane"))?;
+    let red = planes
+        .r
+        .as_ref()
+        .ok_or_else(|| heif_msg("HEIC planar RGB missing R plane"))?;
+    let green = planes
+        .g
+        .as_ref()
+        .ok_or_else(|| heif_msg("HEIC planar RGB missing G plane"))?;
+    let blue = planes
+        .b
+        .as_ref()
+        .ok_or_else(|| heif_msg("HEIC planar RGB missing B plane"))?;
     if green.width != red.width
         || green.height != red.height
         || blue.width != red.width
@@ -499,44 +542,15 @@ fn extract_heif_planar_rgb(
     {
         return Err(heif_msg("HEIC planar RGB channel dimensions do not match"));
     }
-    let r_bpc = red.bits_per_pixel.max(8);
-    let g_bpc = green.bits_per_pixel.max(8);
-    let b_bpc = blue.bits_per_pixel.max(8);
-    validate_plane_bounds(
-        red.width,
-        red.height,
-        red.stride,
-        if r_bpc > 8 { 2 } else { 1 },
-        red.data.len(),
-    )?;
-    validate_plane_bounds(
-        green.width,
-        green.height,
-        green.stride,
-        if g_bpc > 8 { 2 } else { 1 },
-        green.data.len(),
-    )?;
-    validate_plane_bounds(
-        blue.width,
-        blue.height,
-        blue.stride,
-        if b_bpc > 8 { 2 } else { 1 },
-        blue.data.len(),
-    )?;
+    let r_bpc = checked_plane_depth(red)?;
+    let g_bpc = checked_plane_depth(green)?;
+    let b_bpc = checked_plane_depth(blue)?;
     let mut output_u16 = r_bpc > 8 || g_bpc > 8 || b_bpc > 8;
     if let Some(alpha) = &planes.a {
         if alpha.width != red.width || alpha.height != red.height {
             return Err(heif_msg("HEIC planar alpha dimensions do not match RGB"));
         }
-        let a_bpc = alpha.bits_per_pixel.max(8);
-        validate_plane_bounds(
-            alpha.width,
-            alpha.height,
-            alpha.stride,
-            if a_bpc > 8 { 2 } else { 1 },
-            alpha.data.len(),
-        )?;
-        output_u16 |= a_bpc > 8;
+        output_u16 |= checked_plane_depth(alpha)? > 8;
     }
 
     let width = usize_from_u32(red.width);
@@ -568,7 +582,13 @@ fn extract_heif_planar_rgb(
                 }
             }
         }
-        Ok((PixelData::U16 { samples: out, channels }, has_alpha))
+        Ok((
+            PixelData::U16 {
+                samples: out,
+                channels,
+            },
+            has_alpha,
+        ))
     } else {
         let mut out = allocate_vec::<u8>(count, false)?;
         for row in 0..height {
@@ -582,7 +602,13 @@ fn extract_heif_planar_rgb(
                 }
             }
         }
-        Ok((PixelData::U8 { samples: out, channels }, has_alpha))
+        Ok((
+            PixelData::U8 {
+                samples: out,
+                channels,
+            },
+            has_alpha,
+        ))
     }
 }
 
@@ -632,7 +658,13 @@ fn extract_heif_interleaved_rgb(
                 out[row * width * channels + col] = scale_bpc_to_u16(raw, bpc);
             }
         }
-        Ok((PixelData::U16 { samples: out, channels }, channels == 4))
+        Ok((
+            PixelData::U16 {
+                samples: out,
+                channels,
+            },
+            channels == 4,
+        ))
     } else {
         let mut out = allocate_vec::<u8>(count, false)?;
         let row_bytes = width * channels;
@@ -642,7 +674,13 @@ fn extract_heif_interleaved_rgb(
             out[dst_start..dst_start + row_bytes]
                 .copy_from_slice(&inter.data[src_start..src_start + row_bytes]);
         }
-        Ok((PixelData::U8 { samples: out, channels }, channels == 4))
+        Ok((
+            PixelData::U8 {
+                samples: out,
+                channels,
+            },
+            channels == 4,
+        ))
     }
 }
 
@@ -832,7 +870,12 @@ fn decoded_output_spec(image: &Image) -> Result<(u32, u32, usize, u8), DecodeErr
                 RgbChroma::HdrRgbaLe | RgbChroma::HdrRgbaBe => (4, true),
                 RgbChroma::C444 => unreachable!(),
             };
-            Ok((inter.width, inter.height, channels, if is_16 { 16 } else { 8 }))
+            Ok((
+                inter.width,
+                inter.height,
+                channels,
+                if is_16 { 16 } else { 8 },
+            ))
         }
         _ => Err(heif_msg("unsupported HEIC decoded colorspace")),
     }
@@ -862,7 +905,9 @@ fn list_metadata_ids(handle: &ImageHandle, filter: [u8; 4]) -> Vec<u32> {
     if count <= 0 {
         return Vec::new();
     }
-    let capped = usize::try_from(count).unwrap_or(MAX_METADATA_BLOCKS).min(MAX_METADATA_BLOCKS);
+    let capped = usize::try_from(count)
+        .unwrap_or(MAX_METADATA_BLOCKS)
+        .min(MAX_METADATA_BLOCKS);
     let mut ids = Vec::new();
     if ids.try_reserve_exact(capped).is_err() {
         return Vec::new();
@@ -887,8 +932,8 @@ fn extract_metadata_blocks(
             continue;
         };
         *remaining_budget = remaining_budget.saturating_sub(raw.len());
-        let Some(tiff_offset) = strip_isobmff_exif_header(&raw)
-            .map(|tiff| raw.len().saturating_sub(tiff.len()))
+        let Some(tiff_offset) =
+            strip_isobmff_exif_header(&raw).map(|tiff| raw.len().saturating_sub(tiff.len()))
         else {
             continue;
         };
@@ -978,5 +1023,8 @@ fn heif_err(error: libheif_rs::HeifError) -> DecodeError {
 }
 
 fn heif_msg(message: &str) -> DecodeError {
-    DecodeError::Decoder(Box::new(io::Error::new(io::ErrorKind::InvalidData, message)))
+    DecodeError::Decoder(Box::new(io::Error::new(
+        io::ErrorKind::InvalidData,
+        message,
+    )))
 }

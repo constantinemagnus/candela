@@ -403,8 +403,11 @@ mod tests {
         let regular_jxl = dir.path().join("known.jxl");
 
         std::fs::write(&plain_txt, b"plain text file, not an image").unwrap();
-        std::fs::write(&extensionless_png, [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A])
-            .unwrap();
+        std::fs::write(
+            &extensionless_png,
+            [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A],
+        )
+        .unwrap();
         std::fs::write(&misnamed_gif, b"GIF89a\x01\x00\x01\x00").unwrap();
         std::fs::write(&regular_jxl, []).unwrap();
 

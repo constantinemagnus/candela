@@ -34,7 +34,8 @@ pub(super) fn decode(
 
     let (header, layer_kind) = select_first_displayable_layer(&meta)?;
     let width = u32::try_from(header.layer_size.width()).map_err(|_| DecodeError::SizeOverflow)?;
-    let height = u32::try_from(header.layer_size.height()).map_err(|_| DecodeError::SizeOverflow)?;
+    let height =
+        u32::try_from(header.layer_size.height()).map_err(|_| DecodeError::SizeOverflow)?;
 
     let (channels, alpha) = match layer_kind {
         ExrLayerChannels::Rgb { has_alpha: false } => (3_usize, AlphaMode::Opaque),
@@ -58,17 +59,18 @@ pub(super) fn decode(
         maximum_retained_bytes,
     )?;
 
-    let color = header.shared_attributes.chromaticities.map_or_else(
-        ColorSpec::linear_rec709,
-        |c| {
-            ColorSpec::linear_primaries(Primaries {
-                white: [f64::from(c.white.0), f64::from(c.white.1)],
-                red: [f64::from(c.red.0), f64::from(c.red.1)],
-                green: [f64::from(c.green.0), f64::from(c.green.1)],
-                blue: [f64::from(c.blue.0), f64::from(c.blue.1)],
-            })
-        },
-    );
+    let color =
+        header
+            .shared_attributes
+            .chromaticities
+            .map_or_else(ColorSpec::linear_rec709, |c| {
+                ColorSpec::linear_primaries(Primaries {
+                    white: [f64::from(c.white.0), f64::from(c.white.1)],
+                    red: [f64::from(c.red.0), f64::from(c.red.1)],
+                    green: [f64::from(c.green.0), f64::from(c.green.1)],
+                    blue: [f64::from(c.blue.0), f64::from(c.blue.1)],
+                })
+            });
 
     let linear_unit = match header.own_attributes.white_luminance {
         Some(nits) if nits.is_finite() && nits > 0.0 => LinearUnit {

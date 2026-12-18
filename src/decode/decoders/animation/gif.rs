@@ -5,7 +5,9 @@ use std::io::Cursor;
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
-use gif::{ColorOutput, DecodeOptions, Decoder, DecodingError, DisposalMethod, MemoryLimit, Repeat};
+use gif::{
+    ColorOutput, DecodeOptions, Decoder, DecodingError, DisposalMethod, MemoryLimit, Repeat,
+};
 
 use super::{
     AnimationFrame, AnimationInfo, LoopPolicy, check_memory_budget, clamp_gif_delay_cs,
@@ -13,8 +15,9 @@ use super::{
 };
 use crate::color::HDR_REFERENCE_WHITE_NITS;
 use crate::decode::decoders::pipeline::{
-    AlphaMode, ColorSpec, FrameColorConverter, Orientation, PixelSlice, Primaries, allocate_vec, canonical_to_rgba16f_bytes, checked_pixel_count,
-    downscale_canonical_rgba16f, pack_premultiplied, srgb_eotf_f32, validate_dimensions,
+    AlphaMode, ColorSpec, FrameColorConverter, Orientation, PixelSlice, Primaries, allocate_vec,
+    canonical_to_rgba16f_bytes, checked_pixel_count, downscale_canonical_rgba16f,
+    pack_premultiplied, srgb_eotf_f32, validate_dimensions,
 };
 use crate::decode::{CANONICAL_BYTES_PER_PIXEL, CanonicalPixel, DecodeError, DecodeLimits};
 use crate::units::{u64_from_usize, usize_from_u32};
@@ -247,7 +250,10 @@ impl GifAnimation {
             .ok_or(DecodeError::SizeOverflow)?;
         check_memory_budget(peak, self.limits.memory_ceiling_bytes)?;
         let remaining_limits = DecodeLimits {
-            memory_ceiling_bytes: self.limits.memory_ceiling_bytes.saturating_sub(live_retained),
+            memory_ceiling_bytes: self
+                .limits
+                .memory_ceiling_bytes
+                .saturating_sub(live_retained),
         };
 
         let pixels = if let Some(converter) = &self.icc_converter {
@@ -296,7 +302,8 @@ impl GifAnimation {
     }
 
     pub(super) fn rewind(&mut self) -> Result<(), DecodeError> {
-        self.decoder = create_gif_decoder(Arc::clone(&self.bytes), self.limits, self.decoder_budget)?;
+        self.decoder =
+            create_gif_decoder(Arc::clone(&self.bytes), self.limits, self.decoder_budget)?;
         self.canvas.fill(0);
         self.previous_backup.clear();
         self.pending_disposal = None;

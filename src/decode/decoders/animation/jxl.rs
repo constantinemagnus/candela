@@ -25,8 +25,8 @@ use crate::color::{
     SourceIntensityTarget, hlg_inverse_oetf, hlg_system_gamma, pq_eotf,
 };
 use crate::decode::decoders::pipeline::{
-    AlphaMode, allocate_vec, canonical_to_rgba16f_bytes, checked_pixel_count,
-    downscale_canonical_rgba16f, finite_alpha, input_range, PixelStats, measured_source_peak,
+    AlphaMode, PixelStats, allocate_vec, canonical_to_rgba16f_bytes, checked_pixel_count,
+    downscale_canonical_rgba16f, finite_alpha, input_range, measured_source_peak,
     pack_premultiplied, profile_error, profile_intent, supported_input_range, validate_dimensions,
 };
 use crate::decode::{CANONICAL_BYTES_PER_PIXEL, CanonicalPixel, DecodeError, DecodeLimits};
@@ -186,8 +186,7 @@ impl JxlColorConverter {
             bounded_below |= !support.below_zero;
             bounded_above |= !support.above_one;
         }
-        let clamp_to_nominal_range =
-            !source.float_samples && output_profile == embedded_profile;
+        let clamp_to_nominal_range = !source.float_samples && output_profile == embedded_profile;
 
         Ok(Self {
             transform,
@@ -314,7 +313,9 @@ impl JxlColorConverter {
                     ));
                 }
                 if let Some(transform) = &self.transform {
-                    transform.transform(&input, &mut output).map_err(profile_error)?;
+                    transform
+                        .transform(&input, &mut output)
+                        .map_err(profile_error)?;
                 } else {
                     output.copy_from_slice(&input);
                 }
@@ -489,8 +490,12 @@ impl JxlAnimationStream {
             usize_from_u32(self.width) * CANONICAL_BYTES_PER_PIXEL,
         )];
         let mut slice = &self.bytes[self.cursor..];
-        let complete_event =
-            advance(&mut self.decoder, &mut slice, Some(&mut buffers), self.limits)?;
+        let complete_event = advance(
+            &mut self.decoder,
+            &mut slice,
+            Some(&mut buffers),
+            self.limits,
+        )?;
         self.cursor = self.bytes.len().saturating_sub(slice.len());
 
         let has_more_frames = match complete_event {
@@ -603,7 +608,9 @@ fn jxl_conversion_scratch_bytes(
         .div_ceil(CHUNK_PIXELS)
         .min(rayon::current_num_threads())
         .max(1);
-    let floats_per_pixel = input_channels.checked_add(3).ok_or(DecodeError::SizeOverflow)?;
+    let floats_per_pixel = input_channels
+        .checked_add(3)
+        .ok_or(DecodeError::SizeOverflow)?;
     workers
         .checked_mul(chunk_pixels)
         .and_then(|n| n.checked_mul(floats_per_pixel))
@@ -634,10 +641,16 @@ pub(super) fn jxl_frame_budget(
             .ok_or(DecodeError::SizeOverflow)?;
         // `self.pixel_buf`, `scaled`, and the serialized output all coexist.
         frame_bytes
-            .checked_add(target_bytes.checked_mul(2).ok_or(DecodeError::SizeOverflow)?)
+            .checked_add(
+                target_bytes
+                    .checked_mul(2)
+                    .ok_or(DecodeError::SizeOverflow)?,
+            )
             .ok_or(DecodeError::SizeOverflow)?
     } else {
-        frame_bytes.checked_mul(2).ok_or(DecodeError::SizeOverflow)?
+        frame_bytes
+            .checked_mul(2)
+            .ok_or(DecodeError::SizeOverflow)?
     };
     Ok(convert_peak.max(output_peak))
 }

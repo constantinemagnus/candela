@@ -3,9 +3,7 @@ use std::io::Cursor;
 use moxcms::ColorProfile;
 use png::{BitDepth, ColorType as PngColorType, Encoder as PngEncoder};
 
-use super::{
-    ImageFormat, decode_file, decode_memory, decode_memory_with_rendition, detect_format,
-};
+use super::{ImageFormat, decode_file, decode_memory, decode_memory_with_rendition, detect_format};
 use crate::color::{HDR_REFERENCE_WHITE_NITS, PQ_PEAK_NITS, SourceDynamicRange, pq_oetf};
 use crate::decode::{
     DecodeError, DecodeLimits, DecodedImage, GainMapStatus, LinearUnit, MAX_FINITE_F16, Rendition,
@@ -125,12 +123,7 @@ fn zlib_stored(data: &[u8]) -> Vec<u8> {
     out
 }
 
-fn write_jpeg_headers(
-    out: &mut Vec<u8>,
-    width: u16,
-    height: u16,
-    app_segments: &[(u8, Vec<u8>)],
-) {
+fn write_jpeg_headers(out: &mut Vec<u8>, width: u16, height: u16, app_segments: &[(u8, Vec<u8>)]) {
     // SOI + Adobe APP14 (transform = 0 -> RGB so components decode without YCbCr rounding).
     out.extend_from_slice(&[0xFF, 0xD8, 0xFF, 0xEE, 0x00, 0x0E]);
     out.extend_from_slice(b"Adobe");
@@ -173,7 +166,10 @@ fn encode_solid_blocks_jpeg(
     block_rgb: &[[u8; 3]],
     app_segments: &[(u8, Vec<u8>)],
 ) -> Vec<u8> {
-    assert_eq!(block_rgb.len(), usize::from(blocks_x) * usize::from(blocks_y));
+    assert_eq!(
+        block_rgb.len(),
+        usize::from(blocks_x) * usize::from(blocks_y)
+    );
     let mut out = Vec::new();
     write_jpeg_headers(&mut out, blocks_x * 8, blocks_y * 8, app_segments);
 
@@ -193,18 +189,19 @@ fn encode_solid_blocks_jpeg(
     ];
     let mut bit_buf = 0_u32;
     let mut bit_count = 0_u8;
-    let push_bits = |bits: u16, len: u8, bit_buf: &mut u32, bit_count: &mut u8, dst: &mut Vec<u8>| {
-        *bit_buf = (*bit_buf << len) | u32::from(bits);
-        *bit_count += len;
-        while *bit_count >= 8 {
-            *bit_count -= 8;
-            let byte = ((*bit_buf >> *bit_count) & 0xFF) as u8;
-            dst.push(byte);
-            if byte == 0xFF {
-                dst.push(0x00);
+    let push_bits =
+        |bits: u16, len: u8, bit_buf: &mut u32, bit_count: &mut u8, dst: &mut Vec<u8>| {
+            *bit_buf = (*bit_buf << len) | u32::from(bits);
+            *bit_count += len;
+            while *bit_count >= 8 {
+                *bit_count -= 8;
+                let byte = ((*bit_buf >> *bit_count) & 0xFF) as u8;
+                dst.push(byte);
+                if byte == 0xFF {
+                    dst.push(0x00);
+                }
             }
-        }
-    };
+        };
     let mut prev_dc = [0_i32; 3];
     for rgb in block_rgb {
         for (c, &sample) in rgb.iter().enumerate() {
@@ -334,13 +331,20 @@ fn jpeg_exif_orientation_rotates_90_and_270_with_correct_corners() {
     let img_90 = decode_memory(&jpeg_90, limits()).expect("decode 90 CW JPEG");
     assert_eq!((img_90.width, img_90.height), (8, 16));
     assert_eq!(
-        img_90.metadata.exif.as_ref().and_then(|e| e.camera_make.as_deref()),
+        img_90
+            .metadata
+            .exif
+            .as_ref()
+            .and_then(|e| e.camera_make.as_deref()),
         Some("CamCo")
     );
     let top = coarse_pixel(&img_90, 4, 2);
     let bottom = coarse_pixel(&img_90, 4, 12);
     assert!(top[0] > 0.5 && top[2] < 0.05, "top should be red: {top:?}");
-    assert!(bottom[2] > 0.7 && bottom[0] < 0.1, "bottom should be blue: {bottom:?}");
+    assert!(
+        bottom[2] > 0.7 && bottom[0] < 0.1,
+        "bottom should be blue: {bottom:?}"
+    );
 
     // Orientation 8 (270° CW): 16x8 -> 8x16; right (blue) rotates to top, left (red) to bottom.
     let jpeg_270 = encode_solid_blocks_jpeg(2, 1, &blocks, &[make_app1(8)]);
@@ -349,7 +353,10 @@ fn jpeg_exif_orientation_rotates_90_and_270_with_correct_corners() {
     let top = coarse_pixel(&img_270, 4, 2);
     let bottom = coarse_pixel(&img_270, 4, 12);
     assert!(top[2] > 0.7 && top[0] < 0.1, "top should be blue: {top:?}");
-    assert!(bottom[0] > 0.5 && bottom[2] < 0.05, "bottom should be red: {bottom:?}");
+    assert!(
+        bottom[0] > 0.5 && bottom[2] < 0.05,
+        "bottom should be red: {bottom:?}"
+    );
 }
 
 #[test]
@@ -407,7 +414,9 @@ fn hdr_cicp_pq_png_beats_iccp_and_produces_expected_linear_nits() {
     clli_payload.extend_from_slice(&(1_000_u32 * 10_000).to_be_bytes());
     clli_payload.extend_from_slice(&(400_u32 * 10_000).to_be_bytes());
     let mut mdcv_payload = Vec::with_capacity(24);
-    for coord in [35_400_u16, 14_600, 8_500, 39_850, 6_550, 2_300, 15_635, 16_450] {
+    for coord in [
+        35_400_u16, 14_600, 8_500, 39_850, 6_550, 2_300, 15_635, 16_450,
+    ] {
         mdcv_payload.extend_from_slice(&coord.to_be_bytes());
     }
     mdcv_payload.extend_from_slice(&(4_000_u32 * 10_000).to_be_bytes());
@@ -511,7 +520,10 @@ fn linear_exr_handles_highlights_rec709_conversion_associated_alpha_and_nan_safe
 
     // Pixel 2 & 3: finite canonical samples after NaN/Inf/negative input.
     let p2 = canonical_pixel(&decoded, 2, 0);
-    assert!(p2.iter().all(|v| v.is_finite()), "sanitized pixel 2: {p2:?}");
+    assert!(
+        p2.iter().all(|v| v.is_finite()),
+        "sanitized pixel 2: {p2:?}"
+    );
     let p3 = canonical_pixel(&decoded, 3, 0);
     assert!(p3.iter().all(|v| v.is_finite()), "negative pixel 3: {p3:?}");
 }
@@ -542,7 +554,7 @@ fn radiance_hdr_applies_exposure_and_detects_linear_hdr_highlights() {
 }
 
 #[test]
-fn webp_tiff_and_qoi_handle_grayscale_alpha_modes_and_linear_flags() {
+fn webp_decodes_lossless_rgba() {
     // 1. WebP RGBA (lossless).
     let mut webp_bytes = Vec::new();
     let webp_pixels = [255_u8, 255, 255, 128, 0, 0, 0, 255];
@@ -554,9 +566,22 @@ fn webp_tiff_and_qoi_handle_grayscale_alpha_modes_and_linear_flags() {
     let wp0_coarse = coarse_pixel(&webp, 0, 0);
     let wp0_canon = canonical_pixel(&webp, 0, 0);
     assert_near(wp0_coarse[0], 1.0, 1.0e-3, "WebP straight coarse R");
-    assert_near(wp0_coarse[3], 128.0 / 255.0, 2.0e-3, "WebP straight coarse A");
-    assert_near(wp0_canon[0], 128.0 / 255.0, 3.0e-3, "WebP premult canonical R");
+    assert_near(
+        wp0_coarse[3],
+        128.0 / 255.0,
+        2.0e-3,
+        "WebP straight coarse A",
+    );
+    assert_near(
+        wp0_canon[0],
+        128.0 / 255.0,
+        3.0e-3,
+        "WebP premult canonical R",
+    );
+}
 
+#[test]
+fn tiff_decodes_grayscale_and_alpha_modes() {
     // 2. TIFF grayscale 8-bit.
     let mut tiff_gray_bytes = Vec::new();
     {
@@ -567,8 +592,18 @@ fn webp_tiff_and_qoi_handle_grayscale_alpha_modes_and_linear_flags() {
     }
     let tiff_gray = decode_memory(&tiff_gray_bytes, limits()).expect("decode gray TIFF");
     assert_eq!((tiff_gray.width, tiff_gray.height), (2, 1));
-    assert_near(coarse_pixel(&tiff_gray, 0, 0)[0], 1.0, 1.0e-4, "TIFF gray white");
-    assert_near(coarse_pixel(&tiff_gray, 1, 0)[0], 0.0, 1.0e-4, "TIFF gray black");
+    assert_near(
+        coarse_pixel(&tiff_gray, 0, 0)[0],
+        1.0,
+        1.0e-4,
+        "TIFF gray white",
+    );
+    assert_near(
+        coarse_pixel(&tiff_gray, 1, 0)[0],
+        0.0,
+        1.0e-4,
+        "TIFF gray black",
+    );
 
     // 3. TIFF RGBA with ExtraSamples = 1 (Associated) vs 2 (Unassociated).
     // Pixel: sRGB ~50% premultiplied white (128, 128, 128, 128) vs straight white (255, 255, 255, 128).
@@ -590,11 +625,34 @@ fn webp_tiff_and_qoi_handle_grayscale_alpha_modes_and_linear_flags() {
     let tiff_straight = decode_memory(&encode_tiff_rgba(2, [255, 255, 255, 128]), limits())
         .expect("decode straight-alpha TIFF");
     // Both represent straight white (1.0) at ~50% alpha: coarse must be ~1.0, canonical ~0.5.
-    assert_near(coarse_pixel(&tiff_assoc, 0, 0)[0], 1.0, 1.0e-2, "TIFF assoc coarse R");
-    assert_near(canonical_pixel(&tiff_assoc, 0, 0)[0], 0.5, 2.0e-2, "TIFF assoc canonical R");
-    assert_near(coarse_pixel(&tiff_straight, 0, 0)[0], 1.0, 1.0e-2, "TIFF straight coarse R");
-    assert_near(canonical_pixel(&tiff_straight, 0, 0)[0], 0.5, 2.0e-2, "TIFF straight canonical R");
+    assert_near(
+        coarse_pixel(&tiff_assoc, 0, 0)[0],
+        1.0,
+        1.0e-2,
+        "TIFF assoc coarse R",
+    );
+    assert_near(
+        canonical_pixel(&tiff_assoc, 0, 0)[0],
+        0.5,
+        2.0e-2,
+        "TIFF assoc canonical R",
+    );
+    assert_near(
+        coarse_pixel(&tiff_straight, 0, 0)[0],
+        1.0,
+        1.0e-2,
+        "TIFF straight coarse R",
+    );
+    assert_near(
+        canonical_pixel(&tiff_straight, 0, 0)[0],
+        0.5,
+        2.0e-2,
+        "TIFF straight canonical R",
+    );
+}
 
+#[test]
+fn qoi_distinguishes_srgb_and_linear() {
     // 4. QOI sRGB vs Linear flags.
     let qoi_srgb_bytes = qoi::Encoder::new(&[128_u8, 128, 128], 1, 1)
         .expect("QOI sRGB encoder")
@@ -603,7 +661,12 @@ fn webp_tiff_and_qoi_handle_grayscale_alpha_modes_and_linear_flags() {
         .expect("encode QOI sRGB");
     let qoi_srgb = decode_memory(&qoi_srgb_bytes, limits()).expect("decode QOI sRGB");
     assert_eq!(qoi_srgb.source_dynamic_range, SourceDynamicRange::Sdr);
-    assert_near(coarse_pixel(&qoi_srgb, 0, 0)[0], 0.2159, 2.0e-3, "QOI sRGB mid-gray");
+    assert_near(
+        coarse_pixel(&qoi_srgb, 0, 0)[0],
+        0.2159,
+        2.0e-3,
+        "QOI sRGB mid-gray",
+    );
 
     let qoi_linear_bytes = qoi::Encoder::new(&[128_u8, 128, 128, 128], 1, 1)
         .expect("QOI Linear encoder")
@@ -644,7 +707,6 @@ fn preallocation_memory_limits_reject_oversized_headers() {
         "expected memory limit error, got {result:?}"
     );
 }
-
 
 // ---------------------------------------------------------------------------
 // Phase 2 tests: Ultra HDR JPEG, AVIF, and HEIC / Apple HDR gain maps
@@ -947,13 +1009,11 @@ fn ultrahdr_legacy_hdrgm_xmp_jpeg_supports_sdr_and_hdr_renditions() {
 
 // 4x4 10-bit 4:4:4 BT.2020 PQ limited range: Y=768, U=512, V=512.
 const AV1_PQ_10BIT_LIM: &[u8] = &[
-    18, 0, 10, 8, 56, 4, 125, 188, 36, 64, 36, 64, 50, 10, 16, 0, 0, 0, 15, 248, 142, 152, 63,
-    192,
+    18, 0, 10, 8, 56, 4, 125, 188, 36, 64, 36, 64, 50, 10, 16, 0, 0, 0, 15, 248, 142, 152, 63, 192,
 ];
 // 4x4 10-bit 4:4:4 BT.2020 PQ full range: Y=768, U=512, V=512.
 const AV1_PQ_10BIT_FULL: &[u8] = &[
-    18, 0, 10, 8, 56, 4, 125, 188, 36, 64, 38, 64, 50, 10, 16, 0, 0, 0, 15, 248, 142, 152, 63,
-    192,
+    18, 0, 10, 8, 56, 4, 125, 188, 36, 64, 38, 64, 50, 10, 16, 0, 0, 0, 15, 248, 142, 152, 63, 192,
 ];
 // 4x4 10-bit 4:4:4 BT.2020 HLG full range: Y=800, U=512, V=512.
 const AV1_HLG_10BIT_FULL: &[u8] = &[
@@ -1259,7 +1319,12 @@ fn avif_10bit_pq_hlg_cicp_fallback_and_yuv_range() {
     let hlg = decode_memory(&b_hlg.build(), limits()).expect("decode 10-bit HLG AVIF");
     assert_eq!(hlg.source_dynamic_range, SourceDynamicRange::Hlg);
     assert!(hlg.hdr_source);
-    assert_near(coarse_pixel(&hlg, 0, 0)[0], 1.2186, 0.02, "10-bit HLG full Y=800");
+    assert_near(
+        coarse_pixel(&hlg, 0, 0)[0],
+        1.2186,
+        0.02,
+        "10-bit HLG full Y=800",
+    );
     assert_near_f64(hlg.source_peak.nits(), 247.37, 2.5, "10-bit HLG peak nits");
 }
 
@@ -1283,8 +1348,14 @@ fn avif_grid_tile_crop_to_ispe() {
     assert_eq!((decoded.width, decoded.height), (6, 3));
     let left = coarse_pixel(&decoded, 0, 0);
     let right = coarse_pixel(&decoded, 5, 2);
-    assert!(left[0] > 0.5 && left[1] < 0.2, "left tile should be red: {left:?}");
-    assert!(right[1] > 0.5 && right[0] < 0.4, "right tile should be green: {right:?}");
+    assert!(
+        left[0] > 0.5 && left[1] < 0.2,
+        "left tile should be red: {left:?}"
+    );
+    assert!(
+        right[1] > 0.5 && right[0] < 0.4,
+        "right tile should be green: {right:?}"
+    );
 }
 
 #[test]
@@ -1302,13 +1373,22 @@ fn avif_irot_imir_ipma_order_and_ignores_exif_orientation() {
     let p_ispe = b_a.add_prop(box_ispe(4, 2));
     let p_irot = b_a.add_prop(box_irot(1));
     let p_imir = b_a.add_prop(box_imir(0));
-    b_a.add_item(1, *b"av01", AV1_QUADRANTS_4X2.to_vec(), vec![p_ispe, p_irot, p_imir]);
+    b_a.add_item(
+        1,
+        *b"av01",
+        AV1_QUADRANTS_4X2.to_vec(),
+        vec![p_ispe, p_irot, p_imir],
+    );
     b_a.add_item(2, *b"Exif", exif_item.clone(), vec![]);
     b_a.add_iref(*b"cdsc", 2, vec![1]);
     let img_a = decode_memory(&b_a.build(), limits()).expect("decode AVIF irot->imir");
     assert_eq!((img_a.width, img_a.height), (2, 4));
     assert_eq!(
-        img_a.metadata.exif.as_ref().and_then(|e| e.camera_make.as_deref()),
+        img_a
+            .metadata
+            .exif
+            .as_ref()
+            .and_then(|e| e.camera_make.as_deref()),
         Some("AvifCam")
     );
     let top_left_a = coarse_pixel(&img_a, 0, 0);
@@ -1329,7 +1409,12 @@ fn avif_irot_imir_ipma_order_and_ignores_exif_orientation() {
     let p_ispe = b_b.add_prop(box_ispe(4, 2));
     let p_imir = b_b.add_prop(box_imir(0));
     let p_irot = b_b.add_prop(box_irot(1));
-    b_b.add_item(1, *b"av01", AV1_QUADRANTS_4X2.to_vec(), vec![p_ispe, p_imir, p_irot]);
+    b_b.add_item(
+        1,
+        *b"av01",
+        AV1_QUADRANTS_4X2.to_vec(),
+        vec![p_ispe, p_imir, p_irot],
+    );
     b_b.add_item(2, *b"Exif", exif_item, vec![]);
     b_b.add_iref(*b"cdsc", 2, vec![1]);
     let img_b = decode_memory(&b_b.build(), limits()).expect("decode AVIF imir->irot");
@@ -1358,7 +1443,12 @@ fn avif_alpha_straight_and_premultiplied() {
         let p_ispe = b.add_prop(box_ispe(4, 2));
         let p_auxc = b.add_prop(box_auxc(super::isobmff::ALPHA_AUX_URN));
         b.add_item(1, *b"av01", AV1_ALPHA_4X2_HALF.to_vec(), vec![p_ispe]);
-        b.add_item(2, *b"av01", AV1_ALPHA_4X2_HALF.to_vec(), vec![p_ispe, p_auxc]);
+        b.add_item(
+            2,
+            *b"av01",
+            AV1_ALPHA_4X2_HALF.to_vec(),
+            vec![p_ispe, p_auxc],
+        );
         b.add_iref(*b"auxl", 2, vec![1]);
         if premultiplied {
             b.add_iref(*b"prem", 1, vec![2]);
@@ -1367,9 +1457,24 @@ fn avif_alpha_straight_and_premultiplied() {
     };
 
     let straight = build_with_alpha(false);
-    assert_near(coarse_pixel(&straight, 0, 0)[0], 0.2159, 0.02, "AVIF straight coarse Y");
-    assert_near(coarse_pixel(&straight, 0, 0)[3], 0.5020, 0.02, "AVIF straight alpha");
-    assert_near(canonical_pixel(&straight, 0, 0)[0], 0.1084, 0.02, "AVIF straight canonical Y");
+    assert_near(
+        coarse_pixel(&straight, 0, 0)[0],
+        0.2159,
+        0.02,
+        "AVIF straight coarse Y",
+    );
+    assert_near(
+        coarse_pixel(&straight, 0, 0)[3],
+        0.5020,
+        0.02,
+        "AVIF straight alpha",
+    );
+    assert_near(
+        canonical_pixel(&straight, 0, 0)[0],
+        0.1084,
+        0.02,
+        "AVIF straight canonical Y",
+    );
 
     let premult = build_with_alpha(true);
     let p_coarse = coarse_pixel(&premult, 0, 0);
@@ -1490,27 +1595,28 @@ fn apple_hdr_linear_gain_map_equation_and_headroom_parsers() {
     );
 
     // 2. Apple MakerNote IFD tags 33 & 48 parsing and piecewise stops formula.
-    let build_apple_makernote = |m33_num: i32, m33_den: i32, m48_num: i32, m48_den: i32| -> Vec<u8> {
-        let mut mn = b"Apple iOS\0\x00\x01MM".to_vec();
-        mn.extend_from_slice(&2_u16.to_be_bytes()); // 2 entries
-        let val_offset_33 = 16_u32 + 2 * 12;
-        let val_offset_48 = val_offset_33 + 8;
-        // Tag 33 (SRATIONAL = 10)
-        mn.extend_from_slice(&33_u16.to_be_bytes());
-        mn.extend_from_slice(&10_u16.to_be_bytes());
-        mn.extend_from_slice(&1_u32.to_be_bytes());
-        mn.extend_from_slice(&val_offset_33.to_be_bytes());
-        // Tag 48 (SRATIONAL = 10)
-        mn.extend_from_slice(&48_u16.to_be_bytes());
-        mn.extend_from_slice(&10_u16.to_be_bytes());
-        mn.extend_from_slice(&1_u32.to_be_bytes());
-        mn.extend_from_slice(&val_offset_48.to_be_bytes());
-        mn.extend_from_slice(&m33_num.to_be_bytes());
-        mn.extend_from_slice(&m33_den.to_be_bytes());
-        mn.extend_from_slice(&m48_num.to_be_bytes());
-        mn.extend_from_slice(&m48_den.to_be_bytes());
-        mn
-    };
+    let build_apple_makernote =
+        |m33_num: i32, m33_den: i32, m48_num: i32, m48_den: i32| -> Vec<u8> {
+            let mut mn = b"Apple iOS\0\x00\x01MM".to_vec();
+            mn.extend_from_slice(&2_u16.to_be_bytes()); // 2 entries
+            let val_offset_33 = 16_u32 + 2 * 12;
+            let val_offset_48 = val_offset_33 + 8;
+            // Tag 33 (SRATIONAL = 10)
+            mn.extend_from_slice(&33_u16.to_be_bytes());
+            mn.extend_from_slice(&10_u16.to_be_bytes());
+            mn.extend_from_slice(&1_u32.to_be_bytes());
+            mn.extend_from_slice(&val_offset_33.to_be_bytes());
+            // Tag 48 (SRATIONAL = 10)
+            mn.extend_from_slice(&48_u16.to_be_bytes());
+            mn.extend_from_slice(&10_u16.to_be_bytes());
+            mn.extend_from_slice(&1_u32.to_be_bytes());
+            mn.extend_from_slice(&val_offset_48.to_be_bytes());
+            mn.extend_from_slice(&m33_num.to_be_bytes());
+            mn.extend_from_slice(&m33_den.to_be_bytes());
+            mn.extend_from_slice(&m48_num.to_be_bytes());
+            mn.extend_from_slice(&m48_den.to_be_bytes());
+            mn
+        };
     // maker33 >= 1.0, maker48 = 0.0 -> stops = 3.0 -> headroom = 2^3 = 8.0.
     let mn_high = build_apple_makernote(2, 1, 0, 1);
     assert_near(
@@ -1745,10 +1851,8 @@ fn exr_cie_xyz_matches_rec709_and_preserves_emissive_associated_alpha() {
     // 2. Linear associated-alpha emissive pixel (alpha == 0, RGB > 0) and
     // small-alpha bright pixel (R = 2.0, alpha = 1e-4) stay preserved in
     // canonical RGBA16F without darkening or zeroing.
-    let emissive_pixels: [(f32, f32, f32, f32); 2] = [
-        (3.0, 3.0, 3.0, 0.0),
-        (2.0, 2.0, 2.0, 1.0e-4),
-    ];
+    let emissive_pixels: [(f32, f32, f32, f32); 2] =
+        [(3.0, 3.0, 3.0, 0.0), (2.0, 2.0, 2.0, 1.0e-4)];
     let emissive_layer = Layer::new(
         (2, 1),
         LayerAttributes::named("main"),
@@ -1766,11 +1870,19 @@ fn exr_cie_xyz_matches_rec709_and_preserves_emissive_associated_alpha() {
     assert_near(c0[0], 3.0, 0.02, "emissive canonical R preserved");
     assert_near(c0[3], 0.0, 1.0e-4, "emissive canonical A == 0");
     let p0 = coarse_pixel(&decoded, 0, 0);
-    assert!(p0.iter().all(|v| v.is_finite()), "emissive coarse pixel finite");
+    assert!(
+        p0.iter().all(|v| v.is_finite()),
+        "emissive coarse pixel finite"
+    );
     assert_near(p0[3], 0.0, 1.0e-4, "emissive coarse A == 0");
 
     let c1 = canonical_pixel(&decoded, 1, 0);
-    assert_near(c1[0], 2.0, 0.02, "small-alpha bright canonical R not darkened");
+    assert_near(
+        c1[0],
+        2.0,
+        0.02,
+        "small-alpha bright canonical R not darkened",
+    );
 }
 
 #[test]
@@ -1949,9 +2061,18 @@ fn avif_rotated_tmap_preserves_miaf_orientation_and_gain_map_alignment() {
     let tl = coarse_pixel(&hdr, 0, 0);
     let tr = coarse_pixel(&hdr, 1, 0);
     let bl = coarse_pixel(&hdr, 0, 3);
-    assert!(tl[2] > 1.5 && tl[0] < 0.2, "rotated tmap TL should be boosted blue: {tl:?}");
-    assert!(tr[0] > 1.2 && tr[2] < 0.2, "rotated tmap TR should be boosted red: {tr:?}");
-    assert!(bl[0] > 1.8 && bl[1] > 1.8 && bl[2] > 1.8, "rotated tmap BL should be boosted white: {bl:?}");
+    assert!(
+        tl[2] > 1.5 && tl[0] < 0.2,
+        "rotated tmap TL should be boosted blue: {tl:?}"
+    );
+    assert!(
+        tr[0] > 1.2 && tr[2] < 0.2,
+        "rotated tmap TR should be boosted red: {tr:?}"
+    );
+    assert!(
+        bl[0] > 1.8 && bl[1] > 1.8 && bl[2] > 1.8,
+        "rotated tmap BL should be boosted white: {bl:?}"
+    );
 }
 
 #[test]
@@ -1975,11 +2096,26 @@ fn png_16bit_narrow_range_cicp_pq_maps_legal_bounds_accurately() {
     );
     let decoded = decode_memory(&png_bytes, limits()).expect("decode 16-bit narrow PQ PNG");
     assert_eq!(decoded.source_dynamic_range, SourceDynamicRange::Pq);
-    assert_near_f64(decoded.intensity_target.nits(), 10_000.0, 1.0, "unified PQ fallback");
+    assert_near_f64(
+        decoded.intensity_target.nits(),
+        10_000.0,
+        1.0,
+        "unified PQ fallback",
+    );
     let peak_px = coarse_pixel(&decoded, 0, 0);
     let black_px = coarse_pixel(&decoded, 1, 0);
-    assert_near(peak_px[0], 49.261, 0.05, "16-bit narrow PQ peak maps to 10,000 nits");
-    assert_near(black_px[0], 0.0, 1.0e-4, "16-bit narrow PQ black maps to 0.0");
+    assert_near(
+        peak_px[0],
+        49.261,
+        0.05,
+        "16-bit narrow PQ peak maps to 10,000 nits",
+    );
+    assert_near(
+        black_px[0],
+        0.0,
+        1.0e-4,
+        "16-bit narrow PQ black maps to 0.0",
+    );
 }
 
 #[test]
@@ -2006,8 +2142,18 @@ fn hlg_uses_mdcv_not_clli_for_ootf_display_peak() {
     let avif = decode_memory(&b.build(), limits()).expect("decode HLG AVIF with low cLLi");
     assert_eq!(avif.source_dynamic_range, SourceDynamicRange::Hlg);
     assert!(avif.hdr_source);
-    assert_near_f64(avif.intensity_target.nits(), 1_000.0, 0.5, "HLG AVIF uses mDCv");
-    assert_near(coarse_pixel(&avif, 0, 0)[0], 1.2186, 0.02, "HLG AVIF 1000-nit OOTF");
+    assert_near_f64(
+        avif.intensity_target.nits(),
+        1_000.0,
+        0.5,
+        "HLG AVIF uses mDCv",
+    );
+    assert_near(
+        coarse_pixel(&avif, 0, 0)[0],
+        1.2186,
+        0.02,
+        "HLG AVIF 1000-nit OOTF",
+    );
 
     // 2. PNG HLG with low cLLI (150 nits) and NO mDCV: must fall back to 1000 nits, never cLLI.
     let mut png_clli = Vec::new();
@@ -2029,8 +2175,18 @@ fn hlg_uses_mdcv_not_clli_for_ootf_display_peak() {
     let png = decode_memory(&png_bytes, limits()).expect("decode HLG PNG with low cLLi");
     assert_eq!(png.source_dynamic_range, SourceDynamicRange::Hlg);
     assert!(png.hdr_source);
-    assert_near_f64(png.intensity_target.nits(), 1_000.0, 0.5, "HLG PNG ignores cLLi");
-    assert_near(coarse_pixel(&png, 0, 0)[0], 1.0052, 0.02, "HLG PNG 1000-nit OOTF");
+    assert_near_f64(
+        png.intensity_target.nits(),
+        1_000.0,
+        0.5,
+        "HLG PNG ignores cLLi",
+    );
+    assert_near(
+        coarse_pixel(&png, 0, 0)[0],
+        1.0052,
+        0.02,
+        "HLG PNG 1000-nit OOTF",
+    );
 }
 
 #[test]
@@ -2075,9 +2231,22 @@ fn gain_map_hdr_base_to_lower_hdr_alternate_and_f16_clamp() {
     // Requesting Rendition::Sdr reconstructs the lower-headroom HDR alternate: 8 * 2^(-2) = 2.0 (406 nits).
     let alt = finalize(make_hdr_base(), limits(), None, &|| Rendition::Sdr)
         .expect("decode HDR-base to lower-HDR-alternate");
-    assert!(alt.hdr_source, "alternate_headroom=1.0 must remain hdr_source");
-    assert_near(coarse_pixel(&alt, 0, 0)[0], 2.0, 0.02, "reconstructed lower HDR alternate");
-    assert_near_f64(alt.source_peak.nits(), 406.0, 2.0, "reconstructed lower HDR peak");
+    assert!(
+        alt.hdr_source,
+        "alternate_headroom=1.0 must remain hdr_source"
+    );
+    assert_near(
+        coarse_pixel(&alt, 0, 0)[0],
+        2.0,
+        0.02,
+        "reconstructed lower HDR alternate",
+    );
+    assert_near_f64(
+        alt.source_peak.nits(),
+        406.0,
+        2.0,
+        "reconstructed lower HDR peak",
+    );
 
     // 2. Extreme gain_max (30 stops) must clamp to MAX_FINITE_F16 instead of NonFiniteOutput.
     let extreme_raw = RawImage {
@@ -2112,7 +2281,11 @@ fn gain_map_hdr_base_to_lower_hdr_alternate_and_f16_clamp() {
     };
     let clamped = finalize(extreme_raw, limits(), None, &|| Rendition::Hdr)
         .expect("extreme gain map must clamp cleanly to MAX_FINITE_F16");
-    assert!(canonical_pixel(&clamped, 0, 0).iter().all(|v| v.is_finite()));
+    assert!(
+        canonical_pixel(&clamped, 0, 0)
+            .iter()
+            .all(|v| v.is_finite())
+    );
 }
 
 #[test]
@@ -2125,7 +2298,9 @@ fn gain_map_icc_linear_twin_preserves_negative_and_custom_xmp_prefix() {
 
     // Linear-twin ICC with `use_base_color_space == false` (Display P3 base -> sRGB alt ICC)
     // must preserve negative out-of-gamut channels rather than clipping to 0.
-    let p3_icc = ColorProfile::new_display_p3().encode().expect("encode P3 ICC");
+    let p3_icc = ColorProfile::new_display_p3()
+        .encode()
+        .expect("encode P3 ICC");
     let srgb_icc = ColorProfile::new_srgb().encode().expect("encode sRGB ICC");
     let wide_to_narrow_raw = RawImage {
         width: 1,
@@ -2207,8 +2382,8 @@ fn exif_orientations_2_3_4_5_7_place_corners_correctly() {
         height: 2,
         pixels: PixelData::F32 {
             samples: vec![
-                1.0, 0.0, 0.0, 2.0, 0.0, 0.0, 3.0, 0.0, 0.0,
-                4.0, 0.0, 0.0, 5.0, 0.0, 0.0, 6.0, 0.0, 0.0,
+                1.0, 0.0, 0.0, 2.0, 0.0, 0.0, 3.0, 0.0, 0.0, 4.0, 0.0, 0.0, 5.0, 0.0, 0.0, 6.0,
+                0.0, 0.0,
             ],
             channels: 3,
         },
@@ -2237,11 +2412,20 @@ fn exif_orientations_2_3_4_5_7_place_corners_correctly() {
         let orient = Orientation::from_exif(exif_val);
         let decoded = finalize(make_grid(orient), limits(), None, &|| Rendition::Hdr)
             .expect("decode oriented grid");
-        assert_eq!((decoded.width, decoded.height), (exp_w, exp_h), "EXIF {exif_val} dims");
+        assert_eq!(
+            (decoded.width, decoded.height),
+            (exp_w, exp_h),
+            "EXIF {exif_val} dims"
+        );
         assert_near(coarse_pixel(&decoded, 0, 0)[0], tl, 1.0e-3, "TL");
         assert_near(coarse_pixel(&decoded, exp_w - 1, 0)[0], tr, 1.0e-3, "TR");
         assert_near(coarse_pixel(&decoded, 0, exp_h - 1)[0], bl, 1.0e-3, "BL");
-        assert_near(coarse_pixel(&decoded, exp_w - 1, exp_h - 1)[0], br, 1.0e-3, "BR");
+        assert_near(
+            coarse_pixel(&decoded, exp_w - 1, exp_h - 1)[0],
+            br,
+            1.0e-3,
+            "BR",
+        );
         assert_eq!(orient.then(orient.inverse()), Orientation::Identity);
     }
 }
@@ -2356,7 +2540,12 @@ fn ultrahdr_mpf_skips_thumbnail_before_gain_map() {
             headroom_stops
         }) if (headroom_stops - 2.0).abs() < 1.0e-4
     ));
-    assert_near(coarse_pixel(&hdr, 0, 0)[0], 4.0, 0.15, "selected Entry 2 gain map (4x)");
+    assert_near(
+        coarse_pixel(&hdr, 0, 0)[0],
+        4.0,
+        0.15,
+        "selected Entry 2 gain map (4x)",
+    );
 }
 
 // ============================================================================
@@ -2376,10 +2565,7 @@ fn jxr_scrgb_hdr_f16_preserves_80nit_scale_highlights_and_negative_wide_gamut() 
     //                                 (clamping -0.25 before matrix would give R=0.12977)
     //   (3, 0): (0.0, 0.0, 0.0)    -> black
     let f16_pixels: Vec<u16> = [
-        1.0_f32, 1.0, 1.0,
-        5.0, 5.0, 5.0,
-        -0.25, 1.0, 0.0,
-        0.0, 0.0, 0.0,
+        1.0_f32, 1.0, 1.0, 5.0, 5.0, 5.0, -0.25, 1.0, 0.0, 0.0, 0.0, 0.0,
     ]
     .into_iter()
     .map(|v| half::f16::from_f32(v).to_bits())
@@ -2392,7 +2578,8 @@ fn jxr_scrgb_hdr_f16_preserves_80nit_scale_highlights_and_negative_wide_gamut() 
         SourceSamples::F16(&f16_pixels),
     )
     .expect("valid JXR F16 source");
-    let encoded = jxr::encode(&source, &EncodeRequest::lossless()).expect("encode lossless F16 JXR");
+    let encoded =
+        jxr::encode(&source, &EncodeRequest::lossless()).expect("encode lossless F16 JXR");
     assert_eq!(detect_format(&encoded, None), Some(ImageFormat::Jxr));
 
     let decoded = decode_memory(&encoded, limits()).expect("decode JXR scRGB F16");
@@ -2420,9 +2607,24 @@ fn jxr_scrgb_hdr_f16_preserves_80nit_scale_highlights_and_negative_wide_gamut() 
     assert_near(p1[2], 1.970_44, 0.01, "400-nit HDR highlight B");
 
     let p2 = coarse_pixel(&decoded, 2, 0);
-    assert_near(p2[0], 0.067_95, 0.002, "wide-gamut negative R post-matrix R");
-    assert_near(p2[1], 0.355_57, 0.002, "wide-gamut negative R post-matrix G");
-    assert_near(p2[2], 0.033_07, 0.002, "wide-gamut negative R post-matrix B");
+    assert_near(
+        p2[0],
+        0.067_95,
+        0.002,
+        "wide-gamut negative R post-matrix R",
+    );
+    assert_near(
+        p2[1],
+        0.355_57,
+        0.002,
+        "wide-gamut negative R post-matrix G",
+    );
+    assert_near(
+        p2[2],
+        0.033_07,
+        0.002,
+        "wide-gamut negative R post-matrix B",
+    );
 }
 
 #[test]
@@ -2438,7 +2640,8 @@ fn jxr_scrgb_f32_overflow_and_non_finite_safety() {
         SourceSamples::F32(&f32_pixels),
     )
     .expect("valid JXR F32 source");
-    let encoded = jxr::encode(&source, &EncodeRequest::lossless()).expect("encode lossless F32 JXR");
+    let encoded =
+        jxr::encode(&source, &EncodeRequest::lossless()).expect("encode lossless F32 JXR");
     let decoded = decode_memory(&encoded, limits()).expect("decode JXR scRGB F32");
 
     let extreme = canonical_pixel(&decoded, 0, 0);
@@ -2482,8 +2685,8 @@ fn jxr_scrgb_f32_overflow_and_non_finite_safety() {
         clamp_to_nominal_range: false,
         gain_map: None,
     };
-    let sanitized =
-        super::pipeline::finalize(raw, limits(), None, &|| Rendition::Hdr).expect("sanitize NaN/Inf");
+    let sanitized = super::pipeline::finalize(raw, limits(), None, &|| Rendition::Hdr)
+        .expect("sanitize NaN/Inf");
     for x in 0..2 {
         let px = canonical_pixel(&sanitized, x, 0);
         for value in px {
@@ -2584,7 +2787,14 @@ fn gif_composites_offset_frame_1_and_transparency_onto_logical_canvas() {
     assert_near(blue[3], 1.0, 1.0e-5, "GIF blue A");
 }
 
-fn build_bmp(width: i32, height: i32, bpp: u16, compression: u32, extra_dib: &[u8], pixels: &[u8]) -> Vec<u8> {
+fn build_bmp(
+    width: i32,
+    height: i32,
+    bpp: u16,
+    compression: u32,
+    extra_dib: &[u8],
+    pixels: &[u8],
+) -> Vec<u8> {
     let dib_size = u32::try_from(40 + extra_dib.len()).expect("dib size fits u32");
     let pixel_offset = 14 + dib_size;
     let file_size = pixel_offset + u32::try_from(pixels.len()).expect("pixel len fits u32");
@@ -2621,8 +2831,18 @@ fn bmp_handles_bottom_up_top_down_alpha_and_rle8() {
     let bmp_bu = build_bmp(2, 2, 24, 0, &[], &pixels_24);
     assert_eq!(detect_format(&bmp_bu, None), Some(ImageFormat::Bmp));
     let dec_bu = decode_memory(&bmp_bu, limits()).expect("decode bottom-up 24-bit BMP");
-    assert_near(coarse_pixel(&dec_bu, 0, 0)[0], 0.6274, 0.005, "BMP top-left red");
-    assert_near(coarse_pixel(&dec_bu, 0, 1)[2], 0.8956, 0.005, "BMP bottom-left blue");
+    assert_near(
+        coarse_pixel(&dec_bu, 0, 0)[0],
+        0.6274,
+        0.005,
+        "BMP top-left red",
+    );
+    assert_near(
+        coarse_pixel(&dec_bu, 0, 1)[2],
+        0.8956,
+        0.005,
+        "BMP bottom-left blue",
+    );
 
     // 2. Top-down 2x1 32-bit BMP (height = -1) with straight alpha (BGRA).
     // Pixel 0: white @ 50.2% alpha (128/255 = 0.50196), Pixel 1: fully transparent.
@@ -2669,8 +2889,18 @@ fn bmp_handles_bottom_up_top_down_alpha_and_rle8() {
     rle_bmp.extend_from_slice(&rle_data);
 
     let dec_rle = decode_memory(&rle_bmp, limits()).expect("decode BI_RLE8 BMP");
-    assert_near(coarse_pixel(&dec_rle, 0, 0)[0], 0.6274, 0.005, "RLE8 top row red");
-    assert_near(coarse_pixel(&dec_rle, 0, 1)[2], 0.8956, 0.005, "RLE8 bottom row blue");
+    assert_near(
+        coarse_pixel(&dec_rle, 0, 0)[0],
+        0.6274,
+        0.005,
+        "RLE8 top row red",
+    );
+    assert_near(
+        coarse_pixel(&dec_rle, 0, 1)[2],
+        0.8956,
+        0.005,
+        "RLE8 bottom row blue",
+    );
 }
 
 fn build_ico(entries: &[(u8, u8, u16, &[u8])]) -> Vec<u8> {
@@ -2773,7 +3003,12 @@ fn svg_and_svgz_decode_straight_alpha_and_reject_zip_bombs() {
     assert_eq!(detect_format(&svgz, None), Some(ImageFormat::Svg));
     let dec_svgz = decode_memory(&svgz, limits()).expect("decode svgz");
     assert_eq!((dec_svgz.width, dec_svgz.height), (4, 4));
-    assert_near(coarse_pixel(&dec_svgz, 0, 0)[1], 0.9195, 0.01, "SVGZ green G");
+    assert_near(
+        coarse_pixel(&dec_svgz, 0, 0)[1],
+        0.9195,
+        0.01,
+        "SVGZ green G",
+    );
 
     // Zip-bomb .svgz: 2 MiB of zeros compresses to ~2 KiB, rejected under a 1 MiB ceiling.
     let mut bomb_enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
@@ -2809,14 +3044,29 @@ fn pnm_and_pfm_decode_endianness_flip_hdr_and_ppm() {
     assert_eq!((dec_ppm.width, dec_ppm.height), (2, 1));
     assert_eq!(dec_ppm.source_dynamic_range, SourceDynamicRange::Sdr);
     assert_near(coarse_pixel(&dec_ppm, 0, 0)[0], 0.6274, 0.005, "PPM red R");
-    assert_near(coarse_pixel(&dec_ppm, 1, 0)[1], 0.9195, 0.005, "PPM green G");
+    assert_near(
+        coarse_pixel(&dec_ppm, 1, 0)[1],
+        0.9195,
+        0.005,
+        "PPM green G",
+    );
 
     // 2. PBM P1 polarity: 0 = white (1.0), 1 = black (0.0).
     let pbm = b"P1\n2 1\n0 1\n";
     assert_eq!(detect_format(pbm, None), Some(ImageFormat::Pnm));
     let bitmap_img = decode_memory(pbm, limits()).expect("decode P1 PBM");
-    assert_near(coarse_pixel(&bitmap_img, 0, 0)[0], 1.0, 0.005, "PBM 0 = white");
-    assert_near(coarse_pixel(&bitmap_img, 1, 0)[0], 0.0, 0.005, "PBM 1 = black");
+    assert_near(
+        coarse_pixel(&bitmap_img, 0, 0)[0],
+        1.0,
+        0.005,
+        "PBM 0 = white",
+    );
+    assert_near(
+        coarse_pixel(&bitmap_img, 1, 0)[0],
+        0.0,
+        0.005,
+        "PBM 1 = black",
+    );
 
     // 3. PFM (PF) little-endian (-1.0) AND big-endian (+1.0), 1x2:
     //    File row 0 (bottom): (2.0, 2.0, 2.0) -> HDR highlight > 1.0
@@ -2858,7 +3108,10 @@ fn pnm_and_pfm_decode_endianness_flip_hdr_and_ppm() {
 #[test]
 fn phase3_malformed_headers_allocation_bombs_and_text_sniffing_safety() {
     // 1. Malformed UTF-8 and binary payloads must never crash or mis-sniff as SVG/PNM.
-    assert_eq!(detect_format(&[0xFF, 0xFE, 0x80, 0x00, b'<', b's', b'v', b'g'], None), None);
+    assert_eq!(
+        detect_format(&[0xFF, 0xFE, 0x80, 0x00, b'<', b's', b'v', b'g'], None),
+        None
+    );
     assert_eq!(detect_format(b"<svg\x00width=\"1\">", None), None);
     assert_eq!(detect_format(b"P6\xff\xfe\xfd", None), None);
     assert_eq!(detect_format(b"P1 is not a netpbm file", None), None);
@@ -2873,12 +3126,21 @@ fn phase3_malformed_headers_allocation_bombs_and_text_sniffing_safety() {
     // 2. Allocation-bomb BMP (100_000 x 100_000) rejected before allocation.
     let bomb_bmp = build_bmp(100_000, 100_000, 24, 0, &[], &[]);
     let err = decode_memory(&bomb_bmp, limits()).expect_err("bomb BMP must fail");
-    assert!(matches!(err, DecodeError::OutputMemoryLimit { .. } | DecodeError::SizeOverflow));
+    assert!(matches!(
+        err,
+        DecodeError::OutputMemoryLimit { .. } | DecodeError::SizeOverflow
+    ));
 
     // 3. BMP with height == i32::MIN or truncated header must error without panicking.
     let bad_h_bmp = build_bmp(2, i32::MIN, 24, 0, &[], &[]);
     assert!(decode_memory(&bad_h_bmp, limits()).is_err());
-    assert!(decode_memory(b"BM\x00\x00\x00\x00\x00\x00\x00\x00\x36\x00\x00\x00\x28\x00\x00\x00", limits()).is_err());
+    assert!(
+        decode_memory(
+            b"BM\x00\x00\x00\x00\x00\x00\x00\x00\x36\x00\x00\x00\x28\x00\x00\x00",
+            limits()
+        )
+        .is_err()
+    );
 
     // 4. Allocation-bomb P6 PPM & PFM rejected before allocation.
     assert!(matches!(
@@ -2895,11 +3157,16 @@ fn phase3_malformed_headers_allocation_bombs_and_text_sniffing_safety() {
     assert!(decode_memory(b"WMPHOTO\0\x00\x01", limits()).is_err());
     assert!(decode_memory(b"GIF89a\x04\x00\x04\x00\x00", limits()).is_err());
     let mut bad_ico = vec![0x00, 0x00, 0x01, 0x00, 0x01, 0x00];
-    bad_ico.extend_from_slice(&[16, 16, 0, 0, 1, 0, 32, 0, 0xFF, 0xFF, 0, 0, 0xFF, 0xFF, 0, 0]);
+    bad_ico.extend_from_slice(&[
+        16, 16, 0, 0, 1, 0, 32, 0, 0xFF, 0xFF, 0, 0, 0xFF, 0xFF, 0, 0,
+    ]);
     assert!(decode_memory(&bad_ico, limits()).is_err());
     assert!(decode_memory(b"PF\n2 2\n0.0\n", limits()).is_err());
     assert!(decode_memory(b"<svg xmlns=\"http://www.w3.org/2000/svg\">", limits()).is_err());
+}
 
+#[test]
+fn jxr_and_gif_reject_oversized_images() {
     // 6. JXR oversized header rejected against tight DecodeLimits before full decode.
     {
         use jxr::{ChannelLayout, EncodeRequest, PixelFormat, SourceImage, SourceSamples};
@@ -2928,7 +3195,8 @@ fn phase3_malformed_headers_allocation_bombs_and_text_sniffing_safety() {
             let mut enc = gif::Encoder::new(&mut bomb_gif, 4_000, 4_000, &[0, 0, 0])
                 .expect("bomb gif encoder");
             let frame = gif::Frame::from_indexed_pixels(1, 1, [0], None);
-            enc.write_frame(&frame).expect("write 1x1 frame on huge canvas");
+            enc.write_frame(&frame)
+                .expect("write 1x1 frame on huge canvas");
         }
         let err = decode_memory(&bomb_gif, DecodeLimits::from_memory_ceiling_mib(1))
             .expect_err("GIF exceeding memory ceiling must fail before decode");
@@ -2940,10 +3208,14 @@ fn phase3_malformed_headers_allocation_bombs_and_text_sniffing_safety() {
             "expected memory limit error, got {err:?}"
         );
     }
+}
 
+#[test]
+fn pam_and_pfm_round_trip() {
     // 8. PAM RGB_ALPHA and grayscale Pf PFM round-trip.
     {
-        let mut pam = b"P7\nWIDTH 2\nHEIGHT 1\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n".to_vec();
+        let mut pam =
+            b"P7\nWIDTH 2\nHEIGHT 1\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n".to_vec();
         pam.extend_from_slice(&[255, 0, 0, 255, 0, 0, 255, 0]);
         assert_eq!(detect_format(&pam, None), Some(ImageFormat::Pnm));
         let dec = decode_memory(&pam, limits()).expect("decode P7 PAM RGB_ALPHA");
@@ -2958,7 +3230,12 @@ fn phase3_malformed_headers_allocation_bombs_and_text_sniffing_safety() {
         assert_eq!(dec_pf.source_dynamic_range, SourceDynamicRange::Linear);
         assert!(dec_pf.hdr_source);
         assert_near(coarse_pixel(&dec_pf, 0, 0)[0], 0.25, 0.002, "Pf top gray");
-        assert_near(coarse_pixel(&dec_pf, 0, 1)[0], 3.0, 0.01, "Pf bottom HDR gray");
+        assert_near(
+            coarse_pixel(&dec_pf, 0, 1)[0],
+            3.0,
+            0.01,
+            "Pf bottom HDR gray",
+        );
     }
 
     // 9. All Phase 3 extensions are advertised in SUPPORTED_EXTENSIONS.
@@ -2984,7 +3261,8 @@ fn review_regressions_svg_resolvers_doctype_and_extreme_aspect_ratio() {
         r##"<image href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSI0IiBoZWlnaHQ9IjQiPjxyZWN0IHdpZHRoPSI0IiBoZWlnaHQ9IjQiIGZpbGw9IiMwMGZmMDAiLz48L3N2Zz4=" width="4" height="4"/>"##,
         r##"</svg>"##,
     );
-    let dec = decode_memory(hostile_svg.as_bytes(), limits()).expect("hostile SVG must decode safely");
+    let dec =
+        decode_memory(hostile_svg.as_bytes(), limits()).expect("hostile SVG must decode safely");
     assert_eq!((dec.width, dec.height), (4, 4));
     // Red background must survive intact (the green inline data:image/svg+xml was ignored).
     let px = coarse_pixel(&dec, 0, 0);
@@ -2996,9 +3274,17 @@ fn review_regressions_svg_resolvers_doctype_and_extreme_aspect_ratio() {
     let doctype_svg = format!(
         r##"<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd"><!-- {comment_pad} --><svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"><rect width="2" height="2" fill="#0000ff"/></svg>"##
     );
-    assert_eq!(detect_format(doctype_svg.as_bytes(), None), Some(ImageFormat::Svg));
+    assert_eq!(
+        detect_format(doctype_svg.as_bytes(), None),
+        Some(ImageFormat::Svg)
+    );
     let dec_dt = decode_memory(doctype_svg.as_bytes(), limits()).expect("decode DOCTYPE SVG");
-    assert_near(coarse_pixel(&dec_dt, 0, 0)[2], 0.8956, 0.01, "DOCTYPE SVG blue B");
+    assert_near(
+        coarse_pixel(&dec_dt, 0, 0)[2],
+        0.8956,
+        0.01,
+        "DOCTYPE SVG blue B",
+    );
 
     // Extreme aspect ratio SVG (100000x1) clamps safely without panicking.
     let strip_svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="100000" height="1"><rect width="100000" height="1" fill="#ffffff"/></svg>"##;
@@ -3017,13 +3303,8 @@ fn review_regressions_jxr_output_clr_fmt_rgbe_i16_and_bgra() {
     //   BT.2020: R = 4088 * 0.6274039 = 2564.83, G = 4088 * 0.0690973 = 282.47, B = 4088 * 0.0163914 = 67.01.
     //   (Injecting +0.5 into G=0/B=0 would have added +8.0 to G_709/B_709, pushing G_2020 to ~290.)
     let rgbe_words = [u32::from_le_bytes([255, 0, 0, 140])];
-    let rgbe_src = SourceImage::new(
-        1,
-        1,
-        PixelFormat::Rgbe,
-        SourceSamples::Rgbe(&rgbe_words),
-    )
-    .expect("valid RGBE JXR source");
+    let rgbe_src = SourceImage::new(1, 1, PixelFormat::Rgbe, SourceSamples::Rgbe(&rgbe_words))
+        .expect("valid RGBE JXR source");
     let bare_rgbe = jxr::encode_codestream(&rgbe_src, &EncodeRequest::lossless())
         .expect("encode bare T.832 RGBE");
     assert!(bare_rgbe.starts_with(b"WMPHOTO\0"));
@@ -3033,8 +3314,18 @@ fn review_regressions_jxr_output_clr_fmt_rgbe_i16_and_bgra() {
     assert!(dec_rgbe.hdr_source);
     let p_rgbe = coarse_pixel(&dec_rgbe, 0, 0);
     assert_near(p_rgbe[0], 2_564.8, 2.0, "RGBE pure-red BT.2020 R");
-    assert_near(p_rgbe[1], 282.5, 0.5, "RGBE zero-mantissa G must not leak light");
-    assert_near(p_rgbe[2], 67.0, 0.5, "RGBE zero-mantissa B must not leak light");
+    assert_near(
+        p_rgbe[1],
+        282.5,
+        0.5,
+        "RGBE zero-mantissa G must not leak light",
+    );
+    assert_near(
+        p_rgbe[2],
+        67.0,
+        0.5,
+        "RGBE zero-mantissa B must not leak light",
+    );
 
     // Finding #2: `INTERNAL_CLR_FMT = YONLY` (Luma) with `OUTPUT_CLR_FMT = RGB` (7).
     let luma_src = SourceImage::new(
@@ -3044,13 +3335,23 @@ fn review_regressions_jxr_output_clr_fmt_rgbe_i16_and_bgra() {
         SourceSamples::U8(&[255, 0]),
     )
     .expect("valid Luma JXR");
-    let mut luma_to_rgb = jxr::encode_codestream(&luma_src, &EncodeRequest::lossless())
-        .expect("encode Luma JXR");
+    let mut luma_to_rgb =
+        jxr::encode_codestream(&luma_src, &EncodeRequest::lossless()).expect("encode Luma JXR");
     // Patch byte 11 high nibble (`OUTPUT_CLR_FMT`) from 0 (Luma) to 7 (Rgb).
     luma_to_rgb[11] = (7 << 4) | (luma_to_rgb[11] & 0x0F);
     let dec_l2r = decode_memory(&luma_to_rgb, limits()).expect("decode Luma->Rgb JXR");
-    assert_near(coarse_pixel(&dec_l2r, 0, 0)[0], 1.0, 0.005, "Luma->Rgb white");
-    assert_near(coarse_pixel(&dec_l2r, 1, 0)[0], 0.0, 0.005, "Luma->Rgb black");
+    assert_near(
+        coarse_pixel(&dec_l2r, 0, 0)[0],
+        1.0,
+        0.005,
+        "Luma->Rgb white",
+    );
+    assert_near(
+        coarse_pixel(&dec_l2r, 1, 0)[0],
+        0.0,
+        0.005,
+        "Luma->Rgb black",
+    );
 
     // JXR I16 fixed-point scRGB (S2.13: 8192 = 1.0 = 80 nits, -2048 = -0.25 wide-gamut).
     let i16_samples = [8_192_i16, 8_192, 8_192, -2_048, 8_192, 0];
@@ -3071,8 +3372,18 @@ fn review_regressions_jxr_output_clr_fmt_rgbe_i16_and_bgra() {
             assumed: true,
         })
     );
-    assert_near(coarse_pixel(&dec_i16, 0, 0)[0], 0.394_09, 0.002, "I16 80-nit white");
-    assert_near(coarse_pixel(&dec_i16, 1, 0)[0], 0.067_95, 0.002, "I16 wide-gamut R");
+    assert_near(
+        coarse_pixel(&dec_i16, 0, 0)[0],
+        0.394_09,
+        0.002,
+        "I16 80-nit white",
+    );
+    assert_near(
+        coarse_pixel(&dec_i16, 1, 0)[0],
+        0.067_95,
+        0.002,
+        "I16 wide-gamut R",
+    );
 
     // JXR BGRA channel ordering: pure red in BGRA is [B=0, G=0, R=255, A=128].
     let bgra_src = SourceImage::new(
@@ -3085,19 +3396,29 @@ fn review_regressions_jxr_output_clr_fmt_rgbe_i16_and_bgra() {
     let enc_bgra = jxr::encode(&bgra_src, &EncodeRequest::lossless()).expect("encode BGRA JXR");
     let dec_bgra = decode_memory(&enc_bgra, limits()).expect("decode BGRA JXR");
     let p_bgra = coarse_pixel(&dec_bgra, 0, 0);
-    assert_near(p_bgra[0], 0.6274, 0.005, "BGRA JXR red R (not swapped to blue)");
+    assert_near(
+        p_bgra[0],
+        0.6274,
+        0.005,
+        "BGRA JXR red R (not swapped to blue)",
+    );
     assert_near(p_bgra[3], 0.501_96, 0.005, "BGRA JXR alpha");
 }
 
 #[test]
-fn review_regressions_bmp_v4_os2_bitfields_rle4_and_icc_budget() {
+fn bmp_v4_os2_and_bitfield_masks() {
     // Finding #3a: 16-bit BI_RGB BITMAPV4HEADER (108 bytes) with zeroed masks must
     // fall back to default X1R5G5B5 masks rather than decoding solid black.
     let v4_extra = [0_u8; 68]; // 40 + 68 = 108 bytes (zeroed RGBA masks + color space)
     let x1r5g5b5_red = [0x00_u8, 0x7C, 0x00, 0x00]; // 0x7C00 = R=31, G=0, B=0 + 2-byte row pad
     let bmp_v4_16 = build_bmp(1, 1, 16, 0, &v4_extra, &x1r5g5b5_red);
     let dec_v4_16 = decode_memory(&bmp_v4_16, limits()).expect("decode 16-bit BI_RGB V4 BMP");
-    assert_near(coarse_pixel(&dec_v4_16, 0, 0)[0], 0.6274, 0.005, "V4 16-bit BI_RGB red R");
+    assert_near(
+        coarse_pixel(&dec_v4_16, 0, 0)[0],
+        0.6274,
+        0.005,
+        "V4 16-bit BI_RGB red R",
+    );
 
     // Finding #3b: 64-byte OS/2 BITMAPINFOHEADER2 with non-zero metadata at offsets 40..56
     // must NOT treat OS/2 metadata as RGBA bitmasks.
@@ -3105,7 +3426,12 @@ fn review_regressions_bmp_v4_os2_bitfields_rle4_and_icc_budget() {
     os2_extra[0..16].fill(0x55); // non-zero OS/2 metadata where V2/V3 masks would sit
     let bmp_os2_16 = build_bmp(1, 1, 16, 0, &os2_extra, &x1r5g5b5_red);
     let dec_os2_16 = decode_memory(&bmp_os2_16, limits()).expect("decode 64-byte OS/2 16-bit BMP");
-    assert_near(coarse_pixel(&dec_os2_16, 0, 0)[0], 0.6274, 0.005, "OS/2 64-byte 16-bit red R");
+    assert_near(
+        coarse_pixel(&dec_os2_16, 0, 0)[0],
+        0.6274,
+        0.005,
+        "OS/2 64-byte 16-bit red R",
+    );
 
     // Finding #3c: 52-byte BITMAPV2INFOHEADER with BI_ALPHABITFIELDS (6) reads trailing alpha mask.
     let mut v2_masks = Vec::new();
@@ -3129,7 +3455,12 @@ fn review_regressions_bmp_v4_os2_bitfields_rle4_and_icc_budget() {
     bmp_v2_ab.extend_from_slice(&0xFF00_0000_u32.to_le_bytes()); // trailing alpha mask (52..56)
     bmp_v2_ab.extend_from_slice(&[255_u8, 255, 255, 128]); // white @ 50.2% alpha
     let dec_v2_ab = decode_memory(&bmp_v2_ab, limits()).expect("decode V2 BI_ALPHABITFIELDS BMP");
-    assert_near(coarse_pixel(&dec_v2_ab, 0, 0)[3], 0.501_96, 0.005, "V2 BI_ALPHABITFIELDS alpha");
+    assert_near(
+        coarse_pixel(&dec_v2_ab, 0, 0)[3],
+        0.501_96,
+        0.005,
+        "V2 BI_ALPHABITFIELDS alpha",
+    );
 
     // Finding #7: non-contiguous BI_BITFIELDS mask (0x0081_0000) must be rejected.
     let mut bad_masks = Vec::new();
@@ -3151,12 +3482,25 @@ fn review_regressions_bmp_v4_os2_bitfields_rle4_and_icc_budget() {
     bmp_bad_mask.extend_from_slice(&bad_masks);
     bmp_bad_mask.extend_from_slice(&[0, 0, 255, 255]);
     assert!(decode_memory(&bmp_bad_mask, limits()).is_err());
+}
 
+#[test]
+fn bmp_xrgb_core_and_rle4() {
     // 32-bit BI_RGB with all-zero alpha bytes must decode as opaque (XRGB).
     let bmp_xrgb = build_bmp(1, 1, 32, 0, &[], &[0, 255, 0, 0]);
     let dec_xrgb = decode_memory(&bmp_xrgb, limits()).expect("decode 32-bit XRGB BMP");
-    assert_near(coarse_pixel(&dec_xrgb, 0, 0)[1], 0.9195, 0.005, "32-bit XRGB green G");
-    assert_near(coarse_pixel(&dec_xrgb, 0, 0)[3], 1.0, 1.0e-5, "32-bit XRGB all-zero alpha -> opaque");
+    assert_near(
+        coarse_pixel(&dec_xrgb, 0, 0)[1],
+        0.9195,
+        0.005,
+        "32-bit XRGB green G",
+    );
+    assert_near(
+        coarse_pixel(&dec_xrgb, 0, 0)[3],
+        1.0,
+        1.0e-5,
+        "32-bit XRGB all-zero alpha -> opaque",
+    );
 
     // BITMAPCOREHEADER (12-byte) 1x1 24-bit BMP (pure blue).
     let mut core_bmp = Vec::new();
@@ -3171,7 +3515,12 @@ fn review_regressions_bmp_v4_os2_bitfields_rle4_and_icc_budget() {
     core_bmp.extend_from_slice(&24_u16.to_le_bytes());
     core_bmp.extend_from_slice(&[255, 0, 0, 0]);
     let dec_core = decode_memory(&core_bmp, limits()).expect("decode BITMAPCOREHEADER BMP");
-    assert_near(coarse_pixel(&dec_core, 0, 0)[2], 0.8956, 0.005, "COREHEADER blue B");
+    assert_near(
+        coarse_pixel(&dec_core, 0, 0)[2],
+        0.8956,
+        0.005,
+        "COREHEADER blue B",
+    );
 
     // 4-bit BI_RLE4 BMP + malformed truncated RLE4 escape rejected cleanly.
     let mut rle4_bmp = Vec::new();
@@ -3179,7 +3528,9 @@ fn review_regressions_bmp_v4_os2_bitfields_rle4_and_icc_budget() {
     let rle4_data = [2_u8, 0x01, 0, 1]; // 2 pixels alternating 0 (blue), 1 (red), then EOB
     let rle4_off = u32::try_from(14 + 40 + pal4.len()).expect("offset fits");
     rle4_bmp.extend_from_slice(b"BM");
-    rle4_bmp.extend_from_slice(&(rle4_off + u32::try_from(rle4_data.len()).expect("len")).to_le_bytes());
+    rle4_bmp.extend_from_slice(
+        &(rle4_off + u32::try_from(rle4_data.len()).expect("len")).to_le_bytes(),
+    );
     rle4_bmp.extend_from_slice(&0_u32.to_le_bytes());
     rle4_bmp.extend_from_slice(&rle4_off.to_le_bytes());
     rle4_bmp.extend_from_slice(&40_u32.to_le_bytes());
@@ -3194,9 +3545,22 @@ fn review_regressions_bmp_v4_os2_bitfields_rle4_and_icc_budget() {
     rle4_bmp.extend_from_slice(&pal4);
     rle4_bmp.extend_from_slice(&rle4_data);
     let dec_rle4 = decode_memory(&rle4_bmp, limits()).expect("decode BI_RLE4 BMP");
-    assert_near(coarse_pixel(&dec_rle4, 0, 0)[2], 0.8956, 0.005, "RLE4 pixel 0 blue");
-    assert_near(coarse_pixel(&dec_rle4, 1, 0)[0], 0.6274, 0.005, "RLE4 pixel 1 red");
+    assert_near(
+        coarse_pixel(&dec_rle4, 0, 0)[2],
+        0.8956,
+        0.005,
+        "RLE4 pixel 0 blue",
+    );
+    assert_near(
+        coarse_pixel(&dec_rle4, 1, 0)[0],
+        0.6274,
+        0.005,
+        "RLE4 pixel 1 red",
+    );
+}
 
+#[test]
+fn bmp_v5_checks_dimensions_before_copying_icc() {
     // Finding #8: V5 BMP with oversized dimensions + embedded ICC profile rejects before copying ICC.
     let mut v5_extra = [0_u8; 84]; // 40 + 84 = 124 (BITMAPV5HEADER)
     // bV5CSType at DIB offset 56 (v5_extra offset 16): LCS_PROFILE_EMBEDDED = 0x4D42_4544
@@ -3214,19 +3578,41 @@ fn review_regressions_bmp_v4_os2_bitfields_rle4_and_icc_budget() {
 }
 
 #[test]
-fn review_regressions_pnm_comments_pam_bw_pfm_scale_ico_and_gif_edge_cases() {
+fn pnm_comments_pam_bw_and_pfm_scale() {
     // Finding #5: `#` comment attached directly to final header token before binary payload.
     let mut p6_comment = b"P6\n2 1\n255#inline comment\n".to_vec();
     p6_comment.extend_from_slice(&[255, 0, 0, 0, 255, 0]);
-    let dec_p6c = decode_memory(&p6_comment, limits()).expect("decode P6 with comment after maxval");
-    assert_near(coarse_pixel(&dec_p6c, 0, 0)[0], 0.6274, 0.005, "P6 comment red");
-    assert_near(coarse_pixel(&dec_p6c, 1, 0)[1], 0.9195, 0.005, "P6 comment green");
+    let dec_p6c =
+        decode_memory(&p6_comment, limits()).expect("decode P6 with comment after maxval");
+    assert_near(
+        coarse_pixel(&dec_p6c, 0, 0)[0],
+        0.6274,
+        0.005,
+        "P6 comment red",
+    );
+    assert_near(
+        coarse_pixel(&dec_p6c, 1, 0)[1],
+        0.9195,
+        0.005,
+        "P6 comment green",
+    );
 
     let mut p4_comment = b"P4\n2 1#comment after height\n".to_vec();
     p4_comment.push(0b1000_0000); // pixel 0 = 1 (black), pixel 1 = 0 (white)
-    let dec_p4c = decode_memory(&p4_comment, limits()).expect("decode P4 with comment after height");
-    assert_near(coarse_pixel(&dec_p4c, 0, 0)[0], 0.0, 0.005, "P4 bit 1 = black");
-    assert_near(coarse_pixel(&dec_p4c, 1, 0)[0], 1.0, 0.005, "P4 bit 0 = white");
+    let dec_p4c =
+        decode_memory(&p4_comment, limits()).expect("decode P4 with comment after height");
+    assert_near(
+        coarse_pixel(&dec_p4c, 0, 0)[0],
+        0.0,
+        0.005,
+        "P4 bit 1 = black",
+    );
+    assert_near(
+        coarse_pixel(&dec_p4c, 1, 0)[0],
+        1.0,
+        0.005,
+        "P4 bit 0 = white",
+    );
 
     // Netpbm maxval != 255 (maxval = 15) + PAM BLACKANDWHITE (0 = black, 1 = white).
     let pgm_15 = b"P2\n2 1\n15\n0 15\n";
@@ -3234,26 +3620,52 @@ fn review_regressions_pnm_comments_pam_bw_pfm_scale_ico_and_gif_edge_cases() {
     assert_near(coarse_pixel(&dec_pgm15, 0, 0)[0], 0.0, 0.005, "PGM 0/15");
     assert_near(coarse_pixel(&dec_pgm15, 1, 0)[0], 1.0, 0.005, "PGM 15/15");
 
-    let mut pam_bw = b"P7\nWIDTH 2\nHEIGHT 1\nDEPTH 1\nMAXVAL 1\nTUPLTYPE BLACKANDWHITE\nENDHDR\n".to_vec();
+    let mut pam_bw =
+        b"P7\nWIDTH 2\nHEIGHT 1\nDEPTH 1\nMAXVAL 1\nTUPLTYPE BLACKANDWHITE\nENDHDR\n".to_vec();
     pam_bw.extend_from_slice(&[0, 1]);
     let dec_pam_bw = decode_memory(&pam_bw, limits()).expect("decode PAM BLACKANDWHITE");
-    assert_near(coarse_pixel(&dec_pam_bw, 0, 0)[0], 0.0, 0.005, "PAM BLACKANDWHITE 0 = black");
-    assert_near(coarse_pixel(&dec_pam_bw, 1, 0)[0], 1.0, 0.005, "PAM BLACKANDWHITE 1 = white");
+    assert_near(
+        coarse_pixel(&dec_pam_bw, 0, 0)[0],
+        0.0,
+        0.005,
+        "PAM BLACKANDWHITE 0 = black",
+    );
+    assert_near(
+        coarse_pixel(&dec_pam_bw, 1, 0)[0],
+        1.0,
+        0.005,
+        "PAM BLACKANDWHITE 1 = white",
+    );
 
     // PFM with |scale| = 2.0 and NaN/Inf sanitization.
     let mut pfm_scaled = b"PF\n2 1\n-2.0\n".to_vec();
-    for sample in [1.5_f32, 1.5, 1.5, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+    for sample in [
+        1.5_f32,
+        1.5,
+        1.5,
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+    ] {
         pfm_scaled.extend_from_slice(&sample.to_le_bytes());
     }
     let dec_pfm = decode_memory(&pfm_scaled, limits()).expect("decode scaled PFM with NaN/Inf");
-    assert_near(coarse_pixel(&dec_pfm, 0, 0)[0], 3.0, 0.01, "PFM |scale|=2.0 * 1.5 = 3.0");
+    assert_near(
+        coarse_pixel(&dec_pfm, 0, 0)[0],
+        3.0,
+        0.01,
+        "PFM |scale|=2.0 * 1.5 = 3.0",
+    );
     for value in canonical_pixel(&dec_pfm, 1, 0) {
         assert!(
             value.is_finite() && (-MAX_FINITE_F16..=MAX_FINITE_F16).contains(&value),
             "PFM NaN/Inf must sanitize to finite f16: {value}"
         );
     }
+}
 
+#[test]
+fn ico_prefers_alpha_and_ranks_large_entries() {
     // ICO 32-bit DIB with non-zero alpha takes precedence over AND mask; `0 => 256` entry ranks highest.
     let mut dib32 = Vec::new();
     dib32.extend_from_slice(&40_u32.to_le_bytes());
@@ -3266,7 +3678,12 @@ fn review_regressions_pnm_comments_pam_bw_pfm_scale_ico_and_gif_edge_cases() {
     dib32.extend_from_slice(&[0x80, 0, 0, 0]); // AND mask = 1 (would hide if used)
     let ico32 = build_ico(&[(1, 1, 32, &dib32)]);
     let dec_ico32 = decode_memory(&ico32, limits()).expect("decode 32-bit alpha ICO DIB");
-    assert_near(coarse_pixel(&dec_ico32, 0, 0)[3], 0.501_96, 0.005, "ICO 32-bit alpha beats AND mask");
+    assert_near(
+        coarse_pixel(&dec_ico32, 0, 0)[3],
+        0.501_96,
+        0.005,
+        "ICO 32-bit alpha beats AND mask",
+    );
 
     let png256 = encode_png(
         256,
@@ -3279,7 +3696,10 @@ fn review_regressions_pnm_comments_pam_bw_pfm_scale_ico_and_gif_edge_cases() {
     let ico_256 = build_ico(&[(1, 1, 32, &dib32), (0, 0, 32, &png256)]);
     let dec_256 = decode_memory(&ico_256, limits()).expect("decode ICO with 0=>256 entry");
     assert_eq!((dec_256.width, dec_256.height), (256, 256));
+}
 
+#[test]
+fn gif_clips_frames_and_handles_empty_logical_screen() {
     // GIF 0x0 logical screen fallback + out-of-bounds frame rect clipping without panicking.
     let mut gif_oob = Vec::new();
     {
@@ -3297,7 +3717,12 @@ fn review_regressions_pnm_comments_pam_bw_pfm_scale_ico_and_gif_edge_cases() {
     let dec_oob = decode_memory(&gif_oob, limits()).expect("decode GIF with OOB frame rect");
     assert_eq!((dec_oob.width, dec_oob.height), (2, 2));
     assert_eq!(coarse_pixel(&dec_oob, 0, 0), [0.0, 0.0, 0.0, 0.0]);
-    assert_near(coarse_pixel(&dec_oob, 1, 1)[0], 0.6274, 0.005, "GIF OOB clipped visible pixel");
+    assert_near(
+        coarse_pixel(&dec_oob, 1, 1)[0],
+        0.6274,
+        0.005,
+        "GIF OOB clipped visible pixel",
+    );
 
     // GIF 0x0 logical screen falls back to frame 1 dimensions.
     let mut gif_zero_screen = Vec::new();
@@ -3309,7 +3734,12 @@ fn review_regressions_pnm_comments_pam_bw_pfm_scale_ico_and_gif_edge_cases() {
     gif_zero_screen[6..10].copy_from_slice(&[0, 0, 0, 0]);
     let dec_zero = decode_memory(&gif_zero_screen, limits()).expect("decode GIF with 0x0 screen");
     assert_eq!((dec_zero.width, dec_zero.height), (2, 1));
-    assert_near(coarse_pixel(&dec_zero, 0, 0)[1], 0.9195, 0.005, "GIF 0x0 fallback green");
+    assert_near(
+        coarse_pixel(&dec_zero, 0, 0)[1],
+        0.9195,
+        0.005,
+        "GIF 0x0 fallback green",
+    );
 }
 
 #[cfg(feature = "heic")]
@@ -3702,7 +4132,13 @@ fn build_raw_tiff_le(entries: &[(u16, u16, &[u8])]) -> Vec<u8> {
     out
 }
 
-fn build_gray_tiff_raw(width: u32, height: u32, bits: u16, sample_format: u16, data: &[u8]) -> Vec<u8> {
+fn build_gray_tiff_raw(
+    width: u32,
+    height: u32,
+    bits: u16,
+    sample_format: u16,
+    data: &[u8],
+) -> Vec<u8> {
     let w = width.to_le_bytes();
     let h = height.to_le_bytes();
     let bps = bits.to_le_bytes();
@@ -3744,9 +4180,17 @@ fn tiff_ifd0_precheck_rejects_oversized_entries_and_strip_tables() {
     classic.extend_from_slice(&42_u16.to_le_bytes());
     classic.extend_from_slice(&8_u32.to_le_bytes());
     classic.extend_from_slice(&500_u16.to_le_bytes());
-    let err = decode_memory(&classic, DecodeLimits { memory_ceiling_bytes: 1_024 })
-        .expect_err("oversized classic IFD count");
-    assert!(matches!(err, DecodeError::DecoderMemoryLimit { limit: 1_024 }));
+    let err = decode_memory(
+        &classic,
+        DecodeLimits {
+            memory_ceiling_bytes: 1_024,
+        },
+    )
+    .expect_err("oversized classic IFD count");
+    assert!(matches!(
+        err,
+        DecodeError::DecoderMemoryLimit { limit: 1_024 }
+    ));
 
     // BigTIFF claiming 1_000_000 entries exceeds 4 KiB ceiling.
     let mut bigtiff = Vec::new();
@@ -3756,9 +4200,17 @@ fn tiff_ifd0_precheck_rejects_oversized_entries_and_strip_tables() {
     bigtiff.extend_from_slice(&0_u16.to_le_bytes());
     bigtiff.extend_from_slice(&16_u64.to_le_bytes());
     bigtiff.extend_from_slice(&1_000_000_u64.to_le_bytes());
-    let err = decode_memory(&bigtiff, DecodeLimits { memory_ceiling_bytes: 4_096 })
-        .expect_err("oversized BigTIFF IFD count");
-    assert!(matches!(err, DecodeError::DecoderMemoryLimit { limit: 4_096 }));
+    let err = decode_memory(
+        &bigtiff,
+        DecodeLimits {
+            memory_ceiling_bytes: 4_096,
+        },
+    )
+    .expect_err("oversized BigTIFF IFD count");
+    assert!(matches!(
+        err,
+        DecodeError::DecoderMemoryLimit { limit: 4_096 }
+    ));
 
     // Classic TIFF with 1 entry: StripOffsets (tag 273) claiming 10_000 offsets (~80 KiB).
     let mut strips = Vec::new();
@@ -3770,9 +4222,17 @@ fn tiff_ifd0_precheck_rejects_oversized_entries_and_strip_tables() {
     strips.extend_from_slice(&4_u16.to_le_bytes()); // LONG
     strips.extend_from_slice(&10_000_u32.to_le_bytes());
     strips.extend_from_slice(&0_u32.to_le_bytes());
-    let err = decode_memory(&strips, DecodeLimits { memory_ceiling_bytes: 4_096 })
-        .expect_err("oversized StripOffsets table");
-    assert!(matches!(err, DecodeError::DecoderMemoryLimit { limit: 4_096 }));
+    let err = decode_memory(
+        &strips,
+        DecodeLimits {
+            memory_ceiling_bytes: 4_096,
+        },
+    )
+    .expect_err("oversized StripOffsets table");
+    assert!(matches!(
+        err,
+        DecodeError::DecoderMemoryLimit { limit: 4_096 }
+    ));
 }
 
 #[test]
@@ -3792,8 +4252,8 @@ fn tiff_skips_oversized_or_wrong_type_icc_and_xmp_tags() {
         (277, 3, &one_u16),
         (278, 4, &one_u32),
         (279, 4, &byte_count),
-        (700, 1, b"stub"),      // XMP (patched to > MAX_METADATA_BYTES)
-        (34_675, 7, b"stub"),   // ICC (patched to > MAX_METADATA_BYTES)
+        (700, 1, b"stub"),    // XMP (patched to > MAX_METADATA_BYTES)
+        (34_675, 7, b"stub"), // ICC (patched to > MAX_METADATA_BYTES)
     ]);
     let data_offset = u32::try_from(tiff.len()).expect("offset");
     tiff.extend_from_slice(&pixel);
@@ -3822,7 +4282,12 @@ fn tiff_dual_buffer_budget_counts_f16_u32_f64_conversion() {
     let f64_tiff = build_gray_tiff_raw(w, h, 64, 3, &vec![0_u8; pixels * 8]);
 
     let required_for = |bytes: &[u8]| -> u64 {
-        match decode_memory(bytes, DecodeLimits { memory_ceiling_bytes: 16 * 1024 }) {
+        match decode_memory(
+            bytes,
+            DecodeLimits {
+                memory_ceiling_bytes: 16 * 1024,
+            },
+        ) {
             Err(DecodeError::OutputMemoryLimit { required, .. }) => required,
             other => panic!("expected OutputMemoryLimit, got {other:?}"),
         }
@@ -3929,44 +4394,65 @@ fn tiff_reads_and_interleaves_planar_rgb_and_rgba() {
     // Planar RGB: px0 = red (255,0,0), px1 = blue (0,0,255).
     let rgb = build_planar(&[&[255, 0], &[0, 0], &[0, 255]], false);
     let dec_rgb = decode_memory(&rgb, limits()).expect("planar RGB TIFF");
-    assert_near(coarse_pixel(&dec_rgb, 0, 0)[0], 0.6274, 0.005, "planar RGB px0 red");
-    assert_near(coarse_pixel(&dec_rgb, 1, 0)[2], 0.8956, 0.005, "planar RGB px1 blue");
+    assert_near(
+        coarse_pixel(&dec_rgb, 0, 0)[0],
+        0.6274,
+        0.005,
+        "planar RGB px0 red",
+    );
+    assert_near(
+        coarse_pixel(&dec_rgb, 1, 0)[2],
+        0.8956,
+        0.005,
+        "planar RGB px1 blue",
+    );
 
     // Planar RGBA: px0 = white @ 50% alpha, px1 = transparent.
     let rgba = build_planar(&[&[255, 0], &[255, 0], &[255, 0], &[128, 0]], true);
     let dec_rgba = decode_memory(&rgba, limits()).expect("planar RGBA TIFF");
-    assert_near(coarse_pixel(&dec_rgba, 0, 0)[3], 128.0 / 255.0, 0.005, "planar RGBA px0 alpha");
-    assert_near(coarse_pixel(&dec_rgba, 1, 0)[3], 0.0, 0.001, "planar RGBA px1 alpha");
+    assert_near(
+        coarse_pixel(&dec_rgba, 0, 0)[3],
+        128.0 / 255.0,
+        0.005,
+        "planar RGBA px0 alpha",
+    );
+    assert_near(
+        coarse_pixel(&dec_rgba, 1, 0)[3],
+        0.0,
+        0.001,
+        "planar RGBA px1 alpha",
+    );
 }
 
 #[test]
 fn bmp_rle8_and_rle4_reject_premature_eof_and_unpadded_absolute_runs() {
-    let build_rle_bmp = |width: i32, height: i32, bpp: u16, compression: u32, data: &[u8]| -> Vec<u8> {
-        let palette = [
-            0_u8, 0, 255, 0, // 0: red
-            0, 255, 0, 0,    // 1: green
-        ];
-        let pixel_offset = u32::try_from(14 + 40 + palette.len()).expect("off");
-        let file_size = pixel_offset + u32::try_from(data.len()).expect("len");
-        let mut out = Vec::new();
-        out.extend_from_slice(b"BM");
-        out.extend_from_slice(&file_size.to_le_bytes());
-        out.extend_from_slice(&0_u32.to_le_bytes());
-        out.extend_from_slice(&pixel_offset.to_le_bytes());
-        out.extend_from_slice(&40_u32.to_le_bytes());
-        out.extend_from_slice(&width.to_le_bytes());
-        out.extend_from_slice(&height.to_le_bytes());
-        out.extend_from_slice(&1_u16.to_le_bytes());
-        out.extend_from_slice(&bpp.to_le_bytes());
-        out.extend_from_slice(&compression.to_le_bytes());
-        out.extend_from_slice(&u32::try_from(data.len()).expect("img").to_le_bytes());
-        out.extend_from_slice(&[0_u8; 8]);
-        out.extend_from_slice(&2_u32.to_le_bytes()); // biClrUsed
-        out.extend_from_slice(&0_u32.to_le_bytes());
-        out.extend_from_slice(&palette);
-        out.extend_from_slice(data);
-        out
-    };
+    let build_rle_bmp =
+        |width: i32, height: i32, bpp: u16, compression: u32, data: &[u8]| -> Vec<u8> {
+            let palette = [
+                0_u8, 0, 255, 0, // 0: red
+                0, 255, 0, 0, // 1: green
+            ];
+            let pixel_offset = u32::try_from(14 + 40 + palette.len()).expect("off");
+            let file_size = pixel_offset + u32::try_from(data.len()).expect("len");
+            let mut out = Vec::new();
+            out.extend_from_slice(b"BM");
+            out.extend_from_slice(&file_size.to_le_bytes());
+            out.extend_from_slice(&0_u32.to_le_bytes());
+            out.extend_from_slice(&pixel_offset.to_le_bytes());
+            out.extend_from_slice(&40_u32.to_le_bytes());
+            out.extend_from_slice(&width.to_le_bytes());
+            out.extend_from_slice(&height.to_le_bytes());
+            out.extend_from_slice(&1_u16.to_le_bytes());
+            out.extend_from_slice(&bpp.to_le_bytes());
+            out.extend_from_slice(&compression.to_le_bytes());
+            out.extend_from_slice(&u32::try_from(data.len()).expect("img").to_le_bytes());
+            out.extend_from_slice(&[0_u8; 8]);
+            out.extend_from_slice(&2_u32.to_le_bytes()); // biClrUsed
+            out.extend_from_slice(&0_u32.to_le_bytes());
+            out.extend_from_slice(&palette);
+            out.extend_from_slice(data);
+            out
+        };
 
     // RLE8 missing EOB (ends after EOL).
     let rle8_no_eob = build_rle_bmp(2, 1, 8, 1, &[2, 0, 0, 0]);
@@ -4007,9 +4493,15 @@ fn large_generic_ftyp_requires_linear_brand_work() {
     payload.extend_from_slice(b"avis");
     std::fs::write(&path, mp4_box(*b"ftyp", &payload)).expect("write ftyp");
     super::isobmff::BRANDS_SCANNED.set(0);
-    assert_eq!(super::probe_file_format(&path).expect("probe file"), ImageFormat::Avif);
+    assert_eq!(
+        super::probe_file_format(&path).expect("probe file"),
+        ImageFormat::Avif
+    );
     let scanned = super::isobmff::BRANDS_SCANNED.get();
-    assert!((brands..=3 * brands).contains(&scanned), "{scanned} brands scanned");
+    assert!(
+        (brands..=3 * brands).contains(&scanned),
+        "{scanned} brands scanned"
+    );
 }
 
 #[cfg(unix)]
@@ -4017,16 +4509,28 @@ fn large_generic_ftyp_requires_linear_brand_work() {
 fn magic_probe_rejects_special_files() {
     let dir = TestTempDir::new("special-files");
     let fifo = dir.path().join("pipe");
-    assert!(std::process::Command::new("mkfifo").arg(&fifo).status().expect("create FIFO").success());
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("create FIFO")
+            .success()
+    );
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let _ = sender.send(super::is_supported_image_file(&fifo));
     });
-    assert!(!receiver.recv_timeout(std::time::Duration::from_secs(3)).expect("probe blocked opening a FIFO"));
+    assert!(
+        !receiver
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .expect("probe blocked opening a FIFO")
+    );
     let socket = dir.path().join("socket");
     let _listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind test socket");
     assert!(!super::is_supported_image_file(&socket));
-    assert!(!super::is_supported_image_file(std::path::Path::new("/dev/zero")));
+    assert!(!super::is_supported_image_file(std::path::Path::new(
+        "/dev/zero"
+    )));
 }
 
 #[test]
@@ -4061,8 +4565,8 @@ fn p3_l1_long_ftyp_file_and_memory_probes_agree() {
 
     // File probe via `probe_file_and_detect` must classify as AVIF, matching memory.
     let mut file = std::fs::File::open(&path).expect("open ftyp");
-    let (_, probed) = super::probe_file_and_detect(&mut file, &path, 64 * 1024, true)
-        .expect("probe file");
+    let (_, probed) =
+        super::probe_file_and_detect(&mut file, &path, 64 * 1024, true).expect("probe file");
     assert_eq!(probed, Some(ImageFormat::Avif));
 
     // Decoding the file must NOT fail with the HEIC-disabled error; it must dispatch
@@ -4071,7 +4575,10 @@ fn p3_l1_long_ftyp_file_and_memory_probes_agree() {
     let mem_err = decode_memory(&ftyp, limits()).expect_err("stub avif fails decode");
     let file_msg = file_err.to_string();
     let mem_msg = mem_err.to_string();
-    assert!(!file_msg.contains("HEIC"), "file dispatched to HEIC: {file_msg}");
+    assert!(
+        !file_msg.contains("HEIC"),
+        "file dispatched to HEIC: {file_msg}"
+    );
     assert_eq!(file_msg, mem_msg);
 }
 
@@ -4164,7 +4671,10 @@ fn p3b_h1_svg_pattern_and_filter_allocation_bounds() {
     </svg>"#;
     let err = decode_memory(huge_pattern.as_bytes(), tight).expect_err("huge pattern rejected");
     assert!(
-        matches!(err, DecodeError::DecoderMemoryLimit { .. } | DecodeError::SizeOverflow),
+        matches!(
+            err,
+            DecodeError::DecoderMemoryLimit { .. } | DecodeError::SizeOverflow
+        ),
         "unexpected error: {err:?}"
     );
 
@@ -4177,7 +4687,10 @@ fn p3b_h1_svg_pattern_and_filter_allocation_bounds() {
     </svg>"#;
     let err = decode_memory(scaled_pattern.as_bytes(), tight).expect_err("scaled pattern rejected");
     assert!(
-        matches!(err, DecodeError::DecoderMemoryLimit { .. } | DecodeError::SizeOverflow),
+        matches!(
+            err,
+            DecodeError::DecoderMemoryLimit { .. } | DecodeError::SizeOverflow
+        ),
         "unexpected error: {err:?}"
     );
 
@@ -4191,7 +4704,10 @@ fn p3b_h1_svg_pattern_and_filter_allocation_bounds() {
     </svg>"#;
     let err = decode_memory(huge_filter.as_bytes(), tight).expect_err("huge filter rejected");
     assert!(
-        matches!(err, DecodeError::DecoderMemoryLimit { .. } | DecodeError::SizeOverflow),
+        matches!(
+            err,
+            DecodeError::DecoderMemoryLimit { .. } | DecodeError::SizeOverflow
+        ),
         "unexpected error: {err:?}"
     );
 }
@@ -4216,7 +4732,10 @@ fn p3b_h2_jxr_oversized_tile_directory_rejected_pre_parse() {
     cs.push(u8::try_from(((cols_minus_1 & 0x0F) << 4) | (rows_minus_1 >> 8)).expect("12-bit"));
     cs.push(u8::try_from(rows_minus_1 & 0xFF).expect("12-bit"));
     // Tile widths & heights (1 byte each since short_header = 1)
-    cs.extend(std::iter::repeat_n(1_u8, usize::from(cols_minus_1) + usize::from(rows_minus_1)));
+    cs.extend(std::iter::repeat_n(
+        1_u8,
+        usize::from(cols_minus_1) + usize::from(rows_minus_1),
+    ));
     // IMAGE_PLANE_HEADER first byte: internal_color=0, scaled=0, bands_present=0 (All -> 4 bands)
     cs.push(0x00);
     // INDEX_TABLE_STARTCODE = 0x0001
@@ -4225,7 +4744,8 @@ fn p3b_h2_jxr_oversized_tile_directory_rejected_pre_parse() {
     let err = super::jxr::prevalidate_tile_directory(&cs, limits())
         .expect_err("oversized tile table must be rejected before JxrView::parse");
     assert!(
-        err.to_string().contains("tile packet index table exceeds input bounds"),
+        err.to_string()
+            .contains("tile packet index table exceeds input bounds"),
         "unexpected error: {err}"
     );
 
@@ -4254,7 +4774,10 @@ fn p3b_h2_jxr_oversized_tile_directory_rejected_pre_parse() {
     };
     let err = super::jxr::prevalidate_tile_directory(&mem_cs, tiny)
         .expect_err("tile table exceeding memory ceiling must be rejected");
-    assert!(matches!(err, DecodeError::DecoderMemoryLimit { limit: 4_096 }));
+    assert!(matches!(
+        err,
+        DecodeError::DecoderMemoryLimit { limit: 4_096 }
+    ));
     assert!(super::jxr::prevalidate_tile_directory(&mem_cs, limits()).is_ok());
 }
 
@@ -4373,8 +4896,20 @@ fn p3b_heic_preflight_security_limits_and_depth_budgeting() {
     assert!(sec_big.max_color_profile_size() > 0 && sec_big.max_color_profile_size() <= max_meta);
 
     // M4: 8-bit color (4 ch) with >8-bit alpha (e.g. 10-bit) promotes to u16 (8 B/px).
-    assert_eq!(super::heic::output_storage_bytes(100, 100, 4, 8).expect("bytes"), 40_000);
-    assert_eq!(super::heic::output_storage_bytes(100, 100, 4, 10).expect("bytes"), 80_000);
-    assert_eq!(super::heic::output_storage_bytes(100, 100, 3, 8).expect("bytes"), 30_000);
-    assert_eq!(super::heic::output_storage_bytes(100, 100, 2, 12).expect("bytes"), 40_000);
+    assert_eq!(
+        super::heic::output_storage_bytes(100, 100, 4, 8).expect("bytes"),
+        40_000
+    );
+    assert_eq!(
+        super::heic::output_storage_bytes(100, 100, 4, 10).expect("bytes"),
+        80_000
+    );
+    assert_eq!(
+        super::heic::output_storage_bytes(100, 100, 3, 8).expect("bytes"),
+        30_000
+    );
+    assert_eq!(
+        super::heic::output_storage_bytes(100, 100, 2, 12).expect("bytes"),
+        40_000
+    );
 }

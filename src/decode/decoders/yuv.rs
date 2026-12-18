@@ -75,7 +75,9 @@ impl PlaneRef<'_> {
             .checked_mul(bps)
             .ok_or(DecodeError::SizeOverflow)?;
         if self.stride_bytes < row_bytes {
-            return Err(yuv_err(format!("{label} plane stride smaller than row width")));
+            return Err(yuv_err(format!(
+                "{label} plane stride smaller than row width"
+            )));
         }
         let required = usize_from_u32(self.height - 1)
             .checked_mul(self.stride_bytes)
@@ -242,9 +244,7 @@ pub(super) fn yuv_region(
     }
     let width = usize_from_u32(frame.width);
     let height = usize_from_u32(frame.height);
-    let pixel_count = width
-        .checked_mul(height)
-        .ok_or(DecodeError::SizeOverflow)?;
+    let pixel_count = width.checked_mul(height).ok_or(DecodeError::SizeOverflow)?;
     let has_alpha = frame.alpha.is_some();
     let is_mono = frame.layout == YuvLayout::Monochrome;
     let channels = if is_mono {
@@ -345,7 +345,8 @@ fn convert_monochrome(
         let mut out = allocate_vec::<u16>(sample_count, false)?;
         for dy in 0..height {
             for dx in 0..width {
-                let y = (f32::from(frame.y.sample_u16(dx, dy, high_bit_depth)) - y_offset) * y_scale;
+                let y =
+                    (f32::from(frame.y.sample_u16(dx, dy, high_bit_depth)) - y_offset) * y_scale;
                 let dst = (dy * width + dx) * channels;
                 out[dst] = float_to_u16(y);
                 if let Some(alpha) = &frame.alpha {

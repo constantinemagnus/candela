@@ -735,7 +735,10 @@ impl AnimationController {
             if state.generation != self.generation {
                 return AnimationTick::EMPTY;
             }
-            (state.end == StreamEnd::SingleFrame, state.discovered_frame_count)
+            (
+                state.end == StreamEnd::SingleFrame,
+                state.discovered_frame_count,
+            )
         };
         if single_frame || discovered.is_some_and(|count| count <= 1) {
             return self.deactivate_single_frame();
@@ -989,7 +992,11 @@ impl AnimationController {
         })
     }
 
-    fn commit_popped_frame(&mut self, popped: PoppedFrame, replace_without_history: bool) -> UploadFrameLease {
+    fn commit_popped_frame(
+        &mut self,
+        popped: PoppedFrame,
+        replace_without_history: bool,
+    ) -> UploadFrameLease {
         let logical_dimensions = self.logical_dimensions(&popped.frame);
         self.current_frame = Some(CurrentFrameMeta::from_frame(&popped.frame));
         if popped.retain_pixels {
@@ -1360,7 +1367,11 @@ fn run_worker(
 
         let frame_bytes = usize::try_from(target_w)
             .ok()
-            .and_then(|w| usize::try_from(target_h).ok().and_then(|h| w.checked_mul(h)))
+            .and_then(|w| {
+                usize::try_from(target_h)
+                    .ok()
+                    .and_then(|h| w.checked_mul(h))
+            })
             .and_then(|px| px.checked_mul(CANONICAL_BYTES_PER_PIXEL))
             .unwrap_or(usize::MAX);
         let ring_cap = ring_frame_capacity(frame_bytes, RING_MAX_BYTES);
@@ -1537,7 +1548,8 @@ fn stream_animation_loop(
                     frames_in_pass = 0;
                     if let Err(error) = stream.rewind() {
                         tracing::warn!(%error, "failed to rewind animation stream");
-                        if mark_stream_end(shared, generation, work_seq, StreamEnd::Eof, discovered) {
+                        if mark_stream_end(shared, generation, work_seq, StreamEnd::Eof, discovered)
+                        {
                             notify_ready(generation);
                         }
                     } else if let Some(count) = discovered {
@@ -1547,7 +1559,8 @@ fn stream_animation_loop(
                             state.discovered_frame_count = Some(count);
                         }
                     }
-                } else if mark_stream_end(shared, generation, work_seq, StreamEnd::Eof, discovered) {
+                } else if mark_stream_end(shared, generation, work_seq, StreamEnd::Eof, discovered)
+                {
                     notify_ready(generation);
                 }
             }
@@ -1828,7 +1841,10 @@ mod tests {
                 return info;
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
-            assert!(!remaining.is_zero(), "timed out waiting for animation probe");
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for animation probe"
+            );
             let _ = rx.recv_timeout(remaining.min(Duration::from_millis(50)));
         }
     }
@@ -1846,7 +1862,10 @@ mod tests {
                 return tick;
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
-            assert!(!remaining.is_zero(), "timed out waiting for animation state");
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for animation state"
+            );
             let _ = rx.recv_timeout(remaining.min(Duration::from_millis(50)));
         }
     }
@@ -2316,12 +2335,18 @@ mod tests {
         let mut later = now;
         let mut retries = 0;
         for _ in 0..10 {
-            later = controller.retry_after_timeout(later, &mut retries).expect("pending retry");
+            later = controller
+                .retry_after_timeout(later, &mut retries)
+                .expect("pending retry");
             assert!(controller.poll(later).upload_frame.is_none());
         }
         controller.note_presented(later);
         assert!(!controller.is_pending_present());
-        assert!(controller.retry_after_timeout(later, &mut retries).is_none());
+        assert!(
+            controller
+                .retry_after_timeout(later, &mut retries)
+                .is_none()
+        );
         assert_eq!(
             controller.deadline(),
             Some(later + Duration::from_millis(50))
@@ -2501,9 +2526,7 @@ mod tests {
                 .collect();
             let mut stream = TestCustomStream::new(frames);
             stream.on_next_frame = Some(Box::new(move |idx| {
-                if idx == 0
-                    && gate_armed_worker.swap(false, std::sync::atomic::Ordering::SeqCst)
-                {
+                if idx == 0 && gate_armed_worker.swap(false, std::sync::atomic::Ordering::SeqCst) {
                     let _ = rewind_entered_tx.send(());
                     let _ = rewind_release_rx.recv();
                 }
@@ -2583,9 +2606,7 @@ mod tests {
             };
             let mut stream = TestCustomStream::new(vec![mk(0), mk(1)]);
             stream.on_next_frame = Some(Box::new(move |idx| {
-                if idx == 0
-                    && gate_armed_worker.swap(false, std::sync::atomic::Ordering::SeqCst)
-                {
+                if idx == 0 && gate_armed_worker.swap(false, std::sync::atomic::Ordering::SeqCst) {
                     let _ = seek_entered_tx.send(());
                     let _ = seek_release_rx.recv();
                 }
@@ -2689,6 +2710,9 @@ mod tests {
         let err = AnimationStream::open_for_key(&key, limits)
             .err()
             .expect("replaced file must be rejected by ImageKey identity check");
-        assert!(matches!(err, xl_view::decode::DecodeError::SourceChanged { .. }));
+        assert!(matches!(
+            err,
+            xl_view::decode::DecodeError::SourceChanged { .. }
+        ));
     }
 }

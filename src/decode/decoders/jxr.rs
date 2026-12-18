@@ -148,12 +148,13 @@ impl OutputPlan {
             .ok_or(DecodeError::SizeOverflow)?;
         let extra_element_bytes = match self.pixel_format {
             // F16/I16/I32/Rgbe convert into an owned Vec<f32>.
-            PixelFormat::F16(_)
-            | PixelFormat::I16(_)
-            | PixelFormat::I32(_)
-            | PixelFormat::Rgbe => size_of::<f32>(),
+            PixelFormat::F16(_) | PixelFormat::I16(_) | PixelFormat::I32(_) | PixelFormat::Rgbe => {
+                size_of::<f32>()
+            }
             // BitPacked/Rgb555/Rgb565 unpack into Vec<u8>; Rgb101010 unpacks into Vec<u16>.
-            PixelFormat::BitPacked(_) | PixelFormat::Rgb555 | PixelFormat::Rgb565 => size_of::<u8>(),
+            PixelFormat::BitPacked(_) | PixelFormat::Rgb555 | PixelFormat::Rgb565 => {
+                size_of::<u8>()
+            }
             PixelFormat::Rgb101010 => size_of::<u16>(),
             // U8/U16/F32 transfer directly without an intermediate copy.
             PixelFormat::U8(_) | PixelFormat::U16(_) | PixelFormat::F32(_) => 0,
@@ -280,9 +281,7 @@ fn fallback_output_layout(
                 },
                 true,
             )),
-            AnnexAPixelFamily::Rgbe
-            | AnnexAPixelFamily::Yuv(_)
-            | AnnexAPixelFamily::NComponent => {
+            AnnexAPixelFamily::Rgbe | AnnexAPixelFamily::Yuv(_) | AnnexAPixelFamily::NComponent => {
                 Err(unsupported_jxr("unsupported JPEG XR pixel family"))
             }
         };
@@ -353,9 +352,11 @@ fn unpack_samples(
                 false,
             ))
         }
-        DecodedSamples::BitPacked(bytes) => {
-            Ok((unpack_bitpacked(&bytes, width, height, pixel_count)?, false, false))
-        }
+        DecodedSamples::BitPacked(bytes) => Ok((
+            unpack_bitpacked(&bytes, width, height, pixel_count)?,
+            false,
+            false,
+        )),
         DecodedSamples::Rgb555(words) => Ok((unpack_rgb555(&words, pixel_count)?, false, false)),
         DecodedSamples::Rgb565(words) => Ok((unpack_rgb565(&words, pixel_count)?, false, false)),
         DecodedSamples::Rgb101010(words) => {
@@ -404,7 +405,8 @@ fn unpack_samples(
             let scale = fixed_point_scale(sample_format, 24);
             let mut out = allocate_vec::<f32>(values.len(), false)?;
             for (dst, &sample) in out.iter_mut().zip(&values) {
-                #[expect(clippy::cast_precision_loss)] // Converting 32-bit fixed-point sample to f32.
+                #[expect(clippy::cast_precision_loss)]
+                // Converting 32-bit fixed-point sample to f32.
                 let float = (sample as f32) * scale;
                 *dst = float;
             }
@@ -447,7 +449,9 @@ fn unpack_bitpacked(
 
 fn unpack_rgb555(words: &[u16], pixel_count: usize) -> Result<PixelData, DecodeError> {
     let mut out = allocate_vec::<u8>(
-        pixel_count.checked_mul(3).ok_or(DecodeError::SizeOverflow)?,
+        pixel_count
+            .checked_mul(3)
+            .ok_or(DecodeError::SizeOverflow)?,
         false,
     )?;
     for (dst, &word) in out.as_chunks_mut::<3>().0.iter_mut().zip(words) {
@@ -466,7 +470,9 @@ fn unpack_rgb555(words: &[u16], pixel_count: usize) -> Result<PixelData, DecodeE
 
 fn unpack_rgb565(words: &[u16], pixel_count: usize) -> Result<PixelData, DecodeError> {
     let mut out = allocate_vec::<u8>(
-        pixel_count.checked_mul(3).ok_or(DecodeError::SizeOverflow)?,
+        pixel_count
+            .checked_mul(3)
+            .ok_or(DecodeError::SizeOverflow)?,
         false,
     )?;
     for (dst, &word) in out.as_chunks_mut::<3>().0.iter_mut().zip(words) {
@@ -485,7 +491,9 @@ fn unpack_rgb565(words: &[u16], pixel_count: usize) -> Result<PixelData, DecodeE
 
 fn unpack_rgb101010(words: &[u32], pixel_count: usize) -> Result<PixelData, DecodeError> {
     let mut out = allocate_vec::<u16>(
-        pixel_count.checked_mul(3).ok_or(DecodeError::SizeOverflow)?,
+        pixel_count
+            .checked_mul(3)
+            .ok_or(DecodeError::SizeOverflow)?,
         false,
     )?;
     for (dst, &word) in out.as_chunks_mut::<3>().0.iter_mut().zip(words) {
@@ -505,7 +513,9 @@ fn unpack_rgb101010(words: &[u32], pixel_count: usize) -> Result<PixelData, Deco
 
 fn unpack_rgbe(words: &[u32], pixel_count: usize) -> Result<PixelData, DecodeError> {
     let mut out = allocate_vec::<f32>(
-        pixel_count.checked_mul(3).ok_or(DecodeError::SizeOverflow)?,
+        pixel_count
+            .checked_mul(3)
+            .ok_or(DecodeError::SizeOverflow)?,
         false,
     )?;
     for (dst, &word) in out.as_chunks_mut::<3>().0.iter_mut().zip(words) {
@@ -800,7 +810,9 @@ fn validate_codestream_tiles(cs: &[u8], limits: DecodeLimits) -> Result<(), Deco
         .ok_or(DecodeError::SizeOverflow)?;
 
     // At least 1 byte of plane header + 2-byte `INDEX_TABLE_STARTCODE` + >=1 byte per VLW entry.
-    let min_index_bytes = entry_count.checked_add(3).ok_or(DecodeError::SizeOverflow)?;
+    let min_index_bytes = entry_count
+        .checked_add(3)
+        .ok_or(DecodeError::SizeOverflow)?;
     if min_index_bytes > cs.len().saturating_sub(pos) {
         return Err(invalid_jxr(
             "JPEG XR tile packet index table exceeds input bounds",

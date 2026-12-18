@@ -16,7 +16,9 @@ use crate::color::{
 };
 use crate::decode::decoders::decode_file_for_key;
 use crate::decode::decoders::pipeline::{Primaries, srgb_eotf_f32};
-use crate::decode::{CANONICAL_BYTES_PER_PIXEL, DecodeError, DecodeLimits, ImageKey, Rendition, can_image_animate};
+use crate::decode::{
+    CANONICAL_BYTES_PER_PIXEL, DecodeError, DecodeLimits, ImageKey, Rendition, can_image_animate,
+};
 use crate::test_utils::{TestTempDir, fixture_path};
 
 fn decode_rgba16f_pixel(pixels: &[u8], width: u32, x: u32, y: u32) -> [f32; 4] {
@@ -123,12 +125,7 @@ struct GifTestFrame {
     pixels: Vec<[u8; 4]>,
 }
 
-fn build_test_gif(
-    width: u16,
-    height: u16,
-    repeat: Repeat,
-    frames: &[GifTestFrame],
-) -> Vec<u8> {
+fn build_test_gif(width: u16, height: u16, repeat: Repeat, frames: &[GifTestFrame]) -> Vec<u8> {
     // Fixed lossless palette: 0=transparent, 1=red, 2=green, 3=blue, 4=white.
     let palette: [u8; 15] = [
         0, 0, 0, // 0: transparent
@@ -154,7 +151,8 @@ fn build_test_gif(
                     other => panic!("unexpected test GIF color {other:?}"),
                 })
                 .collect();
-            let mut frame = GifFrame::from_indexed_pixels(spec.width, spec.height, indices, Some(0));
+            let mut frame =
+                GifFrame::from_indexed_pixels(spec.width, spec.height, indices, Some(0));
             frame.left = spec.left;
             frame.top = spec.top;
             frame.delay = spec.delay;
@@ -429,7 +427,7 @@ fn apng_compositing_blend_dispose_and_frame0_previous_fallback() {
         x_offset: 0,
         y_offset: 0,
         delay_num: 4,
-        delay_den: 0, // 0 => 100 -> 40 ms
+        delay_den: 0,  // 0 => 100 -> 40 ms
         dispose_op: 2, // Previous on frame 0 => Background!
         blend_op: 0,   // Source
         raw_pixels: vec![255, 0, 0, 255, 0, 255, 0, 255],
@@ -588,9 +586,8 @@ fn apng_16bit_hdr_pq_preserves_hdr_luminance_and_avoids_u16_overflow() {
     let pq_500_u16: u16 = 44_300;
     let half_alpha_u16: u16 = 32_768;
 
-    let pack_be = |rgba: [u16; 4]| -> Vec<u8> {
-        rgba.into_iter().flat_map(u16::to_be_bytes).collect()
-    };
+    let pack_be =
+        |rgba: [u16; 4]| -> Vec<u8> { rgba.into_iter().flat_map(u16::to_be_bytes).collect() };
 
     let f0 = ApngTestFrame {
         width: 1,
@@ -665,7 +662,12 @@ fn encode_vp8l_chunk(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
     webp[12..].to_vec()
 }
 
-fn build_animated_webp(width: u32, height: u32, loop_count: u16, frames: &[(u32, Vec<u8>)]) -> Vec<u8> {
+fn build_animated_webp(
+    width: u32,
+    height: u32,
+    loop_count: u16,
+    frames: &[(u32, Vec<u8>)],
+) -> Vec<u8> {
     let mut payload = Vec::new();
 
     // VP8X chunk (10 bytes): flags = animation (0x02) | alpha (0x10)
@@ -835,7 +837,9 @@ fn animation_target_downscaling_outputs_requested_dimensions() {
         ],
     );
     let limits = DecodeLimits::from_memory_ceiling_mib(64);
-    let mut stream = AnimationStream::open_memory(bytes, limits).unwrap().unwrap();
+    let mut stream = AnimationStream::open_memory(bytes, limits)
+        .unwrap()
+        .unwrap();
     stream.set_target_dimensions(2, 2);
 
     let fr0 = stream.next_frame().unwrap().unwrap();
@@ -889,7 +893,9 @@ fn odd_dimension_non_uniform_premultiplied_downscale_averages_box_cells() {
         ],
     );
     let limits = DecodeLimits::from_memory_ceiling_mib(64);
-    let mut stream = AnimationStream::open_memory(bytes, limits).unwrap().unwrap();
+    let mut stream = AnimationStream::open_memory(bytes, limits)
+        .unwrap()
+        .unwrap();
     stream.set_target_dimensions(3, 2);
 
     let fr0 = stream.next_frame().unwrap().unwrap();
@@ -995,7 +1001,11 @@ fn interlaced_apng_narrower_subframe_preserves_canvas_stride() {
     fctl0.extend_from_slice(&100_u16.to_be_bytes());
     fctl0.extend_from_slice(&[0, 0]);
     push_png_chunk(&mut out, *b"fcTL", &fctl0);
-    push_png_chunk(&mut out, *b"IDAT", &zlib_compress_adam7_rgba8(4, 2, &f0_raw));
+    push_png_chunk(
+        &mut out,
+        *b"IDAT",
+        &zlib_compress_adam7_rgba8(4, 2, &f0_raw),
+    );
 
     // Frame 1 fcTL (2x2 at x=1, y=0) + fdAT
     let mut fctl1 = Vec::with_capacity(26);
@@ -1022,10 +1032,7 @@ fn interlaced_apng_narrower_subframe_preserves_canvas_stride() {
 
     // Row 0: blue, red, green, blue
     // Row 1: blue, white, red, blue
-    let expected_grid = [
-        [blue, red, green, blue],
-        [blue, white, red, blue],
-    ];
+    let expected_grid = [[blue, red, green, blue], [blue, white, red, blue]];
     for (y, row) in expected_grid.iter().enumerate() {
         for (x, &rgba) in row.iter().enumerate() {
             assert_rgba_approx(
@@ -1099,7 +1106,9 @@ fn apng_honors_post_idat_exif_orientation() {
     assert!(still.store.coarse_pixels()[5] > 0.91);
 
     let limits = DecodeLimits::from_memory_ceiling_mib(64);
-    let mut stream = AnimationStream::open_memory(bytes, limits).unwrap().unwrap();
+    let mut stream = AnimationStream::open_memory(bytes, limits)
+        .unwrap()
+        .unwrap();
     assert_eq!(stream.info().source_width, 1);
     assert_eq!(stream.info().source_height, 2);
 
@@ -1158,7 +1167,9 @@ fn misnamed_animated_gif_with_jpg_extension_is_marked_animatable_and_opens() {
     // Keep the decoded poster alive while unrelated decodes evict its hint.
     {
         // Isolate the eviction from concurrently running static-format tests.
-        let mut cache = super::super::recorded_animatable_formats().lock().expect("format cache");
+        let mut cache = super::super::recorded_animatable_formats()
+            .lock()
+            .expect("format cache");
         let mut isolated = cache.clone();
         for index in 0..super::super::MAX_RECORDED_FORMAT_KEYS {
             let mut other = key.clone();
@@ -1203,13 +1214,11 @@ fn webp_animation_enforces_internal_decoder_buffer_budget() {
 // Compact lossless AV1 OBU temporal units (matching `decoders/tests.rs`).
 // 4x4 10-bit 4:4:4 BT.2020 PQ limited range: Y=768, U=512, V=512.
 const AV1_PQ_10BIT_LIM: &[u8] = &[
-    18, 0, 10, 8, 56, 4, 125, 188, 36, 64, 36, 64, 50, 10, 16, 0, 0, 0, 15, 248, 142, 152, 63,
-    192,
+    18, 0, 10, 8, 56, 4, 125, 188, 36, 64, 36, 64, 50, 10, 16, 0, 0, 0, 15, 248, 142, 152, 63, 192,
 ];
 // 4x4 10-bit 4:4:4 BT.2020 PQ full range: Y=768, U=512, V=512.
 const AV1_PQ_10BIT_FULL: &[u8] = &[
-    18, 0, 10, 8, 56, 4, 125, 188, 36, 64, 38, 64, 50, 10, 16, 0, 0, 0, 15, 248, 142, 152, 63,
-    192,
+    18, 0, 10, 8, 56, 4, 125, 188, 36, 64, 38, 64, 50, 10, 16, 0, 0, 0, 15, 248, 142, 152, 63, 192,
 ];
 // 4x4 10-bit 4:4:4 BT.2020 HLG full range: Y=800, U=512, V=512.
 const AV1_HLG_10BIT_FULL: &[u8] = &[
@@ -1314,14 +1323,20 @@ struct AvisTestTrack<'a> {
     tref_auxl: Option<u32>,
     tref_prem: Option<u32>,
     av01_extra_boxes: Vec<Vec<u8>>,
-    samples: Vec<(&'a [u8], u32)>,      // (obu_bytes, stts_delta)
-    ctts: Option<(u8, Vec<i32>)>,       // (version 0 or 1, offsets per sample)
+    samples: Vec<(&'a [u8], u32)>, // (obu_bytes, stts_delta)
+    ctts: Option<(u8, Vec<i32>)>,  // (version 0 or 1, offsets per sample)
     use_co64: bool,
     use_stz2_u8: bool,
 }
 
 impl<'a> AvisTestTrack<'a> {
-    fn color(track_id: u32, width: u16, height: u16, timescale: u32, samples: Vec<(&'a [u8], u32)>) -> Self {
+    fn color(
+        track_id: u32,
+        width: u16,
+        height: u16,
+        timescale: u32,
+        samples: Vec<(&'a [u8], u32)>,
+    ) -> Self {
         Self {
             track_id,
             handler: *b"pict",
@@ -1791,7 +1806,10 @@ fn avis_tkhd_rotation_and_mirror_orient_frames_accurately() {
     let mut stream90 = AnimationStream::open_memory(bytes90, limits)
         .unwrap()
         .unwrap();
-    assert_eq!((stream90.info().source_width, stream90.info().source_height), (2, 4));
+    assert_eq!(
+        (stream90.info().source_width, stream90.info().source_height),
+        (2, 4)
+    );
     let fr = stream90.next_frame().unwrap().unwrap();
     assert_rgba_approx(decode_rgba16f_pixel(&fr.pixels, 2, 1, 0), exp_red, 0.02);
     assert_rgba_approx(decode_rgba16f_pixel(&fr.pixels, 2, 1, 3), exp_green, 0.02);
@@ -1812,7 +1830,11 @@ fn avis_tkhd_rotation_and_mirror_orient_frames_accurately() {
         .unwrap();
     let fr180 = stream180.next_frame().unwrap().unwrap();
     assert_rgba_approx(decode_rgba16f_pixel(&fr180.pixels, 4, 3, 1), exp_red, 0.02);
-    assert_rgba_approx(decode_rgba16f_pixel(&fr180.pixels, 4, 0, 0), exp_white, 0.02);
+    assert_rgba_approx(
+        decode_rgba16f_pixel(&fr180.pixels, 4, 0, 0),
+        exp_white,
+        0.02,
+    );
 
     // 3. Horizontal mirror -> 4x2: (3,0)=Red, (0,0)=Green, (3,1)=Blue, (0,1)=White.
     let mut flip_h = AvisTestTrack::color(
@@ -1827,8 +1849,16 @@ fn avis_tkhd_rotation_and_mirror_orient_frames_accurately() {
         .unwrap()
         .unwrap();
     let fr_flip = stream_flip.next_frame().unwrap().unwrap();
-    assert_rgba_approx(decode_rgba16f_pixel(&fr_flip.pixels, 4, 3, 0), exp_red, 0.02);
-    assert_rgba_approx(decode_rgba16f_pixel(&fr_flip.pixels, 4, 0, 0), exp_green, 0.02);
+    assert_rgba_approx(
+        decode_rgba16f_pixel(&fr_flip.pixels, 4, 3, 0),
+        exp_red,
+        0.02,
+    );
+    assert_rgba_approx(
+        decode_rgba16f_pixel(&fr_flip.pixels, 4, 0, 0),
+        exp_green,
+        0.02,
+    );
 }
 
 #[test]
@@ -1973,7 +2003,8 @@ fn avis_10bit_pq_and_hlg_preserve_hdr_linear_bt2020_and_monotonic_peak() {
     assert_eq!(h0.delay, MIN_FRAME_DELAY); // 1/100 s == 10 ms preserved
     let h0_px = decode_rgba16f_pixel(&h0.pixels, 4, 0, 0);
     let hlg_scene = hlg_inverse_oetf(800.0 / 1023.0);
-    let exp_hlg_lin = hlg_scene.powf(hlg_system_gamma(1_000.0)) * (1_000.0 / HDR_REFERENCE_WHITE_NITS);
+    let exp_hlg_lin =
+        hlg_scene.powf(hlg_system_gamma(1_000.0)) * (1_000.0 / HDR_REFERENCE_WHITE_NITS);
     assert!(exp_hlg_lin > 1.0);
     assert_rgba_approx(h0_px, [exp_hlg_lin, exp_hlg_lin, exp_hlg_lin, 1.0], 0.02);
     assert!(h0.source_peak_nits > HDR_REFERENCE_WHITE_NITS);
@@ -1995,8 +2026,16 @@ fn avis_static_pitm_alongside_moov_and_static_avif_fast_skip() {
         !can_image_animate(&key, &static_path),
         "static single-frame AVIF without moov must skip animation worker"
     );
-    assert!(AnimationStream::open_file(&static_path, limits).unwrap().is_none());
-    assert!(AnimationStream::open_memory(static_avif_bytes, limits).unwrap().is_none());
+    assert!(
+        AnimationStream::open_file(&static_path, limits)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        AnimationStream::open_memory(static_avif_bytes, limits)
+            .unwrap()
+            .is_none()
+    );
 
     // 2. Hybrid `.avis` with BOTH `meta`/`pitm` (RED) AND `moov` sequence (GREEN, GRAY).
     let track = AvisTestTrack::color(
@@ -2010,7 +2049,10 @@ fn avis_static_pitm_alongside_moov_and_static_avif_fast_skip() {
     let still_hybrid = crate::decode::decode_memory(&hybrid, limits).unwrap();
     // Static decode displays the `pitm` RED poster.
     let poster = &still_hybrid.store.coarse_pixels()[0..4];
-    assert!(poster[0] > poster[1] * 2.0, "expected RED pitm poster, got {poster:?}");
+    assert!(
+        poster[0] > poster[1] * 2.0,
+        "expected RED pitm poster, got {poster:?}"
+    );
 
     let mut stream = AnimationStream::open_memory(hybrid, limits)
         .unwrap()
@@ -2030,16 +2072,30 @@ fn avis_single_frame_elst_once_and_mismatched_alpha_guards() {
 
     // 1. 1-sample `.avis` settles cleanly to static (`Ok(None)`), while static decode succeeds.
     let one_frame = build_avis(
-        &[AvisTestTrack::color(1, 4, 4, 1_000, vec![(AV1_TILE_4X4_RED, 40)])],
+        &[AvisTestTrack::color(
+            1,
+            4,
+            4,
+            1_000,
+            vec![(AV1_TILE_4X4_RED, 40)],
+        )],
         &[],
     );
-    assert!(AnimationStream::open_memory(one_frame.clone(), limits).unwrap().is_none());
+    assert!(
+        AnimationStream::open_memory(one_frame.clone(), limits)
+            .unwrap()
+            .is_none()
+    );
     let static_one = crate::decode::decode_memory(&one_frame, limits).unwrap();
     assert_eq!((static_one.width, static_one.height), (4, 4));
 
     // 2. 0-sample `.avis` settles cleanly to static (`Ok(None)`).
     let zero_frames = build_avis(&[AvisTestTrack::color(1, 4, 4, 1_000, vec![])], &[]);
-    assert!(AnimationStream::open_memory(zero_frames, limits).unwrap().is_none());
+    assert!(
+        AnimationStream::open_memory(zero_frames, limits)
+            .unwrap()
+            .is_none()
+    );
 
     // 3. `elst` flags=0 (non-repeating) -> LoopPolicy::TotalPlays(1).
     let mut once_track = AvisTestTrack::color(
@@ -2226,7 +2282,11 @@ fn avis_wide_gamut_display_p3_nclx_and_icc_profiles() {
         .unwrap();
     assert_eq!(stream_nclx.info().loop_policy, LoopPolicy::Infinite);
     let fr0_nclx = stream_nclx.next_frame().unwrap().unwrap();
-    assert_rgba_approx(decode_rgba16f_pixel(&fr0_nclx.pixels, 4, 0, 0), exp_p3_red, 0.02);
+    assert_rgba_approx(
+        decode_rgba16f_pixel(&fr0_nclx.pixels, 4, 0, 0),
+        exp_p3_red,
+        0.02,
+    );
 
     // 2. Display P3 via embedded ICC profile (`colr` `prof`).
     let icc_bytes = moxcms::ColorProfile::new_display_p3().encode().unwrap();
@@ -2239,14 +2299,16 @@ fn avis_wide_gamut_display_p3_nclx_and_icc_profiles() {
         1_000,
         vec![(AV1_TILE_4X4_RED, 25), (AV1_TILE_4X4_GREEN, 25)],
     );
-    p3_icc
-        .av01_extra_boxes
-        .push(mp4_box(*b"colr", &colr_prof));
+    p3_icc.av01_extra_boxes.push(mp4_box(*b"colr", &colr_prof));
     let mut stream_icc = AnimationStream::open_memory(build_avis(&[p3_icc], &[]), limits)
         .unwrap()
         .unwrap();
     let fr0_icc = stream_icc.next_frame().unwrap().unwrap();
-    assert_rgba_approx(decode_rgba16f_pixel(&fr0_icc.pixels, 4, 0, 0), exp_p3_red, 0.03);
+    assert_rgba_approx(
+        decode_rgba16f_pixel(&fr0_icc.pixels, 4, 0, 0),
+        exp_p3_red,
+        0.03,
+    );
 }
 
 const FLIP_V_MATRIX: [i32; 9] = [0x0001_0000, 0, 0, 0, -0x0001_0000, 0, 0, 0, 0x4000_0000];
@@ -2324,10 +2386,19 @@ fn avis_clap_crop_alpha_fallback_overflow_and_zero_denom() {
     assert_eq!((static_img.width, static_img.height), (2, 2));
     assert!((static_img.store.coarse_pixels()[3] - lim_alpha).abs() <= 0.02);
 
-    let mut stream = AnimationStream::open_memory(bytes, limits).unwrap().unwrap();
-    assert_eq!((stream.info().source_width, stream.info().source_height), (2, 2));
+    let mut stream = AnimationStream::open_memory(bytes, limits)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (stream.info().source_width, stream.info().source_height),
+        (2, 2)
+    );
     let fr0 = stream.next_frame().unwrap().unwrap();
-    assert_rgba_approx(decode_rgba16f_pixel(&fr0.pixels, 2, 0, 0), exp_red_lim, 0.02);
+    assert_rgba_approx(
+        decode_rgba16f_pixel(&fr0.pixels, 2, 0, 0),
+        exp_red_lim,
+        0.02,
+    );
 
     // Finding #1: crafted `clap` with `width_n = u32::MAX, horiz_off_d = u32::MAX` must NOT panic/overflow.
     let mut overflow_clap_track = AvisTestTrack::color(
@@ -2347,7 +2418,13 @@ fn avis_clap_crop_alpha_fallback_overflow_and_zero_denom() {
         AnimationStream::open_memory(build_avis(&[overflow_clap_track], &[]), limits)
             .unwrap()
             .unwrap();
-    assert_eq!((stream_ovf.info().source_width, stream_ovf.info().source_height), (4, 2));
+    assert_eq!(
+        (
+            stream_ovf.info().source_width,
+            stream_ovf.info().source_height
+        ),
+        (4, 2)
+    );
     assert!(stream_ovf.next_frame().unwrap().is_some());
 
     // Zero denominator in `clap` or zero spacing in `pasp` must fail cleanly.
@@ -2397,9 +2474,18 @@ fn avis_non_reordering_ctts_durations_and_reorder_memory_limit() {
     let mut stream = AnimationStream::open_memory(build_avis(&[track], &[]), limits)
         .unwrap()
         .unwrap();
-    assert_eq!(stream.next_frame().unwrap().unwrap().delay, Duration::from_millis(60));
-    assert_eq!(stream.next_frame().unwrap().unwrap().delay, Duration::from_millis(20));
-    assert_eq!(stream.next_frame().unwrap().unwrap().delay, Duration::from_millis(40));
+    assert_eq!(
+        stream.next_frame().unwrap().unwrap().delay,
+        Duration::from_millis(60)
+    );
+    assert_eq!(
+        stream.next_frame().unwrap().unwrap().delay,
+        Duration::from_millis(20)
+    );
+    assert_eq!(
+        stream.next_frame().unwrap().unwrap().delay,
+        Duration::from_millis(40)
+    );
     assert!(stream.next_frame().unwrap().is_none());
 
     // Finding #2: `ctts` reorder buffer enforces `DecodeLimits::memory_ceiling_bytes`
@@ -2407,7 +2493,12 @@ fn avis_non_reordering_ctts_durations_and_reorder_memory_limit() {
     let samples = vec![(AV1_TILE_4X4_RED, 10); 12];
     let mut reorder_track = AvisTestTrack::color(1, 4, 4, 1_000, samples);
     // Samples 0..11 have PTS 1000..1110; sample 11 has PTS 0 -> forces buffering 11 Pictures.
-    reorder_track.ctts = Some((1, vec![1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, -110]));
+    reorder_track.ctts = Some((
+        1,
+        vec![
+            1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, -110,
+        ],
+    ));
     let bytes = build_avis(&[reorder_track], &[]);
     let tight_limits = DecodeLimits {
         memory_ceiling_bytes: 4_096,
@@ -2458,7 +2549,10 @@ fn avis_elst_v1_empty_edits_and_aux_urn_budget_cap() {
     let build_with_edts = |base_off: u64| -> Vec<u8> {
         let raw_trak = build_avis_trak(
             &base_track,
-            &[base_off, base_off + u64::try_from(AV1_TILE_4X4_RED.len()).unwrap()],
+            &[
+                base_off,
+                base_off + u64::try_from(AV1_TILE_4X4_RED.len()).unwrap(),
+            ],
         );
         let mut trak_inner = raw_trak[8..].to_vec();
         trak_inner.extend_from_slice(&edts_v1);
@@ -2469,7 +2563,9 @@ fn avis_elst_v1_empty_edits_and_aux_urn_budget_cap() {
     let mut elst_bytes = ftyp;
     elst_bytes.extend_from_slice(&final_moov);
     elst_bytes.extend_from_slice(&mp4_box(*b"mdat", &mdat_p));
-    let stream_elst = AnimationStream::open_memory(elst_bytes, limits).unwrap().unwrap();
+    let stream_elst = AnimationStream::open_memory(elst_bytes, limits)
+        .unwrap()
+        .unwrap();
     assert_eq!(stream_elst.info().loop_policy, LoopPolicy::TotalPlays(2));
 
     // Finding #6: oversized invalid-UTF-8 `auxC` payload is capped and charged against `MetaBudget`.
@@ -2506,13 +2602,41 @@ fn avis_remaining_tkhd_orientations_and_static_parity() {
     // 4x2 source: TL=Red, TR=Green, BL=Blue, BR=White.
     let cases = [
         // FlipVertical -> 4x2: (0,0)=Blue, (3,0)=White, (0,1)=Red, (3,1)=Green.
-        (FLIP_V_MATRIX, (4_u32, 2_u32), (0, 0), exp_blue, (3, 1), exp_green),
+        (
+            FLIP_V_MATRIX,
+            (4_u32, 2_u32),
+            (0, 0),
+            exp_blue,
+            (3, 1),
+            exp_green,
+        ),
         // Rotate270 -> 2x4: (0,0)=Green, (0,3)=Red, (1,0)=White, (1,3)=Blue.
-        (ROTATE_270_MATRIX, (2_u32, 4_u32), (0, 0), exp_green, (1, 3), exp_blue),
+        (
+            ROTATE_270_MATRIX,
+            (2_u32, 4_u32),
+            (0, 0),
+            exp_green,
+            (1, 3),
+            exp_blue,
+        ),
         // Transpose -> 2x4: (0,0)=Red, (0,3)=Green, (1,0)=Blue, (1,3)=White.
-        (TRANSPOSE_MATRIX, (2_u32, 4_u32), (0, 0), exp_red, (1, 3), exp_white),
+        (
+            TRANSPOSE_MATRIX,
+            (2_u32, 4_u32),
+            (0, 0),
+            exp_red,
+            (1, 3),
+            exp_white,
+        ),
         // Transverse -> 2x4: (0,0)=White, (0,3)=Blue, (1,0)=Green, (1,3)=Red.
-        (TRANSVERSE_MATRIX, (2_u32, 4_u32), (0, 0), exp_white, (1, 3), exp_red),
+        (
+            TRANSVERSE_MATRIX,
+            (2_u32, 4_u32),
+            (0, 0),
+            exp_white,
+            (1, 3),
+            exp_red,
+        ),
     ];
 
     for (matrix, dims, p_a, exp_a, p_b, exp_b) in cases {
@@ -2529,11 +2653,24 @@ fn avis_remaining_tkhd_orientations_and_static_parity() {
         let static_img = crate::decode::decode_memory(&bytes, limits).unwrap();
         assert_eq!((static_img.width, static_img.height), dims);
 
-        let mut stream = AnimationStream::open_memory(bytes, limits).unwrap().unwrap();
-        assert_eq!((stream.info().source_width, stream.info().source_height), dims);
+        let mut stream = AnimationStream::open_memory(bytes, limits)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (stream.info().source_width, stream.info().source_height),
+            dims
+        );
         let fr0 = stream.next_frame().unwrap().unwrap();
-        assert_rgba_approx(decode_rgba16f_pixel(&fr0.pixels, dims.0, p_a.0, p_a.1), exp_a, 0.02);
-        assert_rgba_approx(decode_rgba16f_pixel(&fr0.pixels, dims.0, p_b.0, p_b.1), exp_b, 0.02);
+        assert_rgba_approx(
+            decode_rgba16f_pixel(&fr0.pixels, dims.0, p_a.0, p_a.1),
+            exp_a,
+            0.02,
+        );
+        assert_rgba_approx(
+            decode_rgba16f_pixel(&fr0.pixels, dims.0, p_b.0, p_b.1),
+            exp_b,
+            0.02,
+        );
     }
 }
 
@@ -2574,10 +2711,18 @@ fn avis_open_file_seek_probe_zero_visible_and_alpha_mismatches() {
 
     // 2. 0-visible-frame `.avis` (2 zero-size samples) returns `Ok(None)` cleanly with discovered count 0.
     let zero_vis = build_avis(
-        &[AvisTestTrack::color(1, 4, 4, 1_000, vec![(&[], 20), (&[], 20)])],
+        &[AvisTestTrack::color(
+            1,
+            4,
+            4,
+            1_000,
+            vec![(&[], 20), (&[], 20)],
+        )],
         &[],
     );
-    let mut zv_stream = AnimationStream::open_memory(zero_vis, limits).unwrap().unwrap();
+    let mut zv_stream = AnimationStream::open_memory(zero_vis, limits)
+        .unwrap()
+        .unwrap();
     assert!(zv_stream.next_frame().unwrap().is_none());
     assert_eq!(zv_stream.discovered_frame_count(), Some(0));
 
@@ -2612,7 +2757,9 @@ fn avis_open_file_seek_probe_zero_visible_and_alpha_mismatches() {
         1_000,
         vec![(AV1_QUADRANTS_4X2, 40), (AV1_QUADRANTS_4X2, 40)],
     );
-    assert!(AnimationStream::open_memory(build_avis(&[color_dim, alpha_bad_pts], &[]), limits).is_err());
+    assert!(
+        AnimationStream::open_memory(build_avis(&[color_dim, alpha_bad_pts], &[]), limits).is_err()
+    );
 }
 
 #[test]
@@ -2637,7 +2784,20 @@ fn avis_stz2_4bit_nibbles_and_giant_samples_per_chunk() {
             *b"stts",
             0,
             0,
-            &[0, 0, 0, 1, 0, 0, 0, u8::try_from(count).unwrap(), 0, 0, 0, 20],
+            &[
+                0,
+                0,
+                0,
+                1,
+                0,
+                0,
+                0,
+                u8::try_from(count).unwrap(),
+                0,
+                0,
+                0,
+                20,
+            ],
         );
         // Giant `samples_per_chunk = u32::MAX` must also terminate at `sample_count` without hanging.
         let giant_stsc = mp4_full_box(
@@ -2691,7 +2851,12 @@ fn avis_rejects_zero_timescale_and_malformed_stsc_ordering() {
     );
     assert!(
         AnimationStream::open_memory(
-            build_crafted_avis_stbl(&[ok_time.clone(), zero_chunk_stsc, ok_size.clone(), ok_off.clone()]),
+            build_crafted_avis_stbl(&[
+                ok_time.clone(),
+                zero_chunk_stsc,
+                ok_size.clone(),
+                ok_off.clone()
+            ]),
             limits,
         )
         .is_err()
@@ -2885,7 +3050,9 @@ fn apng_previous_restores_translucent_linear_canvas() {
         ],
     });
     let limits = DecodeLimits::from_memory_ceiling_mib(64);
-    let mut stream = AnimationStream::open_memory(bytes, limits).expect("APNG").expect("animated");
+    let mut stream = AnimationStream::open_memory(bytes, limits)
+        .expect("APNG")
+        .expect("animated");
     let alpha = 128.0 / 255.0;
     let red = srgb_eotf_f32(alpha) * alpha;
     let remaining = 1.0 - alpha;
@@ -2896,7 +3063,11 @@ fn apng_previous_restores_translucent_linear_canvas() {
         [red * remaining, 0.0, alpha, opacity],
     ] {
         let frame = stream.next_frame().expect("decode").expect("frame");
-        assert_rgba_approx(decode_rgba16f_pixel(&frame.pixels, 1, 0, 0), expected, 0.0003);
+        assert_rgba_approx(
+            decode_rgba16f_pixel(&frame.pixels, 1, 0, 0),
+            expected,
+            0.0003,
+        );
     }
 }
 
@@ -2980,8 +3151,14 @@ fn webp_initial_decode_checks_canvas_before_allocating() {
     // Only change the VP8X canvas. Each actual frame is still a single pixel.
     bytes[24..30].copy_from_slice(&[255, 255, 0, 255, 63, 0]);
     let limits = DecodeLimits::from_memory_ceiling_mib(64);
-    assert!(matches!(crate::decode::decoders::decode_memory(&bytes, limits), Err(DecodeError::SizeOverflow)));
-    assert!(matches!(AnimationStream::open_memory(bytes, limits), Err(DecodeError::SizeOverflow)));
+    assert!(matches!(
+        crate::decode::decoders::decode_memory(&bytes, limits),
+        Err(DecodeError::SizeOverflow)
+    ));
+    assert!(matches!(
+        AnimationStream::open_memory(bytes, limits),
+        Err(DecodeError::SizeOverflow)
+    ));
 }
 
 #[test]
@@ -2993,16 +3170,30 @@ fn webp_metadata_is_bounded_before_poster_and_animation_decode() {
         bytes.extend_from_slice(&17_000_000_u32.to_le_bytes());
         let len = u32::try_from(bytes.len() - 8).expect("tiny RIFF");
         bytes[4..8].copy_from_slice(&len.to_le_bytes());
-        assert!(matches!(crate::decode::decoders::decode_memory(&bytes, limits), Err(DecodeError::DecoderMemoryLimit { limit: crate::metadata::MAX_METADATA_BYTES })));
-        assert!(matches!(AnimationStream::open_memory(bytes, limits), Err(DecodeError::DecoderMemoryLimit { .. })));
+        assert!(matches!(
+            crate::decode::decoders::decode_memory(&bytes, limits),
+            Err(DecodeError::DecoderMemoryLimit {
+                limit: crate::metadata::MAX_METADATA_BYTES
+            })
+        ));
+        assert!(matches!(
+            AnimationStream::open_memory(bytes, limits),
+            Err(DecodeError::DecoderMemoryLimit { .. })
+        ));
     }
 
     let mut limits = limits;
     limits.memory_ceiling_bytes = 6;
     let chunks = b"RIFF....WEBPICCP\x04\0\0\0abcdEXIF\x04\0\0\0";
-    assert!(matches!(super::super::webp::read_metadata(chunks, limits), Err(DecodeError::DecoderMemoryLimit { .. })));
+    assert!(matches!(
+        super::super::webp::read_metadata(chunks, limits),
+        Err(DecodeError::DecoderMemoryLimit { .. })
+    ));
     limits.memory_ceiling_bytes = 8;
-    assert!(matches!(super::super::webp::read_metadata(chunks, limits), Err(DecodeError::Decoder(_))));
+    assert!(matches!(
+        super::super::webp::read_metadata(chunks, limits),
+        Err(DecodeError::Decoder(_))
+    ));
 }
 
 #[test]
@@ -3015,7 +3206,10 @@ fn webp_canvas_u32_overflow_is_rejected() {
         super::super::webp::checked_webp_canvas_bytes((u32::MAX / 4) + 1, 1),
         Err(DecodeError::SizeOverflow)
     ));
-    assert_eq!(super::super::webp::checked_webp_canvas_bytes(1024, 1024).unwrap(), 4_194_304);
+    assert_eq!(
+        super::super::webp::checked_webp_canvas_bytes(1024, 1024).unwrap(),
+        4_194_304
+    );
 }
 
 #[test]
@@ -3027,7 +3221,10 @@ fn jxl_frame_budget_includes_scratch_and_downscale_buffers() {
     // Downscaling holds source pixel_buf + scaled + serialized simultaneously.
     let scaled = super::jxl::jxl_frame_budget(1_000_000, 1_000, 1_000, 900, 900, 1).unwrap();
     let expected_output_peak = 1_000_000 * 8 + 2 * (900 * 900 * 8);
-    assert!(scaled >= expected_output_peak, "got {scaled}, expected >= {expected_output_peak}");
+    assert!(
+        scaled >= expected_output_peak,
+        "got {scaled}, expected >= {expected_output_peak}"
+    );
 }
 
 #[test]

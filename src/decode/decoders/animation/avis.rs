@@ -22,8 +22,8 @@ use crate::decode::decoders::avif::{
     resolve_color_and_target,
 };
 use crate::decode::decoders::isobmff::{
-    AvisSequence, CleanAperture, Crop, ContentLightLevel, MasteringDisplay, NclxColor, TrackRepeat, TrackSample,
-    has_moov_box,
+    AvisSequence, CleanAperture, ContentLightLevel, Crop, MasteringDisplay, NclxColor, TrackRepeat,
+    TrackSample, has_moov_box,
 };
 use crate::decode::decoders::pipeline::{
     AlphaMode, FrameColorConverter, Orientation, PixelData, PixelSlice, checked_pixel_count,
@@ -558,11 +558,8 @@ impl AvisAnimation {
                 limit: self.limits.memory_ceiling_bytes,
             });
         }
-        let color_planes = extract_picture_planes(
-            &color_emitted.picture,
-            self.expected_extents,
-            self.limits,
-        )?;
+        let color_planes =
+            extract_picture_planes(&color_emitted.picture, self.expected_extents, self.limits)?;
         let color_pts = color_emitted.pts;
         let color_duration = color_emitted.duration;
         drop(color_emitted);
@@ -675,7 +672,9 @@ impl AvisAnimation {
             .checked_mul(total_channels)
             .and_then(|n| n.checked_mul(bps))
             .ok_or(DecodeError::SizeOverflow)?;
-        let (out_w, out_h) = self.orientation.oriented_dimensions(crop.width, crop.height);
+        let (out_w, out_h) = self
+            .orientation
+            .oriented_dimensions(crop.width, crop.height);
         let canonical_bytes = checked_pixel_count(out_w, out_h)?
             .checked_mul(CANONICAL_BYTES_PER_PIXEL)
             .ok_or(DecodeError::SizeOverflow)?;
@@ -715,7 +714,11 @@ impl AvisAnimation {
             mdcv: color_planes.mdcv,
             color_channels,
         };
-        if self.cached_converter.as_ref().is_none_or(|(k, _)| *k != key) {
+        if self
+            .cached_converter
+            .as_ref()
+            .is_none_or(|(k, _)| *k != key)
+        {
             let (color_spec, intensity_target) = resolve_color_and_target(
                 self.container_clli,
                 self.container_mdcv,
@@ -824,8 +827,7 @@ pub(in crate::decode::decoders) fn decode_avis_first_frame_planes(
             limit: limits.memory_ceiling_bytes,
         });
     }
-    let color_planes =
-        extract_picture_planes(&color_emitted.picture, expected_extents, limits)?;
+    let color_planes = extract_picture_planes(&color_emitted.picture, expected_extents, limits)?;
     let color_pts = color_emitted.pts;
     drop(color_emitted);
     drop(color_decoder);
@@ -890,9 +892,7 @@ fn precheck_sequence_memory(
     alpha_samples: usize,
     limits: DecodeLimits,
 ) -> Result<(), DecodeError> {
-    let high_bit_depth = color_track
-        .av1_config
-        .is_some_and(|cfg| cfg.bit_depth > 8);
+    let high_bit_depth = color_track.av1_config.is_some_and(|cfg| cfg.bit_depth > 8);
     let bps = if high_bit_depth { 2_usize } else { 1_usize };
     let channels = if has_alpha { 4_usize } else { 3_usize };
     let yuv_bytes = checked_pixel_count(color_track.width, color_track.height)?

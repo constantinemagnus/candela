@@ -489,8 +489,10 @@ impl Application {
             FilePickerResult::Canceled => {}
             FilePickerResult::Unsupported(path) => {
                 tracing::warn!(path = %path.display(), "selected file is not a supported image");
-                self.session
-                    .notify(Notice::error(open_failure(&path, "unsupported image format")));
+                self.session.notify(Notice::error(open_failure(
+                    &path,
+                    "unsupported image format",
+                )));
             }
         }
     }
@@ -804,12 +806,15 @@ impl Application {
             })
         {
             tracing::warn!(%error, "failed to start image probe");
-            self.session.notify(Notice::error("Failed to inspect the files"));
+            self.session
+                .notify(Notice::error("Failed to inspect the files"));
         }
     }
 
     fn unsupported_files(&mut self) {
-        self.session.notify(Notice::error("Failed to open the files: no supported image file"));
+        self.session.notify(Notice::error(
+            "Failed to open the files: no supported image file",
+        ));
     }
 
     fn handle_decode_completion(&mut self, completion: DecodeCompletion) {
@@ -1357,9 +1362,9 @@ impl Application {
                     self.present_timeout_retries = 0;
                     self.animation.note_presented(Instant::now());
                 } else if outcome.surface_timeout {
-                    self.present_retry_deadline = self.animation.retry_after_timeout(
-                        Instant::now(), &mut self.present_timeout_retries,
-                    );
+                    self.present_retry_deadline = self
+                        .animation
+                        .retry_after_timeout(Instant::now(), &mut self.present_timeout_retries);
                 } else {
                     self.present_retry_deadline = None;
                 }
@@ -1461,7 +1466,10 @@ enum UserEvent {
     FilePickerComplete(FilePickerResult),
     #[cfg(target_os = "macos")]
     OpenFiles(Vec<PathBuf>),
-    ProbeComplete { generation: u64, path: Option<PathBuf> },
+    ProbeComplete {
+        generation: u64,
+        path: Option<PathBuf>,
+    },
     FolderNavigationComplete {
         generation: u64,
         direction: FolderDirection,

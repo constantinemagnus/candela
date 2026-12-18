@@ -44,10 +44,12 @@ pub(super) fn decode(
         .as_deref()
         .map_or_else(Default::default, extract_exif_orientation);
 
-    let (header_w, header_h) = reader.info().frame_control.map_or(
-        (reader.info().width, reader.info().height),
-        |fc| (fc.width, fc.height),
-    );
+    let (header_w, header_h) = reader
+        .info()
+        .frame_control
+        .map_or((reader.info().width, reader.info().height), |fc| {
+            (fc.width, fc.height)
+        });
     let (out_w, out_h) = orientation.oriented_dimensions(header_w, header_h);
     let frame_bytes = reader
         .output_buffer_size()
@@ -298,8 +300,7 @@ fn png_exif(info: &png::Info<'_>, bytes: &[u8], limits: DecodeLimits) -> Option<
     let max_exif = limits
         .memory_ceiling_bytes
         .min(crate::metadata::MAX_METADATA_BYTES);
-    info
-        .exif_metadata
+    info.exif_metadata
         .as_deref()
         .filter(|raw| raw.len() <= max_exif)
         .map(Vec::from)

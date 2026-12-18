@@ -243,7 +243,9 @@ enum SecondaryInspect {
     },
 }
 
-fn inspect_secondary_gain_map_jpeg(jpeg_bytes: &[u8]) -> Result<SecondaryInspect, GainMapSkipReason> {
+fn inspect_secondary_gain_map_jpeg(
+    jpeg_bytes: &[u8],
+) -> Result<SecondaryInspect, GainMapSkipReason> {
     let options = DecoderOptions::default()
         .set_max_width(1 << 24)
         .set_max_height(1 << 24);
@@ -355,7 +357,10 @@ fn parse_mpf_secondary_ranges(mpf_data: &[u8], mpf_origin: u64) -> Vec<(usize, u
     };
     let read_u32 = |offset: usize| read_mpf_u32(mpf_data, offset, big_endian);
     for idx in 1..count {
-        let Some(pos) = idx.checked_mul(16).and_then(|off| table_offset.checked_add(off)) else {
+        let Some(pos) = idx
+            .checked_mul(16)
+            .and_then(|off| table_offset.checked_add(off))
+        else {
             break;
         };
         if pos.checked_add(16).is_none_or(|end| end > mpf_data.len()) {
@@ -461,6 +466,43 @@ struct GContainerGainMap {
     trailing_bytes_after: usize,
 }
 
+#[derive(Default)]
+struct DirectoryItem {
+    semantic: Option<String>,
+    length: Option<usize>,
+    padding: usize,
+}
+
+impl DirectoryItem {
+    fn set_field(&mut self, field: &str, value: &str) {
+        let value = value.trim();
+        match field {
+            "Semantic" => self.semantic = Some(value.to_owned()),
+            "Length" => self.length = value.parse().ok(),
+            "Padding" => {
+                if let Ok(padding) = value.parse::<usize>() {
+                    self.padding = padding;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_attrs(&mut self, event: &BytesStart<'_>) {
+        for attr in event.attributes().flatten() {
+            if let Ok(value) = unescape(&attr.value) {
+                self.set_field(local_name(attr.key.as_ref()), &value);
+            }
+        }
+    }
+
+    fn flush(&mut self, items: &mut Vec<Self>) {
+        if self.semantic.is_some() || self.length.is_some() {
+            items.push(std::mem::take(self));
+        }
+    }
+}
+
 /// Parses XMP `Container:Directory` / `GContainer:Directory` entries to locate
 /// a `GainMap` item appended after the primary JPEG when MPF is absent.
 fn parse_gcontainer_gain_map(xmp_bytes: &[u8]) -> Option<GContainerGainMap> {
@@ -468,21 +510,10 @@ fn parse_gcontainer_gain_map(xmp_bytes: &[u8]) -> Option<GContainerGainMap> {
     let mut reader = XmlReader::from_str(xml);
     reader.config_mut().trim_text(true);
     let mut in_directory = false;
-    let mut items: Vec<(Option<String>, Option<usize>, usize)> = Vec::new();
-    let mut cur_semantic: Option<String> = None;
-    let mut cur_length: Option<usize> = None;
-    let mut cur_padding: usize = 0;
+    let mut items = Vec::new();
+    let mut item = DirectoryItem::default();
     let mut cur_item_open = false;
     let mut active_field: Option<&'static str> = None;
-
-    let flush_item = |items: &mut Vec<(Option<String>, Option<usize>, usize)>,
-                      sem: &mut Option<String>,
-                      len: &mut Option<usize>,
-                      pad: &mut usize| {
-        if sem.is_some() || len.is_some() {
-            items.push((sem.take(), len.take(), std::mem::take(pad)));
-        }
-    };
 
     loop {
         match reader.read_event() {
@@ -494,7 +525,7 @@ fn parse_gcontainer_gain_map(xmp_bytes: &[u8]) -> Option<GContainerGainMap> {
                 } else if in_directory {
                     if local == "Item" {
                         cur_item_open = true;
-                        collect_item_attrs(&event, &mut cur_semantic, &mut cur_length, &mut cur_padding);
+                        item.collect_attrs(&event);
                     } else if cur_item_open {
                         active_field = match local {
                             "Semantic" => Some("Semantic"),
@@ -507,25 +538,15 @@ fn parse_gcontainer_gain_map(xmp_bytes: &[u8]) -> Option<GContainerGainMap> {
             }
             Ok(XmlEvent::Empty(event)) => {
                 if in_directory && local_name(event.name().as_ref()) == "Item" {
-                    collect_item_attrs(&event, &mut cur_semantic, &mut cur_length, &mut cur_padding);
-                    flush_item(&mut items, &mut cur_semantic, &mut cur_length, &mut cur_padding);
+                    item.collect_attrs(&event);
+                    item.flush(&mut items);
                 }
             }
             Ok(XmlEvent::Text(event)) => {
                 if let Some(field) = active_field
                     && let Ok(text) = unescape(&event)
                 {
-                    let trimmed = text.trim();
-                    match field {
-                        "Semantic" => cur_semantic = Some(trimmed.to_owned()),
-                        "Length" => cur_length = trimmed.parse().ok(),
-                        "Padding" => {
-                            if let Ok(p) = trimmed.parse() {
-                                cur_padding = p;
-                            }
-                        }
-                        _ => {}
-                    }
+                    item.set_field(field, &text);
                 }
             }
             Ok(XmlEvent::End(event)) => {
@@ -536,7 +557,7 @@ fn parse_gcontainer_gain_map(xmp_bytes: &[u8]) -> Option<GContainerGainMap> {
                 } else if local == "Item" {
                     cur_item_open = false;
                     active_field = None;
-                    flush_item(&mut items, &mut cur_semantic, &mut cur_length, &mut cur_padding);
+                    item.flush(&mut items);
                 } else if matches!(local, "Semantic" | "Length" | "Padding") {
                     active_field = None;
                 }
@@ -546,47 +567,23 @@ fn parse_gcontainer_gain_map(xmp_bytes: &[u8]) -> Option<GContainerGainMap> {
         }
     }
 
-    let gm_index = items.iter().position(|(sem, len, _)| {
-        sem.as_deref()
+    let gm_index = items.iter().position(|item| {
+        item.semantic
+            .as_deref()
             .is_some_and(|s| s.eq_ignore_ascii_case("GainMap"))
-            && len.is_some_and(|l| l > 0)
+            && item.length.is_some_and(|length| length > 0)
     })?;
-    let gain_map_length = items[gm_index].1?;
-    let mut trailing_bytes_after = items[gm_index].2;
-    for (_, len, pad) in items.iter().skip(gm_index + 1) {
+    let gain_map_length = items[gm_index].length?;
+    let mut trailing_bytes_after = items[gm_index].padding;
+    for item in items.iter().skip(gm_index + 1) {
         trailing_bytes_after = trailing_bytes_after
-            .checked_add(len.unwrap_or(0))?
-            .checked_add(*pad)?;
+            .checked_add(item.length.unwrap_or(0))?
+            .checked_add(item.padding)?;
     }
     Some(GContainerGainMap {
         gain_map_length,
         trailing_bytes_after,
     })
-}
-
-fn collect_item_attrs(
-    event: &BytesStart<'_>,
-    semantic: &mut Option<String>,
-    length: &mut Option<usize>,
-    padding: &mut usize,
-) {
-    for attr in event.attributes().flatten() {
-        let local = local_name(attr.key.as_ref());
-        let Ok(value) = unescape(&attr.value) else {
-            continue;
-        };
-        let trimmed = value.trim();
-        match local {
-            "Semantic" => *semantic = Some(trimmed.to_owned()),
-            "Length" => *length = trimmed.parse().ok(),
-            "Padding" => {
-                if let Ok(p) = trimmed.parse() {
-                    *padding = p;
-                }
-            }
-            _ => {}
-        }
-    }
 }
 
 fn slice_gcontainer_gain_map(file_bytes: &[u8], info: GContainerGainMap) -> Option<&[u8]> {

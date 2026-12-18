@@ -101,9 +101,7 @@ pub(super) fn decode(
 
         let area = u64::from(width).saturating_mul(u64::from(height));
         let score = (area, bpp, u8::from(is_png));
-        let replace = best
-            .as_ref()
-            .is_none_or(|current| score > current.score);
+        let replace = best.as_ref().is_none_or(|current| score > current.score);
         if replace {
             best = Some(SelectedEntry {
                 data,

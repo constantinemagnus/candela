@@ -123,12 +123,11 @@ impl AnimationUploadState {
         if self.mip_levels <= 1 {
             return;
         }
-        let mut encoder =
-            workers
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("animated linear RGBA16F mip encoder"),
-                });
+        let mut encoder = workers
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("animated linear RGBA16F mip encoder"),
+            });
         self.mip_generator.generate(
             &workers.device,
             &mut encoder,
@@ -299,36 +298,21 @@ mod tests {
     #[test]
     fn animation_texture_dimensions_preserve_aspect_within_limits() {
         let cpu_cap = 64 * BYTES_PER_MIB;
-        let (w, h) = compute_animation_texture_dimensions(
-            1920,
-            1080,
-            8192,
-            512 * BYTES_PER_MIB,
-            cpu_cap,
-        )
-        .unwrap();
+        let (w, h) =
+            compute_animation_texture_dimensions(1920, 1080, 8192, 512 * BYTES_PER_MIB, cpu_cap)
+                .unwrap();
         assert_eq!((w, h), (1920, 1080));
 
         // 4K (3840x2160 = 63.28 MiB/frame) is NOT downscaled under 64 MiB CPU cap.
-        let (w, h) = compute_animation_texture_dimensions(
-            3840,
-            2160,
-            8192,
-            512 * BYTES_PER_MIB,
-            cpu_cap,
-        )
-        .unwrap();
+        let (w, h) =
+            compute_animation_texture_dimensions(3840, 2160, 8192, 512 * BYTES_PER_MIB, cpu_cap)
+                .unwrap();
         assert_eq!((w, h), (3840, 2160));
 
         // 8K (7680x4320 = 253.125 MiB/frame) downscales to fit single-frame 64 MiB CPU cap.
-        let (w, h) = compute_animation_texture_dimensions(
-            7680,
-            4320,
-            16_384,
-            512 * BYTES_PER_MIB,
-            cpu_cap,
-        )
-        .unwrap();
+        let (w, h) =
+            compute_animation_texture_dimensions(7680, 4320, 16_384, 512 * BYTES_PER_MIB, cpu_cap)
+                .unwrap();
         assert!(w < 7680 && h < 4320);
         assert!(u64::from(w) * u64::from(h) * 8 <= cpu_cap);
 

@@ -77,12 +77,16 @@ pub(super) fn probe_isobmff_brand(bytes: &[u8], has_more: bool) -> IsobmffProbe 
         }
         (8_usize, size)
     };
-    let inspect_end = declared_size.min(bytes.len()).min(super::MAX_FTYP_EXTENDED_PROBE_BYTES);
+    let inspect_end = declared_size
+        .min(bytes.len())
+        .min(super::MAX_FTYP_EXTENDED_PROBE_BYTES);
     let Some(major) = bytes.get(header_len..header_len + 4) else {
         return IsobmffProbe::NotIsobmff;
     };
 
-    if is_avif_brand(major) { return IsobmffProbe::Avif; }
+    if is_avif_brand(major) {
+        return IsobmffProbe::Avif;
+    }
     let mut is_heic = is_heic_brand(major);
     let mut is_mif = matches!(major, b"mif1" | b"msf1" | b"miaf");
 
@@ -240,7 +244,12 @@ impl<'a> AvifContainer<'a> {
                 b"iinf" => parse_iinf(child.payload, &mut items, &mut budget)?,
                 b"iloc" => parse_iloc(child.payload, &mut locations, &mut budget)?,
                 b"idat" => idat = Some(child.payload),
-                b"iprp" => parse_iprp(child.payload, &mut properties, &mut property_map, &mut budget)?,
+                b"iprp" => parse_iprp(
+                    child.payload,
+                    &mut properties,
+                    &mut property_map,
+                    &mut budget,
+                )?,
                 b"iref" => parse_iref(child.payload, &mut references, &mut budget)?,
                 b"grpl" => parse_grpl(child.payload, &mut alt_groups, &mut budget)?,
                 _ => {}
@@ -294,10 +303,12 @@ impl<'a> AvifContainer<'a> {
     }
 
     pub(super) fn item_clap(&self, item_id: u32) -> Option<CleanAperture> {
-        self.item_properties(item_id).into_iter().find_map(|prop| match prop {
-            ItemProperty::Aperture(clap) => Some(*clap),
-            _ => None,
-        })
+        self.item_properties(item_id)
+            .into_iter()
+            .find_map(|prop| match prop {
+                ItemProperty::Aperture(clap) => Some(*clap),
+                _ => None,
+            })
     }
 
     /// Composes all `irot` and `imir` properties associated with `item_id` in
@@ -391,7 +402,9 @@ impl<'a> AvifContainer<'a> {
             .items_referencing(*b"auxl", target_id)
             .into_iter()
             .find(|&aux_id| self.item_aux_urn(aux_id) == Some(ALPHA_AUX_URN))?;
-        let premultiplied = self.references_from(*b"prem", target_id).contains(&alpha_id);
+        let premultiplied = self
+            .references_from(*b"prem", target_id)
+            .contains(&alpha_id);
         Some((alpha_id, premultiplied))
     }
 
@@ -480,7 +493,9 @@ impl<'a> AvifContainer<'a> {
         let mut cursor = Cursor::new(&bytes);
         let version = cursor.u8()?;
         if version != 0 {
-            return Err(format_err(format!("unsupported AVIF grid version {version}")));
+            return Err(format_err(format!(
+                "unsupported AVIF grid version {version}"
+            )));
         }
         let flags = cursor.u8()?;
         let rows = u32::from(cursor.u8()?) + 1;
@@ -528,7 +543,8 @@ pub(super) fn strip_isobmff_exif_header(bytes: &[u8]) -> Option<&[u8]> {
     if bytes.len() < 4 {
         return None;
     }
-    let offset = usize::try_from(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])).ok()?;
+    let offset =
+        usize::try_from(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])).ok()?;
     let tiff_start = 4_usize.checked_add(offset)?;
     let slice = bytes.get(tiff_start..)?;
     (!slice.is_empty()).then_some(slice)
@@ -681,11 +697,7 @@ impl<'a> Cursor<'a> {
     }
 
     fn cstring_bytes(&mut self) -> &'a [u8] {
-        let end = self
-            .0
-            .iter()
-            .position(|&b| b == 0)
-            .unwrap_or(self.0.len());
+        let end = self.0.iter().position(|&b| b == 0).unwrap_or(self.0.len());
         let slice = &self.0[..end];
         self.0 = if end < self.0.len() {
             &self.0[end + 1..]
@@ -745,7 +757,11 @@ fn parse_iinf(
         let _item_name = ic.cstring_bytes();
         let content_type = if item_type == *b"mime" && !ic.0.is_empty() {
             let raw = ic.cstring_bytes();
-            Some(alloc_lossy_string(raw, MAX_MIME_CONTENT_TYPE_BYTES, budget)?)
+            Some(alloc_lossy_string(
+                raw,
+                MAX_MIME_CONTENT_TYPE_BYTES,
+                budget,
+            )?)
         } else {
             None
         };
@@ -886,7 +902,8 @@ fn parse_iloc(
     } else {
         0
     };
-    let extent_bytes = usize::from(index_size) + usize::from(offset_size) + usize::from(length_size);
+    let extent_bytes =
+        usize::from(index_size) + usize::from(offset_size) + usize::from(length_size);
     let item_count = if version < 2 {
         usize::from(c.u16()?)
     } else {
@@ -928,12 +945,12 @@ fn parse_iloc(
             .ok_or(DecodeError::SizeOverflow)?;
         budget.charge(alloc_bytes)?;
         let mut extents = Vec::new();
-        extents
-            .try_reserve_exact(extent_count)
-            .map_err(|source| DecodeError::ScratchAllocation {
+        extents.try_reserve_exact(extent_count).map_err(|source| {
+            DecodeError::ScratchAllocation {
                 required: alloc_bytes,
                 source,
-            })?;
+            }
+        })?;
         for _ in 0..extent_count {
             if (version == 1 || version == 2) && index_size > 0 {
                 let _extent_index = c.uint_n(index_size)?;
@@ -1177,10 +1194,7 @@ fn parse_grpl(
         if count > MAX_ITEMS {
             return Err(format_err("AVIF altr group size exceeds limit"));
         }
-        if count
-            .checked_mul(4)
-            .is_none_or(|needed| needed > c.0.len())
-        {
+        if count.checked_mul(4).is_none_or(|needed| needed > c.0.len()) {
             return Err(format_err("AVIF altr group truncated"));
         }
         let alloc_bytes = count
@@ -1832,7 +1846,9 @@ fn parse_tref(
             _ => continue,
         };
         if child.payload.len() % 4 != 0 {
-            return Err(format_err("AVIS tref reference box length not multiple of 4"));
+            return Err(format_err(
+                "AVIS tref reference box length not multiple of 4",
+            ));
         }
         let count = child.payload.len() / 4;
         if count > MAX_TRACKS || target.len().saturating_add(count) > MAX_TRACKS {
@@ -2115,7 +2131,9 @@ fn parse_stts(payload: &[u8], budget: &mut MetaBudget) -> Result<Vec<SttsEntry>,
             .checked_add(count_usize)
             .ok_or(DecodeError::SizeOverflow)?;
         if total_samples > MAX_TRACK_SAMPLES {
-            return Err(format_err("AVIS stts cumulative sample count exceeds limit"));
+            return Err(format_err(
+                "AVIS stts cumulative sample count exceeds limit",
+            ));
         }
         entries.push(SttsEntry {
             sample_count,
@@ -2129,7 +2147,9 @@ fn parse_ctts(payload: &[u8], budget: &mut MetaBudget) -> Result<Vec<CttsEntry>,
     let mut c = Cursor::new(payload);
     let (version, _) = c.full_box_header()?;
     if version > 1 {
-        return Err(format_err(format!("unsupported AVIS ctts version {version}")));
+        return Err(format_err(format!(
+            "unsupported AVIS ctts version {version}"
+        )));
     }
     let entry_count = usize::try_from(c.u32()?).map_err(|_| DecodeError::SizeOverflow)?;
     if entry_count > MAX_TABLE_ENTRIES {
@@ -2165,7 +2185,9 @@ fn parse_ctts(payload: &[u8], budget: &mut MetaBudget) -> Result<Vec<CttsEntry>,
             .checked_add(count_usize)
             .ok_or(DecodeError::SizeOverflow)?;
         if total_samples > MAX_TRACK_SAMPLES {
-            return Err(format_err("AVIS ctts cumulative sample count exceeds limit"));
+            return Err(format_err(
+                "AVIS ctts cumulative sample count exceeds limit",
+            ));
         }
         entries.push(CttsEntry {
             sample_count,
@@ -2205,7 +2227,9 @@ fn parse_stsc(payload: &[u8], budget: &mut MetaBudget) -> Result<Vec<StscEntry>,
         let samples_per_chunk = c.u32()?;
         let _sample_desc_index = c.u32()?;
         if first_chunk == 0 || first_chunk <= prev_first_chunk {
-            return Err(format_err("AVIS stsc first_chunk must be strictly increasing from 1"));
+            return Err(format_err(
+                "AVIS stsc first_chunk must be strictly increasing from 1",
+            ));
         }
         if samples_per_chunk == 0 {
             return Err(format_err("AVIS stsc samples_per_chunk is zero"));
@@ -2272,7 +2296,9 @@ fn parse_stz2(payload: &[u8], budget: &mut MetaBudget) -> Result<SampleSizes, De
             .checked_mul(2)
             .ok_or(DecodeError::SizeOverflow)?,
         other => {
-            return Err(format_err(format!("unsupported AVIS stz2 field_size {other}")));
+            return Err(format_err(format!(
+                "unsupported AVIS stz2 field_size {other}"
+            )));
         }
     };
     if needed_bytes > c.0.len() {
@@ -2347,7 +2373,11 @@ fn parse_stco(
             source,
         })?;
     for _ in 0..entry_count {
-        let offset = if is_co64 { c.u64()? } else { u64::from(c.u32()?) };
+        let offset = if is_co64 {
+            c.u64()?
+        } else {
+            u64::from(c.u32()?)
+        };
         offsets.push(offset);
     }
     Ok(offsets)
@@ -2367,7 +2397,9 @@ fn build_track_samples(
         return Ok(Vec::new());
     }
     if stsc.is_empty() || chunk_offsets.is_empty() {
-        return Err(format_err("AVIS track has samples but empty stsc or chunk offsets"));
+        return Err(format_err(
+            "AVIS track has samples but empty stsc or chunk offsets",
+        ));
     }
     if stsc[0].first_chunk != 1 {
         return Err(format_err("AVIS stsc must start at chunk 1"));
@@ -2393,9 +2425,12 @@ fn build_track_samples(
         if sample_idx >= sample_count {
             break;
         }
-        let start_chunk_1 = usize::try_from(run.first_chunk).map_err(|_| DecodeError::SizeOverflow)?;
+        let start_chunk_1 =
+            usize::try_from(run.first_chunk).map_err(|_| DecodeError::SizeOverflow)?;
         if start_chunk_1 > total_chunks {
-            return Err(format_err("AVIS stsc first_chunk exceeds chunk offset count"));
+            return Err(format_err(
+                "AVIS stsc first_chunk exceeds chunk offset count",
+            ));
         }
         let end_chunk_1 = match stsc.get(run_idx + 1) {
             Some(next) => {
@@ -2416,7 +2451,9 @@ fn build_track_samples(
                     .checked_add(u64::from(size_u32))
                     .ok_or(DecodeError::SizeOverflow)?;
                 if end_u64 > file_len_u64 {
-                    return Err(format_err("AVIS sample offset/size extends past end of file"));
+                    return Err(format_err(
+                        "AVIS sample offset/size extends past end of file",
+                    ));
                 }
                 let offset =
                     usize::try_from(cursor_offset).map_err(|_| DecodeError::SizeOverflow)?;
@@ -2459,7 +2496,9 @@ fn apply_sample_timing(
     for entry in stts {
         for _ in 0..entry.sample_count {
             if stts_pos >= sample_count {
-                return Err(format_err("AVIS stts sample count exceeds stsz sample count"));
+                return Err(format_err(
+                    "AVIS stts sample count exceeds stsz sample count",
+                ));
             }
             samples[stts_pos].dts = dts;
             samples[stts_pos].pts = dts;
@@ -2481,7 +2520,9 @@ fn apply_sample_timing(
         for entry in ctts_entries {
             for _ in 0..entry.sample_count {
                 if ctts_pos >= sample_count {
-                    return Err(format_err("AVIS ctts sample count exceeds stsz sample count"));
+                    return Err(format_err(
+                        "AVIS ctts sample count exceeds stsz sample count",
+                    ));
                 }
                 samples[ctts_pos].pts = samples[ctts_pos]
                     .dts
@@ -2503,12 +2544,12 @@ fn apply_sample_timing(
                 .ok_or(DecodeError::SizeOverflow)?;
             budget.charge(order_bytes)?;
             let mut order = Vec::new();
-            order
-                .try_reserve_exact(sample_count)
-                .map_err(|source| DecodeError::ScratchAllocation {
+            order.try_reserve_exact(sample_count).map_err(|source| {
+                DecodeError::ScratchAllocation {
                     required: order_bytes,
                     source,
-                })?;
+                }
+            })?;
             order.extend(0..sample_count);
             order.sort_by_key(|&idx| (samples[idx].pts, idx));
             for pos in 0..order.len().saturating_sub(1) {

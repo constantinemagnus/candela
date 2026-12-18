@@ -46,8 +46,8 @@ mod yuv;
 /// or extensionless files still open cleanly.
 #[cfg(not(feature = "heic"))]
 pub const SUPPORTED_EXTENSIONS: &[&str] = &[
-    "jxl", "jpg", "jpeg", "png", "webp", "tif", "tiff", "qoi", "exr", "hdr", "avif", "avis",
-    "jxr", "wdp", "gif", "bmp", "ico", "svg", "svgz", "ppm", "pgm", "pbm", "pam", "pfm",
+    "jxl", "jpg", "jpeg", "png", "webp", "tif", "tiff", "qoi", "exr", "hdr", "avif", "avis", "jxr",
+    "wdp", "gif", "bmp", "ico", "svg", "svgz", "ppm", "pgm", "pbm", "pam", "pfm",
 ];
 
 /// File extensions recognized for folder navigation, drag-and-drop, and the
@@ -107,9 +107,7 @@ pub(super) fn detect_format(header: &[u8], path_hint: Option<&Path>) -> Option<I
 
 fn probe_magic(bytes: &[u8], has_more: bool) -> MagicProbe {
     // JPEG XL: bare codestream (FF 0A) or ISOBMFF container signature box.
-    if bytes.starts_with(&[0xFF, 0x0A])
-        || bytes.starts_with(b"\0\0\0\x0cJXL \r\n\x87\n")
-    {
+    if bytes.starts_with(&[0xFF, 0x0A]) || bytes.starts_with(b"\0\0\0\x0cJXL \r\n\x87\n") {
         return MagicProbe::Matched(ImageFormat::Jxl);
     }
     // PNG: 8-byte signature.
@@ -469,9 +467,8 @@ fn declared_ftyp_size(header: &[u8]) -> Option<usize> {
     let size32 = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
     if size32 == 1 {
         if header.len() >= 16 {
-            let large = u64::from_be_bytes(
-                header[8..16].try_into().expect("8-byte ISOBMFF largesize"),
-            );
+            let large =
+                u64::from_be_bytes(header[8..16].try_into().expect("8-byte ISOBMFF largesize"));
             Some(usize::try_from(large).unwrap_or(usize::MAX))
         } else {
             Some(MAGIC_PROBE_BYTES)
@@ -626,7 +623,10 @@ pub fn can_image_animate(key: &ImageKey, _path: &Path) -> bool {
     let cache = recorded_animatable_formats()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    cache.iter().rev().find(|(existing, _)| existing == key)
+    cache
+        .iter()
+        .rev()
+        .find(|(existing, _)| existing == key)
         .is_none_or(|(_, animatable)| *animatable)
 }
 

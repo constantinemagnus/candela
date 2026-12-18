@@ -53,7 +53,9 @@ impl LoadedImageSummary {
         for section in &mut self.sections {
             if section.kind == InfoSectionKind::Image {
                 for row in &mut section.rows {
-                    if let InfoRow::Text(label, value) = row && label == "Dimensions" {
+                    if let InfoRow::Text(label, value) = row
+                        && label == "Dimensions"
+                    {
                         *value = dimensions_summary(width, height);
                         return;
                     }
@@ -523,10 +525,18 @@ mod tests {
     fn animation_dimensions_replace_the_poster_in_the_sidebar() {
         let path = fixture_path("alpha.jxl");
         let image = decode_file(&path, DecodeLimits::from_memory_ceiling_mib(64)).expect("poster");
-        let mut summary = LoadedImageSummary::from_decoded(&path, 0, &image, DecodeTiming::Measured(Duration::ZERO));
+        let mut summary = LoadedImageSummary::from_decoded(
+            &path,
+            0,
+            &image,
+            DecodeTiming::Measured(Duration::ZERO),
+        );
         summary.set_dimensions(4000, 3000);
         assert_eq!(summary.dimensions, (4000, 3000));
-        assert!(summary.sections[0].rows.contains(&InfoRow::Text("Dimensions".to_owned(), dimensions_summary(4000, 3000))));
+        assert!(summary.sections[0].rows.contains(&InfoRow::Text(
+            "Dimensions".to_owned(),
+            dimensions_summary(4000, 3000)
+        )));
     }
 
     #[test]

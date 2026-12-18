@@ -219,9 +219,15 @@ fn grayscale_alpha_layout(
     extra: Option<&[u32]>,
     decoder: &mut Decoder<Cursor<&[u8]>>,
 ) -> ColorType {
-    if let ColorType::Multiband { bit_depth, num_samples: 2 } = color
+    if let ColorType::Multiband {
+        bit_depth,
+        num_samples: 2,
+    } = color
         && matches!(extra, Some([1 | 2]))
-        && matches!(decoder.get_tag_u32(Tag::PhotometricInterpretation), Ok(0 | 1))
+        && matches!(
+            decoder.get_tag_u32(Tag::PhotometricInterpretation),
+            Ok(0 | 1)
+        )
     {
         ColorType::GrayA(bit_depth)
     } else {
@@ -395,7 +401,11 @@ const fn tiff_type_byte_size(field_type: Type) -> Option<u64> {
         Type::BYTE | Type::ASCII | Type::SBYTE | Type::UNDEFINED => Some(1),
         Type::SHORT | Type::SSHORT => Some(2),
         Type::LONG | Type::SLONG | Type::FLOAT | Type::IFD => Some(4),
-        Type::RATIONAL | Type::SRATIONAL | Type::DOUBLE | Type::LONG8 | Type::SLONG8
+        Type::RATIONAL
+        | Type::SRATIONAL
+        | Type::DOUBLE
+        | Type::LONG8
+        | Type::SLONG8
         | Type::IFD8 => Some(8),
         _ => None,
     }
@@ -413,7 +423,9 @@ fn read_bounded_u8_tag(
     if !matches!(field_type, Type::BYTE | Type::UNDEFINED | Type::ASCII) {
         return None;
     }
-    let byte_len = entry.count().checked_mul(tiff_type_byte_size(field_type)?)?;
+    let byte_len = entry
+        .count()
+        .checked_mul(tiff_type_byte_size(field_type)?)?;
     if byte_len > u64_from_usize(max_bytes) {
         return None;
     }
@@ -669,7 +681,9 @@ fn expand_palette(
         .checked_mul(usize_from_u32(height))
         .ok_or(DecodeError::SizeOverflow)?;
     let mut samples = allocate_vec::<u16>(
-        pixel_count.checked_mul(3).ok_or(DecodeError::SizeOverflow)?,
+        pixel_count
+            .checked_mul(3)
+            .ok_or(DecodeError::SizeOverflow)?,
         false,
     )?;
     let lookup = |index: usize, dst: &mut [u16]| {
@@ -680,12 +694,22 @@ fn expand_palette(
     };
     match result {
         DecodingResult::U8(indices) => {
-            for (dst, &index) in samples.as_chunks_mut::<3>().0.iter_mut().zip(indices.iter()) {
+            for (dst, &index) in samples
+                .as_chunks_mut::<3>()
+                .0
+                .iter_mut()
+                .zip(indices.iter())
+            {
                 lookup(usize::from(index), dst);
             }
         }
         DecodingResult::U16(indices) => {
-            for (dst, &index) in samples.as_chunks_mut::<3>().0.iter_mut().zip(indices.iter()) {
+            for (dst, &index) in samples
+                .as_chunks_mut::<3>()
+                .0
+                .iter_mut()
+                .zip(indices.iter())
+            {
                 lookup(usize::from(index), dst);
             }
         }

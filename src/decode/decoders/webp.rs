@@ -26,8 +26,12 @@ pub(super) fn decode(
     checked_webp_canvas_bytes(width, height)?;
     let metadata = read_metadata(bytes, limits)?;
     let icc = metadata.icc.map(<[u8]>::to_vec);
-    let orientation = metadata.exif.map_or_else(Default::default, extract_exif_orientation);
-    let exif = metadata.exif.map(|raw| parse_exif(strip_exif_prefix(raw), 0));
+    let orientation = metadata
+        .exif
+        .map_or_else(Default::default, extract_exif_orientation);
+    let exif = metadata
+        .exif
+        .map(|raw| parse_exif(strip_exif_prefix(raw), 0));
     let xmp = metadata.xmp.map(parse_xmp);
 
     let (out_w, out_h) = orientation.oriented_dimensions(width, height);
@@ -91,7 +95,10 @@ pub(super) struct WebpMetadata<'a> {
 
 // image-webp allocates from declared lengths before reading the payload.
 // Borrow checked RIFF slices instead, keeping the full decoder limit for pixels.
-pub(super) fn read_metadata(bytes: &[u8], limits: DecodeLimits) -> Result<WebpMetadata<'_>, DecodeError> {
+pub(super) fn read_metadata(
+    bytes: &[u8],
+    limits: DecodeLimits,
+) -> Result<WebpMetadata<'_>, DecodeError> {
     let mut metadata = WebpMetadata::default();
     let limit = MAX_METADATA_BYTES.min(limits.memory_ceiling_bytes);
     let mut remaining = limit;
@@ -105,13 +112,18 @@ pub(super) fn read_metadata(bytes: &[u8], limits: DecodeLimits) -> Result<WebpMe
             _ => None,
         };
         if let Some(slot) = slot {
-            remaining = remaining.checked_sub(size)
+            remaining = remaining
+                .checked_sub(size)
                 .ok_or(DecodeError::DecoderMemoryLimit { limit })?;
-            let payload = data.get(..size).ok_or_else(|| DecodeError::Decoder("truncated WebP metadata".into()))?;
+            let payload = data
+                .get(..size)
+                .ok_or_else(|| DecodeError::Decoder("truncated WebP metadata".into()))?;
             slot.get_or_insert(payload);
         }
         // RIFF pads odd-sized chunks to an even boundary.
-        chunks = data.get(size.saturating_add(size % 2)..).unwrap_or_default();
+        chunks = data
+            .get(size.saturating_add(size % 2)..)
+            .unwrap_or_default();
     }
     Ok(metadata)
 }

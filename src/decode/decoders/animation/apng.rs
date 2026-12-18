@@ -13,9 +13,9 @@ use super::{
 };
 use crate::color::HDR_REFERENCE_WHITE_NITS;
 use crate::decode::decoders::pipeline::{
-    AlphaMode, ColorSpec, FrameColorConverter, PixelSlice, TransferSpec, allocate_vec,
-    checked_pixel_count, extract_exif_orientation, validate_dimensions, Orientation, PixelStats,
-    canonical_to_rgba16f_bytes, downscale_canonical_rgba16f, pack_already_premultiplied,
+    AlphaMode, ColorSpec, FrameColorConverter, Orientation, PixelSlice, PixelStats, TransferSpec,
+    allocate_vec, canonical_to_rgba16f_bytes, checked_pixel_count, downscale_canonical_rgba16f,
+    extract_exif_orientation, pack_already_premultiplied, validate_dimensions,
 };
 use crate::decode::decoders::png::{PngHeaderMetadata, extract_header_metadata};
 use crate::decode::{CANONICAL_BYTES_PER_PIXEL, DecodeError, DecodeLimits, LinearUnit};
@@ -101,7 +101,9 @@ impl ApngAnimation {
             .samples()
             .checked_mul(if bit_depth == BitDepth::Sixteen { 2 } else { 1 })
             .ok_or(DecodeError::SizeOverflow)?;
-        let max_frame_bytes = count.checked_mul(frame_bpp).ok_or(DecodeError::SizeOverflow)?;
+        let max_frame_bytes = count
+            .checked_mul(frame_bpp)
+            .ok_or(DecodeError::SizeOverflow)?;
         let canonical_bytes = count
             .checked_mul(CANONICAL_BYTES_PER_PIXEL)
             .ok_or(DecodeError::SizeOverflow)?;
@@ -114,7 +116,9 @@ impl ApngAnimation {
             .checked_add(max_frame_bytes)
             .ok_or(DecodeError::SizeOverflow)?;
         check_memory_budget(required, limits.memory_ceiling_bytes)?;
-        let reader_budget = limits.memory_ceiling_bytes.saturating_sub(canvas_and_output);
+        let reader_budget = limits
+            .memory_ceiling_bytes
+            .saturating_sub(canvas_and_output);
 
         let linear_unit = matches!(
             color,
@@ -392,8 +396,7 @@ impl ApngAnimation {
     }
 
     pub(super) fn rewind(&mut self) -> Result<(), DecodeError> {
-        self.reader =
-            create_png_reader(Arc::clone(&self.bytes), self.limits, self.reader_budget)?;
+        self.reader = create_png_reader(Arc::clone(&self.bytes), self.limits, self.reader_budget)?;
         self.canvas.fill([0.0; 4]);
         self.pending_disposal = None;
         self.next_index = 0;
@@ -519,5 +522,8 @@ fn map_png_error(error: png::DecodingError, limits: DecodeLimits) -> DecodeError
 }
 
 fn apng_err(message: &'static str) -> DecodeError {
-    DecodeError::Decoder(Box::new(io::Error::new(io::ErrorKind::InvalidData, message)))
+    DecodeError::Decoder(Box::new(io::Error::new(
+        io::ErrorKind::InvalidData,
+        message,
+    )))
 }

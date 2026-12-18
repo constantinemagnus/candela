@@ -15,8 +15,8 @@ use super::gain_map::{
     AlternateColor, GainMapCandidate, GainMapMetadata, GainMapPixels, parse_tmap_payload,
 };
 use super::isobmff::{
-    AvifContainer, AvisSequence, CleanAperture, Crop, ContentLightLevel, MasteringDisplay, NclxColor, has_moov_box,
-    strip_isobmff_exif_header,
+    AvifContainer, AvisSequence, CleanAperture, ContentLightLevel, Crop, MasteringDisplay,
+    NclxColor, has_moov_box, strip_isobmff_exif_header,
 };
 use super::pipeline::{
     AlphaMode, ColorSpec, Orientation, PixelData, Primaries, RawImage, allocate_vec,
@@ -47,7 +47,12 @@ pub(super) fn decode(
             if has_moov_box(bytes)
                 && let Some(mut sequence) = AvisSequence::parse(bytes, limits)?
             {
-                return decode_avis_first_frame(bytes, &mut sequence, limits, maximum_retained_bytes);
+                return decode_avis_first_frame(
+                    bytes,
+                    &mut sequence,
+                    limits,
+                    maximum_retained_bytes,
+                );
             }
             Err(still_err)
         }
@@ -131,10 +136,18 @@ fn decode_still_container<'a>(
     // MIAF/AVIF uses `irot`/`imir` exclusively; parse EXIF only for display metadata.
     let (exif_id, xmp_id) = container.find_metadata_items(primary.color_id);
     let exif = exif_id
-        .and_then(|id| container.read_item_bytes(id, limits.memory_ceiling_bytes).ok())
+        .and_then(|id| {
+            container
+                .read_item_bytes(id, limits.memory_ceiling_bytes)
+                .ok()
+        })
         .and_then(|raw| strip_isobmff_exif_header(&raw).map(|tiff| parse_exif(tiff, 0)));
     let xmp = xmp_id
-        .and_then(|id| container.read_item_bytes(id, limits.memory_ceiling_bytes).ok())
+        .and_then(|id| {
+            container
+                .read_item_bytes(id, limits.memory_ceiling_bytes)
+                .ok()
+        })
         .map(|raw| parse_xmp(&raw));
 
     let gain_map = primary.tmap.map(|(tmap_id, gain_map_item_id)| {
@@ -348,7 +361,9 @@ pub(super) fn resolve_primary_and_tmap(
     if primary_info.item_type == *b"tmap" {
         let refs = container.references_from(*b"dimg", primary_id);
         if refs.len() < 2 {
-            return Err(avif_err("AVIF primary tmap item does not reference base and gain map"));
+            return Err(avif_err(
+                "AVIF primary tmap item does not reference base and gain map",
+            ));
         }
         return Ok(PrimaryAvifItems {
             color_id: refs[0],
@@ -485,8 +500,8 @@ fn decode_avif_gain_map(
             return Err(GainMapSkipReason::TooLarge);
         }
     }
-    let planes = decode_image_item(&container, gain_map_item_id, gm_limits, None).map_err(|err| {
-        match err {
+    let planes = decode_image_item(&container, gain_map_item_id, gm_limits, None).map_err(
+        |err| match err {
             DecodeError::DecoderMemoryLimit { .. }
             | DecodeError::OutputMemoryLimit { .. }
             | DecodeError::SizeOverflow => GainMapSkipReason::TooLarge,
@@ -494,8 +509,8 @@ fn decode_avif_gain_map(
                 GainMapSkipReason::OutOfMemory
             }
             _ => GainMapSkipReason::Malformed,
-        }
-    })?;
+        },
+    )?;
     let channels = if planes.layout == YuvLayout::Monochrome {
         1_usize
     } else {
@@ -560,7 +575,10 @@ fn declared_item_dimensions(
 ) -> Result<Option<(u32, u32)>, DecodeError> {
     if let Some((w, h)) = container.item_extents(item_id) {
         if w == 0 || h == 0 {
-            return Err(DecodeError::InvalidDimensions { width: w, height: h });
+            return Err(DecodeError::InvalidDimensions {
+                width: w,
+                height: h,
+            });
         }
         return Ok(Some((w, h)));
     }
@@ -762,7 +780,9 @@ impl GridCanvas {
             .checked_mul(u64::from(grid.rows))
             .ok_or(DecodeError::SizeOverflow)?;
         if total_w < u64::from(target_w) || total_h < u64::from(target_h) {
-            return Err(avif_err("AVIF grid tiles are smaller than declared output size"));
+            return Err(avif_err(
+                "AVIF grid tiles are smaller than declared output size",
+            ));
         }
 
         let (sub_x, sub_y) = subsampling_shift(layout);
@@ -848,9 +868,10 @@ fn decode_grid_item(
     // Per MIAF/AVIF spec, crop the assembled grid canvas to the grid item's
     // `ispe` extents when present (clamping against grid output dimensions).
     let (target_w, target_h) = match container.item_extents(grid_id) {
-        Some((ispe_w, ispe_h)) if ispe_w > 0 && ispe_h > 0 => {
-            (ispe_w.min(grid.output_width), ispe_h.min(grid.output_height))
-        }
+        Some((ispe_w, ispe_h)) if ispe_w > 0 && ispe_h > 0 => (
+            ispe_w.min(grid.output_width),
+            ispe_h.min(grid.output_height),
+        ),
         _ => (grid.output_width, grid.output_height),
     };
     if target_w == 0 || target_h == 0 {
@@ -1277,11 +1298,7 @@ pub(super) fn resolve_cicp(
         {
             return code;
         }
-        if bs_val == 2 {
-            default_val
-        } else {
-            bs_val
-        }
+        if bs_val == 2 { default_val } else { bs_val }
     };
     let primaries = pick(container_nclx.map(|n| n.primaries), bitstream.primaries, 1);
     let transfer = pick(container_nclx.map(|n| n.transfer), bitstream.transfer, 13);

@@ -178,7 +178,9 @@ impl GainMapPixels {
             return Err(Reason::Malformed);
         }
         let mut samples = Vec::new();
-        samples.try_reserve(count).map_err(|_| Reason::OutOfMemory)?;
+        samples
+            .try_reserve(count)
+            .map_err(|_| Reason::OutOfMemory)?;
         samples.extend(data[..count].iter().map(|&v| u16::from(v) * 257));
         Ok(Self {
             width,
@@ -201,7 +203,9 @@ impl GainMapPixels {
         }
         let max_val = (1_u32 << bit_depth) - 1;
         let mut samples = Vec::new();
-        samples.try_reserve(count).map_err(|_| Reason::OutOfMemory)?;
+        samples
+            .try_reserve(count)
+            .map_err(|_| Reason::OutOfMemory)?;
         for &raw in &data[..count] {
             let clamped = u32::from(raw).min(max_val);
             let scaled = if bit_depth == 16 {
@@ -391,7 +395,9 @@ pub(super) fn prepare(
         return (None, None);
     };
     let (metadata, decode) = match candidate {
-        GainMapCandidate::Skipped(reason) => return (None, Some(GainMapStatus::NotApplied(reason))),
+        GainMapCandidate::Skipped(reason) => {
+            return (None, Some(GainMapStatus::NotApplied(reason)));
+        }
         GainMapCandidate::Deferred { metadata, decode } => (metadata, decode),
     };
     match prepare_inner(
@@ -521,8 +527,9 @@ fn resolve_application_space(
                     let bt_to_alt =
                         inverse_f64(&alt_to_bt_f64).ok_or(Reason::UnsupportedProfile)?;
                     let base_to_bt = primaries_to_bt2020_f64(*primaries)?;
-                    let base_to_app =
-                        Some(validate_and_narrow_matrix(mat3_mul_f64(bt_to_alt, base_to_bt))?);
+                    let base_to_app = Some(validate_and_narrow_matrix(mat3_mul_f64(
+                        bt_to_alt, base_to_bt,
+                    ))?);
                     let app_to_bt2020 = Some(validate_and_narrow_matrix(alt_to_bt_f64)?);
                     Ok(ApplicationSpace {
                         base_to_app,
@@ -539,10 +546,10 @@ fn resolve_application_space(
                     let base_linear = linear_rgb_profile_from_icc(base_icc)?;
                     let base_to_bt = probe_profile_to_bt2020(&base_linear)?;
                     let alt_to_bt = primaries_to_bt2020_f64(*alt_primaries)?;
-                    let bt_to_alt =
-                        inverse_f64(&alt_to_bt).ok_or(Reason::UnsupportedProfile)?;
-                    let base_to_app =
-                        Some(validate_and_narrow_matrix(mat3_mul_f64(bt_to_alt, base_to_bt))?);
+                    let bt_to_alt = inverse_f64(&alt_to_bt).ok_or(Reason::UnsupportedProfile)?;
+                    let base_to_app = Some(validate_and_narrow_matrix(mat3_mul_f64(
+                        bt_to_alt, base_to_bt,
+                    ))?);
                     let app_to_bt2020 = primaries_to_bt2020_checked(*alt_primaries)?;
                     return Ok(ApplicationSpace {
                         base_to_app,
@@ -550,7 +557,9 @@ fn resolve_application_space(
                         cms_target_profile: Some(base_linear),
                     });
                 }
-                (false, Some(AlternateColor::Icc(alt_icc))) => linear_rgb_profile_from_icc(alt_icc)?,
+                (false, Some(AlternateColor::Icc(alt_icc))) => {
+                    linear_rgb_profile_from_icc(alt_icc)?
+                }
             };
             let app_to_bt_f64 = probe_profile_to_bt2020(&linear_app)?;
             let app_to_bt2020 = if is_identity_f64(&app_to_bt_f64) {
@@ -698,9 +707,12 @@ fn row_sum_norm(matrix: &Mat3) -> f64 {
     matrix
         .iter()
         .map(|row| row.iter().map(|v| f64::from(v.abs())).sum::<f64>())
-        .fold(0.0, |acc, sum| {
-            if sum > acc || sum.is_nan() { sum } else { acc }
-        })
+        .fold(
+            0.0,
+            |acc, sum| {
+                if sum > acc || sum.is_nan() { sum } else { acc }
+            },
+        )
 }
 
 fn inverse_residual(left: &Mat3, right: &Mat3) -> f64 {
@@ -1274,7 +1286,10 @@ pub(super) fn parse_apple_makernote_headroom(makernote: &[u8]) -> Option<f32> {
 
     for index in 0..entry_count {
         let entry_offset = 16_usize.checked_add(index.checked_mul(12)?)?;
-        if entry_offset.checked_add(12).is_none_or(|end| end > makernote.len()) {
+        if entry_offset
+            .checked_add(12)
+            .is_none_or(|end| end > makernote.len())
+        {
             break;
         }
         let tag = read_u16(entry_offset)?;

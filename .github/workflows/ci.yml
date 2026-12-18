@@ -57,7 +57,7 @@ jobs:
       - name: Check third-party license notices
         run: |
           generated_notices=$(mktemp)
-          cargo about generate --workspace --locked --fail \
+          cargo about generate --workspace --all-features --locked --fail \
             --output-file "$generated_notices" docs/legal/about.hbs
           diff --strip-trailing-cr --unified \
             docs/legal/THIRD-PARTY-LICENSES.html "$generated_notices"

@@ -45,3 +45,12 @@ checksum = "65fc947f4bac882a2cd104ef73c246b1b037059df9f2b3a58b7f77f0b9e56071"
 [[rfd.clarify.files]]
 path = "src/backend/xdg_desktop_portal/window_identifier/LICENSE"
 checksum = "ae26bc7b1bc91fb8648f6a298decbb1a77090a56c9d04e2c23b8365e5f54acb5"
+
+# Use the Rust library's MIT license. Recursive scans also pick up a C
+# fuzzing harness under ext/ that Candela does not compile or distribute.
+[qoi.clarify]
+license = "MIT"
+
+[[qoi.clarify.files]]
+path = "LICENSE-MIT"
+checksum = "45adbcb6d50e4b2875f22f2b997bbf6689c6825fbf7e8285a29ed35896dbfa21"

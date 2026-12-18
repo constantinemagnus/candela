@@ -549,9 +549,7 @@ fn decode_dib_pixels(
             decode_rle4(header, &palette, pixel_data, rgba)?;
             Ok(AlphaMode::Opaque)
         }
-        other => Err(invalid_bmp(&format!(
-            "unsupported BMP compression {other}"
-        ))),
+        other => Err(invalid_bmp(&format!("unsupported BMP compression {other}"))),
     }
 }
 
@@ -807,7 +805,11 @@ fn decode_rle8(
             let rgb = palette[usize::from(second)];
             for _ in 0..count {
                 if col < width && row < height {
-                    let dst_y = if header.top_down { row } else { height - 1 - row };
+                    let dst_y = if header.top_down {
+                        row
+                    } else {
+                        height - 1 - row
+                    };
                     let dst = (dst_y * width + col) * 4;
                     rgba[dst..dst + 4].copy_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
                 }
@@ -837,13 +839,20 @@ fn decode_rle8(
                 literal_count => {
                     let run_len = usize::from(literal_count);
                     let padded = run_len + (run_len & 1);
-                    if pos.checked_add(padded).is_none_or(|end| end > pixel_data.len()) {
+                    if pos
+                        .checked_add(padded)
+                        .is_none_or(|end| end > pixel_data.len())
+                    {
                         return Err(invalid_bmp("truncated RLE8 absolute run"));
                     }
                     for &idx in &pixel_data[pos..pos + run_len] {
                         if col < width && row < height {
                             let rgb = palette[usize::from(idx)];
-                            let dst_y = if header.top_down { row } else { height - 1 - row };
+                            let dst_y = if header.top_down {
+                                row
+                            } else {
+                                height - 1 - row
+                            };
                             let dst = (dst_y * width + col) * 4;
                             rgba[dst..dst + 4].copy_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
                         }
@@ -886,7 +895,11 @@ fn decode_rle4(
             for i in 0..count {
                 if col < width && row < height {
                     let rgb = if i % 2 == 0 { hi } else { lo };
-                    let dst_y = if header.top_down { row } else { height - 1 - row };
+                    let dst_y = if header.top_down {
+                        row
+                    } else {
+                        height - 1 - row
+                    };
                     let dst = (dst_y * width + col) * 4;
                     rgba[dst..dst + 4].copy_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
                 }
@@ -914,7 +927,10 @@ fn decode_rle4(
                     let run_len = usize::from(literal_count);
                     let data_bytes = run_len.div_ceil(2);
                     let padded = data_bytes + (data_bytes & 1);
-                    if pos.checked_add(padded).is_none_or(|end| end > pixel_data.len()) {
+                    if pos
+                        .checked_add(padded)
+                        .is_none_or(|end| end > pixel_data.len())
+                    {
                         return Err(invalid_bmp("truncated RLE4 absolute run"));
                     }
                     for i in 0..run_len {
@@ -922,7 +938,11 @@ fn decode_rle4(
                         let nibble = if i % 2 == 0 { byte >> 4 } else { byte & 0x0F };
                         if col < width && row < height {
                             let rgb = palette[usize::from(nibble)];
-                            let dst_y = if header.top_down { row } else { height - 1 - row };
+                            let dst_y = if header.top_down {
+                                row
+                            } else {
+                                height - 1 - row
+                            };
                             let dst = (dst_y * width + col) * 4;
                             rgba[dst..dst + 4].copy_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
                         }

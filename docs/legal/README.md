@@ -33,14 +33,22 @@ every dependency.
 ## Generate the notices
 
 ```console
-cargo about generate --workspace --locked --fail \
+cargo about generate --workspace --all-features --locked --fail \
   --output-file docs/legal/THIRD-PARTY-LICENSES.html docs/legal/about.hbs
+perl -pi -e 's/\r$//' docs/legal/THIRD-PARTY-LICENSES.html
 ```
+
+Some crates supply CRLF license text. The second command normalizes line
+endings to LF, matching the CI comparison.
 
 Review and commit the updated `docs/legal/THIRD-PARTY-LICENSES.html`. Run this
 command after changing `Cargo.toml` or `Cargo.lock`. The CI checks that the
 committed file is current.
 
-Cargo tools only inspect Rust packages. The notices for bundled fonts, icons,
-and other assets are written directly into `about.hbs`. Update them there when
-an asset changes, then regenerate the notices.
+Generate the notices with all features so the optional HEIC bindings appear
+even on hosts that only build the default viewer. Check the generated entries
+for dav1d, dav1d-sys, the JXR crates and libheif-sys.
+
+Cargo tools inspect Rust packages. Keep the native dav1d and x86inc notices,
+the system libheif attribution, and the bundled font and icon licenses in
+`about.hbs`. Review them when upgrading those components.
