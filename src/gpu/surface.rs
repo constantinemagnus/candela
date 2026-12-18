@@ -65,10 +65,10 @@ impl fmt::Display for GpuFailure {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::DeviceLost { reason, message } if message.is_empty() => {
-                write!(formatter, "the GPU device was lost ({reason:?}). Restart xl-view")
+                write!(formatter, "the GPU device was lost ({reason:?}). Restart Candela")
             }
             Self::DeviceLost { reason, message } => {
-                write!(formatter, "the GPU device was lost ({reason:?}): {message}. Restart xl-view")
+                write!(formatter, "the GPU device was lost ({reason:?}): {message}. Restart Candela")
             }
             Self::OutOfMemory => formatter.write_str(
                 "the GPU ran out of memory. Close other GPU-intensive applications or open a smaller image",

@@ -1,8 +1,8 @@
 # Candela (Fork of XL-View)
 
-**Candela** (`io.github.constantinemagnus.candela`) is a candela HDR/SDR and animated image viewer forked from [XL-View](https://github.com/andrinbr/xl-view) by Andrin Brunner and contributors.
+**Candela** (`io.github.constantinemagnus.candela`) is a fork of [XL-View](https://github.com/andrinbr/xl-view) by Andrin Brunner and contributors.
 
-All credit for the core HDR presentation pipeline, tiled large-image rendering, resampling, Wayland color management, and user interface goes to the upstream **XL-View** project. Candela remains licensed under **GPL-3.0-only** (see [LICENSE](LICENSE) and [COPYRIGHT](COPYRIGHT)) and builds on top of XL-View with candela decoding, HDR gain maps across formats, bounded-memory animation playback, and Linux/Arch packaging.
+All credit for the core HDR presentation pipeline, tiled large-image rendering, resampling, Wayland color management, and user interface goes to the upstream **XL-View** project. Candela remains licensed under **GPL-3.0-only** (see [LICENSE](LICENSE) and [COPYRIGHT](COPYRIGHT)) and builds on top of XL-View with multi-format decoding, HDR gain maps across formats, bounded-memory animation playback, and Linux/Arch packaging.
 
 ## Supported Formats
 
@@ -28,7 +28,7 @@ Decoding dispatches by file magic bytes first (with extension fallback), so misn
 | **Netpbm / PFM** | `.ppm`, `.pgm`, `.pbm`, `.pam`, `.pfm` | SDR (`P1`–`P7`) & linear float HDR (`PF`/`Pf`) | Still | Built-in (pure Rust) |
 
 > **System library notes:**
-> - **`libdav1d`** is required at build time and runtime for AVIF and animated AVIS decoding.
+> - **`libdav1d`** (≥ 1.3.0) is required at build time and runtime for AVIF and animated AVIS decoding.
 > - **`libheif`** (≥ 1.23, with an HEVC decoder plugin such as `libde265`) is only required when enabling optional HEIC/HEIF support via `--features heic`.
 
 ## Animation Controls
@@ -108,3 +108,9 @@ Candela is structured to keep rebases onto upstream `andrinbr/xl-view` mechanica
   - `src/decode/gain_map.rs`
   - `deny.toml`
   - (`src/decode/coordinator.rs` carries only a single-line decoder dispatch hook.)
+
+## Modification notice
+
+In December 2026, Candela contributors modified XL-View to add multi-format
+decoding, HDR gain maps, animation playback, Candela artwork and packaging.
+These modifications are licensed under GPL-3.0-only.

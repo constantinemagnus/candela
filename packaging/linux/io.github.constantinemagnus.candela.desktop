@@ -2,8 +2,8 @@
 Type=Application
 Name=Candela
 GenericName=Image Viewer
-Comment=A minimalist multi-format HDR and SDR image viewer optimized for large images
-Exec=candela %F
+Comment=Minimalist GPU-accelerated multi-format HDR/SDR and animation viewer
+Exec=candela %f
 Icon=io.github.constantinemagnus.candela
 Terminal=false
 Categories=Graphics;Viewer;

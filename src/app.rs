@@ -1876,7 +1876,7 @@ fn log_startup_options(cli: &Cli, decoded_cache_bytes: u64) {
         gpu_memory_mib = cli.gpu_memory,
         diagnostics = cli.diagnostics,
         asynchronous_image_loading = cli.image.is_some(),
-        "starting xl-view"
+        "starting candela"
     );
 }
 

@@ -1888,7 +1888,7 @@ fn gpu_failures_have_actionable_messages() {
     };
     assert_eq!(
         device_lost.to_string(),
-        "the GPU device was lost (Unknown): driver reset. Restart xl-view"
+        "the GPU device was lost (Unknown): driver reset. Restart Candela"
     );
     assert_eq!(device_lost.category(), "gpu_device_lost");
     let out_of_memory = GpuFailure::OutOfMemory;

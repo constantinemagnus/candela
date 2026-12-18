@@ -1,0 +1,269 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <!-- Main App Icon Rounded Square Clip (keeps transparent outside corners) -->
+    <clipPath id="iconClip">
+      <rect x="0" y="0" width="512" height="512" rx="102" ry="102"/>
+    </clipPath>
+
+    <!-- Magnifying Glass Inner Lens Clip -->
+    <clipPath id="lensClip">
+      <circle cx="325.5" cy="284" r="122.5"/>
+    </clipPath>
+
+    <!-- Universal SVG 1.1 Drop Shadow Filter -->
+    <filter id="glassShadow" x="-25%" y="-25%" width="150%" height="150%">
+      <feGaussianBlur in="SourceAlpha" stdDeviation="7.5" result="blur"/>
+      <feOffset in="blur" dx="-4" dy="10" result="offsetBlur"/>
+      <feFlood flood-color="#080d12" flood-opacity="0.6" result="shadowColor"/>
+      <feComposite in="shadowColor" in2="offsetBlur" operator="in" result="shadow"/>
+      <feMerge>
+        <feMergeNode in="shadow"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+
+    <!-- Background Dark Slate Gradient -->
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#2c353e"/>
+      <stop offset="50%" stop-color="#222b34"/>
+      <stop offset="100%" stop-color="#19212a"/>
+    </linearGradient>
+
+    <!-- Icon Subtle Bevel Border Gradient -->
+    <linearGradient id="borderGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#505b66"/>
+      <stop offset="50%" stop-color="#3a444e"/>
+      <stop offset="100%" stop-color="#2b353e"/>
+    </linearGradient>
+
+    <!-- Floating Spark Gradient -->
+    <linearGradient id="sparkGrad" x1="60%" y1="0%" x2="30%" y2="100%">
+      <stop offset="0%" stop-color="#fcb449"/>
+      <stop offset="55%" stop-color="#f68442"/>
+      <stop offset="100%" stop-color="#ef6240"/>
+    </linearGradient>
+
+    <!-- Outer Flame Gradient -->
+    <linearGradient id="flameOuterGrad" x1="58%" y1="4%" x2="30%" y2="96%">
+      <stop offset="0%" stop-color="#fdb84a"/>
+      <stop offset="28%" stop-color="#fa8c40"/>
+      <stop offset="68%" stop-color="#f26742"/>
+      <stop offset="100%" stop-color="#e74a42"/>
+    </linearGradient>
+
+    <!-- Outer Flame Upper Left-Edge Highlight -->
+    <linearGradient id="flameTipHighlight" x1="30%" y1="0%" x2="70%" y2="100%">
+      <stop offset="0%" stop-color="#ffd368" stop-opacity="0.72"/>
+      <stop offset="60%" stop-color="#fda848" stop-opacity="0.32"/>
+      <stop offset="100%" stop-color="#fa8c40" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- Left Flame Tip Rim Highlight -->
+    <linearGradient id="leftTipHighlight" x1="0%" y1="0%" x2="100%" y2="80%">
+      <stop offset="0%" stop-color="#ffb854" stop-opacity="0.48"/>
+      <stop offset="100%" stop-color="#f47544" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- Middle Flame Gradient -->
+    <linearGradient id="flameMidGrad" x1="50%" y1="0%" x2="45%" y2="100%">
+      <stop offset="0%" stop-color="#ffc358"/>
+      <stop offset="48%" stop-color="#fc9a44"/>
+      <stop offset="100%" stop-color="#f37644"/>
+    </linearGradient>
+
+    <!-- Inner Flame Core Gradient -->
+    <linearGradient id="flameInnerGrad" x1="50%" y1="0%" x2="50%" y2="100%">
+      <stop offset="0%" stop-color="#ffe87f"/>
+      <stop offset="45%" stop-color="#ffc964"/>
+      <stop offset="100%" stop-color="#fa9d52"/>
+    </linearGradient>
+
+    <!-- Bezel Outer Rim Highlight Gradient -->
+    <linearGradient id="bezelOuterRim" x1="25%" y1="0%" x2="80%" y2="100%">
+      <stop offset="0%" stop-color="#e4f2f8"/>
+      <stop offset="26%" stop-color="#a2bfcc"/>
+      <stop offset="62%" stop-color="#5d7b8c"/>
+      <stop offset="100%" stop-color="#87a6b6"/>
+    </linearGradient>
+
+    <!-- Bezel Main Sculpted Body Gradient -->
+    <linearGradient id="bezelMainGrad" x1="25%" y1="0%" x2="78%" y2="100%">
+      <stop offset="0%" stop-color="#a2c0ce"/>
+      <stop offset="32%" stop-color="#6c8fa1"/>
+      <stop offset="68%" stop-color="#344f63"/>
+      <stop offset="100%" stop-color="#48677b"/>
+    </linearGradient>
+
+    <!-- Bezel Inner Chamfer Gradient -->
+    <linearGradient id="bezelInnerGrad" x1="22%" y1="8%" x2="82%" y2="92%">
+      <stop offset="0%" stop-color="#273d4d"/>
+      <stop offset="38%" stop-color="#3c5b6e"/>
+      <stop offset="74%" stop-color="#85a5b5"/>
+      <stop offset="100%" stop-color="#bdd7e1"/>
+    </linearGradient>
+
+    <!-- Glass Lens Upper-Left Soft Glossy Sheen -->
+    <linearGradient id="lensGlossGrad" x1="35%" y1="0%" x2="58%" y2="92%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.30"/>
+      <stop offset="42%" stop-color="#eaf5fa" stop-opacity="0.12"/>
+      <stop offset="82%" stop-color="#ffffff" stop-opacity="0"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- Glass Lens Bottom-Right Subtle Convex Reflection -->
+    <radialGradient id="lensBottomGlow" cx="68%" cy="72%" r="52%">
+      <stop offset="56%" stop-color="#ffffff" stop-opacity="0"/>
+      <stop offset="84%" stop-color="#d8ecf5" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.26"/>
+    </radialGradient>
+
+    <!-- Glass Inner Vignette / Recessed Shadow -->
+    <radialGradient id="lensInnerShadow" cx="50%" cy="50%" r="50%">
+      <stop offset="85%" stop-color="#0d1721" stop-opacity="0"/>
+      <stop offset="96%" stop-color="#0d1721" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#091017" stop-opacity="0.46"/>
+    </radialGradient>
+
+    <!-- Neck Metallic Cylinder Gradient -->
+    <linearGradient id="neckGrad" x1="0%" y1="100%" x2="0%" y2="0%">
+      <stop offset="0%" stop-color="#2b4052"/>
+      <stop offset="22%" stop-color="#607c8f"/>
+      <stop offset="48%" stop-color="#c2d9e5"/>
+      <stop offset="64%" stop-color="#eef8fc"/>
+      <stop offset="82%" stop-color="#8aa8b8"/>
+      <stop offset="100%" stop-color="#3c5668"/>
+    </linearGradient>
+
+    <!-- Neck Top Ring Shadow -->
+    <linearGradient id="neckShadowGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#0d1721" stop-opacity="0.7"/>
+      <stop offset="45%" stop-color="#0d1721" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#0d1721" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- Handle Grip Cylinder Gradient -->
+    <linearGradient id="handleGrad" x1="0%" y1="100%" x2="0%" y2="0%">
+      <stop offset="0%" stop-color="#192836"/>
+      <stop offset="26%" stop-color="#273d4f"/>
+      <stop offset="54%" stop-color="#456477"/>
+      <stop offset="72%" stop-color="#7aa0b1"/>
+      <stop offset="85%" stop-color="#5a7c8d"/>
+      <stop offset="100%" stop-color="#314a5b"/>
+    </linearGradient>
+
+    <!-- Handle Top Cap Bevel Highlight -->
+    <linearGradient id="handleCapGrad" x1="0%" y1="100%" x2="0%" y2="0%">
+      <stop offset="0%" stop-color="#364f61"/>
+      <stop offset="55%" stop-color="#6c8e9f"/>
+      <stop offset="76%" stop-color="#9abac9"/>
+      <stop offset="100%" stop-color="#4b697a"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Clipped cleanly to the rounded square app icon -->
+  <g clip-path="url(#iconClip)">
+    <!-- 1. Icon Background -->
+    <rect x="0" y="0" width="512" height="512" fill="url(#bgGrad)"/>
+
+    <!-- 2. Floating Spark -->
+    <path d="M 182 107
+             C 192 115, 197 128, 193 139
+             C 189 150, 178 158, 174 170
+             C 166 161, 163 151, 166 141
+             C 169 131, 181 122, 182 107 Z"
+          fill="url(#sparkGrad)"/>
+
+    <!-- 3. Flame Layers -->
+    <!-- Outer Flame Body -->
+    <path d="M 215 61
+             C 268 85, 314 142, 333 204
+             C 340 227, 340 248, 336 263
+             C 352 251, 362 232, 364 211
+             C 392 238, 409 282, 406 327
+             C 402 387, 344 450, 240 450
+             C 155 450, 100 385, 102 313
+             C 104 258, 145 224, 140 174
+             C 159 186, 170 205, 173 224
+             C 192 184, 245 142, 215 61 Z"
+          fill="url(#flameOuterGrad)"/>
+
+    <!-- Upper Flame Left-Edge Highlight -->
+    <path d="M 215 61
+             C 242 96, 254 146, 232 198
+             C 210 248, 188 260, 173 224
+             C 192 184, 245 142, 215 61 Z"
+          fill="url(#flameTipHighlight)"/>
+
+    <!-- Left Flame Edge Rim Highlight -->
+    <path d="M 140 174
+             C 151 200, 146 230, 128 266
+             C 112 298, 108 326, 114 358
+             C 102 338, 101 318, 102 313
+             C 104 258, 145 224, 140 174 Z"
+          fill="url(#leftTipHighlight)"/>
+
+    <!-- Middle Flame Layer -->
+    <path d="M 250 182
+             C 288 210, 317 254, 315 304
+             C 336 300, 354 287, 364 268
+             C 380 302, 383 345, 368 382
+             C 346 426, 296 450, 240 450
+             C 182 450, 138 412, 132 360
+             C 128 324, 137 292, 152 268
+             C 158 292, 172 308, 192 315
+             C 192 262, 224 222, 250 182 Z"
+          fill="url(#flameMidGrad)"/>
+
+    <!-- Inner Flame Core -->
+    <path d="M 252 254
+             C 282 280, 300 318, 290 360
+             C 306 353, 318 344, 324 333
+             C 340 356, 342 390, 323 417
+             C 302 442, 272 450, 242 450
+             C 202 450, 174 422, 176 382
+             C 178 349, 204 334, 226 312
+             C 242 296, 250 278, 252 254 Z"
+          fill="url(#flameInnerGrad)"/>
+
+    <!-- 4. Magnifying Glass Lens Optical Effects -->
+    <g clip-path="url(#lensClip)">
+      <circle cx="325.5" cy="284" r="122.5" fill="#d8eef8" fill-opacity="0.04"/>
+      <path d="M 214 294
+               C 214 222, 266 172, 336 173
+               C 382 174, 418 198, 434 236
+               C 430 282, 386 322, 326 334
+               C 268 345, 214 330, 214 294 Z"
+            fill="url(#lensGlossGrad)"/>
+      <circle cx="325.5" cy="284" r="122.5" fill="url(#lensBottomGlow)"/>
+      <circle cx="325.5" cy="284" r="122.5" fill="url(#lensInnerShadow)"/>
+    </g>
+
+    <!-- 5. Magnifying Glass Metallic Structure -->
+    <g filter="url(#glassShadow)">
+      <!-- Neck & Handle -->
+      <g transform="translate(325.5, 284) rotate(45)">
+        <rect x="135" y="-17" width="54" height="34" fill="url(#neckGrad)"/>
+        <rect x="135" y="-17" width="24" height="34" fill="url(#neckShadowGrad)"/>
+        <line x1="184" y1="-17" x2="184" y2="17" stroke="#131f2a" stroke-width="2" stroke-opacity="0.55"/>
+
+        <rect x="184" y="-25" width="125" height="50" rx="8" ry="8" fill="url(#handleGrad)"/>
+        <path d="M 192 -25 L 195 -25 C 190 -25, 187 -22, 187 -17 L 187 17 C 187 22, 190 25, 195 25 L 192 25 C 187 25, 184 22, 184 17 L 184 -17 C 184 -22, 187 -25, 192 -25 Z"
+              fill="url(#handleCapGrad)" fill-opacity="0.72"/>
+      </g>
+
+      <!-- 3-Band Metallic Bezel Ring -->
+      <circle cx="325.5" cy="284" r="132" fill="none" stroke="url(#bezelOuterRim)" stroke-width="19"/>
+      <circle cx="325.5" cy="284" r="133.75" fill="none" stroke="url(#bezelMainGrad)" stroke-width="9.5"/>
+      <circle cx="325.5" cy="284" r="125.85" fill="none" stroke="url(#bezelInnerGrad)" stroke-width="6.7"/>
+
+      <!-- Crisp Metallic Edge Accents -->
+      <circle cx="325.5" cy="284" r="141.5" fill="none" stroke="#182633" stroke-width="1" stroke-opacity="0.4"/>
+      <circle cx="325.5" cy="284" r="129.1" fill="none" stroke="#1b2b38" stroke-width="1" stroke-opacity="0.45"/>
+      <circle cx="325.5" cy="284" r="122.5" fill="none" stroke="#14202b" stroke-width="1.2" stroke-opacity="0.65"/>
+    </g>
+
+    <!-- 6. Subtle Rounded Square Inner Bevel Border -->
+    <rect x="2" y="2" width="508" height="508" rx="100" ry="100"
+          fill="none" stroke="url(#borderGrad)" stroke-width="4" stroke-opacity="0.88"/>
+  </g>
+</svg>

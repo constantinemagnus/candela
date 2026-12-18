@@ -7,3 +7,11 @@ See LICENSE for the full terms.
 
 Individual files and bundled third-party components may carry additional
 copyright and license notices. Those notices remain applicable.
+
+Candela
+
+Copyright 2026 Constantine Magnus and Candela contributors
+
+In December 2026, Candela contributors modified XL-View to add multi-format
+decoding, HDR gain maps, animation playback, Candela artwork and packaging.
+These modifications are licensed under GPL-3.0-only.

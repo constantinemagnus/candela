@@ -1,23 +1,10 @@
-> **Candela** is a multi-format HDR/SDR and animation fork of [andrinbr/xl-view](https://github.com/andrinbr/xl-view) (`candela` branch).
-> See [FORK.md](FORK.md) for the supported formats matrix, animation controls, Arch `PKGBUILD` / Linux installation, and build instructions.
+<img src="assets/icons/candela.svg" alt="Candela logo" width="128" />
 
-<div align="center">
-  <img src="assets/icons/io.github.andrinbr.xl-view.svg" alt="XL-View logo" width="128" />
+# Candela
 
-  # XL-View
+Minimalist GPU-accelerated multi-format HDR/SDR and animation viewer
 
-  **A minimalist HDR image viewer optimized for large images.**
-
-  [![CI](https://github.com/andrinbr/xl-view/actions/workflows/ci.yml/badge.svg)](https://github.com/andrinbr/xl-view/actions/workflows/ci.yml)
-  ![License](https://img.shields.io/github/license/andrinbr/xl-view)
-  [![Coverage](https://sonarcloud.io/api/project_badges/measure?project=andrinbr_xl-view&metric=coverage)](https://sonarcloud.io/summary/new_code?id=andrinbr_xl-view)
-  [![Maintainability Rating](https://sonarcloud.io/api/project_badges/measure?project=andrinbr_xl-view&metric=sqale_rating)](https://sonarcloud.io/summary/new_code?id=andrinbr_xl-view)
-
-  ![XL-View showing an example image](docs/screenshots/xl-view-example-image.png)
-</div>
-
-XL-View is a native HDR still-image viewer for Linux, Windows, and macOS. It
-targets JPEG XL and handles large images such as panoramas.
+[![Candela CI](https://github.com/constantinemagnus/candela/actions/workflows/ci.yml/badge.svg?branch=candela)](https://github.com/constantinemagnus/candela/actions/workflows/ci.yml)
 
 ## Features
 
@@ -34,70 +21,30 @@ targets JPEG XL and handles large images such as panoramas.
 - **Selectable backgrounds:** assess contrast, edges, and transparency on different backgrounds
 - **Display diagnostics:** show a test pattern and runtime/display information
 
-## Installation
+## Building from source
 
-Prebuilt packages for Linux and Windows (x86_64) and macOS (Apple silicon)
-are available from the
-[releases page](https://github.com/andrinbr/xl-view/releases).
-
-### Linux
-
-Download the AppImage, make it executable, and run it:
+Use the Rust toolchain in [rust-toolchain.toml](rust-toolchain.toml).
+Install pkg-config and dav1d 1.3.0 or newer with development files.
+On macOS, run `brew install pkgconf dav1d`. On Windows use an x64 static
+MSVC build of dav1d with the static C runtime.
 
 ```console
-chmod +x xl-view-vX.Y.Z-linux-x86_64.AppImage
-./xl-view-vX.Y.Z-linux-x86_64.AppImage path/to/image.jxl
-```
-
-As an alternative to running it directly, you can integrate the AppImage into
-your desktop with an AppImage manager such as
-[Gear Lever](https://github.com/mijorus/gearlever). Point Gear Lever at the
-downloaded file and it handles installation and the menu entry.
-
-### macOS
-
-Download the DMG and drag XL-View into Applications. XL-View is currently
-unsigned, so macOS may block it on first launch. Remove its quarantine
-attribute before opening it:
-
-```console
-xattr -dr com.apple.quarantine /Applications/XL-View.app
-```
-
-### Windows
-
-Download either the Setup executable or the portable ZIP. Setup installs
-XL-View for the current user. The portable ZIP can be extracted anywhere and
-run without installation.
-The Windows binaries are currently unsigned, so Windows may show a SmartScreen
-warning when they are first run.
-
-### Building from source
-
-The required Rust compiler is configured in
-[rust-toolchain.toml](rust-toolchain.toml).
-
-```console
-git clone https://github.com/andrinbr/xl-view.git
-cd xl-view
+git clone --branch candela https://github.com/constantinemagnus/candela.git
+cd candela
 cargo build --release --locked
-./target/release/xl-view path/to/image.jxl
+./target/release/candela path/to/image.avif
 ```
 
-Or install it into your Cargo bin directory:
+The default build includes AVIF. To add HEIC/HEIF, install libheif 1.23 or
+newer with an HEVC decoder and run `cargo build --release --locked --features heic`.
 
-```console
-cargo install --locked --path .
-```
-
-To build release packages yourself, follow the instructions for the
-[AppImage](packaging/linux/appimage/README.md), the
-[macOS package](packaging/macos/README.md), or the
-[Windows packages](packaging/windows/README.md).
+On Linux, run `./packaging/linux/install-local.sh` for desktop integration
+with the default build. The [Arch package](packaging/arch/PKGBUILD) enables
+HEIC/HEIF. See [FORK.md](FORK.md#building--installing) for prerequisites.
 
 ## Requirements
 
-- **A compatible graphics backend:** XL-View uses Vulkan on Linux, Vulkan or
+- **A compatible graphics backend:** Candela uses Vulkan on Linux, Vulkan or
   DirectX 12 on Windows, and Metal on macOS.
 - **A native Wayland session on Linux:** there is no X11 fallback. HDR output
   additionally requires compositor HDR and Wayland color-management support.
@@ -108,7 +55,7 @@ To build release packages yourself, follow the instructions for the
 ## Usage
 
 ```text
-Usage: xl-view [OPTIONS] [IMAGE]
+Usage: candela [OPTIONS] [IMAGE]
 
 Arguments:
   [IMAGE]  Image to open
@@ -124,7 +71,7 @@ Options:
   -V, --version                  Print version
 ```
 
-Open an image by passing it on the command line, dropping a `.jxl` file onto
+Open an image by passing it on the command line, dropping an image onto
 the window, or pressing `O` / `Ctrl+O` to use the file picker. With no image
 argument, the viewer shows a welcome screen. Use `--diagnostics` to display
 the color-bar test pattern instead.
@@ -141,6 +88,8 @@ pin or hide the toolbar, and `--cache` / `--gpu-memory` to tune memory use.
 | Key | Action |
 | --- | --- |
 | `O` / `Ctrl+O` | Open an image |
+| `Space` | Play or pause animation |
+| `,` / `.` | Step back or forward one frame |
 | `F` | Fit image to window |
 | `1` / Numpad `1` | 1:1 (one image pixel per logical pixel) |
 | `+` / `=` / Numpad `+` | Zoom in |
@@ -168,7 +117,10 @@ pin or hide the toolbar, and `--cache` / `--gpu-memory` to tune memory use.
 
 ## Supported image formats
 
-Only JPEG XL (`.jxl`) is supported.
+Candela plays animated GIF, APNG, WebP, JPEG XL and AVIF sequences. It also
+opens JPEG, PNG, TIFF, QOI, OpenEXR, Radiance HDR, JPEG XR, BMP, ICO, SVG,
+Netpbm and PFM. See the [format table](FORK.md#supported-formats) for HDR,
+gain map and optional HEIC/HEIF support.
 
 Supported source encodings include SDR, PQ, HLG, gain maps, and linear RGB (including scRGB).
 All can be displayed in either HDR or SDR mode.
@@ -178,18 +130,18 @@ All can be displayed in either HDR or SDR mode.
 - **No HDR or washed-out colors:** make sure HDR is enabled in your display
   environment and that your display actually supports it.
 - **Check the display details:** press `I` to inspect the selected output and
-  image information, or run `xl-view --diagnostics` for a detailed report.
+  image information, or run `candela --diagnostics` for a detailed report.
 - **Wrong output selected:** use `--output pq` or `--output sdr` to override
-  automatic selection. If PQ output is unavailable, XL-View reports why.
+  automatic selection. If PQ output is unavailable, Candela reports why.
 - **It won't start:** on Linux, confirm you are using a native Wayland session.
   Also confirm that a working Vulkan driver is installed.
-- **More detail:** set `RUST_LOG=xl_view=debug` for debug logging to stderr.
+- **More detail:** set `RUST_LOG=candela=debug,xl_view=debug` for debug logging to stderr.
 
 ## Architecture
 
-XL-View works like this (simplified):
+Candela works like this (simplified):
 
-1. **Decode:** A JPEG XL file is read on a background worker so the window stays
+1. **Decode:** An image is read on a background worker so the window stays
    responsive, even for very large images.
 2. **Store:** Each image is converted once into a single high-precision
    (16-bit-per-channel) buffer that the rest of the app draws from.
@@ -200,18 +152,22 @@ XL-View works like this (simplified):
 5. **Display:** The image is prepared for the active display and shown in HDR
    or SDR as appropriate.
 
-## Contributing
+## Reporting issues
 
-Feedback and questions are welcome in
-[GitHub Discussions](https://github.com/andrinbr/xl-view/discussions), and bug
-reports belong in [Issues](https://github.com/andrinbr/xl-view/issues). This is
-a small open-source project, so please keep reports focused and include your
-operating system, display environment, GPU/driver, and `--diagnostics` output
-where relevant.
+Use [Candela issues](https://github.com/constantinemagnus/candela/issues).
+Include the operating system, display environment, GPU driver and relevant
+`--diagnostics` output.
+
+## Upstream attribution
+
+Candela is a fork of [XL-View](https://github.com/andrinbr/xl-view) by Andrin
+Brunner and contributors. XL-View provides the JPEG XL decoder integration,
+HDR rendering pipeline, tiled rendering, resampling, Wayland color management
+and user interface. [FORK.md](FORK.md) describes Candela’s changes.
 
 ## License
 
-Copyright information is available in [COPYRIGHT](COPYRIGHT). XL-View is
+Copyright information is available in [COPYRIGHT](COPYRIGHT). Candela is
 licensed under GPL-3.0-only, see [LICENSE](LICENSE). License information for
 Rust dependencies and the bundled third-party assets is available in
 [THIRD-PARTY-LICENSES.html](docs/legal/THIRD-PARTY-LICENSES.html).

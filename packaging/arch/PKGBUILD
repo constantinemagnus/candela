@@ -3,7 +3,7 @@
 pkgname=candela-git
 pkgver=r42.g307d278
 pkgrel=1
-pkgdesc='Multi-format HDR and SDR image viewer with animation playback (fork of XL-View)'
+pkgdesc='Minimalist GPU-accelerated multi-format HDR/SDR and animation viewer'
 arch=('x86_64' 'aarch64')
 url='https://github.com/constantinemagnus/candela'
 license=('GPL-3.0-only')
@@ -68,10 +68,10 @@ package() {
         "$pkgdir/usr/share/metainfo/${app_id}.metainfo.xml"
 
     install -Dm644 \
-        assets/icons/io.github.andrinbr.xl-view.svg \
+        assets/icons/candela.svg \
         "$pkgdir/usr/share/icons/hicolor/scalable/apps/${app_id}.svg"
     install -Dm644 \
-        assets/icons/io.github.andrinbr.xl-view.png \
+        assets/icons/candela.png \
         "$pkgdir/usr/share/icons/hicolor/512x512/apps/${app_id}.png"
 
     install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"

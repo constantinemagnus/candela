@@ -3,7 +3,7 @@ use std::sync::OnceLock;
 use resvg::{tiny_skia, usvg};
 use winit::icon::{Icon, RgbaIcon};
 
-const ICON_SVG_BYTES: &[u8] = include_bytes!("../assets/icons/io.github.andrinbr.xl-view.svg");
+const ICON_SVG_BYTES: &[u8] = include_bytes!("../assets/icons/candela.svg");
 const WINDOW_ICON_SIZE: u32 = 128;
 
 pub(crate) fn window_icon() -> Icon {
@@ -39,7 +39,7 @@ fn icon_tree() -> &'static usvg::Tree {
             &usvg::Options::default(),
             &usvg::Resolvers::default(),
         )
-        .expect("the packaged xl-view icon must remain valid SVG")
+        .expect("the packaged Candela icon must remain valid SVG")
     })
 }
 

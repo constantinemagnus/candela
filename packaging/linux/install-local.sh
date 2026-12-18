@@ -19,27 +19,14 @@ METAINFO_DIR="$DATA_DIR/metainfo"
 
 if [[ ! -x "$BIN_SRC" ]]; then
     echo "Release binary not found at: $BIN_SRC" >&2
-    echo "Build it first with: cargo build --release (or add --features heic)" >&2
+    echo "Build it first with: cargo build --release --locked" >&2
     exit 1
 fi
 
 install -Dm755 "$BIN_SRC" "$BIN_DIR/candela"
-install -Dm644 \
-    "$SCRIPT_DIR/$APP_ID.desktop" \
-    "$APP_DIR/$APP_ID.desktop"
-install -Dm644 \
-    "$SCRIPT_DIR/$APP_ID.metainfo.xml" \
-    "$METAINFO_DIR/$APP_ID.metainfo.xml"
-
-SVG_ICON_SRC="$REPO_ROOT/assets/icons/io.github.andrinbr.xl-view.svg"
-if [[ -f "$SVG_ICON_SRC" ]]; then
-    install -Dm644 "$SVG_ICON_SRC" "$ICON_SCALABLE_DIR/$APP_ID.svg"
-fi
-
-PNG_ICON_SRC="$REPO_ROOT/assets/icons/io.github.andrinbr.xl-view.png"
-if [[ -f "$PNG_ICON_SRC" ]]; then
-    install -Dm644 "$PNG_ICON_SRC" "$ICON_512_DIR/$APP_ID.png"
-fi
+"$SCRIPT_DIR/install-default-metadata.sh" "$APP_DIR" "$METAINFO_DIR"
+install -Dm644 "$REPO_ROOT/assets/icons/candela.svg" "$ICON_SCALABLE_DIR/$APP_ID.svg"
+install -Dm644 "$REPO_ROOT/assets/icons/candela.png" "$ICON_512_DIR/$APP_ID.png"
 
 if command -v update-desktop-database >/dev/null 2>&1; then
     update-desktop-database "$APP_DIR"

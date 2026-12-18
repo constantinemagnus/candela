@@ -4,7 +4,7 @@
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>GPL-3.0-only</project_license>
   <name>Candela</name>
-  <summary>Multi-format HDR and SDR image viewer for large images</summary>
+  <summary>Minimalist GPU-accelerated multi-format HDR/SDR and animation viewer</summary>
   <developer id="io.github.constantinemagnus">
     <name>Constantine Magnus</name>
   </developer>
@@ -76,12 +76,6 @@
     <color type="primary" scheme_preference="light">#c0ebf7</color>
     <color type="primary" scheme_preference="dark">#0d4f73</color>
   </branding>
-  <screenshots>
-    <screenshot type="default">
-      <image>https://raw.githubusercontent.com/andrinbr/xl-view/v0.6.0/docs/screenshots/xl-view-example-image.png</image>
-      <caption>A large HDR panorama with the info sidebar open</caption>
-    </screenshot>
-  </screenshots>
   <content_rating type="oars-1.1" />
   <releases>
     <release version="0.6.0" date="2026-12-17">

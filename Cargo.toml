@@ -5,7 +5,7 @@ authors.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "A minimalist HDR image viewer optimized for large images"
+description = "Minimalist GPU-accelerated multi-format HDR/SDR and animation viewer"
 repository.workspace = true
 publish = false
 default-run = "candela"
@@ -18,10 +18,10 @@ name = "candela"
 path = "src/main.rs"
 
 [package.metadata.winresource]
-ProductName = "XL-View"
-FileDescription = "XL-View"
-OriginalFilename = "xl-view.exe"
-LegalCopyright = "Copyright 2026 Andrin Brunner and contributors"
+ProductName = "Candela"
+FileDescription = "Candela"
+OriginalFilename = "candela.exe"
+LegalCopyright = "Copyright 2026 Andrin Brunner and contributors, 2026 Candela contributors"
 
 [workspace]
 members = ["crates/vulkan-hdr-metadata", "crates/winit-macos-open"]
@@ -32,7 +32,7 @@ authors = ["Andrin Brunner"]
 edition = "2024"
 rust-version = "1.100"
 license = "GPL-3.0-only"
-repository = "https://github.com/andrinbr/xl-view"
+repository = "https://github.com/constantinemagnus/candela"
 
 [features]
 default = []
