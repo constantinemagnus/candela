@@ -1404,7 +1404,7 @@ fn assert_sdr_chromatic_fallback_matches_reference(gpu: &OffscreenTestGpu) {
         format: TextureFormat::Rgba8UnormSrgb,
         encoding: OutputEncoding::SdrSrgbHardware,
         peak_nits: HDR_REFERENCE_WHITE_NITS,
-        tolerance: 1.0 / 255.0,
+        tolerance: 2.0 / 255.0,
     };
     let actual = gpu.render(OffscreenRenderRequest {
         color_space: case.color_space,

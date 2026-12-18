@@ -1,56 +1,65 @@
-<img src="assets/icons/candela.svg" alt="Candela logo" width="128" />
+<div align="center">
+  <img src="assets/icons/candela.svg" alt="Candela logo" width="128" />
 
-# Candela
+  <h1>Candela</h1>
 
-Minimalist GPU-accelerated multi-format HDR/SDR and animation viewer
+  <p><strong>Minimalist GPU-accelerated multi-format HDR/SDR and animation viewer</strong></p>
 
-[![Candela CI](https://github.com/constantinemagnus/candela/actions/workflows/ci.yml/badge.svg?branch=candela)](https://github.com/constantinemagnus/candela/actions/workflows/ci.yml)
+  <p>
+    <a href="https://github.com/constantinemagnus/candela/actions/workflows/ci.yml">
+      <img src="https://img.shields.io/github/actions/workflow/status/constantinemagnus/candela/ci.yml?branch=candela&label=CI&logo=github" alt="CI" />
+    </a>
+    <a href="LICENSE">
+      <img src="https://img.shields.io/badge/license-GPL--3.0-orange" alt="GPL-3.0 License" />
+    </a>
+  </p>
+
+  <!--
+  <img src="assets/screenshot.png" alt="Candela viewer screenshot" width="800" />
+  -->
+</div>
 
 ## Features
 
-- **HDR output:** present images through BT.2100 PQ on HDR displays or sRGB on SDR displays.
-  HDR images are tone-mapped when they exceed the display's available brightness range.
-- **Accurate color:** preserve HDR and color profile information through the image-processing pipeline
-- **Responsive large-image viewing:** open panoramas and other large images without blocking the UI, with smooth panning
-- **Sharp scaling:** high-quality resampling for a detailed view
-- **Image cache and preloading:** keep recent images in memory and preload adjacent files for faster browsing
-- **Info sidebar:** inspect image, output, and EXIF details beside the image, and adjust exposure and background
-- **Histogram:** see how an image's brightness spreads from shadows to HDR highlights.
-  Dashed lines mark SDR white (203 nits) and each stop above it, a solid line the peak declared in its metadata.
-- **Exposure adjustment:** brighten or darken an image to inspect highlights and shadows
-- **Selectable backgrounds:** assess contrast, edges, and transparency on different backgrounds
-- **Display diagnostics:** show a test pattern and runtime/display information
+- **Broad format and animation support:** open modern HDR stills, standard raster/vector formats, and animated GIF, APNG, WebP, JPEG XL, and AVIF sequences with play/pause and frame stepping.
+- **True HDR output:** present images via BT.2100 PQ on HDR displays, or tone-map cleanly to sRGB on SDR screens.
+- **Color-accurate pipeline:** preserve embedded color profiles, HDR transfer functions, gain maps, and wide-gamut data end-to-end.
+- **Smooth large-image handling:** decode off the UI thread and pan across huge panoramas without stutters, followed by high-quality resampling when motion settles.
+- **Instant folder browsing:** keep recently viewed images in a bounded memory cache and preload neighbors in the background.
+- **Inspector and HDR histogram:** view image, output, and EXIF metadata in the sidebar alongside a live histogram marking SDR white (203 nits), each stop above it, and the declared peak luminance.
+- **Quick visual checks:** adjust exposure in real time, switch transparency backdrops (black, middle gray, white, checkerboard), or inspect runtime display capabilities with `--diagnostics`.
+
+## Supported formats
+
+- **Animated:** GIF, APNG, WebP, JPEG XL, AVIF
+- **Still:** JPEG, PNG, TIFF, QOI, OpenEXR, Radiance HDR, JPEG XR, BMP, ICO, SVG, Netpbm, PFM
+- **Optional:** HEIC/HEIF (enabled with `--features heic`)
+
+Supported source encodings include SDR, PQ, HLG, gain maps, and linear RGB (including scRGB), all playable and viewable on either HDR or SDR displays. See [FORK.md](FORK.md#supported-formats) for the full capability matrix.
+
+## Requirements
+
+- **Graphics backend:** Vulkan on Linux, Vulkan or DirectX 12 on Windows, or Metal on macOS.
+- **Linux display server:** native Wayland session (no X11 fallback). HDR output requires compositor HDR and Wayland color-management support.
+- **Display:** an HDR display is recommended for full dynamic range, though SDR displays work out of the box via tone mapping.
 
 ## Building from source
 
-Use the Rust toolchain in [rust-toolchain.toml](rust-toolchain.toml).
-Install pkg-config and dav1d 1.3.0 or newer with development files.
-On macOS, run `brew install pkgconf dav1d`. On Windows use an x64 static
-MSVC build of dav1d with the static C runtime.
+Install the Rust toolchain specified in [rust-toolchain.toml](rust-toolchain.toml), plus `pkg-config` and `dav1d` 1.3.0+ development files (AVIF is enabled by default):
+
+- **Linux:** install `pkgconf` / `pkg-config` and `dav1d` development packages from your distro.
+- **macOS:** `brew install pkgconf dav1d`
+- **Windows:** provide an x64 static MSVC build of `dav1d` linked against the static C runtime.
 
 ```console
-git clone --branch candela https://github.com/constantinemagnus/candela.git
+git clone --branch candela [https://github.com/constantinemagnus/candela.git](https://github.com/constantinemagnus/candela.git)
 cd candela
 cargo build --release --locked
 ./target/release/candela path/to/image.avif
 ```
 
-The default build includes AVIF. To add HEIC/HEIF, install libheif 1.23 or
-newer with an HEVC decoder and run `cargo build --release --locked --features heic`.
-
-On Linux, run `./packaging/linux/install-local.sh` for desktop integration
-with the default build. The [Arch package](packaging/arch/PKGBUILD) enables
-HEIC/HEIF. See [FORK.md](FORK.md#building--installing) for prerequisites.
-
-## Requirements
-
-- **A compatible graphics backend:** Candela uses Vulkan on Linux, Vulkan or
-  DirectX 12 on Windows, and Metal on macOS.
-- **A native Wayland session on Linux:** there is no X11 fallback. HDR output
-  additionally requires compositor HDR and Wayland color-management support.
-- **HDR support:** an HDR-capable display and compatible display environment
-  are required for the full experience. SDR displays still work, but HDR images
-  are tone-mapped down to SDR.
+- **HEIC/HEIF support:** install `libheif` 1.23+ with an HEVC decoder and build with `cargo build --release --locked --features heic`.
+- **Linux desktop integration:** run `./packaging/linux/install-local.sh` for the default build, or use the [Arch PKGBUILD](packaging/arch/PKGBUILD) (which enables HEIC/HEIF). See [FORK.md](FORK.md#building--installing) for detailed build prerequisites.
 
 ## Usage
 
@@ -71,15 +80,9 @@ Options:
   -V, --version                  Print version
 ```
 
-Open an image by passing it on the command line, dropping an image onto
-the window, or pressing `O` / `Ctrl+O` to use the file picker. With no image
-argument, the viewer shows a welcome screen. Use `--diagnostics` to display
-the color-bar test pattern instead.
+Pass a file path on the command line, drag and drop an image onto the window, or press `O` / `Ctrl+O` to open the file picker. Launching without arguments opens the welcome screen; `--diagnostics` renders a color-bar test pattern and prints display details instead.
 
-By default, the viewer uses HDR output when the display supports it and sRGB
-otherwise. Use `--output pq` or `--output sdr` to require a mode,
-`--background` to change what shows behind transparent pixels, `--toolbar` to
-pin or hide the toolbar, and `--cache` / `--gpu-memory` to tune memory use.
+Output defaults to HDR when supported by the display environment and falls back to sRGB otherwise. Override with `--output pq` or `--output sdr`, or tune memory limits with `--cache` and `--gpu-memory`.
 
 ## Controls
 
@@ -99,7 +102,7 @@ pin or hide the toolbar, and `--cache` / `--gpu-memory` to tune memory use.
 | `[` / `]` | Decrease / increase exposure |
 | `R` | Reset view and exposure |
 | `B` | Cycle background (black, middle gray, white, checkerboard) |
-| `I` | Toggle the info sidebar |
+| `I` | Toggle info sidebar |
 | `T` | Cycle toolbar (auto-hide, pinned, hidden) |
 | `F11` / `Enter` | Toggle fullscreen |
 | `Esc` | Leave fullscreen |
@@ -115,59 +118,30 @@ pin or hide the toolbar, and `--cache` / `--gpu-memory` to tune memory use.
 | Pinch | Zoom in / out |
 | Primary double-click | Toggle fullscreen |
 
-## Supported image formats
-
-Candela plays animated GIF, APNG, WebP, JPEG XL and AVIF sequences. It also
-opens JPEG, PNG, TIFF, QOI, OpenEXR, Radiance HDR, JPEG XR, BMP, ICO, SVG,
-Netpbm and PFM. See the [format table](FORK.md#supported-formats) for HDR,
-gain map and optional HEIC/HEIF support.
-
-Supported source encodings include SDR, PQ, HLG, gain maps, and linear RGB (including scRGB).
-All can be displayed in either HDR or SDR mode.
-
 ## Troubleshooting
 
-- **No HDR or washed-out colors:** make sure HDR is enabled in your display
-  environment and that your display actually supports it.
-- **Check the display details:** press `I` to inspect the selected output and
-  image information, or run `candela --diagnostics` for a detailed report.
-- **Wrong output selected:** use `--output pq` or `--output sdr` to override
-  automatic selection. If PQ output is unavailable, Candela reports why.
-- **It won't start:** on Linux, confirm you are using a native Wayland session.
-  Also confirm that a working Vulkan driver is installed.
-- **More detail:** set `RUST_LOG=candela=debug,xl_view=debug` for debug logging to stderr.
+- **No HDR or washed-out colors:** confirm HDR is enabled in your OS/compositor settings and supported by your display.
+- **Inspecting output state:** press `I` for live image and output details, or run `candela --diagnostics` for a full runtime report.
+- **Forcing an output mode:** pass `--output pq` or `--output sdr`. If PQ is unavailable, Candela reports why.
+- **Startup failure on Linux:** verify you are in a native Wayland session with a working Vulkan driver.
+- **Verbose logs:** run with `RUST_LOG=candela=debug,xl_view=debug` to log debug output to stderr.
 
 ## Architecture
 
-Candela works like this (simplified):
-
-1. **Decode:** An image is read on a background worker so the window stays
-   responsive, even for very large images.
-2. **Store:** Each image is converted once into a single high-precision
-   (16-bit-per-channel) buffer that the rest of the app draws from.
-3. **Cache:** Recently viewed images are cached, and adjacent images are
-   preloaded when the cache budget allows, reducing delays when browsing.
-4. **Draw:** The GPU displays the image while a higher-quality CPU resize
-   produces a sharp result once you stop panning.
-5. **Display:** The image is prepared for the active display and shown in HDR
-   or SDR as appropriate.
+1. **Decode:** images decode on a background worker so the window stays responsive on large files.
+2. **Normalize:** decoded pixels are converted once into a unified 16-bit-per-channel working buffer.
+3. **Cache:** recently viewed images stay in RAM and adjacent files preload within the configured budget.
+4. **Render:** the GPU draws interactively while a higher-quality CPU resampler sharpens the view once panning stops.
+5. **Present:** final frames are color-managed and output as HDR (PQ) or tone-mapped SDR for the active display.
 
 ## Reporting issues
 
-Use [Candela issues](https://github.com/constantinemagnus/candela/issues).
-Include the operating system, display environment, GPU driver and relevant
-`--diagnostics` output.
+Open an issue on [GitHub](https://github.com/constantinemagnus/candela/issues) and include your OS, display environment, GPU driver, and the output of `candela --diagnostics`.
 
 ## Upstream attribution
 
-Candela is a fork of [XL-View](https://github.com/andrinbr/xl-view) by Andrin
-Brunner and contributors. XL-View provides the JPEG XL decoder integration,
-HDR rendering pipeline, tiled rendering, resampling, Wayland color management
-and user interface. [FORK.md](FORK.md) describes Candela’s changes.
+Candela is a fork of [XL-View](https://github.com/andrinbr/xl-view) by Andrin Brunner and contributors, which provides the JPEG XL decoder integration, HDR rendering pipeline, tiled rendering, resampling, Wayland color management, and UI. See [FORK.md](FORK.md) for a full breakdown of Candela's additions and changes.
 
 ## License
 
-Copyright information is available in [COPYRIGHT](COPYRIGHT). Candela is
-licensed under GPL-3.0-only, see [LICENSE](LICENSE). License information for
-Rust dependencies and the bundled third-party assets is available in
-[THIRD-PARTY-LICENSES.html](docs/legal/THIRD-PARTY-LICENSES.html).
+Licensed under **GPL-3.0-only** — see [LICENSE](LICENSE) and [COPYRIGHT](COPYRIGHT). Third-party Rust crate and bundled asset notices are listed in [THIRD-PARTY-LICENSES.html](docs/legal/THIRD-PARTY-LICENSES.html).

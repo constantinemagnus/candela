@@ -133,7 +133,7 @@ jobs:
 
   quality-macos:
     name: Quality checks (macOS)
-    runs-on: macos-15
+    runs-on: macos-26
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # pin v7.0.1
@@ -164,7 +164,7 @@ jobs:
     steps:
       - name: Install Rust and HEVC decoder dependencies
         run: |
-          pacman -Syu --noconfirm --needed base-devel git rust pkgconf dav1d libheif libde265 clang wayland libxkbcommon
+          pacman -Syu --noconfirm --needed base-devel git rust pkgconf dav1d libheif libde265 clang wayland libxkbcommon libjpeg-turbo libpng libtiff
           pkg-config --atleast-version=1.3.0 dav1d
           pkg-config --atleast-version=1.23 libheif
           heif-dec --list-decoders | grep -F libde265
