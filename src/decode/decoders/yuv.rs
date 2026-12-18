@@ -1,7 +1,10 @@
 //! Shared 8/10/12-bit planar YUV/monochrome to interleaved RGB(A) conversion
 //! used by the AVIF and HEIC backends.
 
-use super::pipeline::{PixelData, allocate_vec};
+use rayon::iter::{IndexedParallelIterator, ParallelIterator};
+use rayon::slice::ParallelSliceMut;
+
+use super::pipeline::{CHUNK_PIXELS, PixelData, allocate_vec};
 use crate::decode::DecodeError;
 use crate::units::usize_from_u32;
 
@@ -89,16 +92,17 @@ impl PlaneRef<'_> {
         Ok(())
     }
 
-    #[inline]
-    fn sample_u16(&self, x: usize, y: usize, high_bit_depth: bool) -> u16 {
-        let clamped_x = x.min(usize_from_u32(self.width).saturating_sub(1));
-        let clamped_y = y.min(usize_from_u32(self.height).saturating_sub(1));
-        if high_bit_depth {
-            let offset = clamped_y * self.stride_bytes + clamped_x * 2;
-            u16::from_ne_bytes([self.bytes[offset], self.bytes[offset + 1]])
-        } else {
-            u16::from(self.bytes[clamped_y * self.stride_bytes + clamped_x])
-        }
+    fn samples<const HIGH: bool>(&self, row: usize, left: usize) -> impl Iterator<Item = f32> {
+        let start = row * self.stride_bytes;
+        let bytes = if HIGH { 2 } else { 1 };
+        let range = start + left * bytes..start + usize_from_u32(self.width) * bytes;
+        self.bytes[range].chunks_exact(bytes).map(|sample| {
+            if HIGH {
+                f32::from(u16::from_ne_bytes([sample[0], sample[1]]))
+            } else {
+                f32::from(sample[0])
+            }
+        })
     }
 }
 
@@ -173,33 +177,32 @@ impl YuvCoeffs {
         }
     }
 
-    #[inline]
-    fn to_rgb(&self, matrix: YuvMatrix, y_raw: f32, u_raw: f32, v_raw: f32) -> [f32; 3] {
-        match matrix {
-            // ITU-T H.273 Identity (matrix 0): plane 0 = G, plane 1 = B, plane 2 = R.
-            YuvMatrix::Identity => [
-                (v_raw - self.y_offset) * self.y_scale,
-                (y_raw - self.y_offset) * self.y_scale,
-                (u_raw - self.y_offset) * self.y_scale,
-            ],
-            YuvMatrix::YCgCo => {
-                let y = (y_raw - self.y_offset) * self.y_scale;
-                let cg = (u_raw - self.uv_offset) * self.uv_scale;
-                let co = (v_raw - self.uv_offset) * self.uv_scale;
-                let t = y - cg;
-                [t + co, y + cg, t - co]
-            }
-            _ => {
-                let y = (y_raw - self.y_offset) * self.y_scale;
-                let cb = (u_raw - self.uv_offset) * self.uv_scale;
-                let cr = (v_raw - self.uv_offset) * self.uv_scale;
-                [
-                    y + self.red_from_v * cr,
-                    y + self.green_from_v * cr + self.green_from_u * cb,
-                    y + self.blue_from_u * cb,
-                ]
-            }
-        }
+    fn luma(&self, raw: f32) -> f32 {
+        (raw - self.y_offset) * self.y_scale
+    }
+
+    fn identity(&self, y: f32, u: f32, v: f32) -> [f32; 3] {
+        // H.273 matrix 0 stores G, B, R in plane order.
+        [self.luma(v), self.luma(y), self.luma(u)]
+    }
+
+    fn ycgco(&self, raw: f32, u: f32, v: f32) -> [f32; 3] {
+        let y = self.luma(raw);
+        let cg = (u - self.uv_offset) * self.uv_scale;
+        let co = (v - self.uv_offset) * self.uv_scale;
+        let t = y - cg;
+        [t + co, y + cg, t - co]
+    }
+
+    fn ycbcr(&self, raw: f32, u: f32, v: f32) -> [f32; 3] {
+        let y = self.luma(raw);
+        let cb = (u - self.uv_offset) * self.uv_scale;
+        let cr = (v - self.uv_offset) * self.uv_scale;
+        [
+            y + self.red_from_v * cr,
+            y + self.green_from_v * cr + self.green_from_u * cb,
+            y + self.blue_from_u * cb,
+        ]
     }
 }
 
@@ -230,176 +233,192 @@ pub(super) fn yuv_region(
     frame: &YuvFrame<'_>,
     origin: (usize, usize),
 ) -> Result<PixelData, DecodeError> {
-    let (left, top) = origin;
-    if frame.width == 0 || frame.height == 0 {
+    let width = usize_from_u32(frame.width);
+    let height = usize_from_u32(frame.height);
+    if width == 0 || height == 0 {
         return Err(DecodeError::InvalidDimensions {
             width: frame.width,
             height: frame.height,
         });
     }
-    let high_bit_depth = frame.bit_depth > 8;
-    frame.y.validate(high_bit_depth, "Y")?;
-    if let Some(alpha) = &frame.alpha {
-        alpha.plane.validate(alpha.bit_depth > 8, "alpha")?;
-    }
-    let width = usize_from_u32(frame.width);
-    let height = usize_from_u32(frame.height);
-    let pixel_count = width.checked_mul(height).ok_or(DecodeError::SizeOverflow)?;
-    let has_alpha = frame.alpha.is_some();
-    let is_mono = frame.layout == YuvLayout::Monochrome;
-    let channels = if is_mono {
-        if has_alpha { 2 } else { 1 }
-    } else if has_alpha {
-        4
-    } else {
-        3
+    let high = frame.bit_depth > 8;
+    let validate = |plane: &PlaneRef<'_>, high, label| {
+        plane.validate(high, label)?;
+        if plane.width < frame.width || plane.height < frame.height {
+            return Err(yuv_err(format!("{label} plane smaller than frame")));
+        }
+        Ok(())
     };
-    let sample_count = pixel_count
+    validate(&frame.y, high, "Y")?;
+    if let Some(alpha) = &frame.alpha {
+        validate(&alpha.plane, alpha.bit_depth > 8, "alpha")?;
+    }
+    let chroma = if frame.layout == YuvLayout::Monochrome {
+        None
+    } else {
+        let (Some(u), Some(v)) = (&frame.u, &frame.v) else {
+            return Err(yuv_err("color YUV frame is missing chroma"));
+        };
+        let sub_x = usize::from(frame.layout != YuvLayout::Yuv444);
+        let sub_y = usize::from(frame.layout == YuvLayout::Yuv420);
+        let right = origin
+            .0
+            .checked_add(width - 1)
+            .ok_or(DecodeError::SizeOverflow)?;
+        let bottom = origin
+            .1
+            .checked_add(height - 1)
+            .ok_or(DecodeError::SizeOverflow)?;
+        for (plane, label) in [(u, "U"), (v, "V")] {
+            plane.validate(high, label)?;
+            if right >> sub_x >= usize_from_u32(plane.width)
+                || bottom >> sub_y >= usize_from_u32(plane.height)
+            {
+                return Err(yuv_err("chroma plane smaller than crop"));
+            }
+        }
+        Some(Chroma {
+            u,
+            v,
+            sub_x,
+            sub_y,
+            left: origin.0,
+            top: origin.1,
+        })
+    };
+    let channels = if chroma.is_some() { 3 } else { 1 } + usize::from(frame.alpha.is_some());
+    let pixels = width.checked_mul(height).ok_or(DecodeError::SizeOverflow)?;
+    let count = pixels
         .checked_mul(channels)
         .ok_or(DecodeError::SizeOverflow)?;
-    let output_u16 = high_bit_depth || frame.alpha.as_ref().is_some_and(|a| a.bit_depth > 8);
-
-    if is_mono {
-        return convert_monochrome(frame, width, height, channels, sample_count, output_u16);
-    }
-
-    let u_plane = frame
-        .u
-        .as_ref()
-        .ok_or_else(|| yuv_err("color YUV frame is missing U plane"))?;
-    let v_plane = frame
-        .v
-        .as_ref()
-        .ok_or_else(|| yuv_err("color YUV frame is missing V plane"))?;
-    u_plane.validate(high_bit_depth, "U")?;
-    v_plane.validate(high_bit_depth, "V")?;
-    let coeffs = YuvCoeffs::new(frame.matrix, frame.bit_depth, frame.full_range);
-
-    if output_u16 {
-        let mut out = allocate_vec::<u16>(sample_count, false)?;
-        for dy in 0..height {
-            let cy = chroma_coord(top + dy, frame.layout, true);
-            for dx in 0..width {
-                let cx = chroma_coord(left + dx, frame.layout, false);
-                let y_raw = f32::from(frame.y.sample_u16(dx, dy, high_bit_depth));
-                let u_raw = f32::from(u_plane.sample_u16(cx, cy, high_bit_depth));
-                let v_raw = f32::from(v_plane.sample_u16(cx, cy, high_bit_depth));
-                let rgb = coeffs.to_rgb(frame.matrix, y_raw, u_raw, v_raw);
-                let dst = (dy * width + dx) * channels;
-                out[dst] = float_to_u16(rgb[0]);
-                out[dst + 1] = float_to_u16(rgb[1]);
-                out[dst + 2] = float_to_u16(rgb[2]);
-                if let Some(alpha) = &frame.alpha {
-                    out[dst + 3] = float_to_u16(sample_alpha_f32(alpha, dx, dy));
-                }
-            }
-        }
-        Ok(PixelData::U16 {
-            samples: out,
-            channels,
-        })
-    } else {
-        let mut out = allocate_vec::<u8>(sample_count, false)?;
-        for dy in 0..height {
-            let cy = chroma_coord(top + dy, frame.layout, true);
-            for dx in 0..width {
-                let cx = chroma_coord(left + dx, frame.layout, false);
-                let y_raw = f32::from(frame.y.sample_u16(dx, dy, false));
-                let u_raw = f32::from(u_plane.sample_u16(cx, cy, false));
-                let v_raw = f32::from(v_plane.sample_u16(cx, cy, false));
-                let rgb = coeffs.to_rgb(frame.matrix, y_raw, u_raw, v_raw);
-                let dst = (dy * width + dx) * channels;
-                out[dst] = float_to_u8(rgb[0]);
-                out[dst + 1] = float_to_u8(rgb[1]);
-                out[dst + 2] = float_to_u8(rgb[2]);
-                if let Some(alpha) = &frame.alpha {
-                    out[dst + 3] = float_to_u8(sample_alpha_f32(alpha, dx, dy));
-                }
-            }
-        }
-        Ok(PixelData::U8 {
-            samples: out,
-            channels,
-        })
-    }
-}
-
-fn convert_monochrome(
-    frame: &YuvFrame<'_>,
-    width: usize,
-    height: usize,
-    channels: usize,
-    sample_count: usize,
-    output_u16: bool,
-) -> Result<PixelData, DecodeError> {
-    let high_bit_depth = frame.bit_depth > 8;
-    let max_code = f32::from(bit_depth_max_u16(frame.bit_depth));
-    let (y_offset, y_scale) = if frame.full_range {
-        (0.0_f32, 1.0 / max_code)
-    } else {
-        let scale_shift = f32::from(1_u16 << frame.bit_depth.saturating_sub(8).min(8));
-        (16.0 * scale_shift, 1.0 / (219.0 * scale_shift))
+    let rows = Rows {
+        frame,
+        chroma,
+        channels,
+        coeffs: YuvCoeffs::new(frame.matrix, frame.bit_depth, frame.full_range),
     };
-
-    if output_u16 {
-        let mut out = allocate_vec::<u16>(sample_count, false)?;
-        for dy in 0..height {
-            for dx in 0..width {
-                let y =
-                    (f32::from(frame.y.sample_u16(dx, dy, high_bit_depth)) - y_offset) * y_scale;
-                let dst = (dy * width + dx) * channels;
-                out[dst] = float_to_u16(y);
-                if let Some(alpha) = &frame.alpha {
-                    out[dst + 1] = float_to_u16(sample_alpha_f32(alpha, dx, dy));
-                }
-            }
-        }
-        Ok(PixelData::U16 {
-            samples: out,
-            channels,
-        })
+    if high || frame.alpha.as_ref().is_some_and(|a| a.bit_depth > 8) {
+        let mut samples = allocate_vec::<u16>(count, false)?;
+        rows.convert(&mut samples, float_to_u16);
+        Ok(PixelData::U16 { samples, channels })
     } else {
-        let mut out = allocate_vec::<u8>(sample_count, false)?;
-        for dy in 0..height {
-            for dx in 0..width {
-                let y = (f32::from(frame.y.sample_u16(dx, dy, false)) - y_offset) * y_scale;
-                let dst = (dy * width + dx) * channels;
-                out[dst] = float_to_u8(y);
-                if let Some(alpha) = &frame.alpha {
-                    out[dst + 1] = float_to_u8(sample_alpha_f32(alpha, dx, dy));
-                }
-            }
-        }
-        Ok(PixelData::U8 {
-            samples: out,
-            channels,
-        })
+        let mut samples = allocate_vec::<u8>(count, false)?;
+        rows.convert(&mut samples, float_to_u8);
+        Ok(PixelData::U8 { samples, channels })
     }
 }
 
-#[inline]
-const fn chroma_coord(coord: usize, layout: YuvLayout, vertical: bool) -> usize {
-    match layout {
-        YuvLayout::Yuv420 => coord / 2,
-        YuvLayout::Yuv422 => {
-            if vertical {
-                coord
+struct Chroma<'a> {
+    u: &'a PlaneRef<'a>,
+    v: &'a PlaneRef<'a>,
+    sub_x: usize,
+    sub_y: usize,
+    left: usize,
+    top: usize,
+}
+
+struct Rows<'a> {
+    frame: &'a YuvFrame<'a>,
+    chroma: Option<Chroma<'a>>,
+    channels: usize,
+    coeffs: YuvCoeffs,
+}
+
+impl Rows<'_> {
+    fn convert<T: Send>(&self, out: &mut [T], quantize: impl Fn(f32) -> T + Sync) {
+        let stride = usize_from_u32(self.frame.width) * self.channels;
+        let convert = |(row, dst): (usize, &mut [T])| {
+            if self.frame.bit_depth > 8 {
+                self.color_row::<true, T>(row, dst, &quantize);
             } else {
-                coord / 2
+                self.color_row::<false, T>(row, dst, &quantize);
             }
+            if let Some(alpha) = &self.frame.alpha {
+                if alpha.bit_depth > 8 {
+                    alpha.write_row::<true, T>(row, dst, self.channels, &quantize);
+                } else {
+                    alpha.write_row::<false, T>(row, dst, self.channels, &quantize);
+                }
+            }
+        };
+        if out.len() / self.channels >= CHUNK_PIXELS {
+            out.par_chunks_mut(stride).enumerate().for_each(convert);
+        } else {
+            out.chunks_mut(stride).enumerate().for_each(convert);
         }
-        YuvLayout::Yuv444 | YuvLayout::Monochrome => coord,
+    }
+
+    fn color_row<const HIGH: bool, T>(
+        &self,
+        row: usize,
+        dst: &mut [T],
+        quantize: &impl Fn(f32) -> T,
+    ) {
+        let y = self.frame.y.samples::<HIGH>(row, 0);
+        let pixels = dst.chunks_exact_mut(self.channels);
+        let Some(c) = &self.chroma else {
+            for (pixel, raw) in pixels.zip(y) {
+                pixel[0] = quantize(self.coeffs.luma(raw));
+            }
+            return;
+        };
+        let cy = (c.top + row) >> c.sub_y;
+        let cx = c.left >> c.sub_x;
+        let uv = c.u.samples::<HIGH>(cy, cx).zip(c.v.samples::<HIGH>(cy, cx));
+        let phase = (c.sub_x != 0).then_some(c.left % 2);
+        let pairs = pixels.zip(y);
+        match self.frame.matrix {
+            YuvMatrix::Identity => self.write_rgb(pairs, uv, phase, YuvCoeffs::identity, quantize),
+            YuvMatrix::YCgCo => self.write_rgb(pairs, uv, phase, YuvCoeffs::ycgco, quantize),
+            _ => self.write_rgb(pairs, uv, phase, YuvCoeffs::ycbcr, quantize),
+        }
+    }
+
+    fn write_rgb<'a, T: 'a>(
+        &self,
+        pixels: impl Iterator<Item = (&'a mut [T], f32)>,
+        uv: impl Iterator<Item = (f32, f32)>,
+        phase: Option<usize>,
+        matrix: impl Fn(&YuvCoeffs, f32, f32, f32) -> [f32; 3],
+        quantize: &impl Fn(f32) -> T,
+    ) {
+        let write = |((pixel, y), (u, v)): ((&mut [T], f32), (f32, f32))| {
+            let rgb = matrix(&self.coeffs, y, u, v);
+            pixel[0] = quantize(rgb[0]);
+            pixel[1] = quantize(rgb[1]);
+            pixel[2] = quantize(rgb[2]);
+        };
+        if let Some(phase) = phase {
+            // An odd crop starts on the second luma sample of the first pair.
+            let repeated = uv.flat_map(|uv| [uv; 2]).skip(phase);
+            pixels.zip(repeated).for_each(write);
+        } else {
+            pixels.zip(uv).for_each(write);
+        }
     }
 }
 
-#[inline]
-fn sample_alpha_f32(alpha: &AlphaPlane<'_>, x: usize, y: usize) -> f32 {
-    let raw = f32::from(alpha.plane.sample_u16(x, y, alpha.bit_depth > 8));
-    if alpha.full_range {
-        raw / f32::from(bit_depth_max_u16(alpha.bit_depth))
-    } else {
-        let scale_shift = f32::from(1_u16 << alpha.bit_depth.saturating_sub(8).min(8));
-        (raw - 16.0 * scale_shift) / (219.0 * scale_shift)
+impl AlphaPlane<'_> {
+    fn write_row<const HIGH: bool, T>(
+        &self,
+        row: usize,
+        dst: &mut [T],
+        channels: usize,
+        quantize: &impl Fn(f32) -> T,
+    ) {
+        // Preserve division (rather than multiplying by a reciprocal) at rounding boundaries.
+        let (offset, range) = if self.full_range {
+            (0.0, f32::from(bit_depth_max_u16(self.bit_depth)))
+        } else {
+            let shift = f32::from(1_u16 << self.bit_depth.saturating_sub(8).min(8));
+            (16.0 * shift, 219.0 * shift)
+        };
+        for (pixel, raw) in dst
+            .chunks_exact_mut(channels)
+            .zip(self.plane.samples::<HIGH>(row, 0))
+        {
+            pixel[channels - 1] = quantize((raw - offset) / range);
+        }
     }
 }
 
@@ -411,6 +430,131 @@ fn float_to_u8(value: f32) -> u8 {
 
 #[inline]
 #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-fn float_to_u16(value: f32) -> u16 {
+pub(super) fn float_to_u16(value: f32) -> u16 {
     (value.clamp(0.0, 1.0) * 65_535.0).round() as u16
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        AlphaPlane, PixelData, PlaneRef, YuvCoeffs, YuvFrame, YuvLayout, YuvMatrix,
+        bit_depth_max_u16, float_to_u8, float_to_u16, yuv_region,
+    };
+
+    fn samples(data: PixelData) -> Vec<u16> {
+        match data {
+            PixelData::U8 { samples, .. } => samples.into_iter().map(u16::from).collect(),
+            PixelData::U16 { samples, .. } => samples,
+            _ => panic!("expected interleaved integer output"),
+        }
+    }
+
+    #[test]
+    fn odd_crops_match_scalar_sampling_with_padded_rows() {
+        for depth in [8, 10, 12] {
+            for full in [false, true] {
+                for layout in [
+                    YuvLayout::Monochrome,
+                    YuvLayout::Yuv420,
+                    YuvLayout::Yuv422,
+                    YuvLayout::Yuv444,
+                ] {
+                    for matrix in [YuvMatrix::Identity, YuvMatrix::YCgCo, YuvMatrix::Bt2020Ncl] {
+                        for alpha in [false, true] {
+                            check_crop(depth, full, layout, matrix, alpha);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn check_crop(depth: u8, full: bool, layout: YuvLayout, matrix: YuvMatrix, alpha: bool) {
+        let max = bit_depth_max_u16(depth);
+        let mut bytes = Vec::new();
+        let code = |i: u16| i.wrapping_mul(173) & max;
+        for i in 0..96 {
+            if depth > 8 {
+                bytes.extend_from_slice(&code(i).to_ne_bytes());
+            } else {
+                bytes.push(u8::try_from(code(i)).expect("8-bit sample"));
+            }
+        }
+        let bps = if depth > 8 { 2 } else { 1 };
+        let plane = |offset: usize| PlaneRef {
+            bytes: &bytes[offset * bps..],
+            stride_bytes: 11 * bps,
+            width: 8,
+            height: 6,
+        };
+        let frame = YuvFrame {
+            width: 7,
+            height: 5,
+            bit_depth: depth,
+            layout,
+            matrix,
+            full_range: full,
+            y: plane(0),
+            u: Some(plane(1)),
+            v: Some(plane(2)),
+            alpha: alpha.then(|| AlphaPlane {
+                plane: plane(3),
+                bit_depth: depth,
+                full_range: full,
+            }),
+        };
+        let coeffs = YuvCoeffs::new(matrix, depth, full);
+        let quantize = |value| {
+            if depth == 8 {
+                u16::from(float_to_u8(value))
+            } else {
+                float_to_u16(value)
+            }
+        };
+        let mut expected = Vec::new();
+        for row in 0..5 {
+            for x in 0..7 {
+                let index = row * 11 + x;
+                let luma = f32::from(code(index));
+                if layout == YuvLayout::Monochrome {
+                    expected.push(quantize(coeffs.luma(luma)));
+                } else {
+                    let cx = if layout == YuvLayout::Yuv444 {
+                        x + 1
+                    } else {
+                        x.div_ceil(2)
+                    };
+                    let cy = if layout == YuvLayout::Yuv420 {
+                        row.div_ceil(2)
+                    } else {
+                        row + 1
+                    };
+                    let u = f32::from(code(cy * 11 + cx + 1));
+                    let v = f32::from(code(cy * 11 + cx + 2));
+                    let rgb = match matrix {
+                        YuvMatrix::Identity => coeffs.identity(luma, u, v),
+                        YuvMatrix::YCgCo => coeffs.ycgco(luma, u, v),
+                        _ => coeffs.ycbcr(luma, u, v),
+                    };
+                    expected.extend(rgb.map(quantize));
+                }
+                if alpha {
+                    let raw = f32::from(code(index + 3));
+                    let shift = f32::from(1_u16 << (depth - 8));
+                    let value = if full {
+                        raw / f32::from(max)
+                    } else {
+                        (raw - 16.0 * shift) / (219.0 * shift)
+                    };
+                    expected.push(quantize(value));
+                }
+            }
+        }
+        let actual = yuv_region(&frame, (1, 1)).expect("valid crop");
+        assert_eq!(
+            samples(actual),
+            expected,
+            "{layout:?} {matrix:?} {depth} {full} {alpha}"
+        );
+    }
 }

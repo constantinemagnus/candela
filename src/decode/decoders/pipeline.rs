@@ -29,7 +29,7 @@ use crate::decode::{
 use crate::metadata::{ExifMetadata, XmpMetadata, normalize_text};
 use crate::units::{mib_to_bytes, mib_to_usize_bytes, u64_from_usize, usize_from_u32};
 
-const CHUNK_PIXELS: usize = 65_536;
+pub(super) const CHUNK_PIXELS: usize = 65_536;
 const MAX_SCRATCH_BYTES: usize = mib_to_usize_bytes(32);
 const MAX_COARSE_BYTES: u64 = mib_to_bytes(64);
 const MAX_COARSE_DIMENSION: u32 = 4_096;
@@ -237,8 +237,9 @@ pub(super) enum AlphaMode {
     Associated,
 }
 
-/// Interleaved decoded pixel storage before color conversion and orientation.
+/// Decoded pixel storage before color conversion and orientation.
 pub(super) enum PixelData {
+    PlanarRgb16(Box<super::avif::PlanarRgb16>),
     U8 { samples: Vec<u8>, channels: usize },
     U16 { samples: Vec<u16>, channels: usize },
     F32 { samples: Vec<f32>, channels: usize },
@@ -247,6 +248,7 @@ pub(super) enum PixelData {
 impl PixelData {
     pub(super) const fn channels(&self) -> usize {
         match self {
+            Self::PlanarRgb16(_) => 3,
             Self::U8 { channels, .. } | Self::U16 { channels, .. } | Self::F32 { channels, .. } => {
                 *channels
             }
@@ -257,7 +259,7 @@ impl PixelData {
     fn narrow_range_params(&self) -> (f32, f32) {
         match self {
             // ITU-T H.273 16-bit narrow range is [16 << 8, 235 << 8] = [4096, 60160].
-            Self::U16 { .. } => (4_096.0 / 65_535.0, 65_535.0 / 56_064.0),
+            Self::PlanarRgb16(_) | Self::U16 { .. } => (4_096.0 / 65_535.0, 65_535.0 / 56_064.0),
             Self::U8 { .. } | Self::F32 { .. } => (16.0 / 255.0, 255.0 / 219.0),
         }
     }
@@ -265,6 +267,7 @@ impl PixelData {
     #[inline]
     fn sample_f32(&self, pixel_index: usize, channel: usize) -> f32 {
         match self {
+            Self::PlanarRgb16(planes) => planes.sample(pixel_index, channel),
             Self::U8 { samples, channels } => {
                 f32::from(samples[pixel_index * *channels + channel]) / 255.0
             }
@@ -940,6 +943,12 @@ fn validate_raw_pixels(raw: &RawImage<'_>) -> Result<(usize, bool), DecodeError>
         .checked_mul(total_channels)
         .ok_or(DecodeError::SizeOverflow)?;
     let actual_samples = match &raw.pixels {
+        PixelData::PlanarRgb16(planes) => {
+            if planes.dimensions() != (raw.width, raw.height) {
+                return Err(profile_error("planar RGB dimensions do not match image"));
+            }
+            expected_samples
+        }
         PixelData::U8 { samples, .. } => samples.len(),
         PixelData::U16 { samples, .. } => samples.len(),
         PixelData::F32 { samples, .. } => samples.len(),
@@ -1355,6 +1364,45 @@ impl ColorProcessor {
     }
 }
 
+// Evaluate the original transfer at every integer code, without interpolation.
+// On large direct RGB conversions this fits inside the existing conversion
+// scratch allowance (no CMS scratch is used on this path).
+fn integer_transfer_table(
+    raw: &RawImage<'_>,
+    processor: &ColorProcessor,
+) -> Result<Option<Vec<f32>>, DecodeError> {
+    let ColorTransformKind::Direct {
+        transfer,
+        narrow_range: false,
+        naive_cmyk: false,
+        ..
+    } = processor.kind
+    else {
+        return Ok(None);
+    };
+    if raw.alpha != AlphaMode::Opaque
+        || raw.orientation != Orientation::Identity
+        || checked_pixel_count(raw.width, raw.height)? < CHUNK_PIXELS
+    {
+        return Ok(None);
+    }
+    let max = match &raw.pixels {
+        PixelData::PlanarRgb16(planes) => planes.max_code(),
+        PixelData::U8 { channels: 3, .. } => u16::from(u8::MAX),
+        PixelData::U16 { channels: 3, .. } => u16::MAX,
+        _ => return Ok(None),
+    };
+    let mut table = allocate_vec(usize::from(max) + 1, false)?;
+    for (entry, code) in table.iter_mut().zip(0..=max) {
+        let sample = match &raw.pixels {
+            PixelData::PlanarRgb16(planes) => planes.normalized(code),
+            _ => f32::from(code) / f32::from(max),
+        };
+        *entry = transfer.to_linear(sample);
+    }
+    Ok(Some(table))
+}
+
 fn convert_and_orient(
     raw: &RawImage<'_>,
     out_w: u32,
@@ -1378,6 +1426,11 @@ fn convert_and_orient(
         .checked_mul(usize_from_u32(out_w))
         .ok_or(DecodeError::SizeOverflow)?;
 
+    let table = if gain_map.is_none() {
+        integer_transfer_table(raw, processor)?
+    } else {
+        None
+    };
     let stats = pixels
         .par_chunks_mut(band_pixels)
         .zip(preview.par_chunks_mut(coarse_rows_per_worker * usize_from_u32(coarse_width)))
@@ -1395,6 +1448,7 @@ fn convert_and_orient(
                 processor,
                 color_channels,
                 gain_map,
+                table.as_deref(),
             )
         })
         .try_reduce(|| PixelStats::EMPTY, |left, right| Ok(left.merge(&right)))?;
@@ -1435,6 +1489,7 @@ fn convert_band(
     processor: &ColorProcessor,
     color_channels: usize,
     gain_map: Option<&PreparedGainMap>,
+    table: Option<&[f32]>,
 ) -> Result<PixelStats, DecodeError> {
     let geometry = BandGeometry {
         start_row,
@@ -1448,6 +1503,50 @@ fn convert_band(
     let rows = pixels.len() / geometry.out_width;
     let mut preview = BandPreview::new(preview, out_w, downsample, geometry.opaque)?;
     let mut stats = PixelStats::EMPTY;
+
+    if let Some(table) = table {
+        let matrix = match &processor.kind {
+            ColorTransformKind::Direct { matrix, .. } => matrix.as_ref(),
+            ColorTransformKind::MoxCms { .. } => unreachable!("CMS uses its own transfer"),
+        };
+        let mut write = |position: usize, mut rgb: [f32; 3]| {
+            if let Some(matrix) = matrix {
+                rgb = mat3_mul_vec3_f32(matrix, rgb);
+            }
+            processor.normalize(&mut rgb);
+            stats.add(&rgb);
+            preview.add(position, &rgb, 1.0);
+            pixels[position] = pack_already_premultiplied(&rgb, 1.0)?;
+            Ok::<_, DecodeError>(())
+        };
+        let start = start_row * geometry.src_width * 3;
+        let end = start + rows * geometry.src_width * 3;
+        match &raw.pixels {
+            PixelData::PlanarRgb16(planes) => {
+                for row in 0..rows {
+                    let [red, green, blue] = planes.row(start_row + row);
+                    for x in 0..geometry.src_width {
+                        let rgb = [red[x], green[x], blue[x]]
+                            .map(|code| table[usize::from(u16::from_ne_bytes(code))]);
+                        write(row * geometry.src_width + x, rgb)?;
+                    }
+                }
+            }
+            PixelData::U8 { samples, .. } => {
+                for (index, codes) in samples[start..end].as_chunks::<3>().0.iter().enumerate() {
+                    write(index, codes.map(|code| table[usize::from(code)]))?;
+                }
+            }
+            PixelData::U16 { samples, .. } => {
+                for (index, codes) in samples[start..end].as_chunks::<3>().0.iter().enumerate() {
+                    write(index, codes.map(|code| table[usize::from(code)]))?;
+                }
+            }
+            PixelData::F32 { .. } => unreachable!("integer table requires integer samples"),
+        }
+        preview.finish(rows);
+        return Ok(stats);
+    }
 
     match &processor.kind {
         ColorTransformKind::Direct {
@@ -2789,6 +2888,64 @@ pub(super) fn canonical_to_rgba16f_bytes(
         }
     }
     Ok(bytes)
+}
+
+#[test]
+fn integer_transfer_tables_match_scalar_interleaved_rgb() {
+    // Exercise every code in each channel, with distinct values for R, G and B.
+    let codes = (0..=u16::MAX).flat_map(|code| [code, !code, code.rotate_left(5)]);
+    let rgb8 = PixelData::U8 {
+        samples: codes.clone().map(|code| code.to_le_bytes()[0]).collect(),
+        channels: 3,
+    };
+    let rgb16 = PixelData::U16 {
+        samples: codes.collect(),
+        channels: 3,
+    };
+    for (pixels, primaries, transfer) in [(rgb8, 1, 13), (rgb16, 9, 16)] {
+        let raw = RawImage {
+            width: 256,
+            height: 256,
+            pixels,
+            alpha: AlphaMode::Opaque,
+            is_cmyk: false,
+            orientation: Orientation::Identity,
+            color: ColorSpec::from_cicp(primaries, transfer, 0, true).expect("sRGB or PQ"),
+            intensity_target: resolve_hdr_intensity_target(transfer, None, None),
+            linear_unit: None,
+            exif: None,
+            xmp: None,
+            sanitize_non_finite: false,
+            clamp_to_nominal_range: true,
+            gain_map: None,
+        };
+        let processor = ColorProcessor::resolve(&raw, 3, false, None)
+            .expect("direct RGB")
+            .processor;
+        let table = integer_transfer_table(&raw, &processor)
+            .expect("build transfer table")
+            .expect("large opaque RGB should use a table");
+        let count = checked_pixel_count(raw.width, raw.height).expect("valid dimensions");
+        let convert = |pixels: &mut [CanonicalPixel], preview: &mut [CoarsePixel], table| {
+            convert_band(
+                &raw, pixels, preview, 0, raw.width, raw.height, 1, &processor, 3, None, table,
+            )
+            .expect("convert RGB band")
+        };
+        let mut actual = vec![[0; 4]; count];
+        let mut preview = vec![[0.0; 4]; count];
+        let stats = convert(&mut actual, &mut preview, Some(&table));
+        let mut expected = vec![[0; 4]; count];
+        let mut reference = vec![[0.0; 4]; count];
+        let scalar = convert(&mut expected, &mut reference, None);
+        assert_eq!(actual, expected);
+        assert_eq!(
+            bytemuck::cast_slice::<_, u32>(&preview),
+            bytemuck::cast_slice::<_, u32>(&reference)
+        );
+        assert_eq!(stats.histogram, scalar.histogram);
+        assert_eq!(stats.peak.to_bits(), scalar.peak.to_bits());
+    }
 }
 
 #[test]

@@ -7,9 +7,12 @@
 //! and ISO 21496-1 `tmap` HDR gain maps.
 
 use std::io;
+use std::sync::Mutex;
 
 use dav1d::pixel::{ColorPrimaries, TransferCharacteristic, YUVRange};
 use dav1d::{Decoder, Error as Dav1dError, Picture, PixelLayout, PlanarImageComponent, Settings};
+use rayon::iter::{IndexedParallelIterator, ParallelIterator};
+use rayon::slice::ParallelSlice;
 
 use super::gain_map::{
     AlternateColor, GainMapCandidate, GainMapMetadata, GainMapPixels, parse_tmap_payload,
@@ -19,8 +22,8 @@ use super::isobmff::{
     NclxColor, has_moov_box, strip_isobmff_exif_header,
 };
 use super::pipeline::{
-    AlphaMode, ColorSpec, Orientation, PixelData, Primaries, RawImage, allocate_vec,
-    resolve_hdr_intensity_target, validate_image_memory,
+    AlphaMode, CHUNK_PIXELS, ColorSpec, Orientation, PixelData, Primaries, RawImage, allocate_vec,
+    checked_pixel_count, resolve_hdr_intensity_target, validate_image_memory,
 };
 use super::yuv::{
     AlphaPlane, PlaneRef, YuvFrame, YuvLayout, YuvMatrix, yuv_region, yuv_to_pixel_data,
@@ -115,15 +118,6 @@ fn decode_still_container<'a>(
     let (container_nclx, container_icc) = container.item_color_boxes(primary.color_id);
     let resolved_cicp = resolve_cicp(container_nclx, color_planes.bitstream_cicp);
     let crop = Crop::resolve(width, height, container.item_clap(primary.color_id));
-    let pixels = color_planes.region_pixels(
-        crop,
-        resolved_cicp,
-        alpha_planes.as_ref(),
-        alpha_full_range,
-        alpha_link.and_then(|(id, _)| container.item_clap(id)),
-    )?;
-    let (width, height) = (crop.width, crop.height);
-
     let (color, intensity_target) = resolve_color_and_target(
         container.item_clli(primary.color_id),
         container.item_mdcv(primary.color_id),
@@ -132,6 +126,24 @@ fn decode_still_container<'a>(
         color_planes.clli,
         color_planes.mdcv,
     )?;
+
+    let pixels = if alpha_planes.is_none()
+        && primary.tmap.is_none()
+        && container_icc.is_none()
+        && orientation == Orientation::Identity
+        && color_planes.can_keep_planar(crop, resolved_cicp, output_bytes)
+    {
+        PixelData::PlanarRgb16(Box::new(PlanarRgb16(color_planes)))
+    } else {
+        color_planes.region_pixels(
+            crop,
+            resolved_cicp,
+            alpha_planes.as_ref(),
+            alpha_full_range,
+            alpha_link.and_then(|(id, _)| container.item_clap(id)),
+        )?
+    };
+    let (width, height) = (crop.width, crop.height);
 
     // MIAF/AVIF uses `irot`/`imir` exclusively; parse EXIF only for display metadata.
     let (exif_id, xmp_id) = container.find_metadata_items(primary.color_id);
@@ -564,7 +576,9 @@ pub(super) fn gain_pixels(
             let ch = u8::try_from(channels).map_err(|_| GainMapSkipReason::Malformed)?;
             GainMapPixels::from_u16_bit_depth(width, height, ch, &samples, 16)?
         }
-        super::pipeline::PixelData::F32 { .. } => return Err(GainMapSkipReason::Unsupported),
+        PixelData::F32 { .. } | PixelData::PlanarRgb16(_) => {
+            return Err(GainMapSkipReason::Unsupported);
+        }
     };
     Ok(gm_pixels)
 }
@@ -600,15 +614,31 @@ pub(super) struct BitstreamCicp {
     pub(super) full_range: bool,
 }
 
+// A dav1d plane keeps its reference-counted picture alive, including after
+// the decoder advances to the next animation frame. Only grids need a canvas.
+enum PlaneStorage {
+    Picture(dav1d::Plane),
+    Grid(Vec<u8>),
+}
+
+impl AsRef<[u8]> for PlaneStorage {
+    fn as_ref(&self) -> &[u8] {
+        match self {
+            Self::Picture(plane) => plane.as_ref(),
+            Self::Grid(bytes) => bytes,
+        }
+    }
+}
+
 pub(super) struct DecodedPlanes {
     pub(super) width: u32,
     pub(super) height: u32,
     pub(super) bit_depth: u8,
     pub(super) layout: YuvLayout,
-    y: Vec<u8>,
+    y: PlaneStorage,
     y_stride: usize,
-    u: Vec<u8>,
-    v: Vec<u8>,
+    u: PlaneStorage,
+    v: PlaneStorage,
     uv_stride: usize,
     uv_width: u32,
     uv_height: u32,
@@ -617,12 +647,65 @@ pub(super) struct DecodedPlanes {
     pub(super) mdcv: Option<MasteringDisplay>,
 }
 
+pub(super) struct PlanarRgb16(DecodedPlanes);
+
+impl PlanarRgb16 {
+    pub(super) fn dimensions(&self) -> (u32, u32) {
+        (self.0.width, self.0.height)
+    }
+
+    pub(super) fn max_code(&self) -> u16 {
+        (1 << self.0.bit_depth) - 1
+    }
+
+    pub(super) fn normalized(&self, code: u16) -> f32 {
+        // Match the exact f32 -> RGB16 -> f32 rounding of the interleaved path.
+        let scale = 1.0 / f32::from(self.max_code());
+        f32::from(super::yuv::float_to_u16(f32::from(code) * scale)) / 65_535.0
+    }
+
+    pub(super) fn row(&self, row: usize) -> [&[[u8; 2]]; 3] {
+        let planes = &self.0;
+        let channel = |stride: usize| row * stride..row * stride + usize_from_u32(planes.width) * 2;
+        [
+            planes.v.as_ref()[channel(planes.uv_stride)]
+                .as_chunks::<2>()
+                .0,
+            planes.y.as_ref()[channel(planes.y_stride)]
+                .as_chunks::<2>()
+                .0,
+            planes.u.as_ref()[channel(planes.uv_stride)]
+                .as_chunks::<2>()
+                .0,
+        ]
+    }
+
+    pub(super) fn sample(&self, index: usize, channel: usize) -> f32 {
+        let width = usize_from_u32(self.0.width);
+        let bytes = self.row(index / width)[channel][index % width];
+        self.normalized(u16::from_ne_bytes(bytes))
+    }
+}
+
 impl DecodedPlanes {
+    fn can_keep_planar(&self, crop: Crop, cicp: BitstreamCicp, output_bytes: u64) -> bool {
+        // Full-range matrix 0 stores G, B, R. Retain the planes through
+        // finalization only if padding fits the intermediate buffer budget.
+        self.layout == YuvLayout::Yuv444
+            && self.bit_depth > 8
+            && cicp.matrix == 0
+            && cicp.full_range
+            && checked_pixel_count(self.width, self.height).is_ok_and(|count| count >= CHUNK_PIXELS)
+            && (crop.width, crop.height) == (self.width, self.height)
+            && u64_from_usize(self.plane_bytes()) <= output_bytes
+    }
+
     pub(super) fn plane_bytes(&self) -> usize {
         self.y
+            .as_ref()
             .len()
-            .saturating_add(self.u.len())
-            .saturating_add(self.v.len())
+            .saturating_add(self.u.as_ref().len())
+            .saturating_add(self.v.as_ref().len())
     }
 
     fn cropped_luma(&self, crop: Crop) -> Result<PlaneRef<'_>, DecodeError> {
@@ -641,7 +724,7 @@ impl DecodedPlanes {
         let offset =
             usize_from_u32(crop.y) * self.y_stride + usize_from_u32(crop.x) * bytes_per_sample;
         Ok(PlaneRef {
-            bytes: &self.y[offset..],
+            bytes: &self.y.as_ref()[offset..],
             stride_bytes: self.y_stride,
             width: crop.width,
             height: crop.height,
@@ -692,7 +775,7 @@ impl DecodedPlanes {
 
     pub(super) fn y_ref(&self) -> PlaneRef<'_> {
         PlaneRef {
-            bytes: &self.y,
+            bytes: self.y.as_ref(),
             stride_bytes: self.y_stride,
             width: self.width,
             height: self.height,
@@ -701,7 +784,7 @@ impl DecodedPlanes {
 
     pub(super) fn u_ref(&self) -> Option<PlaneRef<'_>> {
         (self.layout != YuvLayout::Monochrome).then_some(PlaneRef {
-            bytes: &self.u,
+            bytes: self.u.as_ref(),
             stride_bytes: self.uv_stride,
             width: self.uv_width,
             height: self.uv_height,
@@ -710,7 +793,7 @@ impl DecodedPlanes {
 
     pub(super) fn v_ref(&self) -> Option<PlaneRef<'_>> {
         (self.layout != YuvLayout::Monochrome).then_some(PlaneRef {
-            bytes: &self.v,
+            bytes: self.v.as_ref(),
             stride_bytes: self.uv_stride,
             width: self.uv_width,
             height: self.uv_height,
@@ -730,7 +813,7 @@ fn decode_image_item(
     match &info.item_type {
         b"av01" => {
             let obu = container.read_item_bytes(item_id, limits.memory_ceiling_bytes)?;
-            let picture = decode_av1_frame(&obu, limits, maximum_retained_bytes)?;
+            let picture = decode_av1_frame(obu, limits, maximum_retained_bytes)?;
             let expected = container.item_extents(item_id);
             extract_picture_planes(&picture, expected, limits)
         }
@@ -882,7 +965,7 @@ fn decode_grid_item(
     }
 
     let first_obu = container.read_item_bytes(tile_ids[0], limits.memory_ceiling_bytes)?;
-    let first_pic = decode_av1_frame(&first_obu, limits, maximum_retained_bytes)?;
+    let first_pic = decode_av1_frame(first_obu, limits, maximum_retained_bytes)?;
     let bitstream_cicp = picture_cicp(&first_pic);
     let clli = picture_clli(&first_pic);
     let mdcv = picture_mdcv(&first_pic);
@@ -890,22 +973,16 @@ fn decode_grid_item(
     let mut canvas = GridCanvas::allocate(&first_pic, grid, target_w, target_h, limits)?;
     canvas.blit_tile(&first_pic, 0, 0);
 
-    let mut decoder = create_dav1d_decoder(limits, maximum_retained_bytes, 1)?;
-    for (tile_index, &tile_id) in tile_ids.iter().enumerate().skip(1) {
-        let row = u32::try_from(tile_index / usize_from_u32(grid.columns))
-            .map_err(|_| DecodeError::SizeOverflow)?;
-        let col = u32::try_from(tile_index % usize_from_u32(grid.columns))
-            .map_err(|_| DecodeError::SizeOverflow)?;
-        let obu = container.read_item_bytes(tile_id, limits.memory_ceiling_bytes)?;
-        let pic = decode_av1_with_decoder(&mut decoder, &obu)?;
-        if pic.width() != canvas.tile_w
-            || pic.height() != canvas.tile_h
-            || picture_bit_depth(&pic)? != canvas.bit_depth
-            || picture_layout(&pic) != canvas.layout
-        {
-            return Err(avif_err("AVIF grid tile format does not match tile 0"));
-        }
-        canvas.blit_tile(&pic, col, row);
+    drop(first_pic);
+    if tile_ids.len() > 1 {
+        decode_remaining_tiles(
+            container,
+            &tile_ids[1..],
+            usize_from_u32(grid.columns),
+            &mut canvas,
+            limits,
+            maximum_retained_bytes,
+        )?;
     }
 
     Ok(DecodedPlanes {
@@ -913,10 +990,10 @@ fn decode_grid_item(
         height: canvas.target_h,
         bit_depth: canvas.bit_depth,
         layout: canvas.layout,
-        y: canvas.y_buf,
+        y: PlaneStorage::Grid(canvas.y_buf),
         y_stride: canvas.y_stride,
-        u: canvas.u_buf,
-        v: canvas.v_buf,
+        u: PlaneStorage::Grid(canvas.u_buf),
+        v: PlaneStorage::Grid(canvas.v_buf),
         uv_stride: canvas.uv_stride,
         uv_width: canvas.uv_width,
         uv_height: canvas.uv_height,
@@ -924,6 +1001,74 @@ fn decode_grid_item(
         clli,
         mdcv,
     })
+}
+
+fn decode_remaining_tiles(
+    container: &AvifContainer<'_>,
+    tile_ids: &[u32],
+    columns: usize,
+    canvas: &mut GridCanvas,
+    limits: DecodeLimits,
+    maximum_retained_bytes: Option<u64>,
+) -> Result<(), DecodeError> {
+    // Bound the number of live decoders independently of Rayon's work splitting.
+    // Reserve room for a padded 12-bit 4:4:4 picture and compressed input per
+    // worker. Keep the original single-decoder limits for tight budgets.
+    let canvas_bytes = canvas.y_buf.len() + canvas.u_buf.len() + canvas.v_buf.len();
+    let available = limits.memory_ceiling_bytes.saturating_sub(canvas_bytes);
+    let tile_bytes = usize_from_u32(canvas.tile_w)
+        .next_multiple_of(128)
+        .saturating_mul(usize_from_u32(canvas.tile_h).next_multiple_of(128))
+        .saturating_mul(6);
+    let workers = rayon::current_num_threads()
+        .min(tile_ids.len())
+        .min(available / tile_bytes.saturating_mul(2))
+        .clamp(1, 8);
+    let canvas = Mutex::new(canvas);
+    let run = |workers: usize| {
+        let chunk_len = tile_ids.len().div_ceil(workers);
+        let worker_limits = if workers == 1 {
+            limits
+        } else {
+            DecodeLimits {
+                memory_ceiling_bytes: available / workers / 2,
+            }
+        };
+        tile_ids
+            .par_chunks(chunk_len)
+            .enumerate()
+            .try_for_each(|(chunk, ids)| {
+                let mut decoder = create_dav1d_decoder(worker_limits, maximum_retained_bytes, 1)?;
+                for (offset, &id) in ids.iter().enumerate() {
+                    if offset != 0 {
+                        decoder.flush();
+                    }
+                    let index = 1 + chunk * chunk_len + offset;
+                    let row =
+                        u32::try_from(index / columns).map_err(|_| DecodeError::SizeOverflow)?;
+                    let col =
+                        u32::try_from(index % columns).map_err(|_| DecodeError::SizeOverflow)?;
+                    let obu = container.read_item_bytes(id, worker_limits.memory_ceiling_bytes)?;
+                    let pic = decode_av1_with_decoder(&mut decoder, obu)?;
+                    // Serialize only the short row copies, never AV1 decoding.
+                    let mut canvas = canvas.lock().expect("grid canvas lock poisoned");
+                    if pic.width() != canvas.tile_w
+                        || pic.height() != canvas.tile_h
+                        || picture_bit_depth(&pic)? != canvas.bit_depth
+                        || picture_layout(&pic) != canvas.layout
+                    {
+                        return Err(avif_err("AVIF grid tile format does not match tile 0"));
+                    }
+                    canvas.blit_tile(&pic, col, row);
+                }
+                Ok(())
+            })
+    };
+    match run(workers) {
+        // A valid tile with unusually large metadata can exceed its input share.
+        Err(DecodeError::DecoderMemoryLimit { .. }) if workers > 1 => run(1),
+        result => result,
+    }
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -1030,7 +1175,6 @@ pub(super) fn extract_picture_planes(
 ) -> Result<DecodedPlanes, DecodeError> {
     let bit_depth = picture_bit_depth(pic)?;
     let layout = picture_layout(pic);
-    let bytes_per_sample = if bit_depth > 8 { 2_usize } else { 1 };
     let pic_w = pic.width();
     let pic_h = pic.height();
     let (width, height) = match expected_extents {
@@ -1041,95 +1185,32 @@ pub(super) fn extract_picture_planes(
         return Err(DecodeError::InvalidDimensions { width, height });
     }
 
-    let y_stride = usize_from_u32(width)
-        .checked_mul(bytes_per_sample)
-        .ok_or(DecodeError::SizeOverflow)?;
-    let y_bytes = y_stride
-        .checked_mul(usize_from_u32(height))
-        .ok_or(DecodeError::SizeOverflow)?;
-    let (uv_width, uv_height, uv_stride, uv_bytes) = if layout == YuvLayout::Monochrome {
-        (0_u32, 0_u32, 0_usize, 0_usize)
-    } else {
-        let (sub_x, sub_y) = subsampling_shift(layout);
-        let uv_w = width.div_ceil(1 << sub_x);
-        let uv_h = height.div_ceil(1 << sub_y);
-        let stride = usize_from_u32(uv_w)
-            .checked_mul(bytes_per_sample)
-            .ok_or(DecodeError::SizeOverflow)?;
-        let bytes = stride
-            .checked_mul(usize_from_u32(uv_h))
-            .ok_or(DecodeError::SizeOverflow)?;
-        (uv_w, uv_h, stride, bytes)
-    };
-    let total_plane_bytes = y_bytes
-        .checked_add(uv_bytes.saturating_mul(2))
-        .ok_or(DecodeError::SizeOverflow)?;
-    if total_plane_bytes > limits.memory_ceiling_bytes {
-        return Err(DecodeError::OutputMemoryLimit {
-            required: u64_from_usize(total_plane_bytes),
-            limit: u64_from_usize(limits.memory_ceiling_bytes),
-        });
-    }
-
-    let mut y_buf = allocate_vec::<u8>(y_bytes, false)?;
-    blit_plane(
-        pic,
-        PlanarImageComponent::Y,
-        0,
-        0,
-        width,
-        height,
-        bytes_per_sample,
-        &mut y_buf,
-        y_stride,
-    );
-
-    let (u_buf, v_buf) = if layout == YuvLayout::Monochrome {
-        (Vec::new(), Vec::new())
-    } else {
-        let mut u_out = allocate_vec::<u8>(uv_bytes, false)?;
-        let mut v_out = allocate_vec::<u8>(uv_bytes, false)?;
-        blit_plane(
-            pic,
-            PlanarImageComponent::U,
-            0,
-            0,
-            uv_width,
-            uv_height,
-            bytes_per_sample,
-            &mut u_out,
-            uv_stride,
-        );
-        blit_plane(
-            pic,
-            PlanarImageComponent::V,
-            0,
-            0,
-            uv_width,
-            uv_height,
-            bytes_per_sample,
-            &mut v_out,
-            uv_stride,
-        );
-        (u_out, v_out)
-    };
-
-    Ok(DecodedPlanes {
+    let (sub_x, sub_y) = subsampling_shift(layout);
+    let planes = DecodedPlanes {
         width,
         height,
         bit_depth,
         layout,
-        y: y_buf,
-        y_stride,
-        u: u_buf,
-        v: v_buf,
-        uv_stride,
-        uv_width,
-        uv_height,
+        y: PlaneStorage::Picture(pic.plane(PlanarImageComponent::Y)),
+        y_stride: usize_from_u32(pic.stride(PlanarImageComponent::Y)),
+        u: PlaneStorage::Picture(pic.plane(PlanarImageComponent::U)),
+        v: PlaneStorage::Picture(pic.plane(PlanarImageComponent::V)),
+        uv_stride: usize_from_u32(pic.stride(PlanarImageComponent::U)),
+        uv_width: width.div_ceil(1 << sub_x),
+        uv_height: height.div_ceil(1 << sub_y),
         bitstream_cicp: picture_cicp(pic),
         clli: picture_clli(pic),
         mdcv: picture_mdcv(pic),
-    })
+    };
+    // Charge the entire retained picture, including padding and any ispe crop.
+    let required = planes.plane_bytes();
+    if required > limits.memory_ceiling_bytes {
+        return Err(DecodeError::OutputMemoryLimit {
+            required: u64_from_usize(required),
+            limit: u64_from_usize(limits.memory_ceiling_bytes),
+        });
+    }
+    Ok(planes)
 }
 
 pub(super) fn create_dav1d_decoder(
@@ -1159,19 +1240,20 @@ pub(super) fn create_dav1d_decoder(
 }
 
 fn decode_av1_frame(
-    obu: &[u8],
+    obu: Vec<u8>,
     limits: DecodeLimits,
     maximum_retained_bytes: Option<u64>,
 ) -> Result<Picture, DecodeError> {
-    let threads = u32::try_from(rayon::current_num_threads().clamp(1, 8)).unwrap_or(1);
+    // Large tiled stills benefit from additional tile workers. Avoid the
+    // extra thread startup cost for small items (including grid tile zero).
+    let cap = if obu.len() >= 1 << 20 { 12 } else { 8 };
+    let threads = u32::try_from(rayon::current_num_threads().min(cap)).unwrap_or(1);
     let mut decoder = create_dav1d_decoder(limits, maximum_retained_bytes, threads)?;
     decode_av1_with_decoder(&mut decoder, obu)
 }
 
-fn decode_av1_with_decoder(decoder: &mut Decoder, obu: &[u8]) -> Result<Picture, DecodeError> {
-    decoder.flush();
-    let owned = obu.to_vec();
-    match decoder.send_data(owned, None, None, None) {
+fn decode_av1_with_decoder(decoder: &mut Decoder, obu: Vec<u8>) -> Result<Picture, DecodeError> {
+    match decoder.send_data(obu, None, None, None) {
         Ok(()) | Err(Dav1dError::Again) => {}
         Err(Dav1dError::NotEnoughMemory) => {
             return Err(DecodeError::Decoder(Box::new(Dav1dError::NotEnoughMemory)));
@@ -1359,4 +1441,95 @@ fn avif_err(message: impl Into<String>) -> DecodeError {
         io::ErrorKind::InvalidData,
         message.into(),
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::pipeline::finalize;
+    use super::{
+        AlphaMode, BitstreamCicp, ColorSpec, Crop, DecodeLimits, DecodedPlanes, Orientation,
+        PixelData, PlanarRgb16, PlaneStorage, RawImage, SourceIntensityTarget, YuvLayout,
+    };
+    use crate::decode::Rendition;
+
+    #[test]
+    fn planar_identity_matches_interleaved_and_scalar_transfer_exactly() {
+        for (bit_depth, transfer) in [(10, 16), (12, 18), (10, 13)] {
+            let cicp = BitstreamCicp {
+                primaries: 9,
+                transfer,
+                matrix: 0,
+                full_range: true,
+            };
+            let plane = |factor: u16| {
+                let mask = (1 << bit_depth) - 1;
+                let bytes = (0..=u16::MAX)
+                    .flat_map(|index| (index.wrapping_mul(factor) & mask).to_ne_bytes())
+                    .collect();
+                PlaneStorage::Grid(bytes)
+            };
+            let planes = DecodedPlanes {
+                width: 256,
+                height: 256,
+                bit_depth,
+                layout: YuvLayout::Yuv444,
+                y: plane(3),
+                u: plane(5),
+                v: plane(7),
+                y_stride: 512,
+                uv_stride: 512,
+                uv_width: 256,
+                uv_height: 256,
+                bitstream_cicp: cicp,
+                clli: None,
+                mdcv: None,
+            };
+            let crop = Crop::resolve(256, 256, None);
+            assert!(planes.can_keep_planar(crop, cicp, 256 * 256 * 6));
+            let interleaved = planes
+                .region_pixels(crop, cicp, None, true, None)
+                .expect("interleaved");
+            let decode = |pixels, orientation| {
+                let raw = RawImage {
+                    width: 256,
+                    height: 256,
+                    pixels,
+                    orientation,
+                    color: ColorSpec::from_cicp(9, transfer, 0, true).expect("supported transfer"),
+                    intensity_target: SourceIntensityTarget::REFERENCE_WHITE,
+                    alpha: AlphaMode::Opaque,
+                    is_cmyk: false,
+                    linear_unit: None,
+                    exif: None,
+                    xmp: None,
+                    sanitize_non_finite: false,
+                    clamp_to_nominal_range: true,
+                    gain_map: None,
+                };
+                finalize(
+                    raw,
+                    DecodeLimits::from_memory_ceiling_mib(64),
+                    None,
+                    &|| Rendition::Hdr,
+                )
+                .expect("finalize")
+            };
+            // A vertical flip forces the scalar orientation path for the reference.
+            let reference = decode(interleaved, Orientation::FlipVertical);
+            let actual = decode(
+                PixelData::PlanarRgb16(Box::new(PlanarRgb16(planes))),
+                Orientation::Identity,
+            );
+            let actual_rows = actual.store.coarse_pixels().as_chunks::<1024>().0;
+            let reference_rows = reference.store.coarse_pixels().as_chunks::<1024>().0;
+            for (left, right) in actual_rows.iter().zip(reference_rows.iter().rev()) {
+                assert!(
+                    left.iter()
+                        .zip(right)
+                        .all(|(a, b)| a.to_bits() == b.to_bits())
+                );
+            }
+            assert_eq!(actual.histogram, reference.histogram);
+        }
+    }
 }

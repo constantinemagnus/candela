@@ -91,17 +91,10 @@ impl ViewTransform {
         self.refit();
     }
 
-    pub fn set_one_to_one(&mut self, scale_factor: f64) {
+    pub fn set_one_to_one(&mut self) {
         self.mode = ViewMode::OneToOne;
-        self.scale = scale_factor.clamp(MIN_SCALE, MAX_SCALE);
+        self.scale = 1.0;
         self.clamp_center();
-    }
-
-    pub fn set_scale_factor(&mut self, scale_factor: f64) {
-        if self.mode == ViewMode::OneToOne {
-            self.scale = scale_factor.clamp(MIN_SCALE, MAX_SCALE);
-            self.clamp_center();
-        }
     }
 
     /// Returns whether this zoom snapped to the fit stop.
@@ -223,7 +216,7 @@ mod tests {
                 PhysicalSize::new(4000, 3000),
                 PhysicalSize::new(viewport, viewport),
             );
-            view.set_one_to_one(1.0);
+            view.set_one_to_one();
             assert_eq!(view.center(), expected, "{viewport}");
         }
     }
@@ -232,7 +225,7 @@ mod tests {
     fn one_to_one_pans_in_whole_pixels_but_keeps_sub_pixel_motion() {
         let mut view =
             ViewTransform::fit(PhysicalSize::new(4000, 3000), PhysicalSize::new(1024, 1024));
-        view.set_one_to_one(1.0);
+        view.set_one_to_one();
         view.pan_by(-0.3, 0.0);
         assert_eq!(view.center(), PhysicalPosition::new(2000.0, 1500.0));
         for _ in 0..3 {
@@ -240,16 +233,16 @@ mod tests {
         }
         assert_eq!(view.center(), PhysicalPosition::new(2001.0, 1500.0));
 
-        view.set_one_to_one(2.0);
+        view.zoom_at(PhysicalPosition::new(512.0, 512.0), 2.0);
         view.pan_by(-0.6, 0.0);
-        assert_near(view.center().x, 2001.5);
+        assert_near(view.center().x, 2001.3);
     }
 
     #[test]
     fn zooming_out_of_one_to_one_keeps_the_shown_point_under_the_cursor() {
         let mut view =
             ViewTransform::fit(PhysicalSize::new(4000, 3000), PhysicalSize::new(1023, 767));
-        view.set_one_to_one(1.0);
+        view.set_one_to_one();
         // The odd viewport snaps the rendered center half a pixel.
         assert_eq!(view.center(), PhysicalPosition::new(2000.5, 1500.5));
 
@@ -272,7 +265,7 @@ mod tests {
     fn zoom_out_from_one_to_one_stops_at_fit() {
         let mut view =
             ViewTransform::fit(PhysicalSize::new(3000, 2000), PhysicalSize::new(1000, 1000));
-        view.set_one_to_one(1.0);
+        view.set_one_to_one();
 
         for _ in 0..4 {
             view.zoom_at(PhysicalPosition::new(500.0, 500.0), 0.8);
@@ -303,7 +296,7 @@ mod tests {
     fn zoom_can_continue_past_the_fit_stop() {
         let mut view =
             ViewTransform::fit(PhysicalSize::new(3000, 2000), PhysicalSize::new(1000, 1000));
-        view.set_one_to_one(1.0);
+        view.set_one_to_one();
         assert!(view.zoom_at(PhysicalPosition::new(500.0, 500.0), 0.3));
         assert_eq!(view.mode, ViewMode::Fit);
 
@@ -319,7 +312,7 @@ mod tests {
             PhysicalSize::new(100_000, 1000),
             PhysicalSize::new(1000, 1000),
         );
-        view.set_one_to_one(1.0);
+        view.set_one_to_one();
 
         for _ in 0..32 {
             view.zoom_at(PhysicalPosition::new(500.0, 500.0), 0.8);
@@ -369,7 +362,7 @@ mod tests {
     fn pan_clamps_at_edges_but_keeps_them_visible() {
         let mut view =
             ViewTransform::fit(PhysicalSize::new(2000, 1000), PhysicalSize::new(1000, 1000));
-        view.set_one_to_one(1.0);
+        view.set_one_to_one();
         view.pan_by(10_000.0, 0.0);
         assert_near(view.center().x, 500.0);
         view.pan_by(-10_000.0, 0.0);
@@ -380,7 +373,7 @@ mod tests {
     fn non_finite_pan_is_ignored() {
         let mut view =
             ViewTransform::fit(PhysicalSize::new(2000, 1000), PhysicalSize::new(1000, 1000));
-        view.set_one_to_one(1.0);
+        view.set_one_to_one();
         let center = view.center();
         let mode = view.mode;
 
@@ -397,26 +390,40 @@ mod tests {
     }
 
     #[test]
-    fn one_to_one_uses_logical_pixel_scale() {
-        let mut view = ViewTransform::fit(PhysicalSize::new(100, 100), PhysicalSize::new(800, 600));
-        view.set_one_to_one(2.0);
-        assert_near(view.scale(), 2.0);
-        view.set_scale_factor(1.5);
-        assert_near(view.scale(), 1.5);
+    fn one_to_one_keeps_physical_scale_across_monitors() {
+        let window = winit::dpi::LogicalSize::new(800.0, 600.0);
+        let mut view = ViewTransform::fit(PhysicalSize::new(4000, 3000), window.to_physical(1.0));
+        view.set_one_to_one();
+        view.pan_by(-400.0, -300.0);
+        view.set_one_to_one();
+        let center = view.center();
+
+        for factor in [1.5, 2.0, 1.0] {
+            view.set_viewport(window.to_physical(factor));
+            assert_eq!(view.mode, ViewMode::OneToOne);
+            assert_eq!(view.scale().to_bits(), 1.0_f64.to_bits());
+            assert_eq!(view.center(), center);
+        }
+
+        view.set_viewport(PhysicalSize::new(3800, 2800));
+        assert_eq!(view.center(), PhysicalPosition::new(2100.0, 1600.0));
+        assert_eq!(view.scale().to_bits(), 1.0_f64.to_bits());
     }
 
     #[test]
-    fn one_to_one_preserves_the_current_image_center() {
+    fn one_to_one_preserves_the_current_image_center_on_repeated_presses() {
         let mut view =
             ViewTransform::fit(PhysicalSize::new(4000, 3000), PhysicalSize::new(1000, 1000));
-        view.set_one_to_one(1.0);
+        view.zoom_at(PhysicalPosition::new(500.0, 500.0), 8.0);
         view.pan_by(-400.0, -300.0);
         let center = view.center();
 
-        view.set_one_to_one(2.0);
-
-        assert_near(view.scale(), 2.0);
-        assert_eq!(view.center(), center);
+        for _ in 0..2 {
+            view.set_one_to_one();
+            assert_eq!(view.mode, ViewMode::OneToOne);
+            assert_eq!(view.scale().to_bits(), 1.0_f64.to_bits());
+            assert_eq!(view.center(), center);
+        }
     }
 
     #[test]
@@ -432,7 +439,7 @@ mod tests {
                 bottom: 1000.0,
             }
         );
-        view.set_one_to_one(1.0);
+        view.set_one_to_one();
         assert_eq!(
             view.visible_image_bounds(),
             ImageBounds {
@@ -449,7 +456,7 @@ mod tests {
         let mut view = ViewTransform::fit(PhysicalSize::new(100, 100), PhysicalSize::new(800, 600));
         view.zoom_at(PhysicalPosition::new(400.0, 300.0), 2.0);
         let scale = view.scale();
-        view.set_scale_factor(1.5);
+        view.set_viewport(PhysicalSize::new(1200, 900));
         assert_near(view.scale(), scale);
     }
 }

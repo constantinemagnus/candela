@@ -956,9 +956,8 @@ impl Application {
                 }
             }
             KeyboardAction::OneToOne => {
-                let scale_factor = self.window.as_ref().map(|window| window.scale_factor());
-                if let (Some(gpu), Some(scale_factor)) = (self.gpu.as_mut(), scale_factor) {
-                    gpu.one_to_one(scale_factor);
+                if let Some(gpu) = self.gpu.as_mut() {
+                    gpu.one_to_one();
                 }
             }
             KeyboardAction::ZoomIn => {
@@ -1062,7 +1061,7 @@ impl Application {
             ui.set_scale_factor(scale_factor);
         }
         if let (Some(gpu), Some(window)) = (self.gpu.as_mut(), self.window.as_ref()) {
-            if let Err(error) = gpu.scale_factor_changed(window.surface_size(), scale_factor) {
+            if let Err(error) = gpu.resize(window.surface_size()) {
                 self.fail(event_loop, RuntimeError::SurfaceScaleFactor(error));
             } else {
                 window.request_redraw();

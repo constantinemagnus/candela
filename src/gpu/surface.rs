@@ -836,31 +836,12 @@ impl GpuState {
         Ok(())
     }
 
-    pub fn scale_factor_changed(
-        &mut self,
-        size: PhysicalSize<u32>,
-        scale_factor: f64,
-    ) -> Result<(), GpuOperationError> {
-        if size.width == 0 || size.height == 0 {
-            return Ok(());
-        }
-        self.config.width = size.width;
-        self.config.height = size.height;
-        if let Some(image) = self.image.loaded_mut() {
-            image.view_transform.set_viewport(size);
-            image.view_transform.set_scale_factor(scale_factor);
-        }
-        self.request_view_work();
-        self.reconfigure("window scale factor changed")?;
-        Ok(())
-    }
-
     pub fn fit_view(&mut self) {
         self.change_view(ViewTransform::set_fit);
     }
 
-    pub fn one_to_one(&mut self, scale_factor: f64) {
-        self.change_view(|view| view.set_one_to_one(scale_factor));
+    pub fn one_to_one(&mut self) {
+        self.change_view(ViewTransform::set_one_to_one);
     }
 
     /// Returns whether this zoom snapped to the fit stop.

@@ -47,11 +47,11 @@ Supported source encodings include SDR, PQ, HLG, gain maps, and linear RGB (incl
 
 ## Platform status and prebuilt releases
 
-Prebuilt packages are published on [GitHub Releases](https://github.com/constantinemagnus/candela/releases):
+Linux and Windows packages are published on [GitHub Releases](https://github.com/constantinemagnus/candela/releases).
 
 - **Linux (`x86_64` AppImage):** requires glibc 2.36+, a native Wayland session, and a Vulkan driver.
 - **Windows (`x86_64` portable ZIP and NSIS installer):** binaries are currently unsigned, so Windows SmartScreen may show a warning — choose **More info** -> **Run anyway**.
-- **macOS (Metal):** currently untested on this fork with no prebuilt packages (build from source only).
+- **macOS (Metal):** Manual and version-tag CI runs build an Apple silicon DMG as the `candela-macos-dmg` workflow artifact. The DMG has not been tested on macOS hardware. Users need to verify HDR and presentation on their own displays. Gatekeeper may block the unsigned, unnotarized DMG, so if you trust the download, choose [System Settings → Privacy & Security → Open Anyway](https://support.apple.com/en-us/102445).
 
 Default prebuilt Linux and Windows packages exclude HEIC/HEIF support; build locally with `--features heic` (or use the Arch `PKGBUILD`) to enable it.
 
@@ -106,7 +106,7 @@ Output defaults to HDR when supported by the display environment and falls back 
 | `Space` | Play or pause animation |
 | `,` / `.` | Step back or forward one frame |
 | `F` | Fit image to window |
-| `1` / Numpad `1` | 1:1 (one image pixel per logical pixel) |
+| `1` / Numpad `1` | Show 1:1 (one image pixel per physical display pixel, including on HiDPI displays) |
 | `+` / `=` / Numpad `+` | Zoom in |
 | `-` / Numpad `-` | Zoom out |
 | `W` `A` `S` `D` | Pan up / left / down / right |

@@ -2,6 +2,7 @@ use super::*;
 use crate::gpu::test_utils::request_native_test_gpu;
 use crate::test_utils::fixture_path;
 use wgpu::{SurfaceColorSpace, TextureFormat};
+use winit::dpi::PhysicalPosition;
 use xl_view::color::{
     HDR_REFERENCE_WHITE_NITS, OutputEncoding, OutputPeak, OutputTransform, SourceIntensityTarget,
     composite_linear, srgb_eotf,
@@ -509,7 +510,11 @@ fn tiled_shader_matches_continuous_sampling_across_boundaries() {
             PhysicalSize::new(IMAGE_WIDTH, IMAGE_HEIGHT),
             PhysicalSize::new(VIEWPORT_WIDTH, VIEWPORT_HEIGHT),
         );
-        view.set_one_to_one(scale);
+        let center = PhysicalPosition::new(
+            f64::from(VIEWPORT_WIDTH) / 2.0,
+            f64::from(VIEWPORT_HEIGHT) / 2.0,
+        );
+        view.zoom_at(center, scale / view.scale());
         let desired_center = 511.5 + 1.5 / scale;
         view.pan_by((512.0 - desired_center) * scale, 0.0);
         let reference = render_offscreen_scene(
@@ -583,7 +588,8 @@ fn a_fragment_on_the_far_image_edge_shows_the_background() {
         PhysicalSize::new(IMAGE_WIDTH, IMAGE_HEIGHT),
         PhysicalSize::new(VIEWPORT_WIDTH, 1),
     );
-    view.set_one_to_one(SCALE);
+    let center = PhysicalPosition::new(f64::from(VIEWPORT_WIDTH) / 2.0, 0.5);
+    view.zoom_at(center, SCALE / view.scale());
 
     for (path, canonical_pixels, tiled_resources) in [
         ("coarse", Some(fixture.as_slice()), None),
@@ -650,7 +656,7 @@ fn one_to_one_copies_image_pixels_exactly() {
         PhysicalSize::new(IMAGE_WIDTH, IMAGE_HEIGHT),
         PhysicalSize::new(VIEWPORT_WIDTH, 1),
     );
-    view.set_one_to_one(1.0);
+    view.set_one_to_one();
 
     for (path, canonical_pixels, tiled_resources) in [
         ("coarse", Some(fixture.as_slice()), None),

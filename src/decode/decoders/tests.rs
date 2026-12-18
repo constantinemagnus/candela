@@ -1359,6 +1359,37 @@ fn avif_grid_tile_crop_to_ispe() {
 }
 
 #[test]
+fn parallel_grid_matches_serial_decode_with_clipped_edges() {
+    let mut builder = TestAvifBuilder::new(1);
+    let extent = builder.add_prop(box_ispe(11, 10));
+    let tile = builder.add_prop(box_ispe(4, 4));
+    builder.add_item(1, *b"grid", vec![0, 0, 2, 2, 0, 12, 0, 12], vec![extent]);
+    for id in 2..=10 {
+        let obu = if id % 2 == 0 {
+            AV1_TILE_4X4_RED
+        } else {
+            AV1_TILE_4X4_GREEN
+        };
+        builder.add_item(id, *b"av01", obu.to_vec(), vec![tile]);
+    }
+    builder.add_iref(*b"dimg", 1, (2..=10).collect());
+    let bytes = builder.build();
+    let decode = |threads| {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .expect("test pool");
+        pool.install(|| decode_memory(&bytes, limits()))
+            .expect("decode grid")
+    };
+    let serial = decode(1);
+    let parallel = decode(4);
+    assert_eq!((parallel.width, parallel.height), (11, 10));
+    assert_eq!(serial.store.coarse_pixels(), parallel.store.coarse_pixels());
+    assert_eq!(serial.histogram, parallel.histogram);
+}
+
+#[test]
 fn avif_irot_imir_ipma_order_and_ignores_exif_orientation() {
     // 4x2 quadrants: TL=Red, TR=Green, BL=Blue, BR=White.
     // Embed conflicting EXIF Orientation = 6 (90° CW) and verify MIAF ignores it

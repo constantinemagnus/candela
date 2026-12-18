@@ -133,7 +133,7 @@ jobs:
 
   quality-macos:
     name: Quality checks (macOS)
-    runs-on: macos-26
+    runs-on: macos-15
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # pin v7.0.1
@@ -237,11 +237,46 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
-  # macOS DMG publishing awaits bundle and dylib testing. Keep quality-macos enabled.
+  # The DMG has not been tested on macOS hardware. Users need to verify HDR
+  # and presentation themselves. Keep both macOS jobs independent of publish.
+  macos:
+    name: Build Candela Apple silicon DMG
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))
+    runs-on: macos-15
+    continue-on-error: true
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # pin v7.0.1
+
+      - name: Install native build tools
+        run: brew install pkgconf meson ninja
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install
+
+      - name: Install cargo-packager
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # pin v2.91.1
+        with:
+          tool: cargo-packager@0.11.8
+
+      - name: Restore Rust build cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # pin v2.9.3
+
+      - name: Build and audit DMG
+        run: ./packaging/macos/build-candela-macos.sh
+
+      - name: Upload DMG
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # pin v7.0.2
+        with:
+          name: candela-macos-dmg
+          path: target/macos/candela-*.dmg
+          if-no-files-found: error
+          compression-level: 0
+
   publish:
     name: Publish Candela release
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
-    needs: [appimage, windows, quality-arch, quality-macos]
+    needs: [appimage, windows, quality-arch]
     runs-on: ubuntu-24.04
     permissions:
       actions: read

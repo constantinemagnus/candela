@@ -752,8 +752,10 @@ impl AvisAnimation {
                 samples,
                 channels: *channels,
             },
-            PixelData::F32 { .. } => {
-                return Err(avis_err("unexpected floating-point YUV conversion output"));
+            PixelData::F32 { .. } | PixelData::PlanarRgb16(_) => {
+                return Err(avis_err(
+                    "expected interleaved integer YUV conversion output",
+                ));
             }
         };
         converter.convert_frame(
