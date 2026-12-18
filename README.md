@@ -14,9 +14,11 @@
     </a>
   </p>
 
-  <!--
-  <img src="assets/screenshot.png" alt="Candela viewer screenshot" width="800" />
-  -->
+  <p>
+    <a href="assets/screenshot.avif?raw=true">
+      <img src="assets/screenshot.avif" alt="Candela viewer screenshot" width="800" />
+    </a>
+  </p>
 </div>
 
 ## Features
