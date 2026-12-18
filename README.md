@@ -31,9 +31,9 @@
 
 ## Supported formats
 
-- **Animated:** GIF, APNG, WebP, JPEG XL, AVIF
-- **Still:** JPEG, PNG, TIFF, QOI, OpenEXR, Radiance HDR, JPEG XR, BMP, ICO, SVG, Netpbm, PFM
-- **Optional:** HEIC/HEIF (enabled with `--features heic`)
+- **Still and animated:** JPEG XL, AVIF (including `.avis`), PNG / APNG, WebP, GIF
+- **Still:** JPEG, TIFF, QOI, OpenEXR, Radiance HDR, JPEG XR, BMP, ICO, SVG / SVGZ, Netpbm, PFM
+- **Optional (still):** HEIC / HEIF (enabled with `--features heic`)
 
 Supported source encodings include SDR, PQ, HLG, gain maps, and linear RGB (including scRGB), all playable and viewable on either HDR or SDR displays. See [FORK.md](FORK.md#supported-formats) for the full capability matrix.
 
@@ -42,6 +42,16 @@ Supported source encodings include SDR, PQ, HLG, gain maps, and linear RGB (incl
 - **Graphics backend:** Vulkan on Linux, Vulkan or DirectX 12 on Windows, or Metal on macOS.
 - **Linux display server:** native Wayland session (no X11 fallback). HDR output requires compositor HDR and Wayland color-management support.
 - **Display:** an HDR display is recommended for full dynamic range, though SDR displays work out of the box via tone mapping.
+
+## Platform status and prebuilt releases
+
+Prebuilt packages are published on [GitHub Releases](https://github.com/constantinemagnus/candela/releases):
+
+- **Linux (`x86_64` AppImage):** requires glibc 2.36+, a native Wayland session, and a Vulkan driver.
+- **Windows (`x86_64` portable ZIP and NSIS installer):** binaries are currently unsigned, so Windows SmartScreen may show a warning — choose **More info** -> **Run anyway**.
+- **macOS (Metal):** currently untested on this fork with no prebuilt packages (build from source only).
+
+Default prebuilt Linux and Windows packages exclude HEIC/HEIF support; build locally with `--features heic` (or use the Arch `PKGBUILD`) to enable it.
 
 ## Building from source
 
@@ -52,7 +62,7 @@ Install the Rust toolchain specified in [rust-toolchain.toml](rust-toolchain.tom
 - **Windows:** provide an x64 static MSVC build of `dav1d` linked against the static C runtime.
 
 ```console
-git clone --branch candela [https://github.com/constantinemagnus/candela.git](https://github.com/constantinemagnus/candela.git)
+git clone --branch candela https://github.com/constantinemagnus/candela.git
 cd candela
 cargo build --release --locked
 ./target/release/candela path/to/image.avif

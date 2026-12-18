@@ -1,6 +1,6 @@
 [package]
 name = "xl-view"
-version = "0.6.0"
+version = "0.1.0"
 authors.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -21,7 +21,7 @@ path = "src/main.rs"
 ProductName = "Candela"
 FileDescription = "Candela"
 OriginalFilename = "candela.exe"
-LegalCopyright = "Copyright 2026 Andrin Brunner and contributors, 2026 Candela contributors"
+LegalCopyright = "Copyright 2026 Andrin Brunner and contributors, 2026 Constantine Magnus and Candela contributors"
 
 [workspace]
 members = ["crates/vulkan-hdr-metadata", "crates/winit-macos-open"]

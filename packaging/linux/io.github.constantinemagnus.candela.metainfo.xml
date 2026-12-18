@@ -78,9 +78,9 @@
   </branding>
   <content_rating type="oars-1.1" />
   <releases>
-    <release version="0.6.0" date="2026-12-17">
+    <release version="0.1.0" date="2026-12-18">
       <description>
-        <p>Multi-format HDR and SDR image viewer fork of XL-View 0.6.0 with streaming animation playback and Linux desktop integration.</p>
+        <p>Initial Candela release (forked from XL-View 0.6.0) with multi-format HDR/SDR decoding, streaming animation playback, and Linux/Windows packaging.</p>
       </description>
     </release>
   </releases>

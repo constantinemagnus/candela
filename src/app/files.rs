@@ -145,9 +145,44 @@ const fn has_hidden_file_attribute(_path: &Path) -> bool {
 ///
 /// A bare file name has an empty parent, which can neither be listed for
 /// folder navigation nor given to the file picker.
+///
+/// Under Linux `AppImage`, `AppRun` changes the working directory into the
+/// mounted `AppDir` before launching `candela`, so relative arguments are
+/// resolved against `OWD` (the original working directory) when both
+/// `APPIMAGE` and `OWD` are set.
 pub(super) fn absolute_path(path: &Path) -> PathBuf {
+    #[cfg(target_os = "linux")]
+    {
+        absolute_path_with_appimage(
+            path,
+            std::env::var_os("APPIMAGE").as_deref(),
+            std::env::var_os("OWD").as_deref(),
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // A path that cannot be made absolute is left to fail when it is opened.
+        std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn absolute_path_with_appimage(
+    path: &Path,
+    appimage: Option<&OsStr>,
+    owd: Option<&OsStr>,
+) -> PathBuf {
+    let resolved = if path.is_relative()
+        && appimage.is_some_and(|value| !value.is_empty())
+        && let Some(owd) = owd.map(Path::new).filter(|dir| dir.is_absolute())
+    {
+        owd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+
     // A path that cannot be made absolute is left to fail when it is opened.
-    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+    std::path::absolute(&resolved).unwrap_or(resolved)
 }
 
 /// Checks whether an explicitly selected or dropped path is a supported image,
@@ -381,6 +416,51 @@ mod tests {
         assert_eq!(path.file_name(), Some(OsStr::new("image.jxl")));
         // The empty parent of the bare name cannot be read.
         assert!(neighboring_image_paths(&path).is_ok());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn appimage_resolves_relative_cli_paths_against_owd() {
+        let appimage = Some(OsStr::new("/opt/candela.AppImage"));
+        let owd = Some(OsStr::new("/home/user/pictures"));
+
+        assert_eq!(
+            absolute_path_with_appimage(Path::new("photo.jxl"), appimage, owd),
+            PathBuf::from("/home/user/pictures/photo.jxl")
+        );
+        assert_eq!(
+            absolute_path_with_appimage(Path::new("./nested/photo.avif"), appimage, owd),
+            PathBuf::from("/home/user/pictures/nested/photo.avif")
+        );
+        // Absolute arguments stay untouched even under AppImage.
+        assert_eq!(
+            absolute_path_with_appimage(Path::new("/tmp/other.png"), appimage, owd),
+            PathBuf::from("/tmp/other.png")
+        );
+
+        let expected_from_cwd =
+            std::path::absolute(Path::new("photo.jxl")).expect("current directory is readable");
+        // Without APPIMAGE, or without a usable OWD, fall back to the current directory.
+        assert_eq!(
+            absolute_path_with_appimage(Path::new("photo.jxl"), None, owd),
+            expected_from_cwd
+        );
+        assert_eq!(
+            absolute_path_with_appimage(Path::new("photo.jxl"), Some(OsStr::new("")), owd),
+            expected_from_cwd
+        );
+        assert_eq!(
+            absolute_path_with_appimage(Path::new("photo.jxl"), appimage, None),
+            expected_from_cwd
+        );
+        assert_eq!(
+            absolute_path_with_appimage(
+                Path::new("photo.jxl"),
+                appimage,
+                Some(OsStr::new("relative/owd"))
+            ),
+            expected_from_cwd
+        );
     }
 
     #[test]

@@ -2,11 +2,11 @@
 # fields such as the version in sync with Cargo.toml.
 name = "candela"
 product-name = "Candela"
-version = "0.6.0"
+version = "0.1.0"
 identifier = "io.github.constantinemagnus.candela"
 description = "Minimalist GPU-accelerated multi-format HDR/SDR and animation viewer"
 authors = ["Constantine Magnus", "Andrin Brunner"]
-copyright = "Copyright 2026 Andrin Brunner and contributors, 2026 Candela contributors"
+copyright = "Copyright 2026 Andrin Brunner and contributors, 2026 Constantine Magnus and Candela contributors"
 license-file = "../../LICENSE"
 icons = ["../../assets/icons/candela.png"]
 formats = ["appimage"]
