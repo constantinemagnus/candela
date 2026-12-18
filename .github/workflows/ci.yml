@@ -3,10 +3,10 @@ name: CI
 on:
   workflow_dispatch:
   push:
-    branches: [main]
+    branches: [main, candela]
     tags: ["v*"] # only version tags, e.g. v1.0.0
   pull_request:
-    branches: [main]
+    branches: [main, candela]
 
 permissions:
   contents: read
@@ -14,7 +14,7 @@ permissions:
 jobs:
   quality-linux:
     name: Quality checks (Linux)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     env:
       SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
       SONAR_ORGANIZATION: ${{ vars.SONAR_ORGANIZATION }}
@@ -25,6 +25,20 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # pin v7.0.1
         with:
           fetch-depth: 0
+
+      - name: Install and verify dav1d
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libdav1d-dev
+          if ! pkg-config --atleast-version=1.3.0 dav1d; then
+            sudo apt-get install -y meson ninja-build nasm
+            packaging/linux/appimage/build-dav1d.sh "$RUNNER_TEMP/dav1d"
+            export PKG_CONFIG_PATH="$RUNNER_TEMP/dav1d/lib/pkgconfig"
+            echo "PKG_CONFIG_PATH=$PKG_CONFIG_PATH" >> "$GITHUB_ENV"
+            echo "SYSTEM_DEPS_DAV1D_LINK=static" >> "$GITHUB_ENV"
+          fi
+          pkg-config --modversion dav1d
+          pkg-config --atleast-version=1.3.0 dav1d
 
       - name: Install Rust toolchain
         run: rustup toolchain install
@@ -52,10 +66,10 @@ jobs:
         run: cargo fmt --all --check
 
       - name: Run Clippy
-        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Lint shell scripts
-        run: shellcheck scripts/*.sh packaging/linux/appimage/*.sh packaging/macos/*.sh
+        run: git ls-files -z '*.sh' | xargs -0 shellcheck
 
       - name: Install Vulkan SDK and Lavapipe
         uses: jakoch/install-vulkan-sdk-action@7fe84289ddbf750f7eff9f8e4588e600e1dd06c8 # pin v1.8.1
@@ -67,7 +81,7 @@ jobs:
 
       - name: Run tests and generate coverage
         run: |
-          cargo llvm-cov --workspace --all-features --all-targets --locked \
+          cargo llvm-cov --workspace --all-targets --locked \
             --lcov --output-path lcov.info -- --include-ignored --test-threads=1
           test -s lcov.info
 
@@ -87,10 +101,13 @@ jobs:
 
   quality-windows:
     name: Quality checks (Windows)
-    runs-on: windows-latest
+    runs-on: windows-2025
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # pin v7.0.1
+
+      - name: Install static dav1d
+        run: ./packaging/windows/install-candela-dav1d.ps1
 
       - name: Lint PowerShell scripts
         shell: pwsh
@@ -103,18 +120,29 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # pin v2.9.3
 
       - name: Run Clippy
-        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       # GPU tests are ignored by default: They run on Linux.
       - name: Run tests
-        run: cargo test --workspace --all-targets --all-features --locked
+        run: cargo test --workspace --all-targets --locked
+
+      - name: Verify static Windows dependencies
+        run: |
+          cargo build --locked --bin candela
+          ./packaging/windows/check-candela-imports.ps1 target/debug/candela.exe
 
   quality-macos:
     name: Quality checks (macOS)
-    runs-on: macos-latest
+    runs-on: macos-15
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # pin v7.0.1
+
+      - name: Install and verify dav1d
+        run: |
+          brew install pkgconf dav1d
+          pkg-config --modversion dav1d
+          pkg-config --atleast-version=1.3.0 dav1d
 
       - name: Install Rust toolchain
         run: rustup toolchain install
@@ -123,67 +151,67 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # pin v2.9.3
 
       - name: Run Clippy
-        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       # GPU tests are ignored by default: They run on Linux.
       - name: Run tests
-        run: cargo test --workspace --all-targets --all-features --locked
+        run: cargo test --workspace --all-targets --locked
+
+  quality-arch:
+    name: Quality checks (Arch Linux with HEIC)
+    runs-on: ubuntu-24.04
+    container: archlinux:latest
+    steps:
+      - name: Install Rust and HEVC decoder dependencies
+        run: |
+          pacman -Syu --noconfirm --needed base-devel git rust pkgconf dav1d libheif libde265 clang wayland libxkbcommon
+          pkg-config --atleast-version=1.3.0 dav1d
+          pkg-config --atleast-version=1.23 libheif
+          heif-dec --list-decoders | grep -F libde265
+
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # pin v7.0.1
+
+      - name: Run Clippy with HEIC
+        run: cargo clippy --all-targets --features heic --locked -- -D warnings
+
+      - name: Run tests with HEIC
+        run: cargo test --all-targets --features heic --locked
 
   appimage:
-    name: Build and publish AppImage
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+    name: Build Candela AppImage
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/'))
     needs: quality-linux
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write # needed to create/upload the GitHub release
+    runs-on: ubuntu-24.04
     steps:
-      - name: Check out release tag
+      - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # pin v7.0.1
 
       - name: Build AppImage builder image
-        run: buildah build --file packaging/linux/appimage/Dockerfile --tag xl-view-appimage packaging/linux/appimage
+        run: buildah build --file packaging/linux/appimage/Dockerfile.candela --tag candela-appimage packaging/linux/appimage
 
-      - name: Build AppImage
-        run: podman run --rm --userns=keep-id:uid=1000,gid=1000 --volume "$GITHUB_WORKSPACE:/work" xl-view-appimage
+      - name: Build and audit AppImage
+        run: podman run --rm --userns=keep-id:uid=1000,gid=1000 --volume "$GITHUB_WORKSPACE:/work" candela-appimage
 
-      - name: Verify release version
-        run: |
-          appimage="target/appimage/xl-view-${GITHUB_REF_NAME}-linux-x86_64.AppImage"
-          test -f "$appimage" ||
-            { echo "::error::No AppImage matches release tag $GITHUB_REF_NAME"; exit 1; }
-          actual_version=$(
-            APPIMAGE_EXTRACT_AND_RUN=1 \
-              "$appimage" --version
-          )
-          test "$actual_version" = "xl-view ${GITHUB_REF_NAME#v}" ||
-            { echo "::error::AppImage reports '$actual_version', tag is '$GITHUB_REF_NAME'"; exit 1; }
-
-      - name: Publish AppImage
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          appimage="target/appimage/xl-view-${GITHUB_REF_NAME}-linux-x86_64.AppImage"
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" \
-              "$appimage" "$appimage.zsync" \
-              --clobber
-          else
-            gh release create "$GITHUB_REF_NAME" \
-              "$appimage" "$appimage.zsync" \
-              --generate-notes \
-              --verify-tag
-          fi
+      - name: Upload AppImage and update metadata
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # pin v7.0.2
+        with:
+          name: candela-appimage
+          path: target/appimage/candela-*.AppImage*
+          if-no-files-found: error
+          compression-level: 0
 
   windows:
-    name: Build and publish Windows packages
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
-    needs: [appimage, quality-windows]
-    runs-on: windows-latest
-    permissions:
-      contents: write # needed to upload files to the GitHub release
+    name: Build Candela Windows packages
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/'))
+    needs: quality-windows
+    runs-on: windows-2025
     steps:
-      - name: Check out release tag
+      - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # pin v7.0.1
+
+      - name: Install static dav1d
+        run: ./packaging/windows/install-candela-dav1d.ps1
 
       - name: Install Rust toolchain
         run: rustup toolchain install
@@ -196,49 +224,44 @@ jobs:
       - name: Restore Rust build cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # pin v2.9.3
 
-      - name: Build Windows packages
-        shell: pwsh
-        run: ./packaging/windows/build-windows.ps1
+      - name: Build and audit Windows packages
+        run: ./packaging/windows/build-candela-windows.ps1
 
-      - name: Publish Windows packages
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          $tag = $env:GITHUB_REF_NAME
-          gh release upload $env:GITHUB_REF_NAME `
-              "target/windows/xl-view-$tag-windows-x86_64-portable.zip" `
-              "target/windows/xl-view-$tag-windows-x86_64-setup.exe" `
-              --clobber
-
-  macos:
-    name: Build and publish macOS package
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
-    needs: [appimage, quality-macos]
-    runs-on: macos-latest
-    permissions:
-      contents: write # needed to upload files to the GitHub release
-    steps:
-      - name: Check out release tag
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # pin v7.0.1
-
-      - name: Install Rust toolchain
-        run: rustup toolchain install
-
-      - name: Install cargo-packager
-        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # pin v2.91.1
+      - name: Upload installer and portable ZIP
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # pin v7.0.2
         with:
-          tool: cargo-packager@0.11.8
+          name: candela-windows
+          path: target/windows/candela-*
+          if-no-files-found: error
+          compression-level: 0
 
-      - name: Restore Rust build cache
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # pin v2.9.3
-
-      - name: Build macOS package
-        run: ./packaging/macos/build-macos.sh
-
-      - name: Publish macOS package
-        env:
-          GH_TOKEN: ${{ github.token }}
+  # macOS DMG publishing awaits bundle and dylib testing. Keep quality-macos enabled.
+  publish:
+    name: Publish Candela release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+    needs: [appimage, windows, quality-arch, quality-macos]
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Verify release artifacts and publish
         run: |
-          dmg="target/macos/xl-view-${GITHUB_REF_NAME}-macos-aarch64.dmg"
-          gh release upload "$GITHUB_REF_NAME" "$dmg" --clobber
+          gh run download "$GITHUB_RUN_ID" --name candela-appimage --dir linux
+          gh run download "$GITHUB_RUN_ID" --name candela-windows --dir windows
+          tag="$GITHUB_REF_NAME"
+          appimage="linux/candela-$tag-linux-x86_64.AppImage"
+          assets=("$appimage" "$appimage.zsync"
+                  "windows/candela-$tag-windows-x86_64-portable.zip"
+                  "windows/candela-$tag-windows-x86_64-setup.exe")
+          for asset in "${assets[@]}"; do test -s "$asset"; done
+          chmod +x "$appimage"
+          test "$(APPIMAGE_EXTRACT_AND_RUN=1 "$appimage" --version)" = "candela ${tag#v}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" "${assets[@]}" --clobber
+          else
+            gh release create "$tag" "${assets[@]}" --generate-notes --verify-tag
+          fi

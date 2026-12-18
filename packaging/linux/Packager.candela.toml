@@ -1,0 +1,52 @@
+# Standalone Packager files do not inherit Cargo.toml metadata. Keep duplicated
+# fields such as the version in sync with Cargo.toml.
+name = "candela"
+product-name = "Candela"
+version = "0.6.0"
+identifier = "io.github.constantinemagnus.candela"
+description = "Minimalist GPU-accelerated multi-format HDR/SDR and animation viewer"
+authors = ["Constantine Magnus", "Andrin Brunner"]
+copyright = "Copyright 2026 Andrin Brunner and contributors, 2026 Candela contributors"
+license-file = "../../LICENSE"
+icons = ["../../assets/icons/candela.png"]
+formats = ["appimage"]
+
+# The main-binary alias makes cargo-packager use the desktop application ID
+# while the desktop entry continues to launch candela.
+binaries = [
+    { path = "io.github.constantinemagnus.candela.bin", main = true },
+    { path = "candela" },
+]
+file-associations = [
+    { extensions = ["jxl"], mime-type = "image/jxl", description = "JXL image", name = "Candela.JXL", role = "viewer" },
+    { extensions = ["jpg", "jpeg"], mime-type = "image/jpeg", description = "JPG image", name = "Candela.JPG", role = "viewer" },
+    { extensions = ["png"], mime-type = "image/png", description = "PNG image", name = "Candela.PNG", role = "viewer" },
+    { extensions = ["webp"], mime-type = "image/webp", description = "WEBP image", name = "Candela.WEBP", role = "viewer" },
+    { extensions = ["gif"], mime-type = "image/gif", description = "GIF image", name = "Candela.GIF", role = "viewer" },
+    { extensions = ["avif", "avis"], mime-type = "image/avif", description = "AVIF image", name = "Candela.AVIF", role = "viewer" },
+    { extensions = ["tiff", "tif"], mime-type = "image/tiff", description = "TIFF image", name = "Candela.TIFF", role = "viewer" },
+    { extensions = ["qoi"], mime-type = "image/qoi", description = "QOI image", name = "Candela.QOI", role = "viewer" },
+    { extensions = ["exr"], mime-type = "image/x-exr", description = "EXR image", name = "Candela.EXR", role = "viewer" },
+    { extensions = ["hdr"], mime-type = "image/vnd.radiance", description = "HDR image", name = "Candela.HDR", role = "viewer" },
+    { extensions = ["jxr", "wdp"], mime-type = "image/jxr", description = "JXR image", name = "Candela.JXR", role = "viewer" },
+    { extensions = ["bmp"], mime-type = "image/bmp", description = "BMP image", name = "Candela.BMP", role = "viewer" },
+    { extensions = ["ico"], mime-type = "image/vnd.microsoft.icon", description = "ICO image", name = "Candela.ICO", role = "viewer" },
+    { extensions = ["svg"], mime-type = "image/svg+xml", description = "SVG image", name = "Candela.SVG", role = "viewer" },
+    { extensions = ["svgz"], mime-type = "image/svg+xml-compressed", description = "SVGZ image", name = "Candela.SVGZ", role = "viewer" },
+    { extensions = ["ppm"], mime-type = "image/x-portable-pixmap", description = "PPM image", name = "Candela.PPM", role = "viewer" },
+    { extensions = ["pgm"], mime-type = "image/x-portable-graymap", description = "PGM image", name = "Candela.PGM", role = "viewer" },
+    { extensions = ["pbm"], mime-type = "image/x-portable-bitmap", description = "PBM image", name = "Candela.PBM", role = "viewer" },
+    { extensions = ["pam"], mime-type = "image/x-portable-arbitrarymap", description = "PAM image", name = "Candela.PAM", role = "viewer" },
+    { extensions = ["pfm"], mime-type = "image/x-pfm", description = "PFM image", name = "Candela.PFM", role = "viewer" },
+]
+
+[deb]
+desktop-template = "io.github.constantinemagnus.candela.desktop"
+
+[appimage.files]
+"io.github.constantinemagnus.candela.metainfo.xml" = "usr/share/metainfo/io.github.constantinemagnus.candela.metainfo.xml"
+"../../assets/icons/candela.svg" = "usr/share/icons/hicolor/scalable/apps/io.github.constantinemagnus.candela.svg"
+"../../COPYRIGHT" = "usr/share/licenses/candela/COPYRIGHT"
+"../../LICENSE" = "usr/share/licenses/candela/LICENSE"
+"../../docs/legal/THIRD-PARTY-LICENSES.html" = "usr/share/licenses/candela/THIRD-PARTY-LICENSES.html"
+"appimage/AppImage-RUNTIME-LICENSE.txt" = "usr/share/licenses/candela/AppImage-RUNTIME-LICENSE.txt"
