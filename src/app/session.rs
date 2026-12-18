@@ -1074,7 +1074,7 @@ impl ImageSession {
             && height > 0
             && let Some(image) = self.loaded_image.as_mut()
         {
-            image.dimensions = (width, height);
+            image.set_dimensions(width, height);
         }
     }
 

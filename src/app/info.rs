@@ -48,6 +48,20 @@ impl LoadedImageSummary {
         }
     }
 
+    pub(super) fn set_dimensions(&mut self, width: u32, height: u32) {
+        self.dimensions = (width, height);
+        for section in &mut self.sections {
+            if section.kind == InfoSectionKind::Image {
+                for row in &mut section.rows {
+                    if let InfoRow::Text(label, value) = row && label == "Dimensions" {
+                        *value = dimensions_summary(width, height);
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
     /// Updates or removes the `"Animation"` row in the Image section without
     /// rebuilding the rest of the sidebar metadata.
     pub(super) fn set_animation_row(&mut self, value: Option<String>) {
@@ -503,6 +517,16 @@ mod tests {
             file_summary("a.jxl", BYTES_PER_GIB * 5 / 2),
             "a.jxl (2.5 GiB)"
         );
+    }
+
+    #[test]
+    fn animation_dimensions_replace_the_poster_in_the_sidebar() {
+        let path = fixture_path("alpha.jxl");
+        let image = decode_file(&path, DecodeLimits::from_memory_ceiling_mib(64)).expect("poster");
+        let mut summary = LoadedImageSummary::from_decoded(&path, 0, &image, DecodeTiming::Measured(Duration::ZERO));
+        summary.set_dimensions(4000, 3000);
+        assert_eq!(summary.dimensions, (4000, 3000));
+        assert!(summary.sections[0].rows.contains(&InfoRow::Text("Dimensions".to_owned(), dimensions_summary(4000, 3000))));
     }
 
     #[test]

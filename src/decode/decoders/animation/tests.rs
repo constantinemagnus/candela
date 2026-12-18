@@ -1155,7 +1155,22 @@ fn misnamed_animated_gif_with_jpg_extension_is_marked_animatable_and_opens() {
     let _static_img = decode_file_for_key(&key, limits, None, &|| Rendition::Sdr).unwrap();
     assert!(can_image_animate(&key, &path));
 
-    let mut stream = AnimationStream::open_file(&path, limits)
+    // Keep the decoded poster alive while unrelated decodes evict its hint.
+    {
+        // Isolate the eviction from concurrently running static-format tests.
+        let mut cache = super::super::recorded_animatable_formats().lock().expect("format cache");
+        let mut isolated = cache.clone();
+        for index in 0..super::super::MAX_RECORDED_FORMAT_KEYS {
+            let mut other = key.clone();
+            other.normalized_path = dir.path().join(format!("other-{index}.jpg"));
+            super::super::remember_format(&mut isolated, &other, false);
+        }
+        assert!(!isolated.iter().any(|(cached, _)| cached == &key));
+        cache.retain(|(cached, _)| cached != &key);
+    }
+    assert!(!can_path_animate(&path));
+    assert!(can_image_animate(&key, &path));
+    let mut stream = AnimationStream::open_for_key(&key, limits)
         .unwrap()
         .expect("misnamed animated GIF with .jpg extension must animate");
     let fr0 = stream.next_frame().unwrap().unwrap();
@@ -2960,16 +2975,47 @@ fn gif_and_apng_memory_budget_accounts_for_all_live_buffers() {
 }
 
 #[test]
+fn webp_initial_decode_checks_canvas_before_allocating() {
+    let mut bytes = build_animated_webp(1, 1, 0, &[(40, vec![0; 4]), (40, vec![0; 4])]);
+    // Only change the VP8X canvas. Each actual frame is still a single pixel.
+    bytes[24..30].copy_from_slice(&[255, 255, 0, 255, 63, 0]);
+    let limits = DecodeLimits::from_memory_ceiling_mib(64);
+    assert!(matches!(crate::decode::decoders::decode_memory(&bytes, limits), Err(DecodeError::SizeOverflow)));
+    assert!(matches!(AnimationStream::open_memory(bytes, limits), Err(DecodeError::SizeOverflow)));
+}
+
+#[test]
+fn webp_metadata_is_bounded_before_poster_and_animation_decode() {
+    let limits = DecodeLimits::from_memory_ceiling_mib(64);
+    for tag in [b"ICCP", b"EXIF", b"XMP "] {
+        let mut bytes = build_animated_webp(1, 1, 0, &[(40, vec![0; 4]), (40, vec![0; 4])]);
+        bytes.extend_from_slice(tag);
+        bytes.extend_from_slice(&17_000_000_u32.to_le_bytes());
+        let len = u32::try_from(bytes.len() - 8).expect("tiny RIFF");
+        bytes[4..8].copy_from_slice(&len.to_le_bytes());
+        assert!(matches!(crate::decode::decoders::decode_memory(&bytes, limits), Err(DecodeError::DecoderMemoryLimit { limit: crate::metadata::MAX_METADATA_BYTES })));
+        assert!(matches!(AnimationStream::open_memory(bytes, limits), Err(DecodeError::DecoderMemoryLimit { .. })));
+    }
+
+    let mut limits = limits;
+    limits.memory_ceiling_bytes = 6;
+    let chunks = b"RIFF....WEBPICCP\x04\0\0\0abcdEXIF\x04\0\0\0";
+    assert!(matches!(super::super::webp::read_metadata(chunks, limits), Err(DecodeError::DecoderMemoryLimit { .. })));
+    limits.memory_ceiling_bytes = 8;
+    assert!(matches!(super::super::webp::read_metadata(chunks, limits), Err(DecodeError::Decoder(_))));
+}
+
+#[test]
 fn webp_canvas_u32_overflow_is_rejected() {
     assert!(matches!(
-        super::webp::checked_webp_canvas_bytes(65_536, 16_384),
+        super::super::webp::checked_webp_canvas_bytes(65_536, 16_384),
         Err(DecodeError::SizeOverflow)
     ));
     assert!(matches!(
-        super::webp::checked_webp_canvas_bytes((u32::MAX / 4) + 1, 1),
+        super::super::webp::checked_webp_canvas_bytes((u32::MAX / 4) + 1, 1),
         Err(DecodeError::SizeOverflow)
     ));
-    assert_eq!(super::webp::checked_webp_canvas_bytes(1024, 1024).unwrap(), 4_194_304);
+    assert_eq!(super::super::webp::checked_webp_canvas_bytes(1024, 1024).unwrap(), 4_194_304);
 }
 
 #[test]

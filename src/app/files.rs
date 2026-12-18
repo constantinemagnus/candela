@@ -110,7 +110,7 @@ pub(super) fn file_name(path: &Path) -> String {
         .into_owned()
 }
 
-fn is_supported_image_path(path: &Path) -> bool {
+pub(super) fn is_supported_image_path(path: &Path) -> bool {
     path.extension()
         .and_then(OsStr::to_str)
         .is_some_and(|extension| {

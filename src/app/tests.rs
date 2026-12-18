@@ -65,13 +65,13 @@ fn dropped_file_waits_for_both_drop_confirmation_and_transfer_data() {
         id: DataTransferId::from_raw(1),
         fetch_serial: AsyncRequestSerial::get(),
         dropped: false,
-        data: PendingDropData::Path(PathBuf::from("image.jxl")),
+        data: PendingDropData::Paths(vec![PathBuf::from("image.jxl")]),
     };
     assert!(pending.take_ready_data().is_none());
     pending.dropped = true;
     assert!(matches!(
         pending.take_ready_data(),
-        Some(PendingDropData::Path(path)) if path == Path::new("image.jxl")
+        Some(PendingDropData::Paths(paths)) if paths == [Path::new("image.jxl")]
     ));
 
     let mut pending = PendingDrop {
@@ -81,10 +81,10 @@ fn dropped_file_waits_for_both_drop_confirmation_and_transfer_data() {
         data: PendingDropData::Awaiting,
     };
     assert!(pending.take_ready_data().is_none());
-    pending.data = PendingDropData::Unsupported;
+    pending.data = PendingDropData::Paths(Vec::new());
     assert!(matches!(
         pending.take_ready_data(),
-        Some(PendingDropData::Unsupported)
+        Some(PendingDropData::Paths(paths)) if paths.is_empty()
     ));
 }
 

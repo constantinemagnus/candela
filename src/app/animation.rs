@@ -341,10 +341,10 @@ impl AnimationController {
     }
 
     /// Starts probing an installed image for animation using the format already
-    /// detected during static decoding. True non-animatable formats incur zero
-    /// extra disk I/O and do not wake the worker; misnamed animated files still
-    /// animate. Carries [`ImageKey`] into the worker so a replaced file cannot
-    /// overwrite the installed static image.
+    /// detected during static decoding. Only known static formats skip the
+    /// worker, since an evicted hint may have described a misnamed animation.
+    /// Carry [`ImageKey`] into the worker so a replaced file cannot overwrite
+    /// the installed static image.
     pub(super) fn start_for_image(&mut self, key: &ImageKey, path: &Path) {
         self.stop();
         if !can_image_animate(key, path) {
@@ -478,6 +478,17 @@ impl AnimationController {
         if self.is_active() {
             self.visibility.pending_present = true;
         }
+    }
+
+    // A pending presentation suppresses the normal animation deadline. Cap
+    // the delay, never the number of retries while the window is visible.
+    pub(super) fn retry_after_timeout(&self, now: Instant, retries: &mut u8) -> Option<Instant> {
+        if self.is_hidden() || !self.is_pending_present() {
+            return None;
+        }
+        let delay = super::surface_timeout_retry_delay(*retries);
+        *retries = retries.saturating_add(1);
+        Some(now + delay)
     }
 
     /// Clears presentation gating once a frame has actually been presented,
@@ -2302,9 +2313,15 @@ mod tests {
         // and snaps stale deadlines smoothly once presentation resumes.
         controller.mark_present_pending();
         assert_eq!(controller.deadline(), None);
-        let later = now + Duration::from_secs(5);
-        assert!(controller.poll(later).upload_frame.is_none());
+        let mut later = now;
+        let mut retries = 0;
+        for _ in 0..10 {
+            later = controller.retry_after_timeout(later, &mut retries).expect("pending retry");
+            assert!(controller.poll(later).upload_frame.is_none());
+        }
         controller.note_presented(later);
+        assert!(!controller.is_pending_present());
+        assert!(controller.retry_after_timeout(later, &mut retries).is_none());
         assert_eq!(
             controller.deadline(),
             Some(later + Duration::from_millis(50))

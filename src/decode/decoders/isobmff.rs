@@ -32,6 +32,11 @@ pub(super) enum IsobmffProbe {
     NotIsobmff,
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static BRANDS_SCANNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Probes an ISOBMFF `ftyp` box, distinguishing a truncated prefix with only
 /// generic `mif1`/`msf1`/`miaf` (or incomplete) brands from a complete box so
 /// file and memory probing agree on long brand lists (>1,024 B).
@@ -72,20 +77,22 @@ pub(super) fn probe_isobmff_brand(bytes: &[u8], has_more: bool) -> IsobmffProbe 
         }
         (8_usize, size)
     };
-    let inspect_end = declared_size.min(bytes.len());
+    let inspect_end = declared_size.min(bytes.len()).min(super::MAX_FTYP_EXTENDED_PROBE_BYTES);
     let Some(major) = bytes.get(header_len..header_len + 4) else {
         return IsobmffProbe::NotIsobmff;
     };
 
-    let mut is_avif = is_avif_brand(major);
+    if is_avif_brand(major) { return IsobmffProbe::Avif; }
     let mut is_heic = is_heic_brand(major);
     let mut is_mif = matches!(major, b"mif1" | b"msf1" | b"miaf");
 
     let mut pos = header_len + 8;
     while pos + 4 <= inspect_end {
+        #[cfg(test)]
+        BRANDS_SCANNED.set(BRANDS_SCANNED.get() + 1);
         let brand = &bytes[pos..pos + 4];
         if is_avif_brand(brand) {
-            is_avif = true;
+            return IsobmffProbe::Avif;
         } else if is_heic_brand(brand) {
             is_heic = true;
         } else if matches!(brand, b"mif1" | b"msf1") {
@@ -97,9 +104,7 @@ pub(super) fn probe_isobmff_brand(bytes: &[u8], has_more: bool) -> IsobmffProbe 
     // AVIF always takes precedence so generic `mif1`/`miaf` brands never route
     // an AVIF file to HEIC. When the `ftyp` box is still truncated and no AVIF
     // brand has appeared yet, keep reading before committing to HEIC.
-    if is_avif {
-        IsobmffProbe::Avif
-    } else if has_more && bytes.len() < declared_size {
+    if inspect_end < declared_size && (has_more || inspect_end < bytes.len()) {
         IsobmffProbe::Incomplete
     } else if is_heic || is_mif {
         IsobmffProbe::Heic

@@ -78,7 +78,6 @@ const KEYBOARD_PAN_STEP_PIXELS: f64 = 64.0;
 const EXPOSURE_STEP_STOPS: f32 = 0.25;
 // Each wheel line multiplies the zoom by exp(0.18), about 1.2.
 const WHEEL_LOG_ZOOM_PER_LINE: f64 = 0.18;
-const MAX_SURFACE_TIMEOUT_RETRIES: u8 = 5;
 const INITIAL_SURFACE_TIMEOUT_RETRY_DELAY: Duration = Duration::from_millis(16);
 const MAX_SURFACE_TIMEOUT_RETRY_DELAY: Duration = Duration::from_millis(250);
 
@@ -120,6 +119,7 @@ struct Application {
     last_drag_position: Option<PhysicalPosition<f64>>,
     modifiers: ModifiersState,
     pending_drop: Option<PendingDrop>,
+    open_generation: u64,
     present_retry_deadline: Option<Instant>,
     present_timeout_retries: u8,
     pinch_fit_block: Option<PinchDirection>,
@@ -159,8 +159,7 @@ struct PendingDrop {
 #[derive(Debug)]
 enum PendingDropData {
     Awaiting,
-    Path(PathBuf),
-    Unsupported,
+    Paths(Vec<PathBuf>),
     /// The dropped paths could not be read, so it is unknown what they are.
     Unreadable,
 }
@@ -194,6 +193,7 @@ impl Application {
     }
 
     fn select_path(&mut self, path: PathBuf, direction: Option<FolderDirection>) {
+        self.open_generation = self.open_generation.wrapping_add(1);
         // Keep the current animation running until a replacement image actually
         // commits in `install_image`, so failed opens/decodes/GPU installs
         // never permanently disable the previously displayed animation.
@@ -293,6 +293,9 @@ impl Application {
                     self.animation.mark_present_pending();
                     if dimensions_changed {
                         self.session.set_animation_dimensions(logical_w, logical_h);
+                        if self.info_visible {
+                            self.request_ui_pass();
+                        }
                         self.update_window_title();
                     }
                 }
@@ -770,18 +773,43 @@ impl Application {
         };
         self.pending_drop = None;
         match data {
-            PendingDropData::Path(path) => self.select_path(path, None),
-            PendingDropData::Unsupported => {
-                self.session.notify(Notice::error(
-                    "Failed to open the dropped files: no supported image file",
-                ));
-            }
+            PendingDropData::Paths(paths) => self.open_paths(paths),
             PendingDropData::Unreadable => {
                 self.session
                     .notify(Notice::error("Failed to read the dropped files"));
             }
             PendingDropData::Awaiting => unreachable!("a ready drop has received its data"),
         }
+    }
+
+    fn open_paths(&mut self, paths: Vec<PathBuf>) {
+        self.open_generation = self.open_generation.wrapping_add(1);
+        // Preserve selection order. An unknown first path may be an image even
+        // when a later path has a recognized extension.
+        let Some(first) = paths.first() else {
+            self.unsupported_files();
+            return;
+        };
+        if files::is_supported_image_path(first) {
+            self.select_path(first.clone(), None);
+            return;
+        }
+        let generation = self.open_generation;
+        let sender = self.event_sender.clone();
+        if let Err(error) = std::thread::Builder::new()
+            .name("candela-image-probe".to_owned())
+            .spawn(move || {
+                let path = first_image_path(&paths);
+                sender.send(UserEvent::ProbeComplete { generation, path });
+            })
+        {
+            tracing::warn!(%error, "failed to start image probe");
+            self.session.notify(Notice::error("Failed to inspect the files"));
+        }
+    }
+
+    fn unsupported_files(&mut self) {
+        self.session.notify(Notice::error("Failed to open the files: no supported image file"));
     }
 
     fn handle_decode_completion(&mut self, completion: DecodeCompletion) {
@@ -802,12 +830,15 @@ impl Application {
                     path_count = paths.len(),
                     "received macOS open-document event"
                 );
-                if let Some(path) = first_image_path(&paths) {
-                    self.select_path(path, None);
-                } else {
-                    self.session.notify(Notice::error(
-                        "Failed to open the files: no supported image file",
-                    ));
+                self.open_paths(paths);
+            }
+            UserEvent::ProbeComplete { generation, path } => {
+                if generation == self.open_generation {
+                    if let Some(path) = path {
+                        self.select_path(path, None);
+                    } else {
+                        self.unsupported_files();
+                    }
                 }
             }
             UserEvent::FolderNavigationComplete {
@@ -1137,8 +1168,7 @@ impl Application {
             && pending.fetch_serial == serial
         {
             pending.data = match dropped_file_paths(value) {
-                Ok(paths) => first_image_path(&paths)
-                    .map_or(PendingDropData::Unsupported, PendingDropData::Path),
+                Ok(paths) => PendingDropData::Paths(paths),
                 Err(error)
                     if matches!(
                         error.kind(),
@@ -1326,15 +1356,11 @@ impl Application {
                     self.present_retry_deadline = None;
                     self.present_timeout_retries = 0;
                     self.animation.note_presented(Instant::now());
-                } else if outcome.surface_timeout
-                    && self.animation.is_pending_present()
-                    && !self.animation.is_hidden()
-                    && self.present_timeout_retries < MAX_SURFACE_TIMEOUT_RETRIES
-                {
-                    let delay = surface_timeout_retry_delay(self.present_timeout_retries);
-                    self.present_timeout_retries = self.present_timeout_retries.saturating_add(1);
-                    self.present_retry_deadline = Some(Instant::now() + delay);
-                } else if !outcome.surface_timeout {
+                } else if outcome.surface_timeout {
+                    self.present_retry_deadline = self.animation.retry_after_timeout(
+                        Instant::now(), &mut self.present_timeout_retries,
+                    );
+                } else {
                     self.present_retry_deadline = None;
                 }
                 if outcome.presented
@@ -1435,6 +1461,7 @@ enum UserEvent {
     FilePickerComplete(FilePickerResult),
     #[cfg(target_os = "macos")]
     OpenFiles(Vec<PathBuf>),
+    ProbeComplete { generation: u64, path: Option<PathBuf> },
     FolderNavigationComplete {
         generation: u64,
         direction: FolderDirection,
@@ -1797,6 +1824,7 @@ pub(super) fn run(cli: &Cli) -> Result<(), AppError> {
         last_drag_position: None,
         modifiers: ModifiersState::empty(),
         pending_drop: None,
+        open_generation: 0,
         present_retry_deadline: None,
         present_timeout_retries: 0,
         pinch_fit_block: None,

@@ -9,6 +9,7 @@ use std::io::Cursor;
 
 use image_webp::{DecodingError, LoopCount, WebPDecoder};
 
+use super::super::webp::{checked_webp_canvas_bytes, read_metadata, webp_error};
 use super::{AnimationFrame, AnimationInfo, LoopPolicy, clamp_webp_delay_ms};
 use crate::color::SourceIntensityTarget;
 use crate::decode::decoders::pipeline::{
@@ -35,8 +36,11 @@ impl WebpAnimation {
         bytes: Vec<u8>,
         limits: DecodeLimits,
     ) -> Result<Option<(AnimationInfo, Self)>, DecodeError> {
+        let metadata = read_metadata(&bytes, limits)?;
+        let orientation = metadata.exif.map_or_else(Default::default, extract_exif_orientation);
+        let icc = metadata.icc.map(<[u8]>::to_vec);
         let mut decoder = WebPDecoder::new(Cursor::new(bytes))
-            .map_err(|error| map_webp_error(error, limits))?;
+            .map_err(|error| webp_error(error, limits))?;
         decoder.set_memory_limit(limits.memory_ceiling_bytes);
 
         if !decoder.is_animated() || decoder.num_frames() <= 1 {
@@ -52,15 +56,6 @@ impl WebpAnimation {
             LoopCount::Times(times) => LoopPolicy::TotalPlays(u32::from(times.get())),
         };
 
-        let icc = decoder
-            .icc_profile()
-            .map_err(|error| map_webp_error(error, limits))?;
-        let exif_raw = decoder
-            .exif_metadata()
-            .map_err(|error| map_webp_error(error, limits))?;
-        let orientation = exif_raw
-            .as_deref()
-            .map_or_else(Default::default, extract_exif_orientation);
         let (channels, alpha) = if decoder.has_alpha() {
             (4, AlphaMode::Straight)
         } else {
@@ -135,7 +130,7 @@ impl WebpAnimation {
         let duration_ms = match self.decoder.read_frame(&mut self.frame_buf) {
             Ok(duration) => duration,
             Err(DecodingError::NoMoreFrames) => return Ok(None),
-            Err(error) => return Err(map_webp_error(error, self.limits)),
+            Err(error) => return Err(webp_error(error, self.limits)),
         };
 
         let (pixels, source_peak_nits) = self.converter.convert_frame(
@@ -169,25 +164,5 @@ impl WebpAnimation {
 
     pub(super) const fn frame_count(&self) -> u32 {
         self.num_frames
-    }
-}
-
-/// `image-webp 0.2.5` computes its internal canvas allocation as `width * height * 4`
-/// in `u32`; reject dimensions that overflow `u32` before calling `read_frame`.
-pub(super) fn checked_webp_canvas_bytes(width: u32, height: u32) -> Result<u32, DecodeError> {
-    width
-        .checked_mul(height)
-        .and_then(|pixels| pixels.checked_mul(4))
-        .ok_or(DecodeError::SizeOverflow)
-}
-
-fn map_webp_error(error: DecodingError, limits: DecodeLimits) -> DecodeError {
-    match error {
-        DecodingError::MemoryLimitExceeded | DecodingError::ImageTooLarge => {
-            DecodeError::DecoderMemoryLimit {
-                limit: limits.memory_ceiling_bytes,
-            }
-        }
-        other => DecodeError::Decoder(Box::new(other)),
     }
 }

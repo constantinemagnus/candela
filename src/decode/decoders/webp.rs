@@ -10,7 +10,7 @@ use super::pipeline::{
 };
 use crate::color::SourceIntensityTarget;
 use crate::decode::{DecodeError, DecodeLimits};
-use crate::metadata::{parse_exif, parse_xmp};
+use crate::metadata::{MAX_METADATA_BYTES, parse_exif, parse_xmp};
 use crate::units::u64_from_usize;
 
 pub(super) fn decode(
@@ -23,23 +23,12 @@ pub(super) fn decode(
     decoder.set_memory_limit(limits.memory_ceiling_bytes);
 
     let (width, height) = decoder.dimensions();
-    let icc = decoder
-        .icc_profile()
-        .map_err(|error| webp_error(error, limits))?;
-    let exif_raw = decoder
-        .exif_metadata()
-        .map_err(|error| webp_error(error, limits))?;
-    let xmp_raw = decoder
-        .xmp_metadata()
-        .map_err(|error| webp_error(error, limits))?;
-
-    let orientation = exif_raw
-        .as_deref()
-        .map_or_else(Default::default, extract_exif_orientation);
-    let exif = exif_raw
-        .as_deref()
-        .map(|raw| parse_exif(strip_exif_prefix(raw), 0));
-    let xmp = xmp_raw.as_deref().map(parse_xmp);
+    checked_webp_canvas_bytes(width, height)?;
+    let metadata = read_metadata(bytes, limits)?;
+    let icc = metadata.icc.map(<[u8]>::to_vec);
+    let orientation = metadata.exif.map_or_else(Default::default, extract_exif_orientation);
+    let exif = metadata.exif.map(|raw| parse_exif(strip_exif_prefix(raw), 0));
+    let xmp = metadata.xmp.map(parse_xmp);
 
     let (out_w, out_h) = orientation.oriented_dimensions(width, height);
     let out_bytes = decoder
@@ -84,7 +73,50 @@ pub(super) fn decode(
     })
 }
 
-fn webp_error(error: DecodingError, limits: DecodeLimits) -> DecodeError {
+/// `image-webp 0.2.5` computes its internal canvas allocation as `width * height * 4`
+/// in `u32`; reject dimensions that overflow `u32` before decoding a poster or frame.
+pub(super) fn checked_webp_canvas_bytes(width: u32, height: u32) -> Result<u32, DecodeError> {
+    width
+        .checked_mul(height)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or(DecodeError::SizeOverflow)
+}
+
+#[derive(Default)]
+pub(super) struct WebpMetadata<'a> {
+    pub(super) icc: Option<&'a [u8]>,
+    pub(super) exif: Option<&'a [u8]>,
+    xmp: Option<&'a [u8]>,
+}
+
+// image-webp allocates from declared lengths before reading the payload.
+// Borrow checked RIFF slices instead, keeping the full decoder limit for pixels.
+pub(super) fn read_metadata(bytes: &[u8], limits: DecodeLimits) -> Result<WebpMetadata<'_>, DecodeError> {
+    let mut metadata = WebpMetadata::default();
+    let limit = MAX_METADATA_BYTES.min(limits.memory_ceiling_bytes);
+    let mut remaining = limit;
+    let mut chunks = bytes.get(12..).unwrap_or_default();
+    while let Some((header, data)) = chunks.split_at_checked(8) {
+        let size = u32::from_le_bytes(header[4..].try_into().expect("RIFF chunk length")) as usize;
+        let slot = match &header[..4] {
+            b"ICCP" => Some(&mut metadata.icc),
+            b"EXIF" => Some(&mut metadata.exif),
+            b"XMP " => Some(&mut metadata.xmp),
+            _ => None,
+        };
+        if let Some(slot) = slot {
+            remaining = remaining.checked_sub(size)
+                .ok_or(DecodeError::DecoderMemoryLimit { limit })?;
+            let payload = data.get(..size).ok_or_else(|| DecodeError::Decoder("truncated WebP metadata".into()))?;
+            slot.get_or_insert(payload);
+        }
+        // RIFF pads odd-sized chunks to an even boundary.
+        chunks = data.get(size.saturating_add(size % 2)..).unwrap_or_default();
+    }
+    Ok(metadata)
+}
+
+pub(super) fn webp_error(error: DecodingError, limits: DecodeLimits) -> DecodeError {
     match error {
         DecodingError::MemoryLimitExceeded | DecodingError::ImageTooLarge => {
             DecodeError::DecoderMemoryLimit {

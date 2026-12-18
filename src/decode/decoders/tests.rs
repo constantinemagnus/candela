@@ -3998,6 +3998,38 @@ fn bmp_rle8_and_rle4_reject_premature_eof_and_unpadded_absolute_runs() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn large_generic_ftyp_requires_linear_brand_work() {
+    let dir = TestTempDir::new("linear-ftyp");
+    let path = dir.path().join("extensionless");
+    let brands = 300_000;
+    let mut payload = b"mif1\0\0\0\0".to_vec();
+    payload.extend_from_slice(&b"miaf".repeat(brands));
+    payload.extend_from_slice(b"avis");
+    std::fs::write(&path, mp4_box(*b"ftyp", &payload)).expect("write ftyp");
+    super::isobmff::BRANDS_SCANNED.set(0);
+    assert_eq!(super::probe_file_format(&path).expect("probe file"), ImageFormat::Avif);
+    let scanned = super::isobmff::BRANDS_SCANNED.get();
+    assert!((brands..=3 * brands).contains(&scanned), "{scanned} brands scanned");
+}
+
+#[cfg(unix)]
+#[test]
+fn magic_probe_rejects_special_files() {
+    let dir = TestTempDir::new("special-files");
+    let fifo = dir.path().join("pipe");
+    assert!(std::process::Command::new("mkfifo").arg(&fifo).status().expect("create FIFO").success());
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(super::is_supported_image_file(&fifo));
+    });
+    assert!(!receiver.recv_timeout(std::time::Duration::from_secs(3)).expect("probe blocked opening a FIFO"));
+    let socket = dir.path().join("socket");
+    let _listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind test socket");
+    assert!(!super::is_supported_image_file(&socket));
+    assert!(!super::is_supported_image_file(std::path::Path::new("/dev/zero")));
+}
+
+#[test]
 fn p3_l1_long_ftyp_file_and_memory_probes_agree() {
     // Build a >1,024-byte `ftyp` box with generic `mif1` major brand and `avif`
     // compatible brand placed beyond byte 2,048.

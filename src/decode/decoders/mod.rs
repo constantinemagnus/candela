@@ -81,13 +81,9 @@ pub(super) enum ImageFormat {
 
 /// Maximum number of leading header bytes inspected for non-ISOBMFF magic bytes.
 const MAGIC_PROBE_BYTES: usize = 512;
-/// Initial upper bound on `ftyp` box bytes read during header probing before
-/// escalating on a truncated box with no definitive AVIF brand.
-const MAX_FTYP_PROBE_BYTES: usize = 1_024;
-/// Upper bound on extended `ftyp` brand scanning when no `DecodeLimits` is given
-/// (e.g. `is_supported_image_file`).
+/// Shared cap for file, animation, and in-memory brand probes.
 const MAX_FTYP_EXTENDED_PROBE_BYTES: usize = crate::metadata::MAX_METADATA_BYTES;
-/// Chunk size used when extending an incomplete `ftyp` or text-prologue probe.
+/// Chunk size for text-prologue probes.
 const PROBE_READ_CHUNK_BYTES: usize = 8_192;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -374,6 +370,10 @@ fn probe_file_format(path: &Path) -> Result<ImageFormat, DecodeError> {
 /// (or extension fallback) match a supported image format.
 #[must_use]
 pub fn is_supported_image_file(path: &Path) -> bool {
+    // Opening a FIFO can block even before we get a handle to inspect.
+    if !path.is_file() {
+        return false;
+    }
     let Ok(mut file) = File::open(path) else {
         return false;
     };
@@ -400,6 +400,7 @@ fn probe_file_and_detect(
     max_ftyp_bytes: usize,
     enforce_ftyp_limit: bool,
 ) -> Result<(Vec<u8>, Option<ImageFormat>), DecodeError> {
+    let max_ftyp_bytes = max_ftyp_bytes.min(MAX_FTYP_EXTENDED_PROBE_BYTES);
     let mut header = read_exact_or_eof(file, MAGIC_PROBE_BYTES, path)?;
     let mut eof = header.len() < MAGIC_PROBE_BYTES;
     let max_prologue_bytes = pnm::MAX_HEADER_BYTES.max(svg::MAX_PROLOGUE_PROBE_BYTES);
@@ -418,13 +419,10 @@ fn probe_file_and_detect(
                                 limit: max_ftyp_bytes,
                             });
                         }
-                        break;
+                        return Ok((header, None));
                     }
-                    let next_target = if header.len() < MAX_FTYP_PROBE_BYTES {
-                        cap.min(MAX_FTYP_PROBE_BYTES)
-                    } else {
-                        header.len().saturating_add(PROBE_READ_CHUNK_BYTES).min(cap)
-                    };
+                    // Geometric growth bounds all prefix rescans to linear work.
+                    let next_target = header.len().saturating_mul(2).min(cap);
                     let extra = read_exact_or_eof(file, next_target - header.len(), path)?;
                     if extra.is_empty() {
                         eof = true;
@@ -476,7 +474,7 @@ fn declared_ftyp_size(header: &[u8]) -> Option<usize> {
             );
             Some(usize::try_from(large).unwrap_or(usize::MAX))
         } else {
-            Some(MAX_FTYP_PROBE_BYTES)
+            Some(MAGIC_PROBE_BYTES)
         }
     } else if size32 == 0 {
         Some(usize::MAX)
@@ -607,6 +605,10 @@ fn record_animatable_format(key: &ImageKey, animatable: bool) {
     let mut cache = recorded_animatable_formats()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    remember_format(&mut cache, key, animatable);
+}
+
+fn remember_format(cache: &mut VecDeque<(ImageKey, bool)>, key: &ImageKey, animatable: bool) {
     if let Some(entry) = cache.iter_mut().find(|(existing, _)| existing == key) {
         entry.1 = animatable;
         return;
@@ -617,21 +619,15 @@ fn record_animatable_format(key: &ImageKey, animatable: bool) {
     cache.push_back((key.clone(), animatable));
 }
 
-/// Returns whether a statically decoded image identified by `key` can animate,
-/// using the format already detected by [`decode_file_for_key`] (so misnamed
-/// animated files like a GIF named `.jpg` still animate while true static
-/// JPEGs/EXRs incur zero extra I/O). Falls back to [`can_path_animate`] when
-/// `key` was not decoded through `decode_file_for_key`.
+/// Skip the worker only for a known static format. A decoded image can outlive
+/// its FIFO entry, and its extension may disagree with the file contents.
 #[must_use]
-pub fn can_image_animate(key: &ImageKey, path: &Path) -> bool {
+pub fn can_image_animate(key: &ImageKey, _path: &Path) -> bool {
     let cache = recorded_animatable_formats()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(&(_, animatable)) = cache.iter().rev().find(|(existing, _)| existing == key) {
-        return animatable;
-    }
-    drop(cache);
-    can_path_animate(path)
+    cache.iter().rev().find(|(existing, _)| existing == key)
+        .is_none_or(|(_, animatable)| *animatable)
 }
 
 #[cfg(test)]
