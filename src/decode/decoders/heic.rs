@@ -151,6 +151,7 @@ pub(super) fn decode(
     };
 
     Ok(RawImage {
+        svg: None,
         width: dec_w,
         height: dec_h,
         pixels,

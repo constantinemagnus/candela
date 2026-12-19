@@ -174,6 +174,7 @@ fn decode_classic_pnm(
     )?;
 
     Ok(RawImage {
+        svg: None,
         width,
         height,
         pixels,
@@ -410,6 +411,7 @@ fn decode_pam(
     let pixels = decode_binary_samples(data, sample_count, header.depth, header.maxval)?;
 
     Ok(RawImage {
+        svg: None,
         width: header.width,
         height: header.height,
         pixels,
@@ -498,6 +500,7 @@ fn decode_pfm(
     }
 
     Ok(RawImage {
+        svg: None,
         width,
         height,
         pixels: PixelData::F32 { samples, channels },

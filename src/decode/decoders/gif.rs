@@ -81,6 +81,7 @@ pub(super) fn decode(
     blit_frame(&mut canvas, canvas_w, canvas_h, frame);
 
     Ok(RawImage {
+        svg: None,
         width: canvas_w,
         height: canvas_h,
         pixels: PixelData::U8 {

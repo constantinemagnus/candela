@@ -6,7 +6,7 @@
 //! `f32` coarse preview, normalized so `1.0` equals 203 nits reference white).
 
 use std::ops::RangeInclusive;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use exif::{In, Tag};
 use moxcms::{
@@ -708,6 +708,7 @@ pub(super) fn resolve_hdr_intensity_target(
 
 /// Format-neutral intermediate decoded image passed to [`finalize`].
 pub(super) struct RawImage<'a> {
+    pub(super) svg: Option<Arc<super::svg::SvgSource>>,
     pub(super) width: u32,
     pub(super) height: u32,
     pub(super) pixels: PixelData,
@@ -791,6 +792,13 @@ pub(super) fn validate_image_memory(
             limit,
         });
     }
+    validate_retained_bytes(retained, maximum_retained_bytes)
+}
+
+fn validate_retained_bytes(
+    retained: u64,
+    maximum_retained_bytes: Option<u64>,
+) -> Result<(), DecodeError> {
     if let Some(available) = maximum_retained_bytes
         && retained > available
     {
@@ -830,8 +838,13 @@ pub(super) fn finalize(
     rendition: &dyn Fn() -> Rendition,
 ) -> DecodeResult {
     let (out_w, out_h) = raw.orientation.oriented_dimensions(raw.width, raw.height);
-    validate_image_memory(out_w, out_h, 0, limits, maximum_retained_bytes)?;
-    let retained = estimated_memory_cost_bytes(out_w, out_h)?;
+    let tree_bytes = raw.svg.as_ref().map_or(0, |svg| svg.retained_bytes());
+    // Check prefetch against the combined retained cost below. Here the
+    // tree counts towards the working memory needed during conversion.
+    validate_image_memory(out_w, out_h, u64_from_usize(tree_bytes), limits, None)?;
+    let retained =
+        estimated_memory_cost_bytes(out_w, out_h)?.saturating_add(u64_from_usize(tree_bytes));
+    validate_retained_bytes(retained, maximum_retained_bytes)?;
     let scratch = estimated_conversion_scratch_bytes(out_w, out_h)?;
     let image_bytes = retained.saturating_add(scratch);
     let gain_map_budget =
@@ -899,7 +912,8 @@ pub(super) fn finalize(
         stats.presentation_peak(),
     );
 
-    let memory_cost_bytes = store.memory_cost_bytes();
+    let memory_cost_bytes = store.memory_cost_bytes().saturating_add(tree_bytes);
+    validate_retained_bytes(u64_from_usize(memory_cost_bytes), maximum_retained_bytes)?;
     #[expect(clippy::cast_possible_truncation)] // ToneMappingMetadata stores f32 nits.
     let tone_mapping_nits = raw.intensity_target.nits() as f32;
     let metadata = ImageMetadata {
@@ -911,10 +925,15 @@ pub(super) fn finalize(
         xmp: raw.xmp,
     };
 
+    let (width, height) = raw
+        .svg
+        .as_ref()
+        .map_or((out_w, out_h), |svg| svg.logical_dimensions());
     Ok(Arc::new(DecodedImage {
+        svg: raw.svg,
         store: Arc::new(store),
-        width: out_w,
-        height: out_h,
+        width,
+        height,
         source_dynamic_range,
         source_peak,
         histogram: stats.histogram,
@@ -1973,6 +1992,41 @@ fn premultiply(rgb: &[f32; 3], alpha: f32) -> [f32; 3] {
     }
 }
 
+pub(super) fn convert_straight_srgb_u8_rgba_row_to_canonical_rgba16f(
+    src_rgba: &[u8],
+    dst_rgba16f_bytes: &mut [u8],
+) -> Result<(), DecodeError> {
+    static LINEAR: LazyLock<[f32; 256]> = LazyLock::new(|| {
+        let mut table = [0.0; 256];
+        for code in 0..=u8::MAX {
+            table[usize::from(code)] = srgb_eotf_f32(f32::from(code) / 255.0);
+        }
+        table
+    });
+    static MATRIX: LazyLock<[[f32; 3]; 3]> = LazyLock::new(|| {
+        Primaries::BT709
+            .to_bt2020_matrix()
+            .expect("BT.709 primaries form a valid RGB basis")
+            .expect("BT.709 and BT.2020 primaries differ")
+    });
+    let (src, src_tail) = src_rgba.as_chunks::<4>();
+    let (dst, dst_tail) = dst_rgba16f_bytes.as_chunks_mut::<CANONICAL_BYTES_PER_PIXEL>();
+    if !src_tail.is_empty() || !dst_tail.is_empty() || src.len() != dst.len() {
+        return Err(profile_error("mismatched RGBA row lengths"));
+    }
+    let matrix = &*MATRIX;
+    let table = &*LINEAR;
+    for (&[r, g, b, a], pixel) in src.iter().zip(dst) {
+        let linear = [r, g, b].map(|code| table[usize::from(code)]);
+        let rgb = mat3_mul_vec3_f32(matrix, linear);
+        let packed = pack_premultiplied(&rgb, f32::from(a) / 255.0)?;
+        for (dst, bits) in pixel.as_chunks_mut::<2>().0.iter_mut().zip(packed) {
+            dst.copy_from_slice(&bits.to_le_bytes());
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn pack_premultiplied(
     rgb: &[f32; 3],
     alpha: f32,
@@ -2419,6 +2473,7 @@ impl FrameColorConverter {
     ) -> Result<Self, DecodeError> {
         let is_gray = color_channels == 1;
         let shell = RawImage {
+            svg: None,
             width: 1,
             height: 1,
             pixels: PixelData::U8 {
@@ -2904,6 +2959,7 @@ fn integer_transfer_tables_match_scalar_interleaved_rgb() {
     };
     for (pixels, primaries, transfer) in [(rgb8, 1, 13), (rgb16, 9, 16)] {
         let raw = RawImage {
+            svg: None,
             width: 256,
             height: 256,
             pixels,

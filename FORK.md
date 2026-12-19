@@ -100,7 +100,6 @@ Candela is structured to keep rebases onto upstream `andrinbr/xl-view` mechanica
   - `src/gpu/presentation.rs`
   - `src/gpu/shaders/presentation.wgsl`
   - `src/gpu/tiles.rs`
-  - `src/gpu/resampling.rs`
   - `src/gpu/mip.rs`
   - `src/gpu/upload.rs`
   - `src/ui/*`
@@ -108,6 +107,8 @@ Candela is structured to keep rebases onto upstream `andrinbr/xl-view` mechanica
   - `src/decode/gain_map.rs`
   - `deny.toml`
   - (`src/decode/coordinator.rs` carries only a single-line decoder dispatch hook.)
+- **Candela-modified upstream files:**
+  - `src/gpu/resampling.rs`
 
 ## Modification notice
 

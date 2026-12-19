@@ -198,6 +198,7 @@ fn decoder_error(error: jxl::error::Error, limits: DecodeLimits) -> DecodeError 
     }
 }
 
+#[expect(clippy::too_many_lines)] // Top-level orchestration of decode, color calibration, and metadata.
 fn decode_input(
     input: &mut impl JxlBitstreamInput,
     limits: DecodeLimits,
@@ -304,6 +305,7 @@ fn decode_input(
     )?;
     let memory_cost_bytes = calibrated.store.memory_cost_bytes();
     Ok(Arc::new(DecodedImage {
+        svg: None,
         store: Arc::new(calibrated.store),
         width,
         height,

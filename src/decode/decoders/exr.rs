@@ -87,6 +87,7 @@ pub(super) fn decode(
     let samples = read_layer_samples(bytes, layer_kind, width, height, channels, sample_count)?;
 
     Ok(RawImage {
+        svg: None,
         width,
         height,
         pixels: PixelData::F32 { samples, channels },

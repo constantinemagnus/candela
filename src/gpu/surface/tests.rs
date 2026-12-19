@@ -7,7 +7,7 @@ use xl_view::color::{
     HDR_REFERENCE_WHITE_NITS, OutputEncoding, OutputPeak, OutputTransform, SourceIntensityTarget,
     composite_linear, srgb_eotf,
 };
-use xl_view::decode::{DecodeLimits, decode_file};
+use xl_view::decode::{DecodeLimits, decode_file, decode_memory};
 
 const RENDERING_OPTIONS: RenderingOptions = RenderingOptions {
     exposure_stops: 0.0,
@@ -440,11 +440,16 @@ fn resampling_reserves_gpu_memory_before_tiles() {
         PhysicalSize::new(viewport.0, viewport.1),
     );
     let required =
-        required_resampling_gpu_bytes(viewport, view.scale(), 16_384).expect("non-1:1 view");
+        required_resampling_gpu_bytes(viewport, view.scale(), 16_384, false).expect("non-1:1 view");
     let coarse_bytes = 32 * 1024 * 1024;
     let total_bytes = coarse_bytes + required;
-    let reservation =
-        resampling_reservation(viewport, Some(view), 16_384, total_bytes - coarse_bytes);
+    let reservation = resampling_reservation(
+        viewport,
+        Some(view),
+        16_384,
+        total_bytes - coarse_bytes,
+        false,
+    );
     let reserved = reservation.bytes();
 
     assert_eq!(reservation, ResamplingReservation::Reserved(required));
@@ -454,7 +459,7 @@ fn resampling_reserves_gpu_memory_before_tiles() {
         0
     );
     assert_eq!(
-        resampling_reservation(viewport, Some(view), 16_384, required - 1),
+        resampling_reservation(viewport, Some(view), 16_384, required - 1, false),
         ResamplingReservation::Insufficient {
             required,
             available: required - 1,
@@ -475,9 +480,110 @@ fn resampling_reserves_gpu_memory_before_tiles() {
         PhysicalSize::new(viewport.0, viewport.1),
     );
     assert_eq!(
-        resampling_reservation(viewport, Some(unit_view), 16_384, u64::MAX),
+        resampling_reservation(viewport, Some(unit_view), 16_384, u64::MAX, false),
         ResamplingReservation::NotRequired
     );
+    assert_eq!(
+        resampling_reservation(viewport, Some(unit_view), 16_384, required, true),
+        ResamplingReservation::Reserved(required)
+    );
+}
+
+#[test]
+fn svg_one_to_one_uses_the_snapped_intrinsic_canvas() {
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24">
+        <rect width="24" height="24" fill="white"/>
+    </svg>"#;
+    let image = decode_memory(svg, DecodeLimits::from_memory_ceiling_mib(2)).expect("SVG");
+    let mut view = ViewTransform::fit(
+        PhysicalSize::new(image.width, image.height),
+        PhysicalSize::new(51, 49),
+    );
+    assert!(view.scale() > 2.0);
+    view.set_one_to_one();
+    assert_eq!(view.scale(), 1.0);
+    let center = view.center();
+    assert_eq!(center, PhysicalPosition::new(11.5, 11.5));
+    let mut output = Vec::new();
+    let bytes = image
+        .svg
+        .as_ref()
+        .expect("SVG source")
+        .render_viewport_rgba16f(
+            (51, 49),
+            (center.x, center.y),
+            view.scale(),
+            &mut output,
+            || false,
+        )
+        .expect("render 1:1");
+    assert_eq!(bytes, 24 * 24 * 4);
+    let opaque = |x: usize, y: usize| output[(y * 51 + x) * 8 + 7] != 0;
+    assert!(!opaque(13, 13));
+    assert!(opaque(14, 13));
+    assert!(opaque(37, 36));
+    assert!(!opaque(38, 36));
+}
+
+#[test]
+#[ignore = "requires a native GPU adapter for viewport uploads"]
+fn svg_viewport_upload_falls_back_to_coarse_and_recovers() {
+    let bytes = br#"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64">
+        <defs><pattern id="p" width="16" height="16" patternUnits="userSpaceOnUse">
+            <rect width="8" height="8" fill="red"/>
+        </pattern></defs>
+        <rect width="64" height="64" fill="url(#p)"/>
+    </svg>"#;
+    let image = decode_memory(bytes, DecodeLimits::from_memory_ceiling_mib(2)).expect("SVG");
+    let (device, queue) = request_native_test_gpu(
+        crate::gpu::native_backends(),
+        wgpu::Features::empty(),
+        "SVG resampling requires a native GPU adapter",
+    );
+    let (sender, ready) = std::sync::mpsc::channel();
+    let workers = WorkerContext {
+        device,
+        queue,
+        work_ready: Arc::new(move || {
+            let _ = sender.send(());
+        }),
+        submission_lock: Arc::new(Mutex::new(())),
+    };
+    let size = PhysicalSize::new(64, 64);
+    let mut view = ViewTransform::fit(size, size);
+    let thread = ResamplingThread::spawn(workers.clone()).expect("spawn resampling thread");
+    let (mut state, reservation) = create_image_state(
+        &workers,
+        Some(&thread),
+        (64, 64),
+        64 * 1024 * 1024,
+        &image,
+        view,
+    )
+    .expect("create SVG state");
+    assert!(state.is_svg);
+    assert!(reservation.bytes() > 0);
+    assert_eq!(state.bindings.tile_cache.tile_columns(), 0);
+    let resampler = &mut state.bindings.viewport_resampler;
+    let mut render = |view, timing| {
+        resampler.request_view(&workers.device, (64, 64), Some(view), 16_384, timing);
+        assert!(!resampler.is_active());
+        ready
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("worker completion");
+        resampler.process_completions(&workers.device);
+        resampler.is_active()
+    };
+    assert!(render(view, ResamplingTiming::Immediate));
+    view.zoom_at(PhysicalPosition::new(32.0, 32.0), 64.0);
+    assert!(!render(view, ResamplingTiming::Debounced));
+    assert_eq!(
+        state.bindings.coarse_texture.width(),
+        image.store.coarse_dimensions().0
+    );
+    view.set_one_to_one();
+    assert!(render(view, ResamplingTiming::Immediate));
+    assert_eq!(resampler.texture().width(), 64);
 }
 
 #[test]
@@ -1505,6 +1611,7 @@ fn assert_measured_linear_peak_reaches_presentation(gpu: &OffscreenTestGpu) {
     };
     let (state, _) = create_image_state(
         &workers,
+        None,
         viewport,
         64 * 1024 * 1024,
         &image,

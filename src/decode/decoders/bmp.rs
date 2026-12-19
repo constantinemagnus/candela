@@ -138,6 +138,7 @@ pub(super) fn decode(
     };
 
     Ok(RawImage {
+        svg: None,
         width: header.width,
         height: header.height,
         pixels: PixelData::U8 {
@@ -238,6 +239,7 @@ pub(super) fn decode_ico_dib(
     }
 
     Ok(RawImage {
+        svg: None,
         width: header.width,
         height: header.height,
         pixels: PixelData::U8 {

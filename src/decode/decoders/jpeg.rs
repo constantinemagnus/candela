@@ -25,6 +25,7 @@ use crate::units::{u64_from_usize, usize_from_u32};
 
 const MAX_MPF_SECONDARY_ENTRIES: usize = 32;
 
+#[expect(clippy::too_many_lines)] // Top-level orchestration of primary decode, metadata, and MPF gain map.
 pub(super) fn decode(
     bytes: &[u8],
     limits: DecodeLimits,
@@ -131,6 +132,7 @@ pub(super) fn decode(
     );
 
     Ok(RawImage {
+        svg: None,
         width,
         height,
         pixels: PixelData::U8 { samples, channels },

@@ -102,6 +102,7 @@ pub(super) fn decode(
     });
 
     Ok(RawImage {
+        svg: None,
         width: output_info.width,
         height: output_info.height,
         pixels,

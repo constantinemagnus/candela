@@ -47,9 +47,10 @@ pub use crate::color::SourceDynamicRange;
 pub use coordinator::{DecodeCompletion, DecodeCoordinator, DecodePurpose, DecodeQueueDisposition};
 pub use decoders::{
     AnimationFrame, AnimationInfo, AnimationStream, LEGACY_FALLBACK_DELAY, LoopPolicy,
-    MIN_FRAME_DELAY, SUPPORTED_EXTENSIONS, can_image_animate, can_path_animate, clamp_apng_delay,
-    clamp_gif_delay_cs, clamp_jxl_delay_ms, clamp_webp_delay_ms, decode_file, decode_memory,
-    decode_memory_with_rendition, is_supported_image_file,
+    MIN_FRAME_DELAY, SUPPORTED_EXTENSIONS, SvgSource, SvgViewportRenderError, can_image_animate,
+    can_path_animate, clamp_apng_delay, clamp_gif_delay_cs, clamp_jxl_delay_ms,
+    clamp_webp_delay_ms, decode_file, decode_memory, decode_memory_with_rendition,
+    is_supported_image_file,
 };
 
 pub const TILE_SIZE: u32 = 512;
@@ -479,6 +480,9 @@ impl std::fmt::Display for GainMapSkipReason {
 
 #[derive(Debug)]
 pub struct DecodedImage {
+    /// When present, width and height describe the SVG canvas. The store may
+    /// have a different resolution for the preview.
+    pub svg: Option<Arc<SvgSource>>,
     pub store: Arc<DecodedTileStore>,
     pub width: u32,
     pub height: u32,

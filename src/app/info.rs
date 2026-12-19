@@ -428,7 +428,7 @@ fn format_decimal(value: f64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use xl_view::decode::{DecodeLimits, decode_file};
+    use xl_view::decode::{DecodeLimits, decode_file, decode_memory};
     use xl_view::units::mib_to_bytes;
 
     use super::*;
@@ -519,6 +519,24 @@ mod tests {
             file_summary("a.jxl", BYTES_PER_GIB * 5 / 2),
             "a.jxl (2.5 GiB)"
         );
+    }
+
+    #[test]
+    fn svg_sidebar_reports_the_intrinsic_canvas() {
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="48" height="24"/>"#;
+        let image = decode_memory(svg, DecodeLimits::from_memory_ceiling_mib(64)).expect("SVG");
+        assert_eq!(image.store.dimensions(), (1024, 512));
+        let summary = LoadedImageSummary::from_decoded(
+            Path::new("icon.svg"),
+            u64_from_usize(svg.len()),
+            &image,
+            DecodeTiming::Measured(Duration::ZERO),
+        );
+        assert_eq!(summary.dimensions, (48, 24));
+        assert!(summary.sections[0].rows.contains(&InfoRow::Text(
+            "Dimensions".to_owned(),
+            dimensions_summary(48, 24)
+        )));
     }
 
     #[test]

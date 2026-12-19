@@ -28,7 +28,10 @@ use super::presentation::{
     BlurPanel, BlurPanels, ContentMode, PresentationBindings, PresentationParams,
     PresentationResources,
 };
-use super::resampling::{ViewportResampler, required_resampling_gpu_bytes};
+use super::resampling::{
+    ResamplingSource, ResamplingThread, ResamplingTiming, ViewportResampler,
+    required_resampling_gpu_bytes,
+};
 #[cfg(test)]
 use super::tiles::maximum_capacity;
 use super::tiles::{TileCache, tile_texture_extent, working_set_capacity};
@@ -197,6 +200,7 @@ impl ImageBindings {
 /// source properties, and accounting together, so none can refer to different
 /// image generations.
 struct ImageState {
+    is_svg: bool,
     bindings: ImageBindings,
     store: Arc<DecodedTileStore>,
     dimensions: (u32, u32),
@@ -290,6 +294,8 @@ pub struct GpuState {
     gpu_memory_limit_bytes: u64,
     diagnostics_pattern: bool,
     workers: WorkerContext,
+    // Every image's viewport resampler shares this thread. Only dropping it joins.
+    resampling_thread: Option<ResamplingThread>,
     selection: SurfaceSelection,
     #[cfg(target_os = "linux")]
     monitor_name: Option<String>,
@@ -436,6 +442,7 @@ pub(super) fn initialize(
         gpu_memory_limit_bytes,
         diagnostics_pattern,
         workers,
+        resampling_thread: None,
         selection,
         #[cfg(target_os = "linux")]
         monitor_name,
@@ -631,6 +638,7 @@ impl GpuState {
             );
         let (image_state, resampling_reservation) = create_image_state(
             &self.workers,
+            self.resampling_thread.as_ref(),
             (self.config.width, self.config.height),
             self.gpu_memory_limit_bytes,
             image,
@@ -665,7 +673,7 @@ impl GpuState {
         // any resampled texture too, so the "binding changed" result is not
         // needed. A format change below rebuilds it once more with the new
         // pipeline, which is cheap.
-        let _ = self.request_resampling();
+        let _ = self.request_resampling(ResamplingTiming::Immediate);
         self.rebuild_image_bind_group();
         // The new image needs fresh uniforms even when the output is unchanged.
         if !self.apply_surface_selection(
@@ -683,10 +691,29 @@ impl GpuState {
         image: &Arc<DecodedImage>,
         preserve_view: bool,
     ) -> Result<(), GpuOperationError> {
+        self.ensure_resampling_thread();
         let prepared = self.prepare_image_install(image, preserve_view)?;
         self.commit_image_install(prepared);
         self.window.request_redraw();
         Ok(())
+    }
+
+    /// Starts the shared resampling thread on first use, and again if it has
+    /// stopped, so one panic doesn't disable resampling for later images.
+    fn ensure_resampling_thread(&mut self) {
+        if self
+            .resampling_thread
+            .as_ref()
+            .is_some_and(ResamplingThread::is_running)
+        {
+            return;
+        }
+        // Dropping a stopped thread only collects its panic.
+        self.resampling_thread = ResamplingThread::spawn(self.workers.clone())
+            .inspect_err(
+                |error| tracing::warn!(%error, "viewport resampling worker is unavailable"),
+            )
+            .ok();
     }
 
     /// Computes the `(width, height)` animation upload dimensions respecting
@@ -831,27 +858,31 @@ impl GpuState {
         if let Some(image) = self.image.loaded_mut() {
             image.view_transform.set_viewport(size);
         }
-        self.request_view_work();
+        self.request_view_work(ResamplingTiming::Immediate);
         self.reconfigure("window resized")?;
         Ok(())
     }
 
     pub fn fit_view(&mut self) {
-        self.change_view(ViewTransform::set_fit);
+        self.change_view(ResamplingTiming::Immediate, ViewTransform::set_fit);
     }
 
     pub fn one_to_one(&mut self) {
-        self.change_view(ViewTransform::set_one_to_one);
+        self.change_view(ResamplingTiming::Immediate, ViewTransform::set_one_to_one);
     }
 
     /// Returns whether this zoom snapped to the fit stop.
     pub fn zoom_at(&mut self, position: winit::dpi::PhysicalPosition<f64>, factor: f64) -> bool {
-        self.change_view(|view| view.zoom_at(position, factor))
-            .unwrap_or(false)
+        self.change_view(ResamplingTiming::Debounced, |view| {
+            view.zoom_at(position, factor)
+        })
+        .unwrap_or(false)
     }
 
     pub fn pan_by(&mut self, delta_x: f64, delta_y: f64) {
-        self.change_view(|view| view.pan_by(delta_x, delta_y));
+        self.change_view(ResamplingTiming::Debounced, |view| {
+            view.pan_by(delta_x, delta_y);
+        });
     }
 
     pub fn exposure_stops(&self) -> f32 {
@@ -878,17 +909,21 @@ impl GpuState {
 
     pub fn reset_view_and_exposure(&mut self) {
         self.rendering_options.exposure_stops = 0.0;
-        self.change_view(ViewTransform::set_fit);
+        self.change_view(ResamplingTiming::Immediate, ViewTransform::set_fit);
     }
 
     /// Applies `change` to the loaded image's view, then schedules the work,
     /// uniforms, and frame that every view change needs.
-    fn change_view<T>(&mut self, change: impl FnOnce(&mut ViewTransform) -> T) -> Option<T> {
+    fn change_view<T>(
+        &mut self,
+        svg_timing: ResamplingTiming,
+        change: impl FnOnce(&mut ViewTransform) -> T,
+    ) -> Option<T> {
         let result = self
             .image
             .loaded_mut()
             .map(|image| change(&mut image.view_transform));
-        self.request_view_work();
+        self.request_view_work(svg_timing);
         self.update_params();
         self.window.request_redraw();
         result
@@ -937,7 +972,7 @@ impl GpuState {
         Ok(())
     }
 
-    fn request_view_work(&mut self) {
+    fn request_view_work(&mut self, svg_timing: ResamplingTiming) {
         if self
             .image
             .loaded()
@@ -952,7 +987,7 @@ impl GpuState {
                 .viewport_resampler
                 .set_memory_limit_bytes(resampling_gpu_bytes);
         }
-        let resampling_binding_changed = self.request_resampling();
+        let resampling_binding_changed = self.request_resampling(svg_timing);
         let tile_binding_changed = self.rebudget_tile_cache(resampling_gpu_bytes);
         if let Some(image) = self.image.loaded_mut() {
             image
@@ -965,7 +1000,7 @@ impl GpuState {
         }
     }
 
-    fn request_resampling(&mut self) -> bool {
+    fn request_resampling(&mut self, svg_timing: ResamplingTiming) -> bool {
         let Some(image) = self.image.loaded_mut() else {
             return false;
         };
@@ -974,6 +1009,11 @@ impl GpuState {
             (self.config.width, self.config.height),
             Some(image.view_transform),
             self.device.limits().max_texture_dimension_2d,
+            if image.is_svg {
+                svg_timing
+            } else {
+                ResamplingTiming::Debounced
+            },
         )
     }
 
@@ -990,6 +1030,7 @@ impl GpuState {
             Some(view_transform),
             self.device.limits().max_texture_dimension_2d,
             available_gpu_bytes,
+            image.is_svg,
         )
     }
 
@@ -999,12 +1040,14 @@ impl GpuState {
         view_transform: Option<ViewTransform>,
         maximum_texture_dimension: u32,
         available_gpu_bytes: u64,
+        allow_unit_scale: bool,
     ) -> u64 {
         let reservation = resampling_reservation(
             viewport_dimensions,
             view_transform,
             maximum_texture_dimension,
             available_gpu_bytes,
+            allow_unit_scale,
         );
         self.note_resampling_reservation(viewport_dimensions, reservation);
         reservation.bytes()
@@ -1047,6 +1090,9 @@ impl GpuState {
         let Some(image) = self.image.loaded_mut() else {
             return false;
         };
+        if image.is_svg {
+            return false;
+        }
         let tile_gpu_bytes = self
             .gpu_memory_limit_bytes
             .saturating_sub(image.coarse_gpu_bytes)
@@ -1501,6 +1547,7 @@ fn update_animation_logical_dimensions(
 
 fn create_image_state(
     workers: &WorkerContext,
+    resampling_thread: Option<&ResamplingThread>,
     viewport_dimensions: (u32, u32),
     gpu_memory_limit_bytes: u64,
     image: &DecodedImage,
@@ -1529,24 +1576,36 @@ fn create_image_state(
         coarse_width,
         coarse_height,
     )?;
+    let is_svg = image.svg.is_some();
     let resampling_reservation = resampling_reservation(
         viewport_dimensions,
         Some(view_transform),
         device.limits().max_texture_dimension_2d,
         gpu_memory_limit_bytes.saturating_sub(coarse_gpu_bytes),
+        is_svg,
     );
     let resampling_gpu_bytes = resampling_reservation.bytes();
-    let tile_gpu_bytes = gpu_memory_limit_bytes
-        .saturating_sub(coarse_gpu_bytes)
-        .saturating_sub(resampling_gpu_bytes);
-    let tile_cache = TileCache::active(
-        workers,
-        Arc::clone(store),
-        tile_gpu_bytes,
-        viewport_dimensions,
-    )?;
+    // Tile coordinates assume the store matches the logical canvas. SVG
+    // previews can be a different size, so only the tree supplies detail.
+    let (tile_cache, source) = if let Some(svg) = &image.svg {
+        (
+            TileCache::fallback(device),
+            ResamplingSource::Svg(Arc::clone(svg)),
+        )
+    } else {
+        let tile_gpu_bytes = gpu_memory_limit_bytes
+            .saturating_sub(coarse_gpu_bytes)
+            .saturating_sub(resampling_gpu_bytes);
+        let cache = TileCache::active(
+            workers,
+            Arc::clone(store),
+            tile_gpu_bytes,
+            viewport_dimensions,
+        )?;
+        (cache, ResamplingSource::Raster(Arc::clone(store)))
+    };
     let viewport_resampler =
-        ViewportResampler::active(workers, Arc::clone(store), resampling_gpu_bytes);
+        ViewportResampler::active(device, resampling_thread, source, resampling_gpu_bytes);
     #[expect(clippy::cast_possible_truncation)] // Validated source peaks originate as f32.
     let source_peak_nits = image.source_peak.nits() as f32;
     let base_gpu_budget_bytes = coarse_gpu_bytes.saturating_add(tile_cache.gpu_bytes());
@@ -1555,6 +1614,7 @@ fn create_image_state(
         .max(upload_staging_buffer_bytes(tile_extent, tile_extent));
     Ok((
         ImageState {
+            is_svg,
             bindings: ImageBindings {
                 coarse_texture,
                 tile_cache,
@@ -1581,9 +1641,15 @@ fn resampling_reservation(
     view_transform: Option<ViewTransform>,
     maximum_texture_dimension: u32,
     available_gpu_bytes: u64,
+    allow_unit_scale: bool,
 ) -> ResamplingReservation {
     let Some(required) = view_transform.and_then(|view| {
-        required_resampling_gpu_bytes(viewport_dimensions, view.scale(), maximum_texture_dimension)
+        required_resampling_gpu_bytes(
+            viewport_dimensions,
+            view.scale(),
+            maximum_texture_dimension,
+            allow_unit_scale,
+        )
     }) else {
         return ResamplingReservation::NotRequired;
     };

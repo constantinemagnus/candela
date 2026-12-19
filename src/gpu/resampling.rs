@@ -5,7 +5,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use wgpu::TextureFormat;
-use xl_view::decode::DecodedTileStore;
+use xl_view::decode::{DecodedTileStore, SvgSource, SvgViewportRenderError};
 use xl_view::units::{bytes_to_mib, milliseconds, u64_from_usize};
 
 mod convolution;
@@ -13,10 +13,53 @@ mod convolution;
 use self::convolution::{ResampleError, ResamplingScratch, allocate_zeroed, resample_lanczos2};
 use super::mip::rgba16f_texture_budget_bytes;
 use super::upload::TextureUploadLayout;
-use super::{WorkerContext, lock_unpoisoned};
+use super::{WorkReadyNotifier, WorkerContext, lock_unpoisoned};
 use crate::diagnostics::panic_payload_message;
 
 const RESAMPLING_DEBOUNCE: Duration = Duration::from_millis(50);
+
+#[derive(Clone, Debug)]
+pub(super) enum ResamplingSource {
+    Raster(Arc<DecodedTileStore>),
+    Svg(Arc<SvgSource>),
+}
+
+impl ResamplingSource {
+    fn render(
+        &self,
+        view: ViewportRequest,
+        scratch: &mut ResamplingScratch,
+        is_canceled: impl FnMut() -> bool,
+    ) -> Result<usize, ResampleError> {
+        match self {
+            Self::Raster(store) => resample_lanczos2(store, view, scratch, is_canceled),
+            Self::Svg(svg) => svg
+                .render_viewport_rgba16f(
+                    (view.target.width, view.target.height),
+                    (view.center_x, view.center_y),
+                    view.scale,
+                    &mut scratch.output,
+                    is_canceled,
+                )
+                .map_err(|error| match error {
+                    SvgViewportRenderError::Canceled => ResampleError::Canceled,
+                    SvgViewportRenderError::EffectBudgetExceeded(error) => {
+                        ResampleError::SoftFallback(error.to_string())
+                    }
+                    SvgViewportRenderError::Unfaithful(reason) => {
+                        ResampleError::SoftFallback(reason.to_owned())
+                    }
+                    SvgViewportRenderError::Failed(error) => ResampleError::Failed(error),
+                }),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ResamplingTiming {
+    Debounced,
+    Immediate,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct ViewportTarget {
@@ -65,15 +108,15 @@ struct ResamplingJob {
 }
 
 struct ResampledViewport {
-    job: ResamplingJob,
     texture: wgpu::Texture,
     elapsed: Duration,
     source_bytes: usize,
 }
 
-enum ResamplingWorkResult {
-    Ready(ResampledViewport),
+enum ResamplingWorkResult<T = ResampledViewport> {
+    Ready(ResamplingJob, T),
     Canceled,
+    SoftFallback(ResamplingJob, String),
     Failed(ResamplingJob, io::Error),
 }
 
@@ -81,58 +124,86 @@ enum ResamplingWorkResult {
 struct ResamplingWorkerState {
     generation: u64,
     pending: Option<ResamplingJob>,
+    // The image of the current generation's job. Replacing it always bumps
+    // the generation, so a job never renders another image's source.
+    source: Option<ResamplingSource>,
     scratch_peak_bytes: usize,
     shutdown: bool,
 }
 
-struct ResamplingWorker {
+/// The surface's one viewport resampling thread. Switching images only
+/// retargets it, so the UI never joins a slow `resvg::render`.
+pub(super) struct ResamplingThread {
     state: Arc<(Mutex<ResamplingWorkerState>, Condvar)>,
-    results: Receiver<ResamplingWorkResult>,
+    results: Arc<Mutex<Receiver<ResamplingWorkResult>>>,
     thread: Option<JoinHandle<()>>,
 }
 
-impl ResamplingWorker {
-    fn spawn(source: Arc<DecodedTileStore>, context: WorkerContext) -> Result<Self, io::Error> {
+impl ResamplingThread {
+    pub(super) fn spawn(context: WorkerContext) -> Result<Self, io::Error> {
+        let notify_ready = Arc::clone(&context.work_ready);
+        Self::spawn_with(notify_ready, move |source, job, scratch, state| {
+            resample_job(
+                source,
+                &context.device,
+                &context.queue,
+                job,
+                scratch,
+                state,
+                &context.submission_lock,
+            )
+        })
+    }
+
+    fn spawn_with(
+        notify_ready: WorkReadyNotifier,
+        process: impl FnMut(
+            &ResamplingSource,
+            ResamplingJob,
+            &mut ResamplingScratch,
+            &Arc<(Mutex<ResamplingWorkerState>, Condvar)>,
+        ) -> Result<ResampledViewport, ResampleError>
+        + Send
+        + 'static,
+    ) -> Result<Self, io::Error> {
         let state = Arc::new((Mutex::new(ResamplingWorkerState::default()), Condvar::new()));
         let worker_state = Arc::clone(&state);
         let (result_sender, results) = mpsc::channel();
         let thread = std::thread::Builder::new()
             .name("xl-view-viewport-resample".to_owned())
             .spawn(move || {
-                run_resampling_worker(&source, &context, &worker_state, &result_sender);
+                run_resampling_worker(&worker_state, &result_sender, &notify_ready, process);
             })?;
         Ok(Self {
             state,
-            results,
+            results: Arc::new(Mutex::new(results)),
             thread: Some(thread),
         })
     }
 
-    fn scratch_peak_bytes(&self) -> usize {
-        let (state, _) = self.state.as_ref();
-        lock_unpoisoned(state).scratch_peak_bytes
+    pub(super) fn is_running(&self) -> bool {
+        self.thread
+            .as_ref()
+            .is_some_and(|thread| !thread.is_finished())
     }
 
-    fn replace(&self, generation: u64, view: Option<ViewportRequest>) {
-        let (state, wake) = self.state.as_ref();
-        let mut state = lock_unpoisoned(state);
-        state.generation = generation;
-        state.pending = view.map(|view| ResamplingJob {
-            generation,
-            view,
-            deadline: Instant::now() + RESAMPLING_DEBOUNCE,
-        });
-        wake.notify_one();
+    fn attach(&self, source: ResamplingSource) -> ResamplingWorker {
+        ResamplingWorker {
+            state: Arc::clone(&self.state),
+            results: Arc::clone(&self.results),
+            source,
+        }
     }
 }
 
-impl Drop for ResamplingWorker {
+impl Drop for ResamplingThread {
     fn drop(&mut self) {
         let (state, wake) = self.state.as_ref();
         {
             let mut state = lock_unpoisoned(state);
             state.shutdown = true;
             state.pending = None;
+            state.source = None;
             state.generation = state.generation.wrapping_add(1);
             wake.notify_one();
         }
@@ -147,6 +218,57 @@ impl Drop for ResamplingWorker {
     }
 }
 
+/// One image's link to the shared `ResamplingThread`.
+struct ResamplingWorker {
+    state: Arc<(Mutex<ResamplingWorkerState>, Condvar)>,
+    results: Arc<Mutex<Receiver<ResamplingWorkResult>>>,
+    source: ResamplingSource,
+}
+
+impl ResamplingWorker {
+    fn scratch_peak_bytes(&self) -> usize {
+        let (state, _) = self.state.as_ref();
+        lock_unpoisoned(state).scratch_peak_bytes
+    }
+
+    /// Returns the request's generation. The shared thread numbers requests
+    /// from every image, so a late result for another image never matches.
+    fn replace(&self, view: Option<ViewportRequest>, timing: ResamplingTiming) -> u64 {
+        let (state, wake) = self.state.as_ref();
+        let mut state = lock_unpoisoned(state);
+        state.generation = state.generation.wrapping_add(1);
+        let generation = state.generation;
+        state.pending = view.map(|view| ResamplingJob {
+            generation,
+            view,
+            deadline: match timing {
+                ResamplingTiming::Immediate => Instant::now(),
+                ResamplingTiming::Debounced => Instant::now() + RESAMPLING_DEBOUNCE,
+            },
+        });
+        state.source = view.map(|_| self.source.clone());
+        wake.notify_one();
+        generation
+    }
+
+    /// Retires this image's request without waiting for the thread. An
+    /// in-flight render stops at its next cancellation check, and a result it
+    /// still sends fails the generation test.
+    fn release(&self, generation: u64) {
+        let (state, wake) = self.state.as_ref();
+        let mut state = lock_unpoisoned(state);
+        // A newer image may already own the thread.
+        if state.generation != generation {
+            return;
+        }
+        state.generation = state.generation.wrapping_add(1);
+        state.pending = None;
+        state.source = None;
+        state.scratch_peak_bytes = 0;
+        wake.notify_one();
+    }
+}
+
 enum ResamplerLifecycle {
     Unavailable,
     Available(AvailableResampler),
@@ -156,6 +278,12 @@ struct AvailableResampler {
     worker: ResamplingWorker,
     generation: u64,
     phase: ResamplerPhase,
+}
+
+impl Drop for AvailableResampler {
+    fn drop(&mut self) {
+        self.worker.release(self.generation);
+    }
 }
 
 enum ResamplerPhase {
@@ -193,6 +321,17 @@ impl ResamplerPhase {
 }
 
 impl ResamplerLifecycle {
+    fn attach(thread: Option<&ResamplingThread>, source: ResamplingSource) -> Self {
+        match thread {
+            Some(thread) => Self::Available(AvailableResampler {
+                worker: thread.attach(source),
+                generation: 0,
+                phase: ResamplerPhase::Inactive,
+            }),
+            None => Self::Unavailable,
+        }
+    }
+
     fn worker_available(&self) -> bool {
         matches!(self, Self::Available(_))
     }
@@ -228,14 +367,42 @@ impl ResamplerLifecycle {
         }
     }
 
-    fn replace_request(&mut self, desired: Option<ViewportRequest>) -> bool {
+    fn replace_request(
+        &mut self,
+        desired: Option<ViewportRequest>,
+        timing: ResamplingTiming,
+    ) -> bool {
         let Self::Available(available) = self else {
             return false;
         };
         let binding_changed = available.phase.replace_request(desired);
-        available.generation = available.generation.wrapping_add(1);
-        available.worker.replace(available.generation, desired);
+        available.generation = available.worker.replace(desired, timing);
         binding_changed
+    }
+
+    // Generation and phase must both match before the caller installs a texture.
+    fn accept_result<T>(&mut self, result: &ResamplingWorkResult<T>) -> bool {
+        match result {
+            ResamplingWorkResult::Ready(job, _) if self.is_current(*job) => {
+                self.mark_ready(job.view);
+            }
+            ResamplingWorkResult::SoftFallback(job, reason) if self.is_current(*job) => {
+                tracing::debug!(%reason, "SVG viewport cannot render. Keeping coarse preview");
+                self.mark_failed();
+            }
+            ResamplingWorkResult::Failed(job, error) if self.is_current(*job) => {
+                tracing::warn!(%error, "viewport resampling failed. Keeping tiles or coarse preview");
+                self.mark_failed();
+            }
+            ResamplingWorkResult::Failed(job, error) => {
+                tracing::debug!(%error, generation = job.generation, "discarding stale viewport resampling failure");
+                return false;
+            }
+            ResamplingWorkResult::Ready(..)
+            | ResamplingWorkResult::SoftFallback(..)
+            | ResamplingWorkResult::Canceled => return false,
+        }
+        true
     }
 
     fn mark_ready(&mut self, request: ViewportRequest) {
@@ -273,6 +440,7 @@ pub(super) struct ViewportResampler {
     // the fallback or the active resampled viewport.
     texture: wgpu::Texture,
     lifecycle: ResamplerLifecycle,
+    allow_unit_scale: bool,
     memory_limit_bytes: u64,
     requests: u64,
     discarded_results: u64,
@@ -286,6 +454,7 @@ impl ViewportResampler {
         Self {
             texture: create_resampled_texture(device, ViewportTarget::FALLBACK),
             lifecycle: ResamplerLifecycle::Unavailable,
+            allow_unit_scale: false,
             memory_limit_bytes,
             requests: 0,
             discarded_results: 0,
@@ -296,23 +465,14 @@ impl ViewportResampler {
     }
 
     pub(super) fn active(
-        context: &WorkerContext,
-        source: Arc<DecodedTileStore>,
+        device: &wgpu::Device,
+        thread: Option<&ResamplingThread>,
+        source: ResamplingSource,
         memory_limit_bytes: u64,
     ) -> Self {
-        let mut resampler = Self::fallback(&context.device, memory_limit_bytes);
-        match ResamplingWorker::spawn(source, context.clone()) {
-            Ok(worker) => {
-                resampler.lifecycle = ResamplerLifecycle::Available(AvailableResampler {
-                    worker,
-                    generation: 0,
-                    phase: ResamplerPhase::Inactive,
-                });
-            }
-            Err(error) => {
-                tracing::warn!(%error, "viewport resampling worker is unavailable");
-            }
-        }
+        let mut resampler = Self::fallback(device, memory_limit_bytes);
+        resampler.allow_unit_scale = matches!(source, ResamplingSource::Svg(_));
+        resampler.lifecycle = ResamplerLifecycle::attach(thread, source);
         resampler
     }
 
@@ -350,6 +510,7 @@ impl ViewportResampler {
         viewport_dimensions: (u32, u32),
         view_transform: Option<super::view::ViewTransform>,
         maximum_texture_dimension: u32,
+        timing: ResamplingTiming,
     ) -> bool {
         let desired = view_transform
             .and_then(|view| {
@@ -358,6 +519,7 @@ impl ViewportResampler {
                     view.scale(),
                     self.memory_limit_bytes,
                     maximum_texture_dimension,
+                    self.allow_unit_scale,
                 )
                 .and_then(|target| {
                     let center = view.center();
@@ -369,7 +531,7 @@ impl ViewportResampler {
             return false;
         }
 
-        let binding_changed = self.lifecycle.replace_request(desired);
+        let binding_changed = self.lifecycle.replace_request(desired, timing);
         if binding_changed {
             self.texture = create_resampled_texture(device, ViewportTarget::FALLBACK);
         }
@@ -386,7 +548,8 @@ impl ViewportResampler {
             let result = match &self.lifecycle {
                 ResamplerLifecycle::Unavailable => break,
                 ResamplerLifecycle::Available(available) => {
-                    match available.worker.results.try_recv() {
+                    let received = lock_unpoisoned(&available.worker.results).try_recv();
+                    match received {
                         Ok(result) => result,
                         Err(TryRecvError::Empty) => break,
                         Err(TryRecvError::Disconnected) => {
@@ -401,30 +564,14 @@ impl ViewportResampler {
                     }
                 }
             };
-            match result {
-                ResamplingWorkResult::Ready(ready) if self.lifecycle.is_current(ready.job) => {
-                    self.texture = ready.texture;
-                    self.lifecycle.mark_ready(ready.job.view);
-                    self.completions = self.completions.saturating_add(1);
-                    self.last_elapsed = Some(ready.elapsed);
-                    self.last_source_bytes = ready.source_bytes;
-                    binding_changed = true;
-                }
-                ResamplingWorkResult::Failed(job, error) if self.lifecycle.is_current(job) => {
-                    tracing::warn!(%error, "viewport resampling failed. Keeping tile renderer");
-                    self.lifecycle.mark_failed();
-                }
-                ResamplingWorkResult::Failed(job, error) => {
-                    tracing::debug!(
-                        %error,
-                        generation = job.generation,
-                        "discarding stale viewport resampling failure"
-                    );
-                    self.discarded_results = self.discarded_results.saturating_add(1);
-                }
-                ResamplingWorkResult::Ready(_) | ResamplingWorkResult::Canceled => {
-                    self.discarded_results = self.discarded_results.saturating_add(1);
-                }
+            if !self.lifecycle.accept_result(&result) {
+                self.discarded_results = self.discarded_results.saturating_add(1);
+            } else if let ResamplingWorkResult::Ready(_, ready) = result {
+                self.texture = ready.texture;
+                self.completions = self.completions.saturating_add(1);
+                self.last_elapsed = Some(ready.elapsed);
+                self.last_source_bytes = ready.source_bytes;
+                binding_changed = true;
             }
         }
         binding_changed
@@ -469,12 +616,13 @@ pub(super) fn resampling_target(
     scale: f64,
     memory_limit_bytes: u64,
     maximum_texture_dimension: u32,
+    allow_unit_scale: bool,
 ) -> Option<ViewportTarget> {
     if viewport_width == 0
         || viewport_height == 0
         || !scale.is_finite()
         || scale <= 0.0
-        || scale.to_bits() == 1.0_f64.to_bits()
+        || (!allow_unit_scale && scale.to_bits() == 1.0_f64.to_bits())
         || viewport_width > maximum_texture_dimension
         || viewport_height > maximum_texture_dimension
     {
@@ -494,47 +642,48 @@ pub(super) fn required_resampling_gpu_bytes(
     viewport_dimensions: (u32, u32),
     scale: f64,
     maximum_texture_dimension: u32,
+    allow_unit_scale: bool,
 ) -> Option<u64> {
     resampling_target(
         viewport_dimensions,
         scale,
         u64::MAX,
         maximum_texture_dimension,
+        allow_unit_scale,
     )
     .map(ViewportTarget::gpu_budget_bytes)
 }
 
 fn run_resampling_worker(
-    source: &DecodedTileStore,
-    context: &WorkerContext,
     state: &Arc<(Mutex<ResamplingWorkerState>, Condvar)>,
     results: &mpsc::Sender<ResamplingWorkResult>,
+    notify_ready: &WorkReadyNotifier,
+    mut process: impl FnMut(
+        &ResamplingSource,
+        ResamplingJob,
+        &mut ResamplingScratch,
+        &Arc<(Mutex<ResamplingWorkerState>, Condvar)>,
+    ) -> Result<ResampledViewport, ResampleError>,
 ) {
-    let WorkerContext {
-        device,
-        queue,
-        work_ready: notify_ready,
-        submission_lock,
-    } = context;
     while let Some(job) = next_debounced_job(state) {
-        // Scratch is intentionally job-scoped so its potentially large allocations
-        // are released before the worker returns to its idle wait.
+        // A replacement can retire the job before its source is read.
+        let Some(source) = current_source(state, job.generation) else {
+            continue;
+        };
+        // Scratch and source are intentionally job-scoped so a large buffer
+        // or an outgoing image is released before the worker goes idle.
         let mut scratch = ResamplingScratch::default();
-        let result = match resample_job(
-            source,
-            device,
-            queue,
-            job,
-            &mut scratch,
-            state,
-            submission_lock,
-        ) {
-            Ok(ready) => ResamplingWorkResult::Ready(ready),
+        let result = match process(&source, job, &mut scratch, state) {
+            Ok(ready) => ResamplingWorkResult::Ready(job, ready),
+            Err(ResampleError::SoftFallback(reason)) => {
+                ResamplingWorkResult::SoftFallback(job, reason)
+            }
             Err(ResampleError::Canceled) => ResamplingWorkResult::Canceled,
             Err(ResampleError::Failed(error)) => ResamplingWorkResult::Failed(job, error),
         };
         record_scratch_peak(state, scratch.allocated_bytes());
         drop(scratch);
+        drop(source);
         if results.send(result).is_err() {
             return;
         }
@@ -542,8 +691,20 @@ fn run_resampling_worker(
     }
 }
 
+fn current_source(
+    shared: &Arc<(Mutex<ResamplingWorkerState>, Condvar)>,
+    generation: u64,
+) -> Option<ResamplingSource> {
+    let (state, _) = shared.as_ref();
+    let state = lock_unpoisoned(state);
+    if state.shutdown || state.generation != generation {
+        return None;
+    }
+    state.source.clone()
+}
+
 fn resample_job(
-    source: &DecodedTileStore,
+    source: &ResamplingSource,
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     job: ResamplingJob,
@@ -552,9 +713,17 @@ fn resample_job(
     submission_lock: &Mutex<()>,
 ) -> Result<ResampledViewport, ResampleError> {
     let started = Instant::now();
-    let source_bytes = resample_lanczos2(source, job.view, scratch, || {
+    let source_bytes = source.render(job.view, scratch, || {
         !resampling_job_is_current(state, job.generation)
     })?;
+    if matches!(source, ResamplingSource::Svg(_)) {
+        // The pixmap overlaps output conversion, but is gone by the time
+        // upload staging is allocated. Record the two peaks separately.
+        record_scratch_peak(
+            state,
+            scratch.allocated_bytes().saturating_add(source_bytes),
+        );
+    }
     if !resampling_job_is_current(state, job.generation) {
         return Err(ResampleError::Canceled);
     }
@@ -572,7 +741,6 @@ fn resample_job(
         return Err(ResampleError::Canceled);
     }
     Ok(ResampledViewport {
-        job,
         texture,
         elapsed: started.elapsed(),
         source_bytes,
@@ -615,6 +783,9 @@ fn next_debounced_job(
         if now >= job.deadline {
             return Some(job);
         }
+        // Let the wakeup test synchronize on the worker entering this wait.
+        #[cfg(test)]
+        wake.notify_all();
         state = wake
             .wait_timeout(state, job.deadline.saturating_duration_since(now))
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -699,13 +870,29 @@ mod tests {
         }
     }
 
+    fn test_source() -> ResamplingSource {
+        use xl_view::decode::{DecodeLimits, decode_memory};
+
+        let image = decode_memory(b"P1\n1 1\n0\n", DecodeLimits::from_memory_ceiling_mib(1))
+            .expect("1x1 PBM");
+        ResamplingSource::Raster(Arc::clone(&image.store))
+    }
+
+    fn test_worker(
+        state: Arc<(Mutex<ResamplingWorkerState>, Condvar)>,
+        results: Receiver<ResamplingWorkResult>,
+    ) -> ResamplingWorker {
+        ResamplingWorker {
+            state,
+            results: Arc::new(Mutex::new(results)),
+            source: test_source(),
+        }
+    }
+
     fn available_test_lifecycle(results: Receiver<ResamplingWorkResult>) -> ResamplerLifecycle {
+        let state = Arc::new((Mutex::new(ResamplingWorkerState::default()), Condvar::new()));
         ResamplerLifecycle::Available(AvailableResampler {
-            worker: ResamplingWorker {
-                state: Arc::new((Mutex::new(ResamplingWorkerState::default()), Condvar::new())),
-                results,
-                thread: None,
-            },
+            worker: test_worker(state, results),
             generation: 0,
             phase: ResamplerPhase::Inactive,
         })
@@ -722,7 +909,7 @@ mod tests {
             deadline: Instant::now(),
         };
 
-        assert!(!lifecycle.replace_request(Some(request)));
+        assert!(!lifecycle.replace_request(Some(request), ResamplingTiming::Debounced));
         assert_eq!(lifecycle.desired(), Some(request));
         assert!(lifecycle.is_current(job));
         assert!(!lifecycle.is_active());
@@ -733,7 +920,7 @@ mod tests {
         assert!(lifecycle.is_active());
         assert_eq!(lifecycle.active_target(), Some(request.target));
 
-        assert!(lifecycle.replace_request(Some(request)));
+        assert!(lifecycle.replace_request(Some(request), ResamplingTiming::Debounced));
         assert!(!lifecycle.is_active());
         assert!(lifecycle.active_target().is_none());
         lifecycle.mark_failed();
@@ -741,7 +928,7 @@ mod tests {
         assert!(lifecycle.desired().is_none());
         assert!(lifecycle.active_target().is_none());
 
-        assert!(!lifecycle.replace_request(Some(request)));
+        assert!(!lifecycle.replace_request(Some(request), ResamplingTiming::Debounced));
         assert!(!lifecycle.is_active());
         assert!(lifecycle.active_target().is_none());
 
@@ -752,11 +939,46 @@ mod tests {
 
         let (_result_sender, results) = mpsc::channel();
         let mut lifecycle = available_test_lifecycle(results);
-        assert!(!lifecycle.replace_request(Some(request)));
+        assert!(!lifecycle.replace_request(Some(request), ResamplingTiming::Debounced));
         lifecycle.mark_ready(request);
         assert!(lifecycle.disconnect());
         assert!(!lifecycle.worker_available());
         assert!(lifecycle.active_target().is_none());
+    }
+
+    #[test]
+    fn returning_to_the_same_view_discards_stale_results_and_recovers_after_fallback() {
+        let (_sender, results) = mpsc::channel();
+        let mut lifecycle = available_test_lifecycle(results);
+        let ResamplerLifecycle::Available(available) = &lifecycle else {
+            panic!("test worker should be available");
+        };
+        let state = Arc::clone(&available.worker.state);
+        let view = centered_view((64, 64), (64, 64), 1.0);
+        let away = ViewportRequest { scale: 2.0, ..view };
+        let request = |lifecycle: &mut ResamplerLifecycle, view| {
+            lifecycle.replace_request(Some(view), ResamplingTiming::Immediate);
+            next_debounced_job(&state).expect("queued test job")
+        };
+
+        let old = request(&mut lifecycle, view);
+        let other = request(&mut lifecycle, away);
+        let current = request(&mut lifecycle, view);
+        assert_eq!(old.view, current.view);
+        assert!(!lifecycle.accept_result(&ResamplingWorkResult::Ready(old, ())));
+        let fallback =
+            |job| ResamplingWorkResult::<()>::SoftFallback(job, "over budget".to_owned());
+        assert!(!lifecycle.accept_result(&fallback(other)));
+        assert!(lifecycle.is_current(current));
+        assert!(!lifecycle.is_active());
+
+        assert!(lifecycle.accept_result(&fallback(current)));
+        assert_eq!(lifecycle.desired(), None);
+        assert!(!lifecycle.is_active());
+        assert!(lifecycle.worker_available());
+        let retry = request(&mut lifecycle, view);
+        assert!(lifecycle.accept_result(&ResamplingWorkResult::Ready(retry, ())));
+        assert_eq!(lifecycle.active_target(), Some(view.target));
     }
 
     #[test]
@@ -795,20 +1017,124 @@ mod tests {
     }
 
     #[test]
+    fn worker_deadline_tracks_request_timing() {
+        let (_sender, results) = mpsc::channel();
+        let ResamplerLifecycle::Available(available) = available_test_lifecycle(results) else {
+            panic!("test worker should be available");
+        };
+        let worker = &available.worker;
+        let request = centered_view((10, 10), (10, 10), 1.0);
+        for (timing, delay) in [
+            (ResamplingTiming::Immediate, Duration::ZERO),
+            (ResamplingTiming::Debounced, RESAMPLING_DEBOUNCE),
+        ] {
+            let before = Instant::now();
+            worker.replace(Some(request), timing);
+            let after = Instant::now();
+            let job = lock_unpoisoned(&worker.state.0)
+                .pending
+                .expect("queued job");
+            assert!((before + delay..=after + delay).contains(&job.deadline));
+        }
+    }
+
+    #[test]
+    fn svg_resampling_distinguishes_cancellation_from_effect_failure() {
+        use xl_view::decode::{DecodeLimits, decode_memory};
+
+        let bytes = br#"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64">
+            <defs><pattern id="p" width="4" height="4" patternUnits="userSpaceOnUse">
+                <rect width="4" height="4" fill="white"/>
+            </pattern></defs>
+            <rect width="64" height="64" fill="url(#p)"/>
+        </svg>"#;
+        let image = decode_memory(bytes, DecodeLimits::from_memory_ceiling_mib(2)).expect("SVG");
+        let source = ResamplingSource::Svg(Arc::clone(image.svg.as_ref().expect("SVG source")));
+        let mut scratch = ResamplingScratch::default();
+        let view = centered_view((64, 64), (64, 64), 1.0);
+        for cancel_at in [1, 2, 3, 5] {
+            let mut checks = 0;
+            let result = source.render(view, &mut scratch, || {
+                checks += 1;
+                checks == cancel_at
+            });
+            assert!(matches!(result, Err(ResampleError::Canceled)));
+        }
+        let zoom = ViewportRequest {
+            scale: 4096.0,
+            ..view
+        };
+        assert!(matches!(
+            source.render(zoom, &mut scratch, || false),
+            Err(ResampleError::SoftFallback(_))
+        ));
+        // At 0.1x the 4 px tile would vanish, so the preview stays.
+        let zoomed_out = ViewportRequest { scale: 0.1, ..view };
+        assert!(matches!(
+            source.render(zoomed_out, &mut scratch, || false),
+            Err(ResampleError::SoftFallback(_))
+        ));
+        let bytes = source
+            .render(view, &mut scratch, || false)
+            .expect("render after failure");
+        assert_eq!(bytes, 64 * 64 * 4);
+        assert_eq!(scratch.output.len(), 64 * 64 * 8);
+    }
+
+    #[test]
+    fn immediate_request_wakes_a_worker_waiting_for_debounce() {
+        let (_sender, results) = mpsc::channel();
+        let ResamplerLifecycle::Available(available) = available_test_lifecycle(results) else {
+            panic!("test worker should be available");
+        };
+        let worker = &available.worker;
+        let first = centered_view((100, 100), (20, 20), 0.5);
+        let latest = centered_view((100, 100), (30, 20), 1.0);
+        assert_eq!(worker.replace(Some(first), ResamplingTiming::Debounced), 1);
+        let (state, wake) = worker.state.as_ref();
+        let mut guard = lock_unpoisoned(state);
+        // Stretch only the old deadline so the test doesn't depend on a
+        // scheduler reliably running both threads within 50 ms.
+        guard.pending.as_mut().expect("debounced job").deadline =
+            Instant::now() + Duration::from_secs(10);
+        let shared = Arc::clone(&worker.state);
+        let (sender, received) = mpsc::channel();
+        let consumer = std::thread::spawn(move || {
+            let _ = sender.send(next_debounced_job(&shared));
+        });
+        let (guard, _) = wake
+            .wait_timeout_while(guard, Duration::from_secs(2), |state| {
+                state.pending.is_some()
+            })
+            .expect("worker lock");
+        assert!(
+            guard.pending.is_none(),
+            "worker must be waiting on the old deadline"
+        );
+        drop(guard);
+        assert_eq!(worker.replace(Some(latest), ResamplingTiming::Immediate), 2);
+        let submitted = Instant::now();
+        let job = received
+            .recv_timeout(Duration::from_secs(2))
+            .expect("replacement must wake the worker before the old deadline")
+            .expect("worker still running");
+        consumer.join().expect("worker should exit after one job");
+        assert_eq!(job.generation, 2);
+        assert_eq!(job.view, latest);
+        assert!(job.deadline <= submitted);
+    }
+
+    #[test]
     fn debounced_worker_uses_only_the_latest_request() {
         let state = Arc::new((Mutex::new(ResamplingWorkerState::default()), Condvar::new()));
         let (_result_sender, results) = mpsc::channel();
-        let worker = ResamplingWorker {
-            state: Arc::clone(&state),
-            results,
-            thread: None,
-        };
+        let worker = test_worker(Arc::clone(&state), results);
         let first = centered_view((100, 100), (20, 20), 0.5);
         let latest = centered_view((100, 100), (30, 20), 0.75);
-        worker.replace(1, Some(first));
+        worker.replace(Some(first), ResamplingTiming::Debounced);
         let consumer_state = Arc::clone(&state);
         let consumer = std::thread::spawn(move || next_debounced_job(&consumer_state));
-        worker.replace(2, Some(latest));
+        worker.replace(Some(latest), ResamplingTiming::Debounced);
 
         let job = consumer
             .join()
@@ -839,6 +1165,71 @@ mod tests {
     }
 
     #[test]
+    fn switching_images_mid_render_neither_waits_for_nor_accepts_the_outgoing_job() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let outgoing_source = test_source();
+        let ResamplingSource::Raster(outgoing_store) = outgoing_source.clone() else {
+            unreachable!("test sources are raster");
+        };
+        let (started_sender, started) = mpsc::channel();
+        let (finish_sender, finish) = mpsc::channel::<()>();
+        let outgoing_finished = Arc::new(AtomicBool::new(false));
+        let finished = Arc::clone(&outgoing_finished);
+        let thread = ResamplingThread::spawn_with(Arc::new(|| {}), move |source, _, _, _| {
+            let ResamplingSource::Raster(store) = source else {
+                unreachable!("test sources are raster");
+            };
+            let outgoing = Arc::ptr_eq(store, &outgoing_store);
+            started_sender.send(outgoing).expect("test is listening");
+            if !outgoing {
+                return Err(ResampleError::SoftFallback("incoming image".to_owned()));
+            }
+            // Stand in for a `resvg::render`, which can't observe cancellation.
+            let _ = finish.recv_timeout(Duration::from_secs(10));
+            finished.store(true, Ordering::SeqCst);
+            Err(ResampleError::Failed(io::Error::other("outgoing render")))
+        })
+        .expect("spawn resampling thread");
+        let view = centered_view((64, 64), (64, 64), 0.5);
+        let wait = Duration::from_secs(5);
+
+        let mut outgoing = ResamplerLifecycle::attach(Some(&thread), outgoing_source);
+        outgoing.replace_request(Some(view), ResamplingTiming::Immediate);
+        let (stale_generation, _) = outgoing.current_request().expect("outgoing request");
+        assert!(started.recv_timeout(wait).expect("outgoing render starts"));
+
+        // Dropping the outgoing resampler alone retires its job and source.
+        drop(outgoing);
+        assert!(!resampling_job_is_current(&thread.state, stale_generation));
+        assert!(lock_unpoisoned(&thread.state.0).source.is_none());
+        let mut incoming = ResamplerLifecycle::attach(Some(&thread), test_source());
+        incoming.replace_request(Some(view), ResamplingTiming::Immediate);
+        assert!(
+            !outgoing_finished.load(Ordering::SeqCst),
+            "switching must not wait for the outgoing render"
+        );
+
+        finish_sender.send(()).expect("outgoing render is waiting");
+        let receive = || {
+            lock_unpoisoned(&thread.results)
+                .recv_timeout(wait)
+                .expect("worker result")
+        };
+        let stale = receive();
+        assert!(matches!(
+            &stale,
+            ResamplingWorkResult::Failed(job, _) if job.generation == stale_generation
+        ));
+        assert!(!incoming.accept_result(&stale));
+        assert_eq!(incoming.desired(), Some(view));
+
+        // The same thread moves on to the incoming image.
+        assert!(!started.recv_timeout(wait).expect("incoming render starts"));
+        assert!(incoming.accept_result(&receive()));
+    }
+
+    #[test]
     #[ignore = "requires a native GPU adapter for viewport texture lifecycle"]
     fn viewport_resampler_rejects_stale_results_and_handles_failures() {
         let (device, _) = request_native_test_gpu(
@@ -854,55 +1245,60 @@ mod tests {
             winit::dpi::PhysicalSize::new(50, 50),
         );
 
-        assert!(!resampler.request_view(&device, (50, 50), Some(view), 16_384));
+        let timing = ResamplingTiming::Debounced;
+        assert!(!resampler.request_view(&device, (50, 50), Some(view), 16_384, timing));
         assert_eq!(resampler.requests, 1);
-        assert!(!resampler.request_view(&device, (50, 50), Some(view), 16_384));
+        assert!(!resampler.request_view(&device, (50, 50), Some(view), 16_384, timing));
         assert_eq!(resampler.requests, 1);
         let (current_generation, request) = resampler
             .lifecycle
             .current_request()
             .expect("the resampler should have a pending request");
         result_sender
-            .send(ResamplingWorkResult::Ready(ResampledViewport {
-                job: ResamplingJob {
+            .send(ResamplingWorkResult::Ready(
+                ResamplingJob {
                     generation: current_generation.wrapping_sub(1),
                     view: request,
                     deadline: Instant::now(),
                 },
-                texture: create_resampled_texture(&device, request.target),
-                elapsed: Duration::from_millis(1),
-                source_bytes: 4,
-            }))
-            .unwrap();
+                ResampledViewport {
+                    texture: create_resampled_texture(&device, request.target),
+                    elapsed: Duration::from_millis(1),
+                    source_bytes: 4,
+                },
+            ))
+            .expect("resampler is receiving test results");
         assert!(!resampler.process_completions(&device));
         assert_eq!(resampler.discarded_results, 1);
         assert!(!resampler.is_active());
 
         result_sender
-            .send(ResamplingWorkResult::Ready(ResampledViewport {
-                job: ResamplingJob {
+            .send(ResamplingWorkResult::Ready(
+                ResamplingJob {
                     generation: current_generation,
                     view: request,
                     deadline: Instant::now(),
                 },
-                texture: create_resampled_texture(&device, request.target),
-                elapsed: Duration::from_millis(2),
-                source_bytes: 8,
-            }))
-            .unwrap();
+                ResampledViewport {
+                    texture: create_resampled_texture(&device, request.target),
+                    elapsed: Duration::from_millis(2),
+                    source_bytes: 8,
+                },
+            ))
+            .expect("resampler is receiving test results");
         assert!(resampler.process_completions(&device));
         assert!(resampler.is_active());
         assert_eq!(resampler.completions, 1);
         assert_eq!(resampler.last_source_bytes, 8);
 
         resampler.set_memory_limit_bytes(0);
-        assert!(resampler.request_view(&device, (50, 50), Some(view), 16_384));
+        assert!(resampler.request_view(&device, (50, 50), Some(view), 16_384, timing));
         assert!(!resampler.is_active());
         assert!(resampler.lifecycle.desired().is_none());
         assert_eq!(resampler.gpu_bytes(), 0);
 
         resampler.set_memory_limit_bytes(64 * 1024 * 1024);
-        assert!(!resampler.request_view(&device, (50, 50), Some(view), 16_384));
+        assert!(!resampler.request_view(&device, (50, 50), Some(view), 16_384, timing));
         let (current_generation, request) = resampler
             .lifecycle
             .current_request()
@@ -951,7 +1347,11 @@ mod tests {
         let mut resampler = ViewportResampler::fallback(&device, 64 * 1024 * 1024);
         resampler.lifecycle = available_test_lifecycle(results);
         let request = centered_view((100, 100), (50, 50), 0.5);
-        assert!(!resampler.lifecycle.replace_request(Some(request)));
+        assert!(
+            !resampler
+                .lifecycle
+                .replace_request(Some(request), ResamplingTiming::Debounced)
+        );
         resampler.texture = create_resampled_texture(&device, request.target);
         resampler.lifecycle.mark_ready(request);
         assert!(resampler.is_active());
@@ -969,29 +1369,43 @@ mod tests {
     #[test]
     fn target_uses_the_bounded_viewport_at_every_non_unit_scale() {
         assert_eq!(
-            resampling_target((1_000, 1_000), 0.25, 64 * 1024 * 1024, 16_384),
+            resampling_target((1_000, 1_000), 1.0, 64 * 1024 * 1024, 16_384, true),
+            Some(ViewportTarget {
+                width: 1_000,
+                height: 1_000
+            })
+        );
+        assert_eq!(
+            resampling_target((1_000, 1_000), 1.0, 1024, 16_384, true),
+            None
+        );
+        assert_eq!(
+            resampling_target((1_000, 1_000), 0.25, 64 * 1024 * 1024, 16_384, false),
             Some(ViewportTarget {
                 width: 1_000,
                 height: 1_000,
             })
         );
         assert_eq!(
-            resampling_target((1_000, 1_000), 2.0, 64 * 1024 * 1024, 16_384),
+            resampling_target((1_000, 1_000), 2.0, 64 * 1024 * 1024, 16_384, false),
             Some(ViewportTarget {
                 width: 1_000,
                 height: 1_000,
             })
         );
         assert_eq!(
-            resampling_target((1_000, 1_000), 1.0, 64 * 1024 * 1024, 16_384),
+            resampling_target((1_000, 1_000), 1.0, 64 * 1024 * 1024, 16_384, false),
             None
         );
     }
 
     #[test]
     fn target_rejects_zero_oversized_and_over_budget_viewports() {
-        assert_eq!(resampling_target((0, 10), 0.5, 1024, 16_384), None);
-        assert_eq!(resampling_target((100, 10), 0.5, 1024, 16_384), None);
-        assert_eq!(resampling_target((20_000, 10), 0.5, u64::MAX, 16_384), None);
+        assert_eq!(resampling_target((0, 10), 0.5, 1024, 16_384, false), None);
+        assert_eq!(resampling_target((100, 10), 0.5, 1024, 16_384, false), None);
+        assert_eq!(
+            resampling_target((20_000, 10), 0.5, u64::MAX, 16_384, false),
+            None
+        );
     }
 }

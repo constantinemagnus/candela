@@ -7,7 +7,7 @@ use super::{ImageFormat, decode_file, decode_memory, decode_memory_with_renditio
 use crate::color::{HDR_REFERENCE_WHITE_NITS, PQ_PEAK_NITS, SourceDynamicRange, pq_oetf};
 use crate::decode::{
     DecodeError, DecodeLimits, DecodedImage, GainMapStatus, LinearUnit, MAX_FINITE_F16, Rendition,
-    SourceColorEncoding,
+    SourceColorEncoding, SvgViewportRenderError,
 };
 use crate::test_utils::{TestTempDir, fixture_path};
 
@@ -31,7 +31,8 @@ fn assert_near_f64(actual: f64, expected: f64, tolerance: f64, context: &str) {
 
 fn coarse_pixel(image: &DecodedImage, x: u32, y: u32) -> [f32; 4] {
     assert_eq!(image.store.coarse_downsample(), 1);
-    let idx = (y as usize * image.width as usize + x as usize) * 4;
+    let (width, _) = image.store.coarse_dimensions();
+    let idx = (y as usize * width as usize + x as usize) * 4;
     let slice = image.store.coarse_pixels();
     [slice[idx], slice[idx + 1], slice[idx + 2], slice[idx + 3]]
 }
@@ -1768,6 +1769,7 @@ fn apple_hdr_linear_gain_map_equation_applies_in_linear_space() {
     let gm_byte = 128_u8;
 
     let make_apple_raw = || super::pipeline::RawImage {
+        svg: None,
         width: 2,
         height: 2,
         pixels: super::pipeline::PixelData::U8 {
@@ -2230,6 +2232,7 @@ fn gain_map_hdr_base_to_lower_hdr_alternate_and_f16_clamp() {
     // 1. HDR base (base_headroom=3.0) -> lower-headroom HDR alternate (alternate_headroom=1.0):
     // `reconstructs_sdr` must be false so `hdr_source == true` and `source_peak > 203 nits`.
     let make_hdr_base = || RawImage {
+        svg: None,
         width: 1,
         height: 1,
         pixels: PixelData::F32 {
@@ -2281,6 +2284,7 @@ fn gain_map_hdr_base_to_lower_hdr_alternate_and_f16_clamp() {
 
     // 2. Extreme gain_max (30 stops) must clamp to MAX_FINITE_F16 instead of NonFiniteOutput.
     let extreme_raw = RawImage {
+        svg: None,
         width: 1,
         height: 1,
         pixels: PixelData::U8 {
@@ -2334,6 +2338,7 @@ fn gain_map_icc_linear_twin_preserves_negative_and_custom_xmp_prefix() {
         .expect("encode P3 ICC");
     let srgb_icc = ColorProfile::new_srgb().encode().expect("encode sRGB ICC");
     let wide_to_narrow_raw = RawImage {
+        svg: None,
         width: 1,
         height: 1,
         pixels: PixelData::U8 {
@@ -2409,6 +2414,7 @@ fn exif_orientations_2_3_4_5_7_place_corners_correctly() {
     // Asymmetric 3x2 grid with distinct R values per pixel:
     // row 0: [10, 20, 30], row 1: [40, 50, 60] (stored as linear f32 for exact matching).
     let make_grid = |orientation: Orientation| RawImage {
+        svg: None,
         width: 3,
         height: 2,
         pixels: PixelData::F32 {
@@ -2688,6 +2694,7 @@ fn jxr_scrgb_f32_overflow_and_non_finite_safety() {
 
     // Also verify NaN/+Inf/-Inf sanitization in the linear scRGB pipeline contract.
     let raw = super::pipeline::RawImage {
+        svg: None,
         width: 2,
         height: 1,
         pixels: super::pipeline::PixelData::F32 {
@@ -3000,6 +3007,746 @@ fn ico_selects_highest_resolution_png_and_supports_dib_with_and_mask() {
     assert_near(blue[2], 0.8956, 0.005, "ICO selected 4x4 PNG blue B");
 }
 
+fn viewport_pixel(bytes: &[u8], width: usize, x: usize, y: usize) -> [f32; 4] {
+    let offset = (y * width + x) * crate::decode::CANONICAL_BYTES_PER_PIXEL;
+    std::array::from_fn(|channel| {
+        let i = offset + channel * 2;
+        half::f16::from_le_bytes([bytes[i], bytes[i + 1]]).to_f32()
+    })
+}
+
+#[test]
+fn svg_preview_floor_respects_decode_and_prefetch_limits() {
+    let square = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"/>"#;
+    let wide = br#"<svg xmlns="http://www.w3.org/2000/svg" width="48" height="24"/>"#;
+    for (bytes, width, height) in [(square, 24, 1024), (wide, 48, 512)] {
+        let image = decode_memory(bytes, limits()).expect("decode icon");
+        assert_eq!((image.width, image.height), (width, 24));
+        assert_eq!(image.store.dimensions(), (1024, height));
+        let source = image.svg.as_ref().expect("retained SVG");
+        assert_eq!(source.logical_dimensions(), (width, 24));
+        assert_eq!(source.limits(), limits());
+        assert!(source.retained_bytes() >= bytes.len() * 2);
+        assert_eq!(
+            image.memory_cost_bytes,
+            image.store.memory_cost_bytes() + source.retained_bytes()
+        );
+    }
+
+    let tight = DecodeLimits::from_memory_ceiling_mib(1);
+    let image = decode_memory(square, tight).expect("reduce preview to fit");
+    let (w, h) = image.store.dimensions();
+    assert_eq!(w, h);
+    assert!((24..1024).contains(&w));
+    let tree_bytes =
+        crate::units::u64_from_usize(image.svg.as_ref().expect("retained tree").retained_bytes());
+    super::pipeline::validate_image_memory(
+        w,
+        h,
+        u64::from(w) * u64::from(h) * 4 + tree_bytes,
+        tight,
+        None,
+    )
+    .expect("tree, pixmap and conversion fit");
+    let xml_floor = square.len() * 2;
+    let tiny = DecodeLimits {
+        memory_ceiling_bytes: xml_floor - 1,
+    };
+    assert!(matches!(
+        decode_memory(square, tiny),
+        Err(DecodeError::OutputMemoryLimit { required, limit })
+            if required == crate::units::u64_from_usize(xml_floor) && limit == required - 1
+    ));
+    let prefetch = |budget| {
+        super::decode_non_jxl(ImageFormat::Svg, square, limits(), Some(budget), &|| {
+            Rendition::Hdr
+        })
+    };
+    let budget = 24 * 128 * 128 + tree_bytes;
+    let image = prefetch(budget).expect("reduce preview for prefetch");
+    assert_eq!(image.store.dimensions(), (128, 128));
+    assert_eq!(
+        crate::units::u64_from_usize(image.memory_cost_bytes),
+        budget
+    );
+    let smaller = prefetch(budget - 1).expect("shrink preview by one pixel per axis");
+    assert_eq!(smaller.store.dimensions(), (127, 127));
+    assert!(crate::units::u64_from_usize(smaller.memory_cost_bytes) < budget);
+    for (cap, expected) in [
+        (tree_bytes - 1, tree_bytes),
+        (tree_bytes + 23, tree_bytes + 24),
+    ] {
+        assert!(matches!(prefetch(cap),
+            Err(DecodeError::PrefetchTooLarge { required, available }) if required == expected && available == cap
+        ));
+    }
+}
+
+#[test]
+fn svg_nested_use_charges_expanded_paths_against_decode_and_prefetch_limits() {
+    use std::fmt::Write;
+
+    let mut xml = String::from(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+            width="1024" height="1"><defs><path id="p0" d="M0 0H1V1Z"/>"#,
+    );
+    for i in 1..=11 {
+        let prev = i - 1;
+        write!(
+            xml,
+            r##"<g id="p{i}"><use xlink:href="#p{prev}"/><use xlink:href="#p{prev}"/></g>"##
+        )
+        .expect("write nested use");
+    }
+    xml.push_str(r##"</defs><use xlink:href="#p11"/></svg>"##);
+    let image = decode_memory(xml.as_bytes(), limits()).expect("decode expanded SVG");
+    let retained = image.svg.as_ref().expect("retained tree").retained_bytes();
+    assert!(retained >= 2048 * size_of::<resvg::usvg::Path>());
+
+    let cap = 64 * 1024;
+    assert!(xml.len() * 2 < cap);
+    let tight = DecodeLimits {
+        memory_ceiling_bytes: cap,
+    };
+    assert!(matches!(
+        decode_memory(xml.as_bytes(), tight),
+        Err(DecodeError::DecoderMemoryLimit { limit }) if limit == cap
+    ));
+    let prefetch = super::svg::decode(
+        xml.as_bytes(),
+        limits(),
+        Some(crate::units::u64_from_usize(cap)),
+    );
+    assert!(matches!(
+        prefetch,
+        Err(DecodeError::PrefetchTooLarge { required, .. })
+            if required == crate::units::u64_from_usize(retained)
+    ));
+}
+
+#[test]
+fn svg_logical_dimensions_cap_extreme_canvases_proportionally() {
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1e9" height="5e8"/>"#;
+    let image = decode_memory(svg, DecodeLimits::from_memory_ceiling_mib(2)).expect("large SVG");
+    let source = image.svg.as_ref().expect("retained tree");
+    assert_eq!(source.intrinsic_size(), (1.0e9, 5.0e8));
+    assert_eq!(source.logical_dimensions(), (262_144, 131_072));
+    assert_eq!((image.width, image.height), source.logical_dimensions());
+    assert!(image.store.dimensions().0 <= 8192);
+}
+
+#[test]
+fn svg_viewport_aligns_fractional_canvas_and_matches_canonical_color() {
+    let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="4.4" height="2.2">
+        <rect width="2.2" height="2.2" fill="white"/>
+        <rect x="2.2" width="1.1" height="2.2" fill="#00ff00" fill-opacity="0.5"/>
+        <rect x="3.3" width="1.1" height="2.2" fill="#808080"/>
+    </svg>"##;
+    for rendition in [Rendition::Hdr, Rendition::Sdr] {
+        let image = decode_memory_with_rendition(svg, limits(), rendition).expect("decode SVG");
+        let source = image.svg.as_ref().expect("retained SVG");
+        assert_eq!(source.logical_dimensions(), (4, 2));
+        assert_eq!(source.intrinsic_size(), (4.4, 2.2));
+        let green = canonical_pixel(&image, 640, 256);
+        let gray = canonical_pixel(&image, 896, 256);
+        assert_near(green[3], 0.502, 0.001, "alpha");
+        assert_near(
+            green[1],
+            0.9195 * green[3],
+            0.001,
+            "premultiplied BT.2020 green",
+        );
+        assert_near(gray[0], 0.21586, 0.001, "linear gray");
+        let mut output = vec![255; 8 * 8 * 8];
+        // Expected rows show opaque white, half-alpha green, gray and transparent margins.
+        for (viewport, center, scale, visible_rows, row) in [
+            ((8, 8), (2.0, 1.0), 2.0, 2..6, "WWWWGGgg"), // letterboxed fit
+            ((7, 5), (1.5, 0.5), 1.0, 2..4, "..WWGg."),  // snapped 1:1
+            ((8, 4), (2.0, 1.0), 4.0, 0..4, "WWWWGGGG"), // zoom
+            ((6, 4), (3.25, 1.25), 4.0, 0..4, "GGgggg"), // pan
+        ] {
+            let bytes = source
+                .render_viewport_rgba16f(viewport, center, scale, &mut output, || false)
+                .expect("render viewport");
+            assert_eq!(bytes, row.trim_matches('.').len() * visible_rows.len() * 4);
+            let (w, h) = (viewport.0 as usize, viewport.1 as usize);
+            assert_eq!(output.len(), w * h * 8);
+            assert_eq!(row.len(), w);
+            for y in 0..h {
+                for (x, color) in row.bytes().enumerate() {
+                    let expected = match color {
+                        _ if !visible_rows.contains(&y) => [0.0; 4],
+                        b'.' => [0.0; 4],
+                        b'W' => [1.0; 4],
+                        b'G' => green,
+                        b'g' => gray,
+                        _ => unreachable!("unknown test color"),
+                    };
+                    assert_eq!(
+                        viewport_pixel(&output, w, x, y),
+                        expected,
+                        "{viewport:?} ({x}, {y})"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn svg_viewport_clips_overdraw_by_pixel_center_and_clears_reused_output() {
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2">
+        <rect x="-10" y="-10" width="20" height="20" fill="white"/>
+    </svg>"#;
+    let image = decode_memory(svg, DecodeLimits::from_memory_ceiling_mib(1)).expect("decode SVG");
+    let source = image.svg.as_ref().expect("retained tree");
+    let mut output = Vec::new();
+    let bytes = source
+        .render_viewport_rgba16f((3, 3), (1.0, 1.0), 1.0, &mut output, || false)
+        .expect("half-pixel translation");
+    assert_eq!(bytes, 16);
+    assert_eq!(viewport_pixel(&output, 3, 0, 0), [1.0; 4]);
+    assert_eq!(viewport_pixel(&output, 3, 2, 1), [0.0; 4]);
+    assert_eq!(viewport_pixel(&output, 3, 0, 2), [0.0; 4]);
+    let bytes = source
+        .render_viewport_rgba16f((3, 3), (10.0, 10.0), 1.0, &mut output, || false)
+        .expect("off screen");
+    assert_eq!(bytes, 0);
+    assert_eq!(output, [0; 72]);
+}
+
+#[test]
+fn svg_viewport_rejects_invalid_geometry_before_rendering() {
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>"#;
+    let image = decode_memory(svg, DecodeLimits::from_memory_ceiling_mib(1)).expect("decode SVG");
+    let source = image.svg.as_ref().expect("retained tree");
+    let mut output = Vec::new();
+    for (viewport, center, scale) in [
+        ((0, 1), (0.5, 0.5), 1.0),
+        ((1, 0), (0.5, 0.5), 1.0),
+        ((1, 1), (f64::NAN, 0.5), 1.0),
+        ((1, 1), (0.5, f64::INFINITY), 1.0),
+        ((1, 1), (0.5, 0.5), 0.0),
+        ((1, 1), (0.5, 0.5), f64::NAN),
+        ((1, 1), (0.5, 0.5), f64::MAX),
+        ((u32::MAX, u32::MAX), (0.5, 0.5), 1.0),
+    ] {
+        assert!(matches!(
+            source.render_viewport_rgba16f(viewport, center, scale, &mut output, || false),
+            Err(SvgViewportRenderError::Failed(_))
+        ));
+    }
+}
+
+#[test]
+fn svg_viewport_budgets_tree_and_full_output_before_allocating_pixmap() {
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128"/>"#;
+    // Output and pixmap alone fit exactly, leaving no room for the tree.
+    let tight = DecodeLimits {
+        memory_ceiling_bytes: 128 * 128 * (8 + 4),
+    };
+    let image = decode_memory(svg, tight).expect("decode smaller preview");
+    let source = image.svg.as_ref().expect("retained tree");
+    let mut output = Vec::new();
+    for (viewport, center) in [
+        ((128, 128), (64.0, 64.0)),
+        // Even an offscreen canvas needs the entire transparent output.
+        ((256, 128), (-256.0, 64.0)),
+    ] {
+        assert!(matches!(
+            source.render_viewport_rgba16f(viewport, center, 1.0, &mut output, || false),
+            Err(SvgViewportRenderError::EffectBudgetExceeded(
+                DecodeError::DecoderMemoryLimit { .. }
+            ))
+        ));
+        assert_eq!(output.capacity(), 0);
+    }
+    source
+        .render_viewport_rgba16f((127, 128), (64.0, 64.0), 1.0, &mut output, || false)
+        .expect("smaller viewport fits");
+}
+
+#[test]
+fn svg_viewport_rejects_expensive_effects_and_can_render_again() {
+    let pattern = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16">
+        <defs><pattern id="p" width="256" height="256" patternUnits="userSpaceOnUse">
+            <rect width="16" height="16" fill="red"/>
+        </pattern></defs>
+        <rect width="16" height="16" fill="url(#p)"/>
+    </svg>"#;
+    // The isolated parent spans both i32 extremes. Its nested filter must
+    // still be charged against the budget after clipping to the viewport.
+    let filter = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16">
+        <defs><filter id="f" x="-200%" y="-200%" width="500%" height="500%">
+            <feGaussianBlur stdDeviation="1"/>
+        </filter></defs>
+        <g opacity="0.9"><rect width="16" height="16" filter="url(#f)"/></g>
+    </svg>"#;
+    for bytes in [pattern.as_slice(), filter.as_slice()] {
+        let image = decode_memory(bytes, DecodeLimits::from_memory_ceiling_mib(2))
+            .expect("retry at intrinsic size");
+        assert_eq!(image.store.dimensions(), (16, 16));
+        let source = image.svg.as_ref().expect("retained tree");
+        let mut output = Vec::new();
+        let result =
+            source.render_viewport_rgba16f((128, 128), (7.0, 9.0), 1.0e9, &mut output, || false);
+        assert!(
+            matches!(result, Err(SvgViewportRenderError::EffectBudgetExceeded(_))),
+            "{result:?}"
+        );
+        assert_eq!(
+            output.capacity(),
+            0,
+            "reject before allocating viewport output"
+        );
+        source
+            .render_viewport_rgba16f((16, 16), (8.0, 8.0), 1.0, &mut output, || false)
+            .expect("recover at 1:1");
+    }
+}
+
+#[test]
+fn svg_viewport_budgets_every_link_of_mask_and_clip_path_chains() {
+    // At 1024x1024 each RGBA pixmap is 4 MiB. resvg keeps every link of a
+    // chain alive while it applies the next, and adds a 1 MiB alpha mask.
+    // Beside the 8 MiB output about 16.5 MiB remain: the canvas, the group
+    // layer and one link (13 MiB) fit, but a second link (17 MiB) doesn't.
+    let limits = DecodeLimits {
+        memory_ceiling_bytes: 49 * 512 * 1024,
+    };
+    let masks = r#"<mask id="a"><rect width="64" height="64" fill="white"/></mask>
+        <mask id="b" mask="url(#a)"><rect width="64" height="64" fill="white"/></mask>"#;
+    let clip_paths = r#"<clipPath id="a"><rect width="64" height="64"/></clipPath>
+        <clipPath id="b" clip-path="url(#a)"><rect width="64" height="64"/></clipPath>"#;
+    for (defs, property) in [(masks, "mask"), (clip_paths, "clip-path")] {
+        for (id, fits) in [("a", true), ("b", false)] {
+            let svg = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64">
+                    <defs>{defs}</defs>
+                    <rect width="64" height="64" {property}="url(#{id})"/>
+                </svg>"#
+            );
+            let image = decode_memory(svg.as_bytes(), limits).expect("decode a preview");
+            let source = image.svg.as_ref().expect("retained tree");
+            let mut output = Vec::new();
+            let result = source.render_viewport_rgba16f(
+                (1024, 1024),
+                (32.0, 32.0),
+                16.0,
+                &mut output,
+                || false,
+            );
+            if fits {
+                assert_eq!(result.expect("one link fits"), 1024 * 1024 * 4);
+            } else {
+                assert!(
+                    matches!(
+                        result,
+                        Err(SvgViewportRenderError::EffectBudgetExceeded(
+                            DecodeError::DecoderMemoryLimit { .. }
+                        ))
+                    ),
+                    "{property}: {result:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn svg_patterns_are_sized_at_their_paint_sites() {
+    // The viewBox maps the 8192-unit tile to 32 px, so filling 512x512 needs
+    // a 512 px tile, not the 131072 px one the canvas transform alone implies.
+    let svg =
+        br#"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 8192 8192">
+        <defs><pattern id="p" width="8192" height="8192" patternUnits="userSpaceOnUse">
+            <rect width="4096" height="4096" fill="white"/>
+        </pattern></defs>
+        <rect width="8192" height="8192" fill="url(#p)"/>
+    </svg>"#;
+    let image = decode_memory(svg, limits()).expect("decode SVG");
+    let source = image.svg.as_ref().expect("retained tree");
+    let mut output = Vec::new();
+    source
+        .render_viewport_rgba16f((512, 512), (16.0, 16.0), 16.0, &mut output, || false)
+        .expect("render the tile sharply");
+    for (x, y, expected) in [
+        (250, 250, [1.0; 4]),
+        (262, 250, [0.0; 4]),
+        (250, 262, [0.0; 4]),
+        (500, 500, [0.0; 4]),
+    ] {
+        assert_eq!(viewport_pixel(&output, 512, x, y), expected, "({x}, {y})");
+    }
+}
+
+#[test]
+fn svg_viewport_keeps_the_preview_when_a_pattern_tile_vanishes() {
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024">
+        <defs><pattern id="p" width="1" height="1" patternUnits="userSpaceOnUse">
+            <rect width="1" height="1" fill="white"/>
+        </pattern></defs>
+        <rect width="1024" height="1024" fill="url(#p)"/>
+    </svg>"#;
+    let image = decode_memory(svg, limits()).expect("decode with 1 px tiles");
+    let source = image.svg.as_ref().expect("retained tree");
+    let mut output = Vec::new();
+    // At 0.25x each tile rounds to zero pixels, and resvg would skip the fill.
+    let result =
+        source.render_viewport_rgba16f((256, 256), (512.0, 512.0), 0.25, &mut output, || false);
+    assert!(
+        matches!(result, Err(SvgViewportRenderError::Unfaithful(_))),
+        "{result:?}"
+    );
+    source
+        .render_viewport_rgba16f((256, 256), (128.0, 128.0), 1.0, &mut output, || false)
+        .expect("1 px tiles render");
+    assert_eq!(viewport_pixel(&output, 256, 100, 100), [1.0; 4]);
+}
+
+#[test]
+fn svg_viewport_keeps_the_preview_when_a_filter_offset_reaches_past_the_margin() {
+    // The copy lands 500 units right of its source. resvg crops filter
+    // layers two render sizes beyond the view, so a 100 px wide view at 2x
+    // loses the source, while a 1000 px wide one keeps it.
+    let offset = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="100">
+        <defs><filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="1000" height="100">
+            <feOffset dx="500"/>
+        </filter></defs>
+        <rect width="10" height="100" fill="white" filter="url(#f)"/>
+    </svg>"#;
+    let image = decode_memory(offset, limits()).expect("decode offset filter");
+    let source = image.svg.as_ref().expect("retained tree");
+    let mut output = Vec::new();
+    let result =
+        source.render_viewport_rgba16f((100, 100), (505.0, 50.0), 2.0, &mut output, || false);
+    assert!(
+        matches!(result, Err(SvgViewportRenderError::Unfaithful(_))),
+        "{result:?}"
+    );
+    source
+        .render_viewport_rgba16f((1000, 100), (500.0, 50.0), 1.0, &mut output, || false)
+        .expect("source within the margin");
+    assert_eq!(viewport_pixel(&output, 1000, 505, 50), [1.0; 4]);
+
+    // A drop shadow's layer reaches far past the crop at 64x too, but its
+    // 2-unit offset and blur stay local.
+    let shadow = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="100">
+        <defs><filter id="f">
+            <feGaussianBlur in="SourceAlpha" stdDeviation="1"/>
+            <feOffset dx="2" dy="2"/>
+            <feMerge><feMergeNode/><feMergeNode in="SourceGraphic"/></feMerge>
+        </filter></defs>
+        <rect width="1000" height="100" fill="white" filter="url(#f)"/>
+    </svg>"#;
+    let image = decode_memory(shadow, limits()).expect("decode drop shadow");
+    let source = image.svg.as_ref().expect("retained tree");
+    source
+        .render_viewport_rgba16f((100, 100), (505.0, 50.0), 64.0, &mut output, || false)
+        .expect("render the drop shadow sharply");
+    assert_eq!(viewport_pixel(&output, 100, 50, 50), [1.0; 4]);
+}
+
+#[test]
+fn svg_viewport_keeps_the_preview_when_a_tile_cell_is_filled_from_past_the_crop() {
+    // At 2x around x = 505, resvg crops the layer to x = 380..630. The tile
+    // cell at 615..625 lies inside it, but the offset fills the cell from
+    // 665..675, past the crop. The 50-unit move alone fits the margin.
+    let svg = |cell_x: i32, dx: i32| {
+        let x = cell_x - dx;
+        format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="100">
+                <defs><filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="1000" height="100">
+                    <feOffset dx="{dx}" x="{cell_x}" width="10" result="cell"/>
+                    <feTile in="cell"/>
+                </filter></defs>
+                <rect x="{x}" width="10" height="100" fill="white" filter="url(#f)"/>
+            </svg>"#
+        )
+    };
+    let mut output = Vec::new();
+
+    let image = decode_memory(svg(615, -50).as_bytes(), limits()).expect("decode tiled offset");
+    // The preview tiles the cell across the canvas, view center included.
+    assert_eq!(canonical_pixel(&image, 512, 51), [1.0; 4]);
+    let source = image.svg.as_ref().expect("retained tree");
+    let result =
+        source.render_viewport_rgba16f((100, 100), (505.0, 50.0), 2.0, &mut output, || false);
+    assert!(
+        matches!(result, Err(SvgViewportRenderError::Unfaithful(_))),
+        "{result:?}"
+    );
+
+    // A cell at 560..570, filled from 510..520, needs nothing past the crop
+    // in either direction of the move.
+    let image = decode_memory(svg(560, 50).as_bytes(), limits()).expect("decode tiled offset");
+    let source = image.svg.as_ref().expect("retained tree");
+    source
+        .render_viewport_rgba16f((100, 100), (505.0, 50.0), 2.0, &mut output, || false)
+        .expect("cell filled from inside the crop");
+    assert_eq!(viewport_pixel(&output, 100, 50, 50), [1.0; 4]);
+}
+
+#[test]
+fn svg_viewport_takes_the_farthest_of_merged_filter_branches() {
+    // At 2x the 100 px view keeps a 200 px margin. Each branch moves pixels
+    // 120 px, which fits, though the two together would not. One chain of
+    // the same moves does reach 240 px.
+    let merged = r#"<feOffset in="SourceGraphic" dx="60" result="right"/>
+        <feDropShadow in="SourceGraphic" dx="-60" dy="0" stdDeviation="0" result="left"/>
+        <feMerge>
+            <feMergeNode in="right"/><feMergeNode in="left"/><feMergeNode in="SourceGraphic"/>
+        </feMerge>"#;
+    let chained = r#"<feOffset dx="60"/><feOffset dx="60"/>
+        <feMerge><feMergeNode/><feMergeNode in="SourceGraphic"/></feMerge>"#;
+    for (primitives, fits) in [(merged, true), (chained, false)] {
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="100">
+                <defs><filter id="f">{primitives}</filter></defs>
+                <rect width="1000" height="100" fill="white" filter="url(#f)"/>
+            </svg>"#
+        );
+        let image = decode_memory(svg.as_bytes(), limits()).expect("decode filter branches");
+        let source = image.svg.as_ref().expect("retained tree");
+        let mut output = Vec::new();
+        let result =
+            source.render_viewport_rgba16f((100, 100), (505.0, 50.0), 2.0, &mut output, || false);
+        if fits {
+            result.expect("render merged branches sharply");
+            assert_eq!(viewport_pixel(&output, 100, 50, 50), [1.0; 4]);
+        } else {
+            assert!(
+                matches!(result, Err(SvgViewportRenderError::Unfaithful(_))),
+                "{result:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn svg_viewport_ignores_what_an_empty_tile_cell_lost() {
+    // The first tile's cell is filled from 665..675, past the crop at
+    // 380..630, but its own subregion is empty. filtra floods the second
+    // tile, whose cell that subregion is, transparent either way.
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="100">
+        <defs><filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="1000" height="100">
+            <feOffset dx="-50" x="615" width="10" result="cell"/>
+            <feTile in="cell" width="0" result="lost"/>
+            <feTile in="lost" result="empty"/>
+            <feMerge><feMergeNode in="empty"/><feMergeNode in="SourceGraphic"/></feMerge>
+        </filter></defs>
+        <rect width="1000" height="100" fill="white" filter="url(#f)"/>
+    </svg>"#;
+    let image = decode_memory(svg, limits()).expect("decode empty tile cell");
+    assert_eq!(canonical_pixel(&image, 512, 51), [1.0; 4]);
+    let source = image.svg.as_ref().expect("retained tree");
+    let mut output = Vec::new();
+    source
+        .render_viewport_rgba16f((100, 100), (505.0, 50.0), 2.0, &mut output, || false)
+        .expect("render past an empty tile cell sharply");
+    assert_eq!(viewport_pixel(&output, 100, 50, 50), [1.0; 4]);
+}
+
+#[test]
+fn svg_merge_limits_free_list_scans_after_wide_merge() {
+    use std::fmt::Write;
+
+    // Each flood needs its own live buffer until the merge. Each following
+    // offset scans all 256 freed buffers, even though they all fit. With
+    // 512 offsets the scans alone cost twice the entire planner budget.
+    let mut floods = String::new();
+    let mut inputs = String::new();
+    for i in 0..256 {
+        write!(floods, r#"<feFlood result="f{i}"/>"#).expect("write flood");
+        write!(inputs, r#"<feMergeNode in="f{i}"/>"#).expect("write merge input");
+    }
+    for (offsets, fits) in [(8, true), (512, false)] {
+        let chain = "<feOffset/>".repeat(offsets);
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1">
+                <filter id="f" color-interpolation-filters="sRGB">
+                    {floods}<feMerge>{inputs}</feMerge>{chain}
+                </filter>
+                <rect width="1" height="1" filter="url(#f)"/>
+            </svg>"#
+        );
+        let result = decode_memory(svg.as_bytes(), limits());
+        if fits {
+            result.expect("short chain fits the planner budget");
+        } else {
+            assert!(matches!(result, Err(DecodeError::Decoder(error))
+                if error.to_string().contains("filter planner work limit")));
+        }
+    }
+}
+
+#[test]
+fn svg_merge_budgets_sources_and_row_slices() {
+    // Repeating SourceGraphic keeps the image buffers constant. The 1x1
+    // layer and the merge destination each cost four bytes.
+    let count = 4096;
+    let inputs = r#"<feMergeNode in="SourceGraphic"/>"#.repeat(count);
+    let svg = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1">
+            <filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="1" height="1">
+                <feMerge color-interpolation-filters="sRGB">{inputs}</feMerge>
+            </filter>
+            <rect width="1" height="1" filter="url(#f)"/>
+        </svg>"#
+    );
+    // The XML floor dominates the tree estimate. Include the RGBA16F
+    // output, RGBA8 canvas, both 1x1 images and the small scratch reserve.
+    let fixed = 2 * svg.len() + 1024 * (8 + 4) + 2 * 4 + 64 * 1024;
+    // Two slices, a stride, a two-coordinate origin and four rectangle edges.
+    let per_input = 5 * size_of::<usize>() + 6 * size_of::<i32>();
+    let exact = fixed + count * per_input;
+    for (ceiling, fits) in [(exact, true), (exact - 1, false)] {
+        let limits = DecodeLimits {
+            memory_ceiling_bytes: ceiling,
+        };
+        let image = decode_memory(svg.as_bytes(), limits).expect("decode a preview");
+        let source = image.svg.as_ref().expect("retained tree");
+        let result =
+            source.render_viewport_rgba16f((1024, 1), (512.0, 0.5), 1.0, &mut Vec::new(), || false);
+        if fits {
+            result.expect("merge scratch fits exactly");
+        } else {
+            assert!(matches!(
+                result,
+                Err(SvgViewportRenderError::EffectBudgetExceeded(
+                    DecodeError::DecoderMemoryLimit { .. }
+                ))
+            ));
+        }
+    }
+}
+
+#[test]
+fn svg_viewport_budgets_filtra_buffers_across_color_spaces_and_branches() {
+    // filtra keeps nine full-size buffers for these six nodes: shadow
+    // copies, SourceAlpha, and sRGB/linearRGB conversions that branches
+    // read later. At 1024x1024 each is 4 MiB. Beside the 8 MiB output, the
+    // canvas and the filtered layer, seven (28 MiB) would fit in 47 MiB,
+    // but nine (36 MiB) don't.
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64">
+        <defs><filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="64" height="64">
+            <feDropShadow in="SourceGraphic" dx="0" dy="0" stdDeviation="0" color-interpolation-filters="linearRGB" result="r0"/>
+            <feDisplacementMap in="r0" in2="SourceAlpha" scale="0" color-interpolation-filters="linearRGB" result="r1"/>
+            <feDisplacementMap in="r0" in2="SourceAlpha" scale="0" color-interpolation-filters="linearRGB" result="r2"/>
+            <feColorMatrix in="SourceAlpha" type="saturate" values="0.5" color-interpolation-filters="sRGB" result="r3"/>
+            <feDropShadow in="r1" dx="0" dy="0" stdDeviation="0" color-interpolation-filters="sRGB" result="r4"/>
+            <feMerge color-interpolation-filters="linearRGB">
+                <feMergeNode in="r1"/><feMergeNode in="r3"/><feMergeNode in="r2"/>
+                <feMergeNode in="SourceAlpha"/><feMergeNode in="r0"/><feMergeNode in="r4"/>
+                <feMergeNode in="SourceGraphic"/>
+            </feMerge>
+        </filter></defs>
+        <rect width="64" height="64" fill="white" filter="url(#f)"/>
+    </svg>"#;
+    for (ceiling_mib, fits) in [(64, true), (47, false)] {
+        let limits = DecodeLimits {
+            memory_ceiling_bytes: ceiling_mib * 1024 * 1024,
+        };
+        let image = decode_memory(svg, limits).expect("decode a preview");
+        let source = image.svg.as_ref().expect("retained tree");
+        let mut output = Vec::new();
+        let result =
+            source.render_viewport_rgba16f((1024, 1024), (32.0, 32.0), 16.0, &mut output, || false);
+        if fits {
+            assert_eq!(result.expect("nine buffers fit"), 1024 * 1024 * 4);
+        } else {
+            assert!(
+                matches!(
+                    result,
+                    Err(SvgViewportRenderError::EffectBudgetExceeded(
+                        DecodeError::DecoderMemoryLimit { .. }
+                    ))
+                ),
+                "{ceiling_mib} MiB: {result:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn svg_fe_image_content_is_validated_where_resvg_renders_it() {
+    // resvg draws `feImage` content from the subregion's corner at 600,600
+    // and culls it only to the subregion. In the filtered layer's own
+    // coordinates the isolated group sits 600 px outside the layer.
+    let svg = |paint: &str| {
+        format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1024" height="1024">
+                <defs>
+                    <pattern id="huge" width="1" height="1" patternUnits="userSpaceOnUse" patternTransform="scale(10000)">
+                        <rect width="1" height="1" fill="white"/>
+                    </pattern>
+                    <g id="content" opacity="0.5"><rect width="100" height="100" fill="{paint}"/></g>
+                    <filter id="f" filterUnits="userSpaceOnUse" x="600" y="600" width="100" height="100">
+                        <feImage xlink:href="#content"/>
+                    </filter>
+                </defs>
+                <rect x="600" y="600" width="100" height="100" fill="black" filter="url(#f)"/>
+            </svg>"##
+        )
+    };
+    let image = decode_memory(svg("white").as_bytes(), limits()).expect("decode feImage");
+    // Half-transparent white, premultiplied.
+    for (channel, value) in canonical_pixel(&image, 650, 650).into_iter().enumerate() {
+        assert_near(
+            value,
+            0.502,
+            0.01,
+            &format!("feImage content channel {channel}"),
+        );
+    }
+    assert_eq!(canonical_pixel(&image, 50, 50), [0.0; 4]);
+
+    // The same group filled with a 10000x10000 px pattern tile (400 MB).
+    let err = decode_memory(svg("url(#huge)").as_bytes(), limits())
+        .expect_err("over-budget pattern inside feImage content rejected");
+    assert!(
+        matches!(
+            err,
+            DecodeError::DecoderMemoryLimit { .. } | DecodeError::SizeOverflow
+        ),
+        "unexpected error: {err:?}"
+    );
+}
+
+#[test]
+fn svg_pattern_tiles_round_in_f32_like_resvg() {
+    // 0.01 * 50 is 0.49999998 in f64 but 0.5 in f32, so resvg renders a
+    // 1 px outer tile, and inside it a 10000x10000 px inner tile (400 MB).
+    // At scale(49.99) both round to nothing and resvg skips the fill.
+    let svg = |scale: &str| {
+        format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024">
+                <defs>
+                    <pattern id="inner" width="1" height="1" patternUnits="userSpaceOnUse" patternTransform="scale(100)">
+                        <rect width="1" height="1" fill="white"/>
+                    </pattern>
+                    <pattern id="outer" width="0.01" height="0.01" patternUnits="userSpaceOnUse" patternTransform="scale({scale})">
+                        <rect width="0.01" height="0.01" fill="url(#inner)"/>
+                    </pattern>
+                </defs>
+                <rect width="1024" height="1024" fill="url(#outer)"/>
+            </svg>"#
+        )
+    };
+    assert_eq!(0.01_f32 * 50.0_f32, 0.5);
+    assert!(f64::from(0.01_f32) * 50.0 < 0.5);
+    let err = decode_memory(svg("50").as_bytes(), limits())
+        .expect_err("inner pattern of a 1 px outer tile rejected");
+    assert!(
+        matches!(
+            err,
+            DecodeError::DecoderMemoryLimit { .. } | DecodeError::SizeOverflow
+        ),
+        "unexpected error: {err:?}"
+    );
+    decode_memory(svg("49.99").as_bytes(), limits()).expect("collapsed outer tile is skipped");
+}
+
 #[test]
 fn svg_and_svgz_decode_straight_alpha_and_reject_zip_bombs() {
     use std::io::Write;
@@ -3016,16 +3763,21 @@ fn svg_and_svgz_decode_straight_alpha_and_reject_zip_bombs() {
     let dec_svg = decode_memory(svg.as_bytes(), limits()).expect("decode plain SVG");
     assert_eq!((dec_svg.width, dec_svg.height), (4, 4));
     assert_eq!(dec_svg.source_dynamic_range, SourceDynamicRange::Sdr);
-    let green = coarse_pixel(&dec_svg, 0, 0);
+    assert_eq!(dec_svg.store.dimensions(), (1024, 1024));
+    let (w, h) = dec_svg.store.coarse_dimensions();
+    let green = coarse_pixel(&dec_svg, w / 4, h / 2);
     assert_near(green[0], 0.3293, 0.01, "SVG green R");
     assert_near(green[1], 0.9195, 0.01, "SVG green G");
     assert_near(green[2], 0.0880, 0.01, "SVG green B");
     assert_near(green[3], 1.0, 1.0e-4, "SVG green A");
 
-    let semi = coarse_pixel(&dec_svg, 2, 0);
+    let semi = coarse_pixel(&dec_svg, w * 5 / 8, h / 2);
     assert_near(semi[0], 1.0, 0.02, "SVG straight-alpha white R");
     assert_near(semi[3], 0.502, 0.01, "SVG half-alpha A");
-    assert_eq!(coarse_pixel(&dec_svg, 3, 0), [0.0, 0.0, 0.0, 0.0]);
+    assert_eq!(
+        coarse_pixel(&dec_svg, w * 7 / 8, h / 2),
+        [0.0, 0.0, 0.0, 0.0]
+    );
 
     // Gzipped .svgz decodes identically.
     let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
@@ -3034,6 +3786,19 @@ fn svg_and_svgz_decode_straight_alpha_and_reject_zip_bombs() {
     assert_eq!(detect_format(&svgz, None), Some(ImageFormat::Svg));
     let dec_svgz = decode_memory(&svgz, limits()).expect("decode svgz");
     assert_eq!((dec_svgz.width, dec_svgz.height), (4, 4));
+    assert_eq!(dec_svgz.store.dimensions(), dec_svg.store.dimensions());
+    assert_eq!(dec_svgz.memory_cost_bytes, dec_svg.memory_cost_bytes);
+    let mut viewport = Vec::new();
+    dec_svgz
+        .svg
+        .as_ref()
+        .expect("SVGZ tree")
+        .render_viewport_rgba16f((4, 4), (2.0, 2.0), 1.0, &mut viewport, || false)
+        .expect("render SVGZ at intrinsic scale");
+    assert_eq!(
+        viewport_pixel(&viewport, 4, 2, 0),
+        canonical_pixel(&dec_svg, w * 5 / 8, h / 2)
+    );
     assert_near(
         coarse_pixel(&dec_svgz, 0, 0)[1],
         0.9195,
@@ -3059,9 +3824,11 @@ fn svg_and_svgz_decode_straight_alpha_and_reject_zip_bombs() {
     let huge_svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="20000" height="10000"><rect width="20000" height="10000" fill="#ff0000"/></svg>"##;
     let tight = DecodeLimits::from_memory_ceiling_mib(4);
     let clamped = decode_memory(huge_svg, tight).expect("huge SVG should clamp safely");
-    assert!(clamped.width < 20_000 && clamped.width >= 2);
-    assert!(clamped.height < 10_000 && clamped.height >= 1);
-    let ratio = f64::from(clamped.width) / f64::from(clamped.height);
+    assert_eq!((clamped.width, clamped.height), (20_000, 10_000));
+    let (w, h) = clamped.store.dimensions();
+    assert!((2..=8192).contains(&w) && (1..=4096).contains(&h));
+    assert!(clamped.memory_cost_bytes <= tight.memory_ceiling_bytes);
+    let ratio = f64::from(w) / f64::from(h);
     assert_near_f64(ratio, 2.0, 0.05, "clamped SVG preserves 2:1 aspect ratio");
 }
 
@@ -3320,8 +4087,8 @@ fn review_regressions_svg_resolvers_doctype_and_extreme_aspect_ratio() {
     // Extreme aspect ratio SVG (100000x1) clamps safely without panicking.
     let strip_svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="100000" height="1"><rect width="100000" height="1" fill="#ffffff"/></svg>"##;
     let dec_strip = decode_memory(strip_svg, limits()).expect("decode 100000x1 SVG");
-    assert!(dec_strip.width <= 8_192 && dec_strip.width >= 1);
-    assert_eq!(dec_strip.height, 1);
+    assert_eq!((dec_strip.width, dec_strip.height), (100_000, 1));
+    assert_eq!(dec_strip.store.dimensions(), (8192, 1));
 }
 
 #[test]

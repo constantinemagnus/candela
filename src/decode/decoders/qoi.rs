@@ -50,6 +50,7 @@ pub(super) fn decode(
     };
 
     Ok(RawImage {
+        svg: None,
         width,
         height,
         pixels: PixelData::U8 { samples, channels },

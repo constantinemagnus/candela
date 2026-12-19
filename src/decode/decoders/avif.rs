@@ -62,6 +62,7 @@ pub(super) fn decode(
     }
 }
 
+#[expect(clippy::too_many_lines)] // Top-level orchestration of color, alpha, and gain-map item decode.
 fn decode_still_container<'a>(
     container: &AvifContainer<'a>,
     bytes: &'a [u8],
@@ -167,6 +168,7 @@ fn decode_still_container<'a>(
     });
 
     Ok(RawImage {
+        svg: None,
         width,
         height,
         pixels,
@@ -259,6 +261,7 @@ fn decode_avis_first_frame<'a>(
     )?;
 
     Ok(RawImage {
+        svg: None,
         width,
         height,
         pixels,
@@ -1491,6 +1494,7 @@ mod tests {
                 .expect("interleaved");
             let decode = |pixels, orientation| {
                 let raw = RawImage {
+                    svg: None,
                     width: 256,
                     height: 256,
                     pixels,

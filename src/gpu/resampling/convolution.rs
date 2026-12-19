@@ -33,6 +33,7 @@ const MAX_COEFFICIENT_BYTES: usize = mib_to_usize_bytes(64);
 #[derive(Debug)]
 pub(super) enum ResampleError {
     Canceled,
+    SoftFallback(String),
     Failed(io::Error),
 }
 

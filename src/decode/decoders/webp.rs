@@ -60,6 +60,7 @@ pub(super) fn decode(
     let color = icc.map_or_else(ColorSpec::srgb, ColorSpec::Icc);
 
     Ok(RawImage {
+        svg: None,
         width,
         height,
         pixels: PixelData::U8 { samples, channels },

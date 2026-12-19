@@ -7,16 +7,19 @@
 //! straight-alpha sRGB for `pipeline.rs`.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::io::{self, Cursor, Read};
+use std::sync::{Arc, OnceLock};
 
 use flate2::read::MultiGzDecoder;
 use resvg::{tiny_skia, usvg};
 
 use super::pipeline::{
-    AlphaMode, ColorSpec, Orientation, PixelData, RawImage, validate_image_memory,
+    AlphaMode, ColorSpec, Orientation, PixelData, RawImage,
+    convert_straight_srgb_u8_rgba_row_to_canonical_rgba16f, validate_image_memory,
 };
 use crate::color::SourceIntensityTarget;
-use crate::decode::{DecodeError, DecodeLimits};
+use crate::decode::{CANONICAL_BYTES_PER_PIXEL, DecodeError, DecodeLimits};
 use crate::units::{u64_from_usize, usize_from_u32};
 
 /// Hard ceiling on decompressed `.svgz` XML bytes (64 MiB), further bounded by
@@ -24,10 +27,181 @@ use crate::units::{u64_from_usize, usize_from_u32};
 const MAX_SVG_XML_BYTES: usize = 64 * 1024 * 1024;
 /// Upper bound on either rasterized SVG dimension when scaling intrinsic size.
 const MAX_SVG_RASTER_DIMENSION: u32 = 8_192;
+// At 64x zoom, f32 snapping can drift by about 1–2 px in the worst case
+// near the far edge of a 262,144 px canvas.
+const MAX_SVG_LOGICAL_DIMENSION: u32 = 262_144;
+// Keep small icons sharp while the viewport worker is waiting for motion to stop.
+const INITIAL_SVG_RASTER_FLOOR: u32 = 1_024;
 /// Maximum leading XML prologue bytes scanned during SVG format probing.
 pub(super) const MAX_PROLOGUE_PROBE_BYTES: usize = 64 * 1024;
 /// Maximum nesting depth when walking `usvg` groups, patterns, masks, and filters.
 const MAX_TREE_WALK_DEPTH: usize = 64;
+/// Approximate allocator bookkeeping for one boxed tree allocation.
+const BOX_OVERHEAD_BYTES: usize = 2 * size_of::<usize>();
+/// usvg boxes six cached bounding boxes per group on its first bbox query.
+/// Rendering and effect validation make that query after the tree is measured.
+const GROUP_BBOX_CACHE_BYTES: usize =
+    6 * size_of::<OnceLock<Option<usvg::Rect>>>() + BOX_OVERHEAD_BYTES;
+/// usvg boxes four cached bounding boxes per path, which group bbox queries
+/// fill in for every child path.
+const PATH_BBOX_CACHE_BYTES: usize =
+    4 * size_of::<OnceLock<Option<usvg::Rect>>>() + BOX_OVERHEAD_BYTES;
+
+#[derive(Clone, Debug)]
+pub struct SvgSource {
+    tree: Arc<usvg::Tree>,
+    retained_tree_bytes: usize,
+    logical_dimensions: (u32, u32),
+    limits: DecodeLimits,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum SvgViewportRenderError {
+    #[error("SVG viewport render canceled")]
+    Canceled,
+    #[error("SVG viewport exceeds effect budget: {0}")]
+    EffectBudgetExceeded(#[source] DecodeError),
+    /// resvg would leave out content that the full-canvas preview shows.
+    #[error("SVG viewport would drop visible content: {0}")]
+    Unfaithful(&'static str),
+    #[error(transparent)]
+    Failed(#[from] io::Error),
+}
+
+impl SvgSource {
+    #[must_use]
+    pub fn tree(&self) -> &Arc<usvg::Tree> {
+        &self.tree
+    }
+
+    #[must_use]
+    pub const fn logical_dimensions(&self) -> (u32, u32) {
+        self.logical_dimensions
+    }
+
+    #[must_use]
+    pub fn intrinsic_size(&self) -> (f32, f32) {
+        (self.tree.size().width(), self.tree.size().height())
+    }
+
+    #[must_use]
+    pub const fn retained_bytes(&self) -> usize {
+        self.retained_tree_bytes
+    }
+
+    #[must_use]
+    pub const fn limits(&self) -> DecodeLimits {
+        self.limits
+    }
+
+    /// Writes a transparent viewport with the visible canvas in canonical RGBA16F.
+    /// Returns the number of rasterized RGBA8 source bytes.
+    ///
+    /// # Errors
+    /// Returns an error on cancellation, invalid geometry, over-budget effects,
+    /// effects that resvg would draw differently from the full canvas, or
+    /// allocation or conversion failure.
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // Pixel bounds are clamped, and tiny-skia requires f32.
+    pub fn render_viewport_rgba16f(
+        &self,
+        (viewport_w, viewport_h): (u32, u32),
+        (center_x, center_y): (f64, f64),
+        view_scale: f64,
+        output: &mut Vec<u8>,
+        mut is_canceled: impl FnMut() -> bool,
+    ) -> Result<usize, SvgViewportRenderError> {
+        let (tree_w, tree_h) = self.intrinsic_size();
+        let (tree_w, tree_h) = (f64::from(tree_w), f64::from(tree_h));
+        if viewport_w == 0
+            || viewport_h == 0
+            || !center_x.is_finite()
+            || !center_y.is_finite()
+            || [view_scale, tree_w, tree_h]
+                .iter()
+                .any(|&v| !v.is_finite() || v <= 0.0)
+        {
+            return Err(io::Error::other("invalid SVG viewport geometry").into());
+        }
+        if is_canceled() {
+            return Err(SvgViewportRenderError::Canceled);
+        }
+        let (logical_w, logical_h) = self.logical_dimensions;
+        let sx = view_scale * (f64::from(logical_w) / tree_w);
+        let sy = view_scale * (f64::from(logical_h) / tree_h);
+        let tx = f64::from(viewport_w) * 0.5 - center_x * view_scale;
+        let ty = f64::from(viewport_h) * 0.5 - center_y * view_scale;
+        // Select pixel centers inside the half-open canvas, even for artwork
+        // extending past its edges. Keep the subtraction in f64 until clipped.
+        let bound =
+            |edge: f64, extent: u32| (edge - 0.5).ceil().clamp(0.0, f64::from(extent)) as u32;
+        let left = bound(tx, viewport_w);
+        let top = bound(ty, viewport_h);
+        let right = bound(tx + f64::from(logical_w) * view_scale, viewport_w);
+        let bottom = bound(ty + f64::from(logical_h) * view_scale, viewport_h);
+        let render_w = right.saturating_sub(left);
+        let render_h = bottom.saturating_sub(top);
+
+        let (tx, ty) = ((tx - f64::from(left)) as f32, (ty - f64::from(top)) as f32);
+        let (sx, sy) = (sx as f32, sy as f32);
+        if ![sx, sy, tx, ty].iter().all(|v| v.is_finite()) || sx <= 0.0 || sy <= 0.0 {
+            return Err(io::Error::other("invalid SVG viewport transform").into());
+        }
+        let transform = tiny_skia::Transform::from_row(sx, 0.0, 0.0, sy, tx, ty);
+        let byte_len = usize_from_u32(viewport_w)
+            .checked_mul(usize_from_u32(viewport_h))
+            .and_then(|pixels| pixels.checked_mul(CANONICAL_BYTES_PER_PIXEL))
+            .ok_or_else(|| io::Error::other("SVG viewport size overflow"))?;
+        let remaining = effect_limits(self.limits, self.retained_tree_bytes, byte_len)
+            .map_err(SvgViewportRenderError::EffectBudgetExceeded)?;
+        if render_w != 0 && render_h != 0 {
+            validate_svg_effects(
+                &self.tree,
+                transform,
+                render_w,
+                render_h,
+                remaining,
+                RenderTarget::Viewport,
+            )?;
+        }
+
+        output.clear();
+        output
+            .try_reserve_exact(byte_len)
+            .map_err(io::Error::other)?;
+        output.resize(byte_len, 0);
+        if render_w == 0 || render_h == 0 {
+            return Ok(0);
+        }
+
+        if is_canceled() {
+            return Err(SvgViewportRenderError::Canceled);
+        }
+        let mut pixmap = tiny_skia::Pixmap::new(render_w, render_h)
+            .ok_or_else(|| io::Error::other("failed to allocate SVG viewport pixmap"))?;
+        resvg::render(&self.tree, transform, &mut pixmap.as_mut());
+        if is_canceled() {
+            return Err(SvgViewportRenderError::Canceled);
+        }
+        let mut samples = pixmap.take();
+        let stride = usize_from_u32(viewport_w) * CANONICAL_BYTES_PER_PIXEL;
+        let x0 = usize_from_u32(left) * CANONICAL_BYTES_PER_PIXEL;
+        let x1 = usize_from_u32(right) * CANONICAL_BYTES_PER_PIXEL;
+        let rows = samples.chunks_exact_mut(usize_from_u32(render_w) * 4);
+        for (y, row) in rows.enumerate() {
+            if y % 16 == 0 && is_canceled() {
+                return Err(SvgViewportRenderError::Canceled);
+            }
+            unpremultiply_srgb_rgba(row);
+            let offset = (usize_from_u32(top) + y) * stride;
+            convert_straight_srgb_u8_rgba_row_to_canonical_rgba16f(
+                row,
+                &mut output[offset + x0..offset + x1],
+            )
+            .map_err(io::Error::other)?;
+        }
+        Ok(samples.len())
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum SvgProbe {
@@ -174,6 +348,9 @@ pub(super) fn decode(
     maximum_retained_bytes: Option<u64>,
 ) -> Result<RawImage<'_>, DecodeError> {
     let xml = maybe_gunzip_svg(bytes, limits)?;
+    // Reject impossible budgets before parsing, including for compressed sources.
+    let xml_floor = xml.len().saturating_mul(2);
+    RasterBudget::new(limits, maximum_retained_bytes, xml_floor)?;
 
     // Disable filesystem and inline `data:` image resolution so untrusted SVGs
     // cannot read local files (e.g. `/dev/zero`), trigger recursive sub-SVG
@@ -187,6 +364,9 @@ pub(super) fn decode(
     let tree = usvg::Tree::from_data(xml.as_ref(), &usvg::Options::default(), &resolvers)
         .map_err(|error| DecodeError::Decoder(Box::new(error)))?;
 
+    drop(xml);
+    let retained_tree_bytes = TreeEstimate::measure(&tree, limits)?.max(xml_floor);
+    let budget = RasterBudget::new(limits, maximum_retained_bytes, retained_tree_bytes)?;
     let size = tree.size();
     let src_w = f64::from(size.width());
     let src_h = f64::from(size.height());
@@ -194,15 +374,28 @@ pub(super) fn decode(
         return Err(invalid_svg("SVG document has invalid dimensions"));
     }
 
-    let (raster_w, raster_h) =
-        clamp_raster_dimensions(src_w, src_h, limits, maximum_retained_bytes)?;
-
-    #[expect(clippy::cast_precision_loss)] // SVG transform scale in f32.
-    let transform = tiny_skia::Transform::from_scale(
-        raster_w as f32 / size.width(),
-        raster_h as f32 / size.height(),
-    );
-    validate_svg_effects(&tree, transform, raster_w, raster_h, limits)?;
+    let logical_dimensions = logical_dimensions(src_w, src_h);
+    // Preview conversion starts after rendering has released its effect buffers.
+    let effect_limits = effect_limits(limits, retained_tree_bytes, 0)?;
+    let (mut raster_w, mut raster_h) = clamp_raster_dimensions(src_w, src_h, &budget)?;
+    #[expect(clippy::cast_precision_loss)] // Raster dimensions are bounded by 8192.
+    let scale = |w: u32, h: u32| {
+        tiny_skia::Transform::from_scale(w as f32 / size.width(), h as f32 / size.height())
+    };
+    let mut transform = scale(raster_w, raster_h);
+    let canvas = RenderTarget::Canvas;
+    if let Err(error) =
+        validate_svg_effects(&tree, transform, raster_w, raster_h, effect_limits, canvas)
+    {
+        if raster_w <= logical_dimensions.0 && raster_h <= logical_dimensions.1 {
+            return Err(error.into());
+        }
+        // Upscaling can put a pattern or filter over budget even when the
+        // original fits. Retry once without enlarging the canvas.
+        (raster_w, raster_h) = fit_raster_to_memory(src_w, src_h, 1.0, &budget)?;
+        transform = scale(raster_w, raster_h);
+        validate_svg_effects(&tree, transform, raster_w, raster_h, effect_limits, canvas)?;
+    }
 
     let mut pixmap = tiny_skia::Pixmap::new(raster_w, raster_h)
         .ok_or_else(|| invalid_svg("failed to allocate SVG raster pixmap"))?;
@@ -213,7 +406,14 @@ pub(super) fn decode(
     let mut samples = pixmap.take();
     unpremultiply_srgb_rgba(&mut samples);
 
+    let svg_source = SvgSource {
+        tree: Arc::new(tree),
+        retained_tree_bytes,
+        logical_dimensions,
+        limits,
+    };
     Ok(RawImage {
+        svg: Some(Arc::new(svg_source)),
         width: raster_w,
         height: raster_h,
         pixels: PixelData::U8 {
@@ -264,18 +464,216 @@ fn maybe_gunzip_svg(bytes: &[u8], limits: DecodeLimits) -> Result<Cow<'_, [u8]>,
     }
 }
 
+struct TreeEstimate {
+    bytes: usize,
+    limit: usize,
+    seen: HashSet<*const ()>,
+}
+
+impl TreeEstimate {
+    fn measure(tree: &usvg::Tree, limits: DecodeLimits) -> Result<usize, DecodeError> {
+        let mut estimate = Self {
+            bytes: 0,
+            limit: limits.memory_ceiling_bytes,
+            seen: HashSet::new(),
+        };
+        estimate.charge(size_of_val(tree))?;
+        estimate.group(tree.root(), 0)?;
+        Ok(estimate.bytes)
+    }
+
+    fn charge(&mut self, bytes: usize) -> Result<(), DecodeError> {
+        self.bytes = self.bytes.saturating_add(bytes);
+        if self.bytes > self.limit {
+            return Err(DecodeError::DecoderMemoryLimit { limit: self.limit });
+        }
+        Ok(())
+    }
+
+    // Expanded <use> nodes own their boxes, but may share Arc-backed data.
+    fn first_reference<T>(&mut self, value: &T) -> Result<bool, DecodeError> {
+        let fresh = self.seen.insert(std::ptr::from_ref(value).cast());
+        if fresh {
+            self.charge(size_of::<T>() + 2 * size_of::<usize>())?;
+        }
+        Ok(fresh)
+    }
+
+    // Root groups are inline in their owners. Charge only their buffers and
+    // the bbox cache here.
+    fn group(&mut self, group: &usvg::Group, depth: usize) -> Result<(), DecodeError> {
+        if depth > MAX_TREE_WALK_DEPTH {
+            return Err(invalid_svg("SVG nesting depth exceeds limit"));
+        }
+        self.charge(GROUP_BBOX_CACHE_BYTES)?;
+        self.charge(size_of_val(group.children()))?;
+        self.charge(size_of_val(group.filters()))?;
+        let mut clip = group.clip_path();
+        while let Some(path) = clip {
+            if !self.first_reference(path)? {
+                break;
+            }
+            self.group(path.root(), depth + 1)?;
+            clip = path.clip_path();
+        }
+        let mut mask = group.mask();
+        while let Some(layer) = mask {
+            if !self.first_reference(layer)? {
+                break;
+            }
+            self.group(layer.root(), depth + 1)?;
+            mask = layer.mask();
+        }
+        for filter in group.filters() {
+            if !self.first_reference(filter.as_ref())? {
+                continue;
+            }
+            self.charge(size_of_val(filter.nodes()))?;
+            for node in filter.nodes() {
+                self.charge(size_of_val(node.inputs.as_slice()))?;
+                if let usvg::filtra_types::Primitive::Image(root) = &node.primitive {
+                    self.group(root, depth + 1)?;
+                }
+            }
+        }
+        for node in group.children() {
+            self.charge(node.id().len())?;
+            match node {
+                usvg::Node::Group(child) => {
+                    self.charge(size_of::<usvg::Group>())?;
+                    self.group(child, depth + 1)?;
+                }
+                usvg::Node::Path(path) => {
+                    self.charge(size_of::<usvg::Path>() + PATH_BBOX_CACHE_BYTES)?;
+                    let data = path.data();
+                    if self.first_reference(data)? {
+                        self.charge(size_of_val(data.verbs()))?;
+                        self.charge(size_of_val(data.points()))?;
+                    }
+                    if let Some(fill) = path.fill() {
+                        self.paint(fill.paint(), depth + 1)?;
+                    }
+                    if let Some(stroke) = path.stroke() {
+                        self.charge(stroke.dasharray().map_or(0, size_of_val))?;
+                        self.paint(stroke.paint(), depth + 1)?;
+                    }
+                }
+                usvg::Node::Text(text) => {
+                    self.charge(size_of::<usvg::Text>())?;
+                    self.charge(size_of_val(text.dx()))?;
+                    self.charge(size_of_val(text.dy()))?;
+                    self.charge(size_of_val(text.rotate()))?;
+                    self.charge(size_of_val(text.chunks()))?;
+                    for chunk in text.chunks() {
+                        self.charge(chunk.text().len())?;
+                        self.charge(size_of_val(chunk.spans()))?;
+                    }
+                    self.charge(size_of::<usvg::Group>() + BOX_OVERHEAD_BYTES)?;
+                    self.group(text.flattened(), depth + 1)?;
+                }
+                // Both image resolvers are disabled in decode().
+                usvg::Node::Image(_) => self.charge(size_of::<usvg::Image>())?,
+            }
+        }
+        Ok(())
+    }
+
+    fn paint(&mut self, paint: &usvg::Paint, depth: usize) -> Result<(), DecodeError> {
+        match paint {
+            usvg::Paint::LinearGradient(g) if self.first_reference(g.as_ref())? => {
+                self.charge(size_of_val(g.stops()))
+            }
+            usvg::Paint::RadialGradient(g) if self.first_reference(g.as_ref())? => {
+                self.charge(size_of_val(g.stops()))
+            }
+            usvg::Paint::Pattern(p) if self.first_reference(p.as_ref())? => {
+                self.group(p.root(), depth)
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+struct RasterBudget {
+    limits: DecodeLimits,
+    tree_bytes: u64,
+    maximum_store_bytes: Option<u64>,
+}
+
+impl RasterBudget {
+    fn new(
+        limits: DecodeLimits,
+        maximum_retained_bytes: Option<u64>,
+        retained_tree_bytes: usize,
+    ) -> Result<Self, DecodeError> {
+        let tree_bytes = u64_from_usize(retained_tree_bytes);
+        let limit = u64_from_usize(limits.memory_ceiling_bytes);
+        if tree_bytes > limit {
+            return Err(DecodeError::OutputMemoryLimit {
+                required: tree_bytes,
+                limit,
+            });
+        }
+        let maximum_store_bytes = match maximum_retained_bytes {
+            Some(available) => Some(available.checked_sub(tree_bytes).ok_or(
+                DecodeError::PrefetchTooLarge {
+                    required: tree_bytes,
+                    available,
+                },
+            )?),
+            None => None,
+        };
+        Ok(Self {
+            limits,
+            tree_bytes,
+            maximum_store_bytes,
+        })
+    }
+
+    fn validate(&self, width: u32, height: u32) -> Result<(), DecodeError> {
+        let extra = pixmap_bytes_u64(width, height)?
+            .checked_add(self.tree_bytes)
+            .ok_or(DecodeError::SizeOverflow)?;
+        match validate_image_memory(width, height, extra, self.limits, self.maximum_store_bytes) {
+            // Report total costs against the caller's original prefetch budget.
+            Err(DecodeError::PrefetchTooLarge {
+                required,
+                available,
+            }) => Err(DecodeError::PrefetchTooLarge {
+                required: required.saturating_add(self.tree_bytes),
+                available: available + self.tree_bytes,
+            }),
+            result => result,
+        }
+    }
+}
+
 fn clamp_raster_dimensions(
     src_w: f64,
     src_h: f64,
-    limits: DecodeLimits,
-    maximum_retained_bytes: Option<u64>,
+    budget: &RasterBudget,
 ) -> Result<(u32, u32), DecodeError> {
     let max_dim = f64::from(MAX_SVG_RASTER_DIMENSION);
-    let dim_scale = (max_dim / src_w).min(max_dim / src_h).min(1.0);
-    let mut w = rounded_dim(src_w * dim_scale);
-    let mut h = rounded_dim(src_h * dim_scale);
+    let long_edge = src_w.max(src_h);
+    let desired_long_edge = long_edge
+        .max(f64::from(INITIAL_SVG_RASTER_FLOOR))
+        .min(max_dim);
+    let dim_scale = (desired_long_edge / long_edge)
+        .min(max_dim / src_w)
+        .min(max_dim / src_h);
+    fit_raster_to_memory(src_w, src_h, dim_scale, budget)
+}
 
-    if fits_memory_limits(w, h, limits, maximum_retained_bytes) {
+fn fit_raster_to_memory(
+    src_w: f64,
+    src_h: f64,
+    dim_scale: f64,
+    budget: &RasterBudget,
+) -> Result<(u32, u32), DecodeError> {
+    let w = rounded_dim(src_w * dim_scale);
+    let h = rounded_dim(src_h * dim_scale);
+
+    if budget.validate(w, h).is_ok() {
         return Ok((w, h));
     }
 
@@ -288,7 +686,7 @@ fn clamp_raster_dimensions(
         let mid = f64::midpoint(low, high);
         let cand_w = rounded_dim(src_w * mid);
         let cand_h = rounded_dim(src_h * mid);
-        if fits_memory_limits(cand_w, cand_h, limits, maximum_retained_bytes) {
+        if budget.validate(cand_w, cand_h).is_ok() {
             best = Some((cand_w, cand_h));
             low = mid;
         } else {
@@ -296,43 +694,28 @@ fn clamp_raster_dimensions(
         }
     }
 
-    if let Some((best_w, best_h)) = best {
-        w = best_w;
-        h = best_h;
-        return Ok((w, h));
+    if let Some(dimensions) = best {
+        return Ok(dimensions);
     }
 
-    // Even 1x1 did not fit; call `validate_image_memory` to surface the exact
-    // typed limit error (`OutputMemoryLimit` or `PrefetchTooLarge`).
-    validate_image_memory(1, 1, 4, limits, maximum_retained_bytes)?;
+    // Surface the precise limit error if even the smallest preview cannot fit.
+    budget.validate(1, 1)?;
     Ok((1, 1))
 }
 
 #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-fn rounded_dim(value: f64) -> u32 {
-    value.ceil().clamp(1.0, f64::from(MAX_SVG_RASTER_DIMENSION)) as u32
+fn logical_dimensions(src_w: f64, src_h: f64) -> (u32, u32) {
+    let maximum = f64::from(MAX_SVG_LOGICAL_DIMENSION);
+    let scale = (maximum / src_w.max(src_h)).min(1.0);
+    let dimension = |value: f64| (value * scale).round().clamp(1.0, maximum) as u32;
+    (dimension(src_w), dimension(src_h))
 }
 
-fn fits_memory_limits(
-    width: u32,
-    height: u32,
-    limits: DecodeLimits,
-    maximum_retained_bytes: Option<u64>,
-) -> bool {
-    let Some(pixmap_bytes) = usize_from_u32(width)
-        .checked_mul(usize_from_u32(height))
-        .and_then(|pixels| pixels.checked_mul(4))
-    else {
-        return false;
-    };
-    validate_image_memory(
-        width,
-        height,
-        u64_from_usize(pixmap_bytes),
-        limits,
-        maximum_retained_bytes,
-    )
-    .is_ok()
+#[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn rounded_dim(value: f64) -> u32 {
+    value
+        .round()
+        .clamp(1.0, f64::from(MAX_SVG_RASTER_DIMENSION)) as u32
 }
 
 fn unpremultiply_srgb_rgba(samples: &mut [u8]) {
@@ -358,6 +741,21 @@ fn invalid_svg(message: &str) -> DecodeError {
         io::ErrorKind::InvalidData,
         message.to_owned(),
     )))
+}
+
+fn effect_limits(
+    limits: DecodeLimits,
+    tree_bytes: usize,
+    output_bytes: usize,
+) -> Result<DecodeLimits, DecodeError> {
+    let limit = limits.memory_ceiling_bytes;
+    let memory_ceiling_bytes = limit
+        .checked_sub(tree_bytes)
+        .and_then(|remaining| remaining.checked_sub(output_bytes))
+        .ok_or(DecodeError::DecoderMemoryLimit { limit })?;
+    Ok(DecodeLimits {
+        memory_ceiling_bytes,
+    })
 }
 
 struct EffectBudget {
@@ -400,22 +798,65 @@ impl EffectBudget {
     }
 }
 
+enum EffectError {
+    Budget(DecodeError),
+    /// resvg would leave out content that the full canvas shows.
+    Unfaithful(&'static str),
+}
+
+impl From<DecodeError> for EffectError {
+    fn from(error: DecodeError) -> Self {
+        Self::Budget(error)
+    }
+}
+
+impl From<EffectError> for DecodeError {
+    fn from(error: EffectError) -> Self {
+        match error {
+            EffectError::Budget(error) => error,
+            // Only viewport validation checks fidelity.
+            EffectError::Unfaithful(reason) => invalid_svg(reason),
+        }
+    }
+}
+
+impl From<EffectError> for SvgViewportRenderError {
+    fn from(error: EffectError) -> Self {
+        match error {
+            EffectError::Budget(error) => Self::EffectBudgetExceeded(error),
+            EffectError::Unfaithful(reason) => Self::Unfaithful(reason),
+        }
+    }
+}
+
+/// What a validated render draws. A viewport render must also match the full
+/// canvas, because the coarse preview can stand in for it.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum RenderTarget {
+    Canvas,
+    Viewport,
+}
+
 #[derive(Clone, Copy)]
 struct WalkContext {
     max_bbox: tiny_skia::IntRect,
     needed_bbox: tiny_skia::IntRect,
+    target: RenderTarget,
 }
 
 /// Walks the parsed `usvg::Tree` before `resvg::render` to ensure transformed
 /// pattern pixmaps, isolated group layers, clip/mask surfaces, and filter
 /// intermediate buffers fit within `DecodeLimits::memory_ceiling_bytes`.
+/// Viewport renders also reject patterns and filters that resvg would draw
+/// differently from the full canvas.
 fn validate_svg_effects(
     tree: &usvg::Tree,
     transform: tiny_skia::Transform,
     raster_w: u32,
     raster_h: u32,
     limits: DecodeLimits,
-) -> Result<(), DecodeError> {
+    target: RenderTarget,
+) -> Result<(), EffectError> {
     let base_bytes = pixmap_bytes_u64(raster_w, raster_h)?;
     let mut budget = EffectBudget::new(limits.memory_ceiling_bytes, base_bytes)?;
     let Some(needed_bbox) = tiny_skia::IntRect::from_xywh(0, 0, raster_w, raster_h) else {
@@ -424,14 +865,12 @@ fn validate_svg_effects(
     let ctx = WalkContext {
         max_bbox: max_filter_bbox(raster_w, raster_h),
         needed_bbox,
+        target,
     };
-    walk_group_children(tree.root(), ctx, transform, 0, &mut budget)?;
-    // Also validate any pattern definition in `tree.patterns()` under its own
-    // transform in case a paint server is referenced only indirectly.
-    for pattern in tree.patterns() {
-        let _ = check_pattern_dimensions(pattern, transform, &budget)?;
-    }
-    Ok(())
+    // resvg renders patterns only from paint sites, which the walk reaches
+    // with their actual transforms: paths, flattened text, masks, `feImage`,
+    // and nested patterns. usvg paints clip-path children solid black.
+    walk_group_children(tree.root(), ctx, transform, 0, &mut budget)
 }
 
 fn walk_group_children(
@@ -440,9 +879,9 @@ fn walk_group_children(
     transform: tiny_skia::Transform,
     depth: usize,
     budget: &mut EffectBudget,
-) -> Result<(), DecodeError> {
+) -> Result<(), EffectError> {
     if depth > MAX_TREE_WALK_DEPTH {
-        return Err(invalid_svg("SVG nesting depth exceeds limit"));
+        return Err(invalid_svg("SVG nesting depth exceeds limit").into());
     }
     for node in parent.children() {
         match node {
@@ -474,11 +913,18 @@ fn walk_paint(
     transform: tiny_skia::Transform,
     depth: usize,
     budget: &mut EffectBudget,
-) -> Result<(), DecodeError> {
+) -> Result<(), EffectError> {
     let usvg::Paint::Pattern(pattern) = paint else {
         return Ok(());
     };
     let Some((pw, ph, pat_bytes)) = check_pattern_dimensions(pattern, transform, budget)? else {
+        // resvg skips a fill whose tile rounds to nothing. Zoomed out, the
+        // preview may still show it.
+        if ctx.target == RenderTarget::Viewport {
+            return Err(EffectError::Unfaithful(
+                "a pattern tile is smaller than a pixel at this zoom",
+            ));
+        }
         return Ok(());
     };
     let rect = pattern.rect();
@@ -489,8 +935,8 @@ fn walk_paint(
         return Ok(());
     };
     let pat_ctx = WalkContext {
-        max_bbox: ctx.max_bbox,
         needed_bbox: pat_needed,
+        ..ctx
     };
     budget.enter(pat_bytes)?;
     let res = walk_group_children(pattern.root(), pat_ctx, pat_ts, depth + 1, budget);
@@ -506,19 +952,20 @@ fn check_pattern_dimensions(
 ) -> Result<Option<(u32, u32, u64)>, DecodeError> {
     let (sx, sy) = transform.pre_concat(pattern.transform()).get_scale();
     let rect = pattern.rect();
-    let raw_w = f64::from(rect.width()) * f64::from(sx).abs();
-    let raw_h = f64::from(rect.height()) * f64::from(sy).abs();
-    if !raw_w.is_finite() || !raw_h.is_finite() {
+    // Multiply and round in f32 like resvg. An f64 product can stay just
+    // under 0.5 where resvg's rounds up to a 1 px tile and renders the
+    // content (0.01 * 50 is 0.49999998 in f64 but 0.5 in f32).
+    let rounded_w = (rect.width() * sx).round();
+    let rounded_h = (rect.height() * sy).round();
+    if !rounded_w.is_finite() || !rounded_h.is_finite() {
         return Err(DecodeError::DecoderMemoryLimit {
             limit: usize::try_from(budget.limit).unwrap_or(usize::MAX),
         });
     }
-    let rounded_w = raw_w.round();
-    let rounded_h = raw_h.round();
     if rounded_w < 1.0 || rounded_h < 1.0 {
         return Ok(None);
     }
-    if rounded_w > f64::from(u32::MAX) || rounded_h > f64::from(u32::MAX) {
+    if f64::from(rounded_w) > f64::from(u32::MAX) || f64::from(rounded_h) > f64::from(u32::MAX) {
         return Err(DecodeError::SizeOverflow);
     }
     #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -536,7 +983,7 @@ fn walk_group(
     transform: tiny_skia::Transform,
     depth: usize,
     budget: &mut EffectBudget,
-) -> Result<(), DecodeError> {
+) -> Result<(), EffectError> {
     let transform = transform.pre_concat(group.transform());
     if !group.should_isolate() {
         return walk_group_children(group, ctx, transform, depth, budget);
@@ -580,6 +1027,14 @@ fn walk_group(
         return Ok(());
     };
     let layer_ts = inv_rest.pre_concat(transform);
+    if has_filters
+        && ctx.target == RenderTarget::Viewport
+        && filter_reads_past_crop(group, layer_ts, max_bbox, needed_bbox)
+    {
+        return Err(EffectError::Unfaithful(
+            "a filter moves pixels into view from beyond the render margin",
+        ));
+    }
 
     let Some(ibbox) =
         compute_group_layer_bbox(group, layer_ts, has_filters, max_bbox, needed_bbox, budget)?
@@ -590,7 +1045,7 @@ fn walk_group(
     let layer_bytes = pixmap_bytes_u64(ibbox.width(), ibbox.height())?;
     budget.enter(layer_bytes)?;
 
-    let result = (|| {
+    let result = (|| -> Result<(), EffectError> {
         #[expect(clippy::cast_precision_loss)]
         let shift_ts =
             tiny_skia::Transform::from_translate(-(ibbox.x() as f32), -(ibbox.y() as f32));
@@ -602,41 +1057,902 @@ fn walk_group(
             let child_ctx = WalkContext {
                 max_bbox: child_max,
                 needed_bbox: child_needed,
+                ..ctx
             };
             walk_group_children(group, child_ctx, child_ts, depth, budget)?;
 
             for filter in group.filters() {
-                // Account for `filtra`'s intermediate RGBA8 buffers (one per node plus scratch).
-                let scratch_layers = u64_from_usize(filter.nodes().len().saturating_add(1));
-                let filter_bytes = layer_bytes
-                    .checked_mul(scratch_layers)
-                    .ok_or(DecodeError::SizeOverflow)?;
-                budget.check_peak(filter_bytes)?;
-                for node in filter.nodes() {
-                    if let usvg::filtra_types::Primitive::Image(img_group) = &node.primitive {
-                        walk_group_children(img_group, child_ctx, child_ts, depth + 1, budget)?;
-                    }
-                }
+                let plan = FilterPlan::new(filter, FilterTransform::new(child_ts), ibbox.size())?;
+                budget.check_peak(plan.peak_bytes)?;
+                walk_filter_images(filter, &plan, ctx.target, depth, budget)?;
+            }
+            if let Some(clip_path) = group.clip_path() {
+                walk_clip_path(clip_path, ibbox.size(), depth + 1, budget)?;
             }
             if let Some(mask) = group.mask() {
-                budget.enter(layer_bytes)?;
-                let mask_res =
-                    walk_group_children(mask.root(), child_ctx, child_ts, depth + 1, budget);
-                budget.leave(layer_bytes);
-                mask_res?;
+                walk_mask(mask, child_ctx, child_ts, ibbox.size(), depth + 1, budget)?;
             }
-        }
-        if let Some(clip_path) = group.clip_path() {
-            budget.enter(layer_bytes)?;
-            let clip_res = walk_group_children(clip_path.root(), ctx, transform, depth + 1, budget);
-            budget.leave(layer_bytes);
-            clip_res?;
         }
         Ok(())
     })();
 
     budget.leave(layer_bytes);
     result
+}
+
+/// Mirrors `resvg::filter::render_image`. filtra renders each `feImage` step
+/// of its plan into its own buffer, covering the node's subregion within the
+/// filter region and layer, while the buffers written before stay alive.
+/// resvg draws the content from the subregion's corner and culls it only to
+/// that buffer, not to the parent layer, so content far from the group's own
+/// coordinates still renders.
+fn walk_filter_images(
+    filter: &usvg::filtra_types::Filter<usvg::Group>,
+    plan: &FilterPlan,
+    target: RenderTarget,
+    depth: usize,
+    budget: &mut EffectBudget,
+) -> Result<(), EffectError> {
+    if plan.images.is_empty() {
+        return Ok(());
+    }
+    let ts = plan.transform;
+    let subregions = filter.subregions();
+    for image in &plan.images {
+        let (Some(node), Some(subregion)) =
+            (filter.nodes().get(image.node), subregions.get(image.node))
+        else {
+            continue;
+        };
+        let usvg::filtra_types::Primitive::Image(root) = &node.primitive else {
+            continue;
+        };
+        let rect = image.rect;
+        // filtra skips the callback for an empty buffer.
+        if rect.is_empty() {
+            continue;
+        }
+        #[expect(clippy::cast_precision_loss)] // resvg converts the corner the same way.
+        let image_ts = tiny_skia::Transform::from_row(
+            ts.sx,
+            0.0,
+            0.0,
+            ts.sy,
+            subregion.x * ts.sx + ts.tx - rect.x0 as f32,
+            subregion.y * ts.sy + ts.ty - rect.y0 as f32,
+        );
+        let Some(bbox) = tiny_skia::IntRect::from_xywh(0, 0, rect.width(), rect.height()) else {
+            continue;
+        };
+        let image_ctx = WalkContext {
+            max_bbox: bbox,
+            needed_bbox: bbox,
+            target,
+        };
+        budget.enter(image.live_bytes)?;
+        let content = walk_group_children(root, image_ctx, image_ts, depth + 1, budget);
+        budget.leave(image.live_bytes);
+        content?;
+    }
+    Ok(())
+}
+
+/// Padding filtra's decimated blur keeps on each side of every plane row.
+const FILTRA_BLUR_PAD: u64 = 32;
+/// Covers filtra's small per-step allocations: blur weights, turbulence
+/// lattices, and the like.
+const FILTRA_SMALL_SCRATCH_BYTES: u64 = 64 * 1024;
+
+// A wide merge can leave hundreds of buffers to scan on every subsequent
+// write, both here and in filtra. Bound each plan in units of a scan iteration.
+const MAX_FILTER_PLAN_WORK: usize = 64 * 1024;
+
+fn charge_filter_work(remaining: &mut usize, cost: usize) -> Result<(), DecodeError> {
+    *remaining = remaining
+        .checked_sub(cost)
+        .ok_or_else(|| invalid_svg("SVG filter planner work limit exceeded"))?;
+    Ok(())
+}
+
+/// One `filtra::apply` call (filtra 0.1.1), reduced to its memory.
+struct FilterPlan {
+    transform: FilterTransform,
+    /// The most bytes its buffers and the running kernel's scratch hold at once.
+    peak_bytes: u64,
+    /// The `feImage` steps in execution order.
+    images: Vec<PlannedImage>,
+}
+
+struct PlannedImage {
+    node: usize,
+    rect: PixelRect,
+    /// Buffer bytes alive while the content renders, its own included.
+    live_bytes: u64,
+}
+
+/// A step of filtra's plan, with the images it reads and writes by index.
+struct PlannedStep {
+    reads: Vec<usize>,
+    write: usize,
+    /// At most how many bytes the step's kernel allocates while it runs.
+    scratch_bytes: u64,
+    image_node: Option<usize>,
+}
+
+impl PlannedStep {
+    const fn new(reads: Vec<usize>, write: usize) -> Self {
+        Self {
+            reads,
+            write,
+            scratch_bytes: 0,
+            image_node: None,
+        }
+    }
+
+    fn merge(reads: Vec<usize>, write: usize) -> Result<Self, DecodeError> {
+        // filtra 0.1.1 holds a Vec<Source> while the kernel reserves a row
+        // slice per input. Source holds a data slice and a Layout containing
+        // the stride, origin and IntRect. Mirror their target-dependent sizes.
+        type Layout = (usize, (i32, i32), PixelRect);
+        let bytes = size_of::<(&[u8], Layout)>()
+            .checked_add(size_of::<&[u8]>())
+            .and_then(|per_input| per_input.checked_mul(reads.len()))
+            .ok_or(DecodeError::SizeOverflow)?;
+        Ok(Self {
+            scratch_bytes: u64_from_usize(bytes),
+            ..Self::new(reads, write)
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FilterSpace {
+    Srgb,
+    LinearRgb,
+}
+
+#[derive(Clone, Copy)]
+struct PlannedOutput {
+    image: usize,
+    space: FilterSpace,
+    /// The image converted to the other color space, once a step needs it.
+    converted: Option<usize>,
+}
+
+impl FilterPlan {
+    /// Plans like `filtra::Plan::new`, assigns buffers like its
+    /// `assign_buffers`, and replays its executor, which allocates each
+    /// buffer at the first write and grows it to fit larger images later.
+    /// A step writing the result in place uses the target instead.
+    fn new(
+        filter: &usvg::filtra_types::Filter<usvg::Group>,
+        transform: FilterTransform,
+        layer: tiny_skia::IntSize,
+    ) -> Result<Self, DecodeError> {
+        let bounds = PixelRect {
+            x0: 0,
+            y0: 0,
+            x1: i32::try_from(layer.width()).unwrap_or(i32::MAX),
+            y1: i32::try_from(layer.height()).unwrap_or(i32::MAX),
+        };
+        let nodes = filter.nodes();
+        // Bound the linear passes before allocating the plan. A node can
+        // expand to several steps, and inputs are visited on multiple passes.
+        let mut work_left = MAX_FILTER_PLAN_WORK;
+        charge_filter_work(&mut work_left, nodes.len().saturating_mul(32))?;
+        for node in nodes {
+            charge_filter_work(&mut work_left, node.inputs.len().saturating_mul(4))?;
+        }
+        let mut planner = FilterPlanner {
+            nodes,
+            transform,
+            region: transform.covered_pixels(filter.region).intersect(bounds),
+            subregions: filter.subregions(),
+            outputs: vec![None; nodes.len() + 2],
+            steps: Vec::new(),
+            rects: Vec::new(),
+        };
+        let output = planner.plan_output()?;
+        let FilterPlanner { steps, rects, .. } = planner;
+        let assigned = assign_filter_buffers(&steps, output, &rects, work_left)?;
+
+        let in_place = steps.last().is_some_and(|last| {
+            last.write == output
+                && last.image_node.is_none()
+                && last.reads.iter().all(|&read| assigned[read].is_some())
+        });
+        let mut held = vec![0_u64; assigned.iter().flatten().max().map_or(0, |&b| b + 1)];
+        let mut live = 0_u64;
+        let mut peak = 0_u64;
+        let mut images = Vec::new();
+        for (index, step) in steps.iter().enumerate() {
+            let target_holds_it = in_place && index + 1 == steps.len();
+            if let Some(buffer) = assigned[step.write]
+                && !target_holds_it
+            {
+                let needed = rects[step.write].pixels().saturating_mul(4);
+                if held[buffer] < needed {
+                    // The larger buffer is allocated before the smaller one is freed.
+                    peak = peak.max(live.saturating_add(needed));
+                    live = live - held[buffer] + needed;
+                    held[buffer] = needed;
+                }
+            }
+            peak = peak.max(live.saturating_add(step.scratch_bytes));
+            if let Some(node) = step.image_node {
+                images.push(PlannedImage {
+                    node,
+                    rect: rects[step.write],
+                    live_bytes: live,
+                });
+            }
+        }
+        Ok(Self {
+            transform,
+            peak_bytes: peak.saturating_add(FILTRA_SMALL_SCRATCH_BYTES),
+            images,
+        })
+    }
+}
+
+/// Mirrors filtra's `plan::assign_buffers`: a buffer is freed after the last
+/// step reading its image, and each write takes the smallest free buffer
+/// that fits, else any free one, which then grows, else a new one.
+fn assign_filter_buffers(
+    steps: &[PlannedStep],
+    output: usize,
+    rects: &[PixelRect],
+    mut work_left: usize,
+) -> Result<Vec<Option<usize>>, DecodeError> {
+    charge_filter_work(&mut work_left, steps.len())?;
+    let mut last_reads: Vec<Option<usize>> = vec![None; rects.len()];
+    for (index, step) in steps.iter().enumerate() {
+        for &read in &step.reads {
+            last_reads[read] = Some(index);
+        }
+    }
+    last_reads[output] = Some(usize::MAX);
+
+    let mut sizes: Vec<u64> = Vec::new();
+    let mut free: Vec<usize> = Vec::new();
+    let mut assigned: Vec<Option<usize>> = vec![None; rects.len()];
+    for (index, step) in steps.iter().enumerate() {
+        // min_by_key visits the entire list, even on an exact fit.
+        charge_filter_work(&mut work_left, free.len())?;
+        let size = rects[step.write].pixels();
+        let fitting = free
+            .iter()
+            .enumerate()
+            .filter(|&(_, &buffer)| sizes[buffer] >= size)
+            .min_by_key(|&(_, &buffer)| sizes[buffer])
+            .map(|(position, _)| position);
+        let buffer = if let Some(position) = fitting.or((!free.is_empty()).then_some(0)) {
+            free.swap_remove(position)
+        } else {
+            sizes.push(0);
+            sizes.len() - 1
+        };
+        sizes[buffer] = sizes[buffer].max(size);
+        assigned[step.write] = Some(buffer);
+
+        // A step may read an image twice, but frees its buffer once.
+        for &read in &step.reads {
+            if last_reads[read] == Some(index) {
+                free.extend(assigned[read]);
+                last_reads[read] = None;
+            }
+        }
+        if last_reads[step.write].is_none() {
+            free.extend(assigned[step.write]);
+        }
+    }
+    Ok(assigned)
+}
+
+/// Mirrors filtra's `plan::planner::Planner`, keeping only the images each
+/// step reads and writes, their pixels, and the kernels' scratch.
+struct FilterPlanner<'a> {
+    nodes: &'a [usvg::filtra_types::Node<usvg::Group>],
+    transform: FilterTransform,
+    /// The filter region, clipped to the layer.
+    region: PixelRect,
+    subregions: Vec<usvg::filtra_types::Rect>,
+    /// The outputs of the nodes, followed by `SourceGraphic` and `SourceAlpha`.
+    outputs: Vec<Option<PlannedOutput>>,
+    steps: Vec<PlannedStep>,
+    rects: Vec<PixelRect>,
+}
+
+impl FilterPlanner<'_> {
+    fn plan_output(&mut self) -> Result<usize, DecodeError> {
+        use usvg::filtra_types::Input;
+
+        let Some(last) = self.nodes.len().checked_sub(1) else {
+            // A transparent flood.
+            let dst = self.image(PixelRect::default());
+            self.steps.push(PlannedStep::new(Vec::new(), dst));
+            return Ok(dst);
+        };
+        let mut needed = vec![false; self.nodes.len()];
+        needed[last] = true;
+        for index in (0..self.nodes.len()).rev() {
+            if !needed[index] {
+                continue;
+            }
+            for input in &self.nodes[index].inputs {
+                if let Input::Result(read) = *input {
+                    needed[read] = true;
+                }
+            }
+        }
+        for (index, needed) in needed.into_iter().enumerate() {
+            if needed {
+                self.plan_node(index)?;
+            }
+        }
+        Ok(self.convert(last, FilterSpace::Srgb))
+    }
+
+    fn plan_node(&mut self, index: usize) -> Result<(), DecodeError> {
+        use usvg::filtra_types::{ColorInterpolation, Primitive};
+
+        let node = &self.nodes[index];
+        let subregion = self.transform.covered_pixels(self.subregions[index]);
+        let slots: Vec<usize> = node
+            .inputs
+            .iter()
+            .map(|&input| self.plan_input(input))
+            .collect();
+        let first = slots.first().map(|&slot| self.output(slot));
+        let interpolation = match node.color_interpolation {
+            ColorInterpolation::LinearRgb => FilterSpace::LinearRgb,
+            ColorInterpolation::Srgb | ColorInterpolation::Auto => FilterSpace::Srgb,
+        };
+        // Moves keep their input's color space. Only a displacement map's
+        // map is read in the primitive's.
+        let space = match (&node.primitive, first) {
+            (Primitive::Image(_) | Primitive::Flood(_), _) => FilterSpace::Srgb,
+            (
+                Primitive::Offset(_) | Primitive::Tile(_) | Primitive::DisplacementMap(_),
+                Some(first),
+            ) => first.space,
+            _ => interpolation,
+        };
+        let map = matches!(node.primitive, Primitive::DisplacementMap(_)).then_some(1);
+        // Lighting reads only alpha, which no color space changes.
+        let alpha_only = matches!(
+            node.primitive,
+            Primitive::DiffuseLighting(_) | Primitive::SpecularLighting(_)
+        );
+        let mut inputs = Vec::with_capacity(slots.len());
+        for (position, &slot) in slots.iter().enumerate() {
+            let image = if alpha_only {
+                self.output(slot).image
+            } else if Some(position) == map {
+                self.convert(slot, interpolation)
+            } else {
+                self.convert(slot, space)
+            };
+            inputs.push(image);
+        }
+        let dst = self.image(subregion.intersect(self.region));
+        let width = u64::from(self.region.width());
+        let height = u64::from(self.region.height());
+
+        let mut step = PlannedStep::new(Vec::new(), dst);
+        match (&node.primitive, inputs.as_slice()) {
+            (Primitive::Image(_), []) => step.image_node = Some(index),
+            (Primitive::Turbulence(_), []) => step.scratch_bytes = row_scratch_bytes(width),
+            (
+                Primitive::Offset(_)
+                | Primitive::Tile(_)
+                | Primitive::ColorMatrix(_)
+                | Primitive::ComponentTransfer(_),
+                &[_],
+            )
+            | (
+                Primitive::Composite(_) | Primitive::Blend(_) | Primitive::DisplacementMap(_),
+                &[_, _],
+            ) => step.reads = inputs,
+            (Primitive::Merge(_), _) => step = PlannedStep::merge(inputs, dst)?,
+            (Primitive::GaussianBlur(_), &[_]) => {
+                step.scratch_bytes = blur_scratch_bytes(width, height);
+                step.reads = inputs;
+            }
+            (Primitive::DiffuseLighting(_) | Primitive::SpecularLighting(_), &[_]) => {
+                step.scratch_bytes = row_scratch_bytes(width);
+                step.reads = inputs;
+            }
+            (Primitive::Morphology(morphology), &[_]) => {
+                // A radius that isn't positive passes the input on.
+                if morphology.radius_x > 0.0 && morphology.radius_y > 0.0 {
+                    step.scratch_bytes = morphology_scratch_bytes(width, height);
+                }
+                step.reads = inputs;
+            }
+            (Primitive::ConvolveMatrix(convolution), &[_]) => {
+                step.scratch_bytes = convolve_scratch_bytes(convolution, width);
+                step.reads = inputs;
+            }
+            (Primitive::DropShadow(shadow), &[src]) => {
+                // Blur, color, and shift a copy, then merge it under the input.
+                let (dx, dy) = self.transform.offset(shadow.dx, shadow.dy);
+                let source_rect = self.rects[dst].moved_back(dx, dy).intersect(self.region);
+                let blurred = self.image(source_rect);
+                let colored = self.image(source_rect);
+                let shifted = self.image(self.rects[dst]);
+                let mut blur = PlannedStep::new(vec![src], blurred);
+                blur.scratch_bytes = blur_scratch_bytes(width, height);
+                self.steps.extend([
+                    blur,
+                    PlannedStep::new(vec![blurred], colored),
+                    PlannedStep::new(vec![colored], shifted),
+                ]);
+                step.reads = vec![shifted, src];
+            }
+            // A flood, or a primitive with the wrong number of inputs, which
+            // filtra floods transparent.
+            _ => {}
+        }
+        self.steps.push(step);
+        self.outputs[index] = Some(PlannedOutput {
+            image: dst,
+            space,
+            converted: None,
+        });
+        Ok(())
+    }
+
+    fn plan_input(&mut self, input: usvg::filtra_types::Input) -> usize {
+        use usvg::filtra_types::Input;
+
+        let slot = match input {
+            Input::Result(index) => return index,
+            Input::SourceGraphic => self.nodes.len(),
+            Input::SourceAlpha => self.nodes.len() + 1,
+        };
+        if self.outputs[slot].is_none() {
+            let dst = self.image(self.region);
+            if input == Input::SourceAlpha {
+                let source = self.plan_input(Input::SourceGraphic);
+                let src = self.output(source).image;
+                self.steps.push(PlannedStep::new(vec![src], dst));
+            }
+            self.outputs[slot] = Some(PlannedOutput {
+                image: dst,
+                space: FilterSpace::Srgb,
+                converted: None,
+            });
+        }
+        slot
+    }
+
+    fn convert(&mut self, slot: usize, space: FilterSpace) -> usize {
+        let output = self.output(slot);
+        if output.space == space {
+            return output.image;
+        }
+        if let Some(converted) = output.converted {
+            return converted;
+        }
+        let dst = self.image(self.rects[output.image]);
+        self.steps.push(PlannedStep::new(vec![output.image], dst));
+        if let Some(output) = &mut self.outputs[slot] {
+            output.converted = Some(dst);
+        }
+        dst
+    }
+
+    fn output(&self, slot: usize) -> PlannedOutput {
+        self.outputs[slot].expect("filtra plans every input before the node reading it")
+    }
+
+    fn image(&mut self, rect: PixelRect) -> usize {
+        self.rects.push(rect);
+        self.rects.len() - 1
+    }
+}
+
+// Upper bounds on what filtra 0.1.1's kernels allocate besides the plan's
+// buffers, for images within a `width` x `height` region.
+
+/// A decimated blur keeps at most three padded planes alive while one
+/// grows: about one full image, since each halves the pixels along a
+/// halved axis. Each pass adds a ring of up to 13 rows of 16-bit results.
+fn blur_scratch_bytes(width: u64, height: u64) -> u64 {
+    let planes = width
+        .saturating_add(8 * FILTRA_BLUR_PAD)
+        .saturating_mul(height.saturating_add(8))
+        .saturating_mul(4);
+    planes.saturating_add(width.saturating_add(32).saturating_mul(128))
+}
+
+/// The vertical pass writes a full column image, and its sliding window
+/// stores up to one row per input row. The horizontal pass adds two
+/// 8-row bands.
+fn morphology_scratch_bytes(width: u64, height: u64) -> u64 {
+    width
+        .saturating_mul(height.saturating_add(16))
+        .saturating_mul(8)
+        .saturating_add(32)
+}
+
+/// Lighting and turbulence keep a few rows of f32 or f64 values.
+fn row_scratch_bytes(width: u64) -> u64 {
+    width.saturating_add(8).saturating_mul(32)
+}
+
+/// A convolution keeps one f32 row per kernel row, each extended by the
+/// kernel width, unless a malformed kernel makes it a pass-through.
+fn convolve_scratch_bytes(convolution: &usvg::filtra_types::ConvolveMatrix, width: u64) -> u64 {
+    let (columns, rows) = match (convolution.order_x, convolution.order_y) {
+        (0, _) | (_, 0) => (3, 3),
+        (columns, rows) => (u64::from(columns), u64::from(rows)),
+    };
+    if Some(u64_from_usize(convolution.kernel.len())) != columns.checked_mul(rows) {
+        return 0;
+    }
+    let cache = width
+        .saturating_add(columns)
+        .saturating_add(7)
+        .saturating_mul(rows)
+        .saturating_mul(16);
+    cache
+        .saturating_add(rows.saturating_mul(24))
+        .saturating_add(width.saturating_add(8).saturating_mul(4))
+}
+
+/// Mirrors `resvg::clip::apply`, which keeps each clip path's coverage pixmap
+/// while it applies the next one in a `clip-path` chain, then converts it to
+/// a `tiny_skia::Mask`.
+fn walk_clip_path(
+    clip_path: &usvg::ClipPath,
+    layer: tiny_skia::IntSize,
+    depth: usize,
+    budget: &mut EffectBudget,
+) -> Result<(), EffectError> {
+    if depth > MAX_TREE_WALK_DEPTH {
+        return Err(invalid_svg("SVG nesting depth exceeds limit").into());
+    }
+    let layer_bytes = pixmap_bytes_u64(layer.width(), layer.height())?;
+    budget.enter(layer_bytes)?;
+    let result = (|| -> Result<(), EffectError> {
+        walk_clip_children(clip_path.root(), layer, depth + 1, budget)?;
+        if let Some(next) = clip_path.clip_path() {
+            walk_clip_path(next, layer, depth + 1, budget)?;
+        }
+        budget.check_peak(alpha_mask_bytes(layer))?;
+        Ok(())
+    })();
+    budget.leave(layer_bytes);
+    result
+}
+
+/// Clip-path children draw straight into the clip pixmap, except groups with
+/// their own `clip-path`, which `resvg::clip::clip_group` draws on another
+/// full-size pixmap before clipping. usvg paints clip-path children solid
+/// black, so they never reach a pattern.
+fn walk_clip_children(
+    parent: &usvg::Group,
+    layer: tiny_skia::IntSize,
+    depth: usize,
+    budget: &mut EffectBudget,
+) -> Result<(), EffectError> {
+    if depth > MAX_TREE_WALK_DEPTH {
+        return Err(invalid_svg("SVG nesting depth exceeds limit").into());
+    }
+    for node in parent.children() {
+        match node {
+            usvg::Node::Group(group) => {
+                let Some(clip_path) = group.clip_path() else {
+                    walk_clip_children(group, layer, depth + 1, budget)?;
+                    continue;
+                };
+                let layer_bytes = pixmap_bytes_u64(layer.width(), layer.height())?;
+                budget.enter(layer_bytes)?;
+                let result = walk_clip_children(group, layer, depth + 1, budget)
+                    .and_then(|()| walk_clip_path(clip_path, layer, depth + 1, budget));
+                budget.leave(layer_bytes);
+                result?;
+            }
+            usvg::Node::Text(text) => {
+                walk_clip_children(text.flattened(), layer, depth + 1, budget)?;
+            }
+            usvg::Node::Path(_) | usvg::Node::Image(_) => {}
+        }
+    }
+    Ok(())
+}
+
+/// Mirrors `resvg::mask::apply`. Mask content renders while both its layer
+/// and a `tiny_skia::Mask` for `mask.rect()` are alive, and each mask in a
+/// `mask` chain keeps its layer while the next one is applied. It then
+/// converts the layer to another `tiny_skia::Mask`.
+fn walk_mask(
+    mask: &usvg::Mask,
+    ctx: WalkContext,
+    transform: tiny_skia::Transform,
+    layer: tiny_skia::IntSize,
+    depth: usize,
+    budget: &mut EffectBudget,
+) -> Result<(), EffectError> {
+    if depth > MAX_TREE_WALK_DEPTH {
+        return Err(invalid_svg("SVG nesting depth exceeds limit").into());
+    }
+    // An empty mask clears the layer without allocating.
+    if mask.root().children().is_empty() {
+        return Ok(());
+    }
+    let layer_bytes = pixmap_bytes_u64(layer.width(), layer.height())?;
+    let alpha_bytes = alpha_mask_bytes(layer);
+    budget.enter(layer_bytes)?;
+    let result = (|| -> Result<(), EffectError> {
+        budget.enter(alpha_bytes)?;
+        let content = walk_group_children(mask.root(), ctx, transform, depth + 1, budget);
+        budget.leave(alpha_bytes);
+        content?;
+        if let Some(next) = mask.mask() {
+            walk_mask(next, ctx, transform, layer, depth + 1, budget)?;
+        }
+        budget.check_peak(alpha_bytes)?;
+        Ok(())
+    })();
+    budget.leave(layer_bytes);
+    result
+}
+
+/// resvg crops a filtered layer to `max_bbox`, a margin of two render sizes
+/// around the visible area. Local effects such as blurs barely notice, but
+/// offsets, displacement maps, and tiles can move pixels from beyond the
+/// margin into view, and the full canvas still has those pixels.
+fn filter_reads_past_crop(
+    group: &usvg::Group,
+    layer_ts: tiny_skia::Transform,
+    max_bbox: tiny_skia::IntRect,
+    needed_bbox: tiny_skia::IntRect,
+) -> bool {
+    use usvg::filtra_types::{Input, Primitive};
+
+    let Some(region) = group
+        .layer_bounding_box()
+        .and_then(|bbox| bbox.transform(layer_ts))
+    else {
+        return false;
+    };
+    let crop = max_bbox.to_rect();
+    if region.left() >= crop.left()
+        && region.top() >= crop.top()
+        && region.right() <= crop.right()
+        && region.bottom() <= crop.bottom()
+    {
+        return false;
+    }
+    // filtra sees the layer transform's scale and translation. The crop and
+    // this transform share the unshifted layer space.
+    let ts = FilterTransform::new(layer_ts);
+    // How far each result's pixels may come from, per filter node. Moves
+    // along one chain add up, while results combined from several inputs
+    // reach only as far as their farthest input. Chained filters start from
+    // the previous filter's result.
+    let mut source = Reach::default();
+    for filter in group.filters() {
+        let subregions = filter.subregions();
+        let mut results: Vec<Reach> = Vec::with_capacity(filter.nodes().len());
+        for node in filter.nodes() {
+            let input = |position: usize| match node.inputs.get(position) {
+                Some(&Input::Result(index)) => results.get(index).copied().unwrap_or(Reach::LOST),
+                Some(Input::SourceGraphic | Input::SourceAlpha) => source,
+                None => Reach::default(),
+            };
+            let farthest_input = (0..node.inputs.len())
+                .map(input)
+                .fold(Reach::default(), Reach::max);
+            let reach = match &node.primitive {
+                Primitive::Offset(offset) => input(0).moved(ts.offset_reach(offset.dx, offset.dy)),
+                // A shadow merges the shifted copy with its unshifted input.
+                Primitive::DropShadow(shadow) => {
+                    input(0).moved(ts.offset_reach(shadow.dx, shadow.dy))
+                }
+                // `in` is displaced by `in2`, which is read in place.
+                Primitive::DisplacementMap(map) => input(0)
+                    .moved(ts.displacement_reach(map.scale))
+                    .max(input(1)),
+                // A tile repeats its input's cell wherever that lies, so the
+                // cell must be filled from inside the crop. A faithful cell
+                // makes the whole result faithful.
+                Primitive::Tile(_) => {
+                    let cell = match node.inputs.first() {
+                        Some(&Input::Result(index)) => subregions.get(index).copied(),
+                        _ => Some(filter.region),
+                    };
+                    let tiled = input(0);
+                    match cell.map(|cell| ts.covered_pixels(cell)) {
+                        // filtra floods an empty cell's tile transparent,
+                        // whatever its input lost.
+                        Some(cell) if cell.is_empty() => Reach::default(),
+                        Some(cell) if !tiled.lost && cell.fills_from_inside(tiled, max_bbox) => {
+                            Reach::default()
+                        }
+                        _ => Reach::LOST,
+                    }
+                }
+                // Merge, blend, composite, and local effects such as blurs.
+                _ => farthest_input,
+            };
+            results.push(reach);
+        }
+        // A filter without primitives makes the element transparent.
+        source = results.last().copied().unwrap_or_default();
+    }
+    let margin_x = (f64::from(needed_bbox.left()) - f64::from(max_bbox.left()))
+        .min(f64::from(max_bbox.right()) - f64::from(needed_bbox.right()));
+    let margin_y = (f64::from(needed_bbox.top()) - f64::from(max_bbox.top()))
+        .min(f64::from(max_bbox.bottom()) - f64::from(needed_bbox.bottom()));
+    source.lost || source.x > margin_x || source.y > margin_y
+}
+
+/// How far, in layer pixels, a filter result's pixels may have moved from
+/// the group content, and whether it lost content to the crop elsewhere.
+#[derive(Clone, Copy, Default)]
+struct Reach {
+    x: f64,
+    y: f64,
+    lost: bool,
+}
+
+impl Reach {
+    const LOST: Self = Self {
+        x: 0.0,
+        y: 0.0,
+        lost: true,
+    };
+
+    fn moved(self, (dx, dy): (f64, f64)) -> Self {
+        Self {
+            x: self.x + dx,
+            y: self.y + dy,
+            lost: self.lost,
+        }
+    }
+
+    fn max(self, other: Self) -> Self {
+        Self {
+            x: self.x.max(other.x),
+            y: self.y.max(other.y),
+            lost: self.lost || other.lost,
+        }
+    }
+}
+
+/// filtra's `Transform`: resvg passes it the layer transform's `get_scale()`
+/// and translation (`resvg::filter::apply`).
+#[derive(Clone, Copy)]
+struct FilterTransform {
+    sx: f32,
+    sy: f32,
+    tx: f32,
+    ty: f32,
+}
+
+impl FilterTransform {
+    fn new(ts: tiny_skia::Transform) -> Self {
+        let (sx, sy) = ts.get_scale();
+        Self {
+            sx,
+            sy,
+            tx: ts.tx,
+            ty: ts.ty,
+        }
+    }
+
+    /// Mirrors filtra's `Transform::covered_pixels`, in f32 with saturating casts.
+    #[expect(clippy::cast_possible_truncation)]
+    fn covered_pixels(self, rect: usvg::filtra_types::Rect) -> PixelRect {
+        let Self { sx, sy, tx, ty } = self;
+        if !(rect.width > 0.0 && rect.height > 0.0 && sx.abs() > 0.0 && sy.abs() > 0.0) {
+            return PixelRect::default();
+        }
+        let [x0, x1] = [rect.x, rect.x + rect.width].map(|x| x * sx + tx);
+        let [y0, y1] = [rect.y, rect.y + rect.height].map(|y| y * sy + ty);
+        PixelRect {
+            x0: x0.min(x1).floor() as i32,
+            y0: y0.min(y1).floor() as i32,
+            x1: x0.max(x1).ceil() as i32,
+            y1: y0.max(y1).ceil() as i32,
+        }
+    }
+
+    /// filtra's planner rounds `feOffset` and `feDropShadow` shifts to whole
+    /// pixels with saturating casts.
+    #[expect(clippy::cast_possible_truncation)]
+    fn offset(self, dx: f32, dy: f32) -> (i64, i64) {
+        ((dx * self.sx).round() as i64, (dy * self.sy).round() as i64)
+    }
+
+    #[expect(clippy::cast_precision_loss)]
+    fn offset_reach(self, dx: f32, dy: f32) -> (f64, f64) {
+        let (dx, dy) = self.offset(dx, dy);
+        (dx.unsigned_abs() as f64, dy.unsigned_abs() as f64)
+    }
+
+    /// filtra's kernel moves pixels by `round(scale * (channel - 0.5))`
+    /// with the scale clamped to finite values, at most half the scale.
+    fn displacement_reach(self, scale: f32) -> (f64, f64) {
+        let half = |axis: f32| {
+            let reach = f64::from(
+                ((scale * axis).clamp(-f32::MAX, f32::MAX) * 0.5)
+                    .round()
+                    .abs(),
+            );
+            // A NaN scale displaces by an unspecified amount.
+            if reach.is_nan() { f64::INFINITY } else { reach }
+        };
+        (half(self.sx), half(self.sy))
+    }
+}
+
+/// filtra's half-open `IntRect` of whole pixels, which may be empty.
+#[derive(Clone, Copy, Default)]
+struct PixelRect {
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+}
+
+impl PixelRect {
+    fn intersect(self, other: Self) -> Self {
+        Self {
+            x0: self.x0.max(other.x0),
+            y0: self.y0.max(other.y0),
+            x1: self.x1.min(other.x1),
+            y1: self.y1.min(other.y1),
+        }
+    }
+
+    const fn is_empty(self) -> bool {
+        self.x0 >= self.x1 || self.y0 >= self.y1
+    }
+
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // Clamped to u32.
+    fn width(self) -> u32 {
+        (i64::from(self.x1) - i64::from(self.x0)).clamp(0, i64::from(u32::MAX)) as u32
+    }
+
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // Clamped to u32.
+    fn height(self) -> u32 {
+        (i64::from(self.y1) - i64::from(self.y0)).clamp(0, i64::from(u32::MAX)) as u32
+    }
+
+    fn pixels(self) -> u64 {
+        u64::from(self.width()) * u64::from(self.height())
+    }
+
+    /// Mirrors filtra's `offset_source`: the pixels a shift by `(dx, dy)`
+    /// moves into this rectangle.
+    #[expect(clippy::cast_possible_truncation)] // Clamped to i32.
+    fn moved_back(self, dx: i64, dy: i64) -> Self {
+        let back = |edge: i32, delta: i64| {
+            i64::from(edge)
+                .saturating_sub(delta)
+                .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+        };
+        Self {
+            x0: back(self.x0, dx),
+            y0: back(self.y0, dy),
+            x1: back(self.x1, dx),
+            y1: back(self.y1, dy),
+        }
+    }
+
+    /// Whether every pixel of this `feTile` cell comes from inside `crop`,
+    /// given how far its content moved.
+    fn fills_from_inside(self, reach: Reach, crop: tiny_skia::IntRect) -> bool {
+        f64::from(self.x0) - reach.x >= f64::from(crop.left())
+            && f64::from(self.y0) - reach.y >= f64::from(crop.top())
+            && f64::from(self.x1) + reach.x <= f64::from(crop.right())
+            && f64::from(self.y1) + reach.y <= f64::from(crop.bottom())
+    }
 }
 
 fn compute_group_layer_bbox(
@@ -653,40 +1969,39 @@ fn compute_group_layer_bbox(
     else {
         return Ok(None);
     };
-    if !bbox.width().is_finite() || !bbox.height().is_finite() {
+    if !bbox.x().is_finite()
+        || !bbox.y().is_finite()
+        || !bbox.width().is_finite()
+        || !bbox.height().is_finite()
+    {
         return Err(DecodeError::DecoderMemoryLimit {
             limit: usize::try_from(budget.limit).unwrap_or(usize::MAX),
         });
     }
-    if has_filters {
-        let clamped_w = bbox.width().ceil().max(1.0);
-        let clamped_h = bbox.height().ceil().max(1.0);
-        if clamped_w > f32::from(u16::MAX) || clamped_h > f32::from(u16::MAX) {
-            let max_bytes = pixmap_bytes_u64(max_bbox.width(), max_bbox.height())?;
-            budget.check_peak(max_bytes)?;
-            return Ok(Some(max_bbox));
-        }
-        #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let Some(raw) = tiny_skia::IntRect::from_xywh(
-            bbox.x().floor() as i32,
-            bbox.y().floor() as i32,
-            clamped_w as u32,
-            clamped_h as u32,
-        ) else {
-            return Ok(None);
-        };
-        return Ok(intersect_int_rect(raw, max_bbox));
-    }
-    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let Some(raw) = tiny_skia::IntRect::from_xywh(
-        (bbox.x().floor() as i32).saturating_sub(2),
-        (bbox.y().floor() as i32).saturating_sub(2),
-        (bbox.width().ceil().min(f64::from(u32::MAX) as f32) as u32).saturating_add(4),
-        (bbox.height().ceil().min(f64::from(u32::MAX) as f32) as u32).saturating_add(4),
-    ) else {
-        return Ok(None);
+    // Mirror resvg's floor(origin) + ceil(extent), with two pixels of
+    // padding for unfiltered groups. Clipping in f64 conservatively bounds
+    // layers even when their transformed coordinates exceed the i32 range.
+    let (clip, pad) = if has_filters {
+        (max_bbox, 0.0)
+    } else {
+        (needed_bbox, 2.0)
     };
-    Ok(intersect_int_rect(raw, needed_bbox))
+    let x = f64::from(bbox.x()).floor();
+    let y = f64::from(bbox.y()).floor();
+    let left = (x - pad).max(f64::from(clip.left()));
+    let top = (y - pad).max(f64::from(clip.top()));
+    let right = (x + f64::from(bbox.width()).ceil().max(1.0) + pad).min(f64::from(clip.right()));
+    let bottom = (y + f64::from(bbox.height()).ceil().max(1.0) + pad).min(f64::from(clip.bottom()));
+    if left >= right || top >= bottom {
+        return Ok(None);
+    }
+    #[expect(clippy::cast_possible_truncation)] // Nonempty intersection lies within the i32 clip.
+    Ok(tiny_skia::IntRect::from_ltrb(
+        left as i32,
+        top as i32,
+        right as i32,
+        bottom as i32,
+    ))
 }
 
 fn max_filter_bbox(width: u32, height: u32) -> tiny_skia::IntRect {
@@ -702,18 +2017,14 @@ fn max_filter_bbox(width: u32, height: u32) -> tiny_skia::IntRect {
     })
 }
 
-fn intersect_int_rect(a: tiny_skia::IntRect, b: tiny_skia::IntRect) -> Option<tiny_skia::IntRect> {
-    tiny_skia::IntRect::from_ltrb(
-        a.left().max(b.left()),
-        a.top().max(b.top()),
-        a.right().min(b.right()),
-        a.bottom().min(b.bottom()),
-    )
-}
-
 fn pixmap_bytes_u64(width: u32, height: u32) -> Result<u64, DecodeError> {
     u64::from(width)
         .checked_mul(u64::from(height))
         .and_then(|pixels| pixels.checked_mul(4))
         .ok_or(DecodeError::SizeOverflow)
+}
+
+// One byte per pixel. Two u32 factors cannot overflow u64.
+fn alpha_mask_bytes(size: tiny_skia::IntSize) -> u64 {
+    u64::from(size.width()) * u64::from(size.height())
 }

@@ -196,6 +196,7 @@ pub(super) fn decode(
         .filter(|_| !matches!(color, ColorSpec::Icc(_)));
 
     Ok(RawImage {
+        svg: None,
         width,
         height,
         pixels,

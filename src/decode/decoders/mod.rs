@@ -19,6 +19,8 @@ pub use animation::{
     clamp_webp_delay_ms,
 };
 
+pub use svg::{SvgSource, SvgViewportRenderError};
+
 mod animation;
 mod avif;
 mod bmp;
