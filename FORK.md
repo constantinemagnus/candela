@@ -2,7 +2,7 @@
 
 **Candela** (`io.github.constantinemagnus.candela`) is a fork of [XL-View](https://github.com/andrinbr/xl-view) by Andrin Brunner and contributors.
 
-All credit for the core HDR presentation pipeline, tiled large-image rendering, resampling, Wayland color management, and user interface goes to the upstream **XL-View** project. Candela remains licensed under **GPL-3.0-only** (see [LICENSE](LICENSE) and [COPYRIGHT](COPYRIGHT)) and builds on top of XL-View with multi-format decoding, HDR gain maps across formats, bounded-memory animation playback, and Linux/Arch packaging.
+All credit for the core HDR presentation pipeline, tiled large-image rendering, resampling, Wayland color management, and user interface goes to the upstream **XL-View** project. Candela remains licensed under **GPL-3.0-only** (see [LICENSE](LICENSE) and [COPYRIGHT](COPYRIGHT)) and builds on top of XL-View with multi-format decoding, HDR gain maps across formats, bounded-memory animation playback, and Linux, Windows, and macOS packaging.
 
 ## Supported Formats
 
@@ -24,7 +24,7 @@ Decoding dispatches by file magic bytes first (with extension fallback), so misn
 | **QOI** | `.qoi` | SDR sRGB / linear | Still | `qoi` (pure Rust) |
 | **BMP** | `.bmp` | SDR (DIB headers, bitfields, RLE, ICC) | Still | Built-in (pure Rust) |
 | **ICO** | `.ico` | SDR (selects highest-resolution/depth entry, PNG & BMP payloads) | Still | Built-in (pure Rust) |
-| **SVG / SVGZ** | `.svg`, `.svgz` | Vector rasterization to SDR sRGB | Still | `resvg` (pure Rust) |
+| **SVG / SVGZ** | `.svg`, `.svgz` | Vector rasterization to SDR sRGB with dynamic viewport re-rasterization | Still | `resvg` (pure Rust) |
 | **Netpbm / PFM** | `.ppm`, `.pgm`, `.pbm`, `.pam`, `.pfm` | SDR (`P1`–`P7`) & linear float HDR (`PF`/`Pf`) | Still | Built-in (pure Rust) |
 
 > **System library notes:**
@@ -108,7 +108,9 @@ Candela is structured to keep rebases onto upstream `andrinbr/xl-view` mechanica
   - (`src/decode/coordinator.rs` carries only a single-line decoder dispatch hook.)
   - (`src/decode/jxl.rs` carries only the single-line `svg: None` field initializer in `DecodedImage`.)
 - **Candela-modified upstream files:**
-  - `src/gpu/resampling.rs`
+  - GPU & rendering: `src/gpu.rs`, `src/gpu/resampling.rs`, `src/gpu/resampling/convolution.rs`, `src/gpu/surface.rs`, `src/gpu/surface/tests.rs`, `src/gpu/view.rs`
+  - App & decode integration: `src/app.rs`, `src/app/files.rs`, `src/app/info.rs`, `src/app/input.rs`, `src/app/session.rs`, `src/app/session/tests.rs`, `src/app/tests.rs`, `src/decode.rs`
+  - Branding, build, legal & CI: `src/main.rs`, `src/cli.rs`, `src/app_icon.rs`, `src/diagnostics.rs`, `src/error.rs`, `tests/cli.rs`, `Cargo.toml`, `about.toml`, `build.rs`, `README.md`, `COPYRIGHT`, `docs/legal/*`, `.github/workflows/ci.yml`
 
 ## Modification notice
 

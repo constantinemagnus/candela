@@ -5,6 +5,8 @@
 //! buffer and cached linear mip generator, avoiding per-frame allocations,
 //! bind-group rebuilds, and tile/resampler worker churn.
 
+#![cfg_attr(not(test), warn(clippy::unwrap_used))]
+
 use std::io;
 
 use wgpu::TextureFormat;

@@ -1,6 +1,8 @@
 //! Persistent background animation worker, bounded frame ring buffer,
 //! drift-free frame scheduler, and play/pause/step controller.
 
+#![cfg_attr(not(test), warn(clippy::unwrap_used))]
+
 use std::collections::VecDeque;
 use std::io;
 use std::ops::Deref;

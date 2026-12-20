@@ -5,6 +5,8 @@
 //! [`pipeline::finalize`] into the same canonical linear BT.2020 RGBA16F
 //! [`DecodedImage`] contract.
 
+#![cfg_attr(not(test), warn(clippy::unwrap_used))]
+
 use std::collections::VecDeque;
 use std::fs::{self, File, Metadata};
 use std::io::{self, Read};
