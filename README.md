@@ -3,7 +3,7 @@
 
   <h1>Candela</h1>
 
-  <p><strong>Minimalist GPU-accelerated multi-format HDR/SDR and animation viewer</strong></p>
+  <p><strong>Minimalist GPU-accelerated multi-format HDR/SDR image and animation viewer</strong></p>
 
   <p>
     <a href="https://github.com/constantinemagnus/candela/actions/workflows/ci.yml">
