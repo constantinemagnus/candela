@@ -78,6 +78,11 @@
   </branding>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="0.2.0" date="2026-12-20">
+      <description>
+        <p>Dynamic SVG/SVGZ viewport re-rasterization on zoom and pan with a persistent resampling worker, plus upstream XL-View 0.7.0 improvements including faster decoding, DirectX 12 on Windows, and ARM64 builds.</p>
+      </description>
+    </release>
     <release version="0.1.1" date="2026-12-18">
       <description>
         <p>Press 1 or Numpad 1 for physical 1:1, including on HiDPI displays. AVIF decoding and animated AVIS playback now use fewer copies and parallel color conversion.</p>
