@@ -31,7 +31,7 @@ optdepends=(
 provides=('candela')
 conflicts=('candela')
 options=('!lto')
-source=('candela::git+https://github.com/constantinemagnus/candela.git#branch=candela')
+source=('candela::git+https://github.com/constantinemagnus/candela.git#branch=main')
 sha256sums=('SKIP')
 
 pkgver() {

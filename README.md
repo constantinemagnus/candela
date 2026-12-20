@@ -7,7 +7,7 @@
 
   <p>
     <a href="https://github.com/constantinemagnus/candela/actions/workflows/ci.yml">
-      <img src="https://img.shields.io/github/actions/workflow/status/constantinemagnus/candela/ci.yml?branch=candela&label=CI&logo=github" alt="CI" />
+      <img src="https://img.shields.io/github/actions/workflow/status/constantinemagnus/candela/ci.yml?branch=main&label=CI&logo=github" alt="CI" />
     </a>
     <a href="LICENSE">
       <img src="https://img.shields.io/badge/license-GPL--3.0-orange" alt="GPL-3.0 License" />
