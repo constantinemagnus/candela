@@ -487,6 +487,20 @@ fn resampling_reserves_gpu_memory_before_tiles() {
 }
 
 #[test]
+fn svg_views_resample_immediately_while_rasters_stay_debounced() {
+    assert_eq!(resampling_timing(true), ResamplingTiming::Immediate);
+    assert_eq!(resampling_timing(false), ResamplingTiming::Debounced);
+}
+
+#[test]
+fn image_sampler_filters_linearly_at_every_stage() {
+    let descriptor = image_sampler_descriptor();
+    assert_eq!(descriptor.mag_filter, wgpu::FilterMode::Linear);
+    assert_eq!(descriptor.min_filter, wgpu::FilterMode::Linear);
+    assert_eq!(descriptor.mipmap_filter, wgpu::MipmapFilterMode::Linear);
+}
+
+#[test]
 fn svg_one_to_one_uses_the_snapped_intrinsic_canvas() {
     let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24">
         <rect width="24" height="24" fill="white"/>
@@ -794,6 +808,91 @@ fn one_to_one_copies_image_pixels_exactly() {
             "{path} columns should alternate: {actual:?}",
         );
     }
+}
+
+#[test]
+#[ignore = "requires a native GPU adapter for offscreen magnification execution"]
+fn magnified_coarse_preview_interpolates_linearly() {
+    const IMAGE_WIDTH: u32 = 2;
+    const SCALE: f64 = 8.0;
+    const VIEWPORT_WIDTH: u32 = 16;
+    // One sRGB code near white spans less than 0.01 of linear light.
+    const TOLERANCE: f64 = 0.02;
+
+    let (device, queue) = request_native_test_gpu(
+        wgpu::Features::empty(),
+        "magnification test requires a native GPU adapter",
+    );
+    // One black and one white pixel: nearest-neighbor shows only the two levels.
+    let fixture = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+    let mut view = ViewTransform::fit(
+        PhysicalSize::new(IMAGE_WIDTH, 1),
+        PhysicalSize::new(VIEWPORT_WIDTH, 1),
+    );
+    let center = PhysicalPosition::new(f64::from(VIEWPORT_WIDTH) / 2.0, 0.5);
+    view.zoom_at(center, SCALE / view.scale());
+    assert_eq!(view.scale(), SCALE);
+    // render_offscreen_scene keeps these defaults: the coarse preview, not a
+    // resampled viewport, is what the screen magnifies.
+    let params = shader_parameters(
+        test_surface_selection(
+            SurfaceCandidate {
+                color_space: SurfaceColorSpace::Srgb,
+                format: TextureFormat::Rgba8UnormSrgb,
+            },
+            HDR_REFERENCE_WHITE_NITS,
+        ),
+        RENDERING_OPTIONS,
+        Some((IMAGE_WIDTH, 1)),
+        HDR_REFERENCE_WHITE_NITS,
+        (VIEWPORT_WIDTH, 1),
+        Some(view),
+        false,
+    );
+    assert!(!params.resampled_viewport);
+    assert!(!params.tiled_image);
+
+    let actual = render_offscreen_scene(
+        &device,
+        &queue,
+        SurfaceColorSpace::Srgb,
+        TextureFormat::Rgba8UnormSrgb,
+        OutputLuminance::fixed_white(HDR_REFERENCE_WHITE_NITS),
+        BackgroundMode::Black,
+        0.0,
+        HDR_REFERENCE_WHITE_NITS,
+        Some(&fixture),
+        None,
+        None,
+        &[],
+        (IMAGE_WIDTH, 1),
+        (VIEWPORT_WIDTH, 1),
+        Some(view),
+    );
+    for (x, pixel) in actual.iter().enumerate() {
+        // Bilinear weight between the texel centers at 0.5 and 1.5,
+        // clamped to the edge texels outside them.
+        let image_x = (f64::from(u32::try_from(x).unwrap()) + 0.5) / SCALE;
+        let expected = (image_x - 0.5).clamp(0.0, 1.0);
+        assert!(
+            pixel[..3]
+                .iter()
+                .all(|&channel| (f64::from(channel) - expected).abs() <= TOLERANCE),
+            "pixel {x} should interpolate to {expected}: {pixel:?}",
+        );
+    }
+    let intermediate = actual
+        .iter()
+        .filter(|pixel| (0.05..=0.95).contains(&pixel[0]))
+        .count();
+    assert!(
+        intermediate >= 6,
+        "magnification must not step like nearest-neighbor: {actual:?}",
+    );
+    assert!(
+        actual.windows(2).all(|pair| pair[1][0] >= pair[0][0]),
+        "the ramp should rise monotonically: {actual:?}",
+    );
 }
 
 const OFFSCREEN_WIDTH: u32 = 7;
@@ -1799,12 +1898,8 @@ fn render_offscreen_scene(
             |pixels| create_coarse_texture(device, queue, pixels, image_width, image_height),
         )
         .unwrap();
-    let image_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-        mag_filter: wgpu::FilterMode::Linear,
-        min_filter: wgpu::FilterMode::Linear,
-        mipmap_filter: wgpu::MipmapFilterMode::Linear,
-        ..Default::default()
-    });
+    // The production sampler, so offscreen tests check its filtering too.
+    let image_sampler = device.create_sampler(&image_sampler_descriptor());
     // A new UI layer is transparent until egui draws into it.
     let mut ui_layer = crate::gpu::egui_layer::EguiLayer::new(device, 1, 1);
     if let Some(color) = ui_pixel {

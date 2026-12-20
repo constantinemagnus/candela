@@ -104,18 +104,23 @@ impl ViewportRequest {
 struct ResamplingJob {
     generation: u64,
     view: ViewportRequest,
-    deadline: Instant,
+    // INVARIANT: `None` (immediate) dispatches as soon as the worker is free,
+    // so continuous SVG gestures never starve it; `Some` waits until the
+    // deadline passes without a newer request. See
+    // `immediate_views_skip_the_debounce_that_debounced_views_still_enforce`.
+    deadline: Option<Instant>,
 }
 
-struct ResampledViewport {
+pub(super) struct ResampledViewport {
     texture: wgpu::Texture,
     elapsed: Duration,
     source_bytes: usize,
 }
 
+// A canceled job sends nothing: a newer generation always superseded it, and
+// that generation's own result is the next one the UI needs to wake for.
 enum ResamplingWorkResult<T = ResampledViewport> {
     Ready(ResamplingJob, T),
-    Canceled,
     SoftFallback(ResamplingJob, String),
     Failed(ResamplingJob, io::Error),
 }
@@ -129,13 +134,16 @@ struct ResamplingWorkerState {
     source: Option<ResamplingSource>,
     scratch_peak_bytes: usize,
     shutdown: bool,
+    // Counts timed debounce waits so tests can prove immediate jobs skip them.
+    #[cfg(test)]
+    debounce_waits: usize,
 }
 
 /// The surface's one viewport resampling thread. Switching images only
 /// retargets it, so the UI never joins a slow `resvg::render`.
-pub(super) struct ResamplingThread {
+pub(super) struct ResamplingThread<T = ResampledViewport> {
     state: Arc<(Mutex<ResamplingWorkerState>, Condvar)>,
-    results: Arc<Mutex<Receiver<ResamplingWorkResult>>>,
+    results: Arc<Mutex<Receiver<ResamplingWorkResult<T>>>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -154,7 +162,9 @@ impl ResamplingThread {
             )
         })
     }
+}
 
+impl<T: Send + 'static> ResamplingThread<T> {
     fn spawn_with(
         notify_ready: WorkReadyNotifier,
         process: impl FnMut(
@@ -162,7 +172,7 @@ impl ResamplingThread {
             ResamplingJob,
             &mut ResamplingScratch,
             &Arc<(Mutex<ResamplingWorkerState>, Condvar)>,
-        ) -> Result<ResampledViewport, ResampleError>
+        ) -> Result<T, ResampleError>
         + Send
         + 'static,
     ) -> Result<Self, io::Error> {
@@ -187,7 +197,7 @@ impl ResamplingThread {
             .is_some_and(|thread| !thread.is_finished())
     }
 
-    fn attach(&self, source: ResamplingSource) -> ResamplingWorker {
+    fn attach(&self, source: ResamplingSource) -> ResamplingWorker<T> {
         ResamplingWorker {
             state: Arc::clone(&self.state),
             results: Arc::clone(&self.results),
@@ -196,7 +206,7 @@ impl ResamplingThread {
     }
 }
 
-impl Drop for ResamplingThread {
+impl<T> Drop for ResamplingThread<T> {
     fn drop(&mut self) {
         let (state, wake) = self.state.as_ref();
         {
@@ -219,13 +229,13 @@ impl Drop for ResamplingThread {
 }
 
 /// One image's link to the shared `ResamplingThread`.
-struct ResamplingWorker {
+struct ResamplingWorker<T = ResampledViewport> {
     state: Arc<(Mutex<ResamplingWorkerState>, Condvar)>,
-    results: Arc<Mutex<Receiver<ResamplingWorkResult>>>,
+    results: Arc<Mutex<Receiver<ResamplingWorkResult<T>>>>,
     source: ResamplingSource,
 }
 
-impl ResamplingWorker {
+impl<T> ResamplingWorker<T> {
     fn scratch_peak_bytes(&self) -> usize {
         let (state, _) = self.state.as_ref();
         lock_unpoisoned(state).scratch_peak_bytes
@@ -233,6 +243,8 @@ impl ResamplingWorker {
 
     /// Returns the request's generation. The shared thread numbers requests
     /// from every image, so a late result for another image never matches.
+    /// The one pending slot keeps only the latest request, and the new
+    /// generation cancels an in-flight render at its next check.
     fn replace(&self, view: Option<ViewportRequest>, timing: ResamplingTiming) -> u64 {
         let (state, wake) = self.state.as_ref();
         let mut state = lock_unpoisoned(state);
@@ -242,8 +254,8 @@ impl ResamplingWorker {
             generation,
             view,
             deadline: match timing {
-                ResamplingTiming::Immediate => Instant::now(),
-                ResamplingTiming::Debounced => Instant::now() + RESAMPLING_DEBOUNCE,
+                ResamplingTiming::Immediate => None,
+                ResamplingTiming::Debounced => Some(Instant::now() + RESAMPLING_DEBOUNCE),
             },
         });
         state.source = view.map(|_| self.source.clone());
@@ -398,9 +410,9 @@ impl ResamplerLifecycle {
                 tracing::debug!(%error, generation = job.generation, "discarding stale viewport resampling failure");
                 return false;
             }
-            ResamplingWorkResult::Ready(..)
-            | ResamplingWorkResult::SoftFallback(..)
-            | ResamplingWorkResult::Canceled => return false,
+            ResamplingWorkResult::Ready(..) | ResamplingWorkResult::SoftFallback(..) => {
+                return false;
+            }
         }
         true
     }
@@ -654,18 +666,18 @@ pub(super) fn required_resampling_gpu_bytes(
     .map(ViewportTarget::gpu_budget_bytes)
 }
 
-fn run_resampling_worker(
+fn run_resampling_worker<T>(
     state: &Arc<(Mutex<ResamplingWorkerState>, Condvar)>,
-    results: &mpsc::Sender<ResamplingWorkResult>,
+    results: &mpsc::Sender<ResamplingWorkResult<T>>,
     notify_ready: &WorkReadyNotifier,
     mut process: impl FnMut(
         &ResamplingSource,
         ResamplingJob,
         &mut ResamplingScratch,
         &Arc<(Mutex<ResamplingWorkerState>, Condvar)>,
-    ) -> Result<ResampledViewport, ResampleError>,
+    ) -> Result<T, ResampleError>,
 ) {
-    while let Some(job) = next_debounced_job(state) {
+    while let Some(job) = next_job(state) {
         // A replacement can retire the job before its source is read.
         let Some(source) = current_source(state, job.generation) else {
             continue;
@@ -673,17 +685,20 @@ fn run_resampling_worker(
         // Scratch and source are intentionally job-scoped so a large buffer
         // or an outgoing image is released before the worker goes idle.
         let mut scratch = ResamplingScratch::default();
-        let result = match process(&source, job, &mut scratch, state) {
+        let outcome = process(&source, job, &mut scratch, state);
+        record_scratch_peak(state, scratch.allocated_bytes());
+        drop(scratch);
+        drop(source);
+        let result = match outcome {
             Ok(ready) => ResamplingWorkResult::Ready(job, ready),
             Err(ResampleError::SoftFallback(reason)) => {
                 ResamplingWorkResult::SoftFallback(job, reason)
             }
-            Err(ResampleError::Canceled) => ResamplingWorkResult::Canceled,
+            // A newer generation superseded the job and brings its own
+            // result, so waking the UI now would only redraw a stale frame.
+            Err(ResampleError::Canceled) => continue,
             Err(ResampleError::Failed(error)) => ResamplingWorkResult::Failed(job, error),
         };
-        record_scratch_peak(state, scratch.allocated_bytes());
-        drop(scratch);
-        drop(source);
         if results.send(result).is_err() {
             return;
         }
@@ -753,12 +768,11 @@ fn record_scratch_peak(shared: &Arc<(Mutex<ResamplingWorkerState>, Condvar)>, by
     state.scratch_peak_bytes = state.scratch_peak_bytes.max(bytes);
 }
 
-/// Waits for a request and returns it once its debounce deadline passes
-/// without a newer one, or `None` on shutdown.
+/// Waits for a request and returns it once it is due, or `None` on shutdown.
+/// An immediate request (no deadline) is due at once; a debounced one is due
+/// when its deadline passes without a newer request.
 #[inline(never)] // Keep blocking mutex/condvar state out of the worker's processing frame.
-fn next_debounced_job(
-    shared: &Arc<(Mutex<ResamplingWorkerState>, Condvar)>,
-) -> Option<ResamplingJob> {
+fn next_job(shared: &Arc<(Mutex<ResamplingWorkerState>, Condvar)>) -> Option<ResamplingJob> {
     let (state, wake) = shared.as_ref();
     let mut state = lock_unpoisoned(state);
     let mut waiting: Option<ResamplingJob> = None;
@@ -779,15 +793,21 @@ fn next_debounced_job(
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             continue;
         };
+        let Some(deadline) = job.deadline else {
+            return Some(job);
+        };
         let now = Instant::now();
-        if now >= job.deadline {
+        if now >= deadline {
             return Some(job);
         }
         // Let the wakeup test synchronize on the worker entering this wait.
         #[cfg(test)]
-        wake.notify_all();
+        {
+            state.debounce_waits = state.debounce_waits.saturating_add(1);
+            wake.notify_all();
+        }
         state = wake
-            .wait_timeout(state, job.deadline.saturating_duration_since(now))
+            .wait_timeout(state, deadline.saturating_duration_since(now))
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .0;
     }
@@ -906,7 +926,7 @@ mod tests {
         let job = ResamplingJob {
             generation: 1,
             view: request,
-            deadline: Instant::now(),
+            deadline: None,
         };
 
         assert!(!lifecycle.replace_request(Some(request), ResamplingTiming::Debounced));
@@ -958,7 +978,7 @@ mod tests {
         let away = ViewportRequest { scale: 2.0, ..view };
         let request = |lifecycle: &mut ResamplerLifecycle, view| {
             lifecycle.replace_request(Some(view), ResamplingTiming::Immediate);
-            next_debounced_job(&state).expect("queued test job")
+            next_job(&state).expect("queued test job")
         };
 
         let old = request(&mut lifecycle, view);
@@ -1024,18 +1044,20 @@ mod tests {
         };
         let worker = &available.worker;
         let request = centered_view((10, 10), (10, 10), 1.0);
-        for (timing, delay) in [
-            (ResamplingTiming::Immediate, Duration::ZERO),
-            (ResamplingTiming::Debounced, RESAMPLING_DEBOUNCE),
-        ] {
-            let before = Instant::now();
-            worker.replace(Some(request), timing);
-            let after = Instant::now();
-            let job = lock_unpoisoned(&worker.state.0)
+        let queued = || {
+            lock_unpoisoned(&worker.state.0)
                 .pending
-                .expect("queued job");
-            assert!((before + delay..=after + delay).contains(&job.deadline));
-        }
+                .expect("queued job")
+        };
+
+        worker.replace(Some(request), ResamplingTiming::Immediate);
+        assert_eq!(queued().deadline, None, "immediate jobs never debounce");
+
+        let before = Instant::now();
+        worker.replace(Some(request), ResamplingTiming::Debounced);
+        let after = Instant::now();
+        let deadline = queued().deadline.expect("debounced jobs carry a deadline");
+        assert!((before + RESAMPLING_DEBOUNCE..=after + RESAMPLING_DEBOUNCE).contains(&deadline));
     }
 
     #[test]
@@ -1096,11 +1118,11 @@ mod tests {
         // Stretch only the old deadline so the test doesn't depend on a
         // scheduler reliably running both threads within 50 ms.
         guard.pending.as_mut().expect("debounced job").deadline =
-            Instant::now() + Duration::from_secs(10);
+            Some(Instant::now() + Duration::from_secs(10));
         let shared = Arc::clone(&worker.state);
         let (sender, received) = mpsc::channel();
         let consumer = std::thread::spawn(move || {
-            let _ = sender.send(next_debounced_job(&shared));
+            let _ = sender.send(next_job(&shared));
         });
         let (guard, _) = wake
             .wait_timeout_while(guard, Duration::from_secs(2), |state| {
@@ -1113,7 +1135,6 @@ mod tests {
         );
         drop(guard);
         assert_eq!(worker.replace(Some(latest), ResamplingTiming::Immediate), 2);
-        let submitted = Instant::now();
         let job = received
             .recv_timeout(Duration::from_secs(2))
             .expect("replacement must wake the worker before the old deadline")
@@ -1121,7 +1142,146 @@ mod tests {
         consumer.join().expect("worker should exit after one job");
         assert_eq!(job.generation, 2);
         assert_eq!(job.view, latest);
-        assert!(job.deadline <= submitted);
+        assert_eq!(job.deadline, None);
+    }
+
+    #[test]
+    fn immediate_views_coalesce_to_the_latest_and_cancel_in_flight_work_silently() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let wait = Duration::from_secs(5);
+        let notifications = Arc::new(AtomicUsize::new(0));
+        let notified = Arc::clone(&notifications);
+        let (started_sender, started) = mpsc::channel::<ResamplingJob>();
+        let (resume_sender, resume) = mpsc::channel::<()>();
+        let (canceled_sender, canceled) = mpsc::channel::<u64>();
+        let mut renders = 0_usize;
+        let thread = ResamplingThread::<()>::spawn_with(
+            Arc::new(move || {
+                notified.fetch_add(1, Ordering::SeqCst);
+            }),
+            move |_, job, _, state| {
+                renders += 1;
+                started_sender.send(job).expect("test is listening");
+                if renders > 1 {
+                    return Ok(());
+                }
+                // Block mid-render until the gesture has moved on, then hit
+                // a cancellation check like a real render does.
+                resume
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("resume");
+                if resampling_job_is_current(state, job.generation) {
+                    return Err(ResampleError::Failed(io::Error::other(
+                        "in-flight view was not superseded",
+                    )));
+                }
+                canceled_sender
+                    .send(job.generation)
+                    .expect("test is listening");
+                Err(ResampleError::Canceled)
+            },
+        )
+        .expect("spawn resampling thread");
+        let worker = thread.attach(test_source());
+        let views =
+            [0.5, 0.75, 1.25, 1.5, 2.0].map(|scale| centered_view((100, 100), (40, 30), scale));
+
+        let first = worker.replace(Some(views[0]), ResamplingTiming::Immediate);
+        let in_flight = started.recv_timeout(wait).expect("the first view starts");
+        assert_eq!(
+            (in_flight.generation, in_flight.view, in_flight.deadline),
+            (first, views[0], None)
+        );
+
+        // A rapid gesture while the worker is busy.
+        let mut latest = first;
+        for view in &views[1..] {
+            latest = worker.replace(Some(*view), ResamplingTiming::Immediate);
+        }
+        assert_eq!(latest, first.wrapping_add(4));
+        {
+            let state = lock_unpoisoned(&thread.state.0);
+            assert_eq!(
+                state.pending.map(|job| (job.generation, job.view)),
+                Some((latest, views[4])),
+                "the single pending slot keeps only the latest view"
+            );
+        }
+
+        resume_sender.send(()).expect("the first render is waiting");
+        assert_eq!(canceled.recv_timeout(wait), Ok(first));
+        let next = started.recv_timeout(wait).expect("the latest view starts");
+        assert_eq!(
+            (next.generation, next.view, next.deadline),
+            (latest, views[4], None)
+        );
+        let result = lock_unpoisoned(&thread.results)
+            .recv_timeout(wait)
+            .expect("the latest view completes");
+        assert!(matches!(
+            result,
+            ResamplingWorkResult::Ready(job, ()) if job.generation == latest && job.view == views[4]
+        ));
+
+        // Joining the worker settles every send and notification.
+        let results = Arc::clone(&thread.results);
+        drop(thread);
+        assert!(
+            started.try_recv().is_err(),
+            "intermediate views must never start"
+        );
+        assert!(
+            matches!(
+                lock_unpoisoned(&results).try_recv(),
+                Err(TryRecvError::Disconnected)
+            ),
+            "the canceled view must not send a result"
+        );
+        assert_eq!(
+            notifications.load(Ordering::SeqCst),
+            1,
+            "only the completed view wakes the UI"
+        );
+    }
+
+    #[test]
+    fn immediate_views_skip_the_debounce_that_debounced_views_still_enforce() {
+        let wait = Duration::from_secs(5);
+        let thread = ResamplingThread::<()>::spawn_with(Arc::new(|| {}), |_, _, _, _| Ok(()))
+            .expect("spawn resampling thread");
+        let worker = thread.attach(test_source());
+        let receive = || match lock_unpoisoned(&thread.results)
+            .recv_timeout(wait)
+            .expect("worker result")
+        {
+            ResamplingWorkResult::Ready(job, ()) => job,
+            ResamplingWorkResult::SoftFallback(..) | ResamplingWorkResult::Failed(..) => {
+                panic!("test renders always succeed")
+            }
+        };
+        let debounce_waits = || lock_unpoisoned(&thread.state.0).debounce_waits;
+
+        // Sequential mid-gesture views each complete without a debounce wait.
+        for scale in [0.5, 0.75, 1.25, 1.5] {
+            let view = centered_view((100, 100), (40, 30), scale);
+            let generation = worker.replace(Some(view), ResamplingTiming::Immediate);
+            let job = receive();
+            assert_eq!(
+                (job.generation, job.view, job.deadline),
+                (generation, view, None)
+            );
+        }
+        assert_eq!(debounce_waits(), 0, "immediate views must not wait");
+
+        let view = centered_view((100, 100), (40, 30), 2.0);
+        let submitted = Instant::now();
+        let generation = worker.replace(Some(view), ResamplingTiming::Debounced);
+        let job = receive();
+        assert!(submitted.elapsed() >= RESAMPLING_DEBOUNCE);
+        assert_eq!((job.generation, job.view), (generation, view));
+        assert!(job.deadline.is_some());
+        assert!(debounce_waits() >= 1, "debounced views must wait");
     }
 
     #[test]
@@ -1133,7 +1293,7 @@ mod tests {
         let latest = centered_view((100, 100), (30, 20), 0.75);
         worker.replace(Some(first), ResamplingTiming::Debounced);
         let consumer_state = Arc::clone(&state);
-        let consumer = std::thread::spawn(move || next_debounced_job(&consumer_state));
+        let consumer = std::thread::spawn(move || next_job(&consumer_state));
         worker.replace(Some(latest), ResamplingTiming::Debounced);
 
         let job = consumer
@@ -1150,7 +1310,7 @@ mod tests {
     fn waiting_resampling_worker_stops_on_shutdown() {
         let state = Arc::new((Mutex::new(ResamplingWorkerState::default()), Condvar::new()));
         let consumer_state = Arc::clone(&state);
-        let consumer = std::thread::spawn(move || next_debounced_job(&consumer_state));
+        let consumer = std::thread::spawn(move || next_job(&consumer_state));
         let (locked, wake) = state.as_ref();
         {
             let mut locked = locked
@@ -1258,7 +1418,7 @@ mod tests {
                 ResamplingJob {
                     generation: current_generation.wrapping_sub(1),
                     view: request,
-                    deadline: Instant::now(),
+                    deadline: None,
                 },
                 ResampledViewport {
                     texture: create_resampled_texture(&device, request.target),
@@ -1276,7 +1436,7 @@ mod tests {
                 ResamplingJob {
                     generation: current_generation,
                     view: request,
-                    deadline: Instant::now(),
+                    deadline: None,
                 },
                 ResampledViewport {
                     texture: create_resampled_texture(&device, request.target),
@@ -1307,7 +1467,7 @@ mod tests {
                 ResamplingJob {
                     generation: current_generation.wrapping_sub(1),
                     view: request,
-                    deadline: Instant::now(),
+                    deadline: None,
                 },
                 io::Error::other("stale failure"),
             ))
@@ -1320,7 +1480,7 @@ mod tests {
                 ResamplingJob {
                     generation: current_generation,
                     view: request,
-                    deadline: Instant::now(),
+                    deadline: None,
                 },
                 io::Error::other("current failure"),
             ))

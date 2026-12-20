@@ -381,13 +381,7 @@ pub(super) fn initialize(
         viewport_resampler,
     };
     let egui_layer = EguiLayer::new(&device, config.width, config.height);
-    let image_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-        label: Some("image linear sampler"),
-        mag_filter: wgpu::FilterMode::Linear,
-        min_filter: wgpu::FilterMode::Linear,
-        mipmap_filter: wgpu::MipmapFilterMode::Linear,
-        ..Default::default()
-    });
+    let image_sampler = device.create_sampler(&image_sampler_descriptor());
     let submission_lock = Arc::new(Mutex::new(()));
     let params = shader_parameters(
         selection,
@@ -661,7 +655,7 @@ impl GpuState {
         // any resampled texture too, so the "binding changed" result is not
         // needed. A format change below rebuilds it once more with the new
         // pipeline, which is cheap.
-        let _ = self.request_resampling(ResamplingTiming::Immediate);
+        let _ = self.request_resampling();
         self.rebuild_image_bind_group();
         // The new image needs fresh uniforms even when the output is unchanged.
         if !self.apply_surface_selection(
@@ -846,31 +840,27 @@ impl GpuState {
         if let Some(image) = self.image.loaded_mut() {
             image.view_transform.set_viewport(size);
         }
-        self.request_view_work(ResamplingTiming::Immediate);
+        self.request_view_work();
         self.reconfigure("window resized")?;
         Ok(())
     }
 
     pub fn fit_view(&mut self) {
-        self.change_view(ResamplingTiming::Immediate, ViewTransform::set_fit);
+        self.change_view(ViewTransform::set_fit);
     }
 
     pub fn one_to_one(&mut self) {
-        self.change_view(ResamplingTiming::Immediate, ViewTransform::set_one_to_one);
+        self.change_view(ViewTransform::set_one_to_one);
     }
 
     /// Returns whether this zoom snapped to the fit stop.
     pub fn zoom_at(&mut self, position: winit::dpi::PhysicalPosition<f64>, factor: f64) -> bool {
-        self.change_view(ResamplingTiming::Debounced, |view| {
-            view.zoom_at(position, factor)
-        })
-        .unwrap_or(false)
+        self.change_view(|view| view.zoom_at(position, factor))
+            .unwrap_or(false)
     }
 
     pub fn pan_by(&mut self, delta_x: f64, delta_y: f64) {
-        self.change_view(ResamplingTiming::Debounced, |view| {
-            view.pan_by(delta_x, delta_y);
-        });
+        self.change_view(|view| view.pan_by(delta_x, delta_y));
     }
 
     pub fn exposure_stops(&self) -> f32 {
@@ -897,21 +887,17 @@ impl GpuState {
 
     pub fn reset_view_and_exposure(&mut self) {
         self.rendering_options.exposure_stops = 0.0;
-        self.change_view(ResamplingTiming::Immediate, ViewTransform::set_fit);
+        self.change_view(ViewTransform::set_fit);
     }
 
     /// Applies `change` to the loaded image's view, then schedules the work,
     /// uniforms, and frame that every view change needs.
-    fn change_view<T>(
-        &mut self,
-        svg_timing: ResamplingTiming,
-        change: impl FnOnce(&mut ViewTransform) -> T,
-    ) -> Option<T> {
+    fn change_view<T>(&mut self, change: impl FnOnce(&mut ViewTransform) -> T) -> Option<T> {
         let result = self
             .image
             .loaded_mut()
             .map(|image| change(&mut image.view_transform));
-        self.request_view_work(svg_timing);
+        self.request_view_work();
         self.update_params();
         self.window.request_redraw();
         result
@@ -960,7 +946,7 @@ impl GpuState {
         Ok(())
     }
 
-    fn request_view_work(&mut self, svg_timing: ResamplingTiming) {
+    fn request_view_work(&mut self) {
         if self
             .image
             .loaded()
@@ -975,7 +961,7 @@ impl GpuState {
                 .viewport_resampler
                 .set_memory_limit_bytes(resampling_gpu_bytes);
         }
-        let resampling_binding_changed = self.request_resampling(svg_timing);
+        let resampling_binding_changed = self.request_resampling();
         let tile_binding_changed = self.rebudget_tile_cache(resampling_gpu_bytes);
         if let Some(image) = self.image.loaded_mut() {
             image
@@ -988,7 +974,7 @@ impl GpuState {
         }
     }
 
-    fn request_resampling(&mut self, svg_timing: ResamplingTiming) -> bool {
+    fn request_resampling(&mut self) -> bool {
         let Some(image) = self.image.loaded_mut() else {
             return false;
         };
@@ -997,11 +983,7 @@ impl GpuState {
             (self.config.width, self.config.height),
             Some(image.view_transform),
             self.device.limits().max_texture_dimension_2d,
-            if image.is_svg {
-                svg_timing
-            } else {
-                ResamplingTiming::Debounced
-            },
+            resampling_timing(image.is_svg),
         )
     }
 
@@ -1745,6 +1727,32 @@ fn shader_parameters(
         tile_columns: 0,
         tile_gutter: TILE_GUTTER,
         resampled_viewport: false,
+    }
+}
+
+/// SVGs re-rasterize the latest view as soon as the worker is free, so a
+/// continuous zoom or pan never starves it behind a resetting debounce.
+/// Rasters keep the debounce: their tiles already show native resolution on
+/// the GPU, and an immediate Lanczos2 pass per gesture step would thrash the
+/// CPU.
+fn resampling_timing(is_svg: bool) -> ResamplingTiming {
+    if is_svg {
+        ResamplingTiming::Immediate
+    } else {
+        ResamplingTiming::Debounced
+    }
+}
+
+/// The one sampler for coarse previews, tiles, and resampled viewports.
+/// Linear filtering keeps a magnified coarse preview smooth while a sharp
+/// viewport is still pending; there is no nearest-neighbor mode.
+fn image_sampler_descriptor() -> wgpu::SamplerDescriptor<'static> {
+    wgpu::SamplerDescriptor {
+        label: Some("image linear sampler"),
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        mipmap_filter: wgpu::MipmapFilterMode::Linear,
+        ..Default::default()
     }
 }
 
