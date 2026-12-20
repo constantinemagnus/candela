@@ -9,7 +9,8 @@ use std::io;
 use std::ops::Range;
 
 use super::pipeline::{
-    AlphaMode, ColorSpec, Orientation, PixelData, RawImage, allocate_vec, validate_image_memory,
+    AlphaMode, ColorSpec, Orientation, PixelData, RawImage, allocate_vec, stored_channels,
+    validate_image_memory,
 };
 use crate::color::SourceIntensityTarget;
 use crate::decode::{DecodeError, DecodeLimits};
@@ -113,6 +114,7 @@ pub(super) fn decode(
     validate_image_memory(
         header.width,
         header.height,
+        stored_channels(may_have_alpha(&header)),
         u64_from_usize(extra_bytes),
         limits,
         maximum_retained_bytes,
@@ -191,9 +193,11 @@ pub(super) fn decode_ico_dib(
 ) -> Result<RawImage<'_>, DecodeError> {
     let header = parse_dib_header(dib, true, limits)?;
     let decoded_bytes = rgba_byte_len(header.width, header.height)?;
+    // ICO entries always keep alpha, from the XOR bitmap or the AND mask.
     validate_image_memory(
         header.width,
         header.height,
+        AlphaMode::Straight.stored_channels(),
         u64_from_usize(decoded_bytes),
         limits,
         maximum_retained_bytes,
@@ -458,6 +462,12 @@ fn ico_palette_count(header: &DibHeader) -> Result<usize, DecodeError> {
     } else {
         Ok(used)
     }
+}
+
+/// Whether the pixels can carry alpha, known before they are decoded. It is an
+/// upper bound: 32-bit `BI_RGB` pixels only keep alpha when one is non-zero.
+fn may_have_alpha(header: &DibHeader) -> bool {
+    header.has_explicit_alpha_mask || (header.compression == BI_RGB && header.bpp == 32)
 }
 
 fn decode_dib_pixels(

@@ -6,7 +6,7 @@ use image_webp::{DecodingError, WebPDecoder};
 
 use super::pipeline::{
     AlphaMode, ColorSpec, PixelData, RawImage, allocate_vec, extract_exif_orientation,
-    strip_exif_prefix, validate_image_memory,
+    stored_channels, strip_exif_prefix, validate_image_memory,
 };
 use crate::color::SourceIntensityTarget;
 use crate::decode::{DecodeError, DecodeLimits};
@@ -41,6 +41,7 @@ pub(super) fn decode(
     validate_image_memory(
         out_w,
         out_h,
+        stored_channels(decoder.has_alpha()),
         u64_from_usize(out_bytes),
         limits,
         maximum_retained_bytes,

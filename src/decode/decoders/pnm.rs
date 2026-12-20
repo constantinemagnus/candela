@@ -156,6 +156,7 @@ fn decode_classic_pnm(
     validate_image_memory(
         width,
         height,
+        AlphaMode::Opaque.stored_channels(),
         u64_from_usize(decode_bytes),
         limits,
         maximum_retained_bytes,
@@ -396,6 +397,7 @@ fn decode_pam(
     validate_image_memory(
         header.width,
         header.height,
+        header.alpha.stored_channels(),
         u64_from_usize(decode_bytes),
         limits,
         maximum_retained_bytes,
@@ -465,6 +467,7 @@ fn decode_pfm(
     validate_image_memory(
         width,
         height,
+        AlphaMode::Opaque.stored_channels(),
         u64_from_usize(payload_bytes),
         limits,
         maximum_retained_bytes,

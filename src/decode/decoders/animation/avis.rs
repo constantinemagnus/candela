@@ -102,7 +102,6 @@ impl TrackDecoder {
         samples: Vec<TrackSample>,
         reserved_bytes: usize,
         limits: DecodeLimits,
-        maximum_retained_bytes: Option<u64>,
         n_threads: u32,
     ) -> Result<Self, DecodeError> {
         let suffix_bytes = samples
@@ -130,7 +129,7 @@ impl TrackDecoder {
             running_min = running_min.min(sample.pts);
             suffix_min_pts[idx] = running_min;
         }
-        let decoder = create_dav1d_decoder(limits, maximum_retained_bytes, n_threads)?;
+        let decoder = create_dav1d_decoder(limits, n_threads)?;
         Ok(Self {
             bytes,
             samples,
@@ -459,7 +458,6 @@ impl AvisAnimation {
             color_track.samples,
             0,
             limits,
-            None,
             threads,
         )?;
         let (alpha_stream, alpha_mode) = if let Some(alpha_track) = sequence.alpha_track {
@@ -473,7 +471,6 @@ impl AvisAnimation {
                 alpha_track.samples,
                 color_decoder.retained_bytes(),
                 limits,
-                None,
                 threads,
             )?;
             let mode = if sequence.alpha_premultiplied {
@@ -789,7 +786,6 @@ pub(in crate::decode::decoders) fn decode_avis_first_frame_planes(
     bytes: &[u8],
     sequence: &mut AvisSequence,
     limits: DecodeLimits,
-    maximum_retained_bytes: Option<u64>,
 ) -> Result<(DecodedPlanes, Option<DecodedPlanes>), DecodeError> {
     if sequence.color_track.samples.is_empty() {
         return Err(avis_err("AVIS sequence contains no samples"));
@@ -814,7 +810,6 @@ pub(in crate::decode::decoders) fn decode_avis_first_frame_planes(
         color_samples,
         owned_len,
         limits,
-        maximum_retained_bytes,
         threads,
     )?;
     let color_emitted = color_decoder
@@ -849,7 +844,6 @@ pub(in crate::decode::decoders) fn decode_avis_first_frame_planes(
             alpha_samples,
             reserved,
             limits,
-            maximum_retained_bytes,
             threads,
         )?;
         let mut alpha_state = AlphaStreamState {

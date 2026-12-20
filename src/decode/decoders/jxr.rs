@@ -20,7 +20,8 @@ use jxr::{
 };
 
 use super::pipeline::{
-    AlphaMode, ColorSpec, Orientation, PixelData, RawImage, allocate_vec, validate_image_memory,
+    AlphaMode, ColorSpec, Orientation, PixelData, RawImage, allocate_vec, stored_channels,
+    validate_image_memory,
 };
 use crate::color::{HDR_REFERENCE_WHITE_NITS, SourceIntensityTarget};
 use crate::decode::{DecodeError, DecodeLimits, LinearUnit};
@@ -54,6 +55,7 @@ pub(super) fn decode(
     validate_image_memory(
         out_w,
         out_h,
+        stored_channels(plan.has_alpha),
         u64_from_usize(extra_bytes),
         limits,
         maximum_retained_bytes,

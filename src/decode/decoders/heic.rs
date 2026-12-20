@@ -15,7 +15,8 @@ use super::gain_map::{
 };
 use super::isobmff::{AvifContainer, strip_isobmff_exif_header};
 use super::pipeline::{
-    AlphaMode, ColorSpec, Orientation, PixelData, RawImage, allocate_vec, validate_image_memory,
+    AlphaMode, ColorSpec, Orientation, PixelData, RawImage, allocate_vec, stored_channels,
+    validate_image_memory,
 };
 use super::yuv::{AlphaPlane, PlaneRef, YuvFrame, YuvLayout, YuvMatrix, yuv_to_pixel_data};
 use crate::color::SourceIntensityTarget;
@@ -59,6 +60,7 @@ pub(super) fn decode(
         handle.ispe_width(),
         handle.ispe_height(),
         est_bytes_per_px,
+        stored_channels(has_alpha),
         limits,
         maximum_retained_bytes,
     )?;
@@ -71,9 +73,12 @@ pub(super) fn decode(
     let dec_h = image.height();
     let (plane_w, plane_h, channels, max_bpc) = decoded_output_spec(&image)?;
     let actual_extra_bytes = output_storage_bytes(plane_w, plane_h, channels, max_bpc)?;
+    // Decoded planes have an even channel count exactly when they carry alpha.
+    let decoded_stored_channels = stored_channels(has_alpha || channels % 2 == 0);
     validate_image_memory(
         dec_w,
         dec_h,
+        decoded_stored_channels,
         actual_extra_bytes,
         limits,
         maximum_retained_bytes,
@@ -82,6 +87,7 @@ pub(super) fn decode(
         validate_image_memory(
             plane_w,
             plane_h,
+            decoded_stored_channels,
             actual_extra_bytes,
             limits,
             maximum_retained_bytes,
@@ -755,12 +761,14 @@ pub(super) fn build_security_limits(
 
 /// Validates both transformed `(width, height)` and pre-crop coded
 /// `(ispe_width, ispe_height)` dimensions before `libheif` decodes the image.
+#[expect(clippy::too_many_arguments)]
 pub(super) fn check_heic_preflight(
     width: u32,
     height: u32,
     ispe_width: i32,
     ispe_height: i32,
     bytes_per_px: u64,
+    stored_channels: usize,
     limits: DecodeLimits,
     maximum_retained_bytes: Option<u64>,
 ) -> Result<(), DecodeError> {
@@ -780,6 +788,7 @@ pub(super) fn check_heic_preflight(
     validate_image_memory(
         width,
         height,
+        stored_channels,
         transformed_extra.max(coded_extra),
         limits,
         maximum_retained_bytes,

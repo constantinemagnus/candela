@@ -8,7 +8,7 @@ use png::{BitDepth, ColorType, Decoder, Limits, Transformations};
 
 use super::pipeline::{
     AlphaMode, ColorSpec, PixelData, Primaries, RawImage, TransferSpec, allocate_vec,
-    extract_exif_orientation, resolve_hdr_intensity_target, strip_exif_prefix,
+    extract_exif_orientation, resolve_hdr_intensity_target, stored_channels, strip_exif_prefix,
     validate_image_memory, white_point_label,
 };
 use crate::color::{HDR_REFERENCE_WHITE_NITS, SourceIntensityTarget};
@@ -54,9 +54,15 @@ pub(super) fn decode(
     let frame_bytes = reader
         .output_buffer_size()
         .ok_or(DecodeError::SizeOverflow)?;
+    // EXPAND turns tRNS into an alpha channel, which the output color type includes.
+    let has_alpha = matches!(
+        reader.output_color_type().0,
+        ColorType::GrayscaleAlpha | ColorType::Rgba
+    );
     validate_image_memory(
         out_w,
         out_h,
+        stored_channels(has_alpha),
         u64_from_usize(frame_bytes),
         limits,
         maximum_retained_bytes,

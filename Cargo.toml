@@ -113,7 +113,6 @@ wgpu = { version = "30.0.2", default-features = false, features = [
     "dx12",
     "parking_lot",
     "std",
-    "vulkan",
     "wgsl",
 ] }
 

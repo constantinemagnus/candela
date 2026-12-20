@@ -103,10 +103,10 @@ Candela is structured to keep rebases onto upstream `andrinbr/xl-view` mechanica
   - `src/gpu/mip.rs`
   - `src/gpu/upload.rs`
   - `src/ui/*`
-  - `src/decode/jxl.rs`
   - `src/decode/gain_map.rs`
   - `deny.toml`
   - (`src/decode/coordinator.rs` carries only a single-line decoder dispatch hook.)
+  - (`src/decode/jxl.rs` carries only the single-line `svg: None` field initializer in `DecodedImage`.)
 - **Candela-modified upstream files:**
   - `src/gpu/resampling.rs`
 

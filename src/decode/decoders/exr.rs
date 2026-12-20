@@ -54,6 +54,7 @@ pub(super) fn decode(
     validate_image_memory(
         width,
         height,
+        alpha.stored_channels(),
         u64_from_usize(decode_bytes),
         limits,
         maximum_retained_bytes,

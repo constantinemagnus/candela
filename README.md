@@ -41,7 +41,7 @@ Supported source encodings include SDR, PQ, HLG, gain maps, and linear RGB (incl
 
 ## Requirements
 
-- **Graphics backend:** Vulkan on Linux, Vulkan or DirectX 12 on Windows, or Metal on macOS.
+- **Graphics backend:** Vulkan on Linux, DirectX 12 on Windows, or Metal on macOS.
 - **Linux display server:** native Wayland session (no X11 fallback). HDR output requires compositor HDR and Wayland color-management support.
 - **Display:** an HDR display is recommended for full dynamic range, though SDR displays work out of the box via tone mapping.
 
@@ -153,6 +153,57 @@ Open an issue on [GitHub](https://github.com/constantinemagnus/candela/issues) a
 ## Upstream attribution
 
 Candela is a fork of [XL-View](https://github.com/andrinbr/xl-view) by Andrin Brunner and contributors, which provides the JPEG XL decoder integration, HDR rendering pipeline, tiled rendering, resampling, Wayland color management, and UI. See [FORK.md](FORK.md) for a full breakdown of Candela's additions and changes.
+
+## Privacy Policy
+
+Candela works offline and doesn't send telemetry or personal data to its
+developers or third parties.
+
+Candela reads images and their metadata locally. It doesn't modify, move, or
+delete your images. You can view image metadata in the info sidebar.
+Candela relies on your operating system's security and access controls to
+protect local data.
+
+To speed up browsing, Candela caches images in memory and may preload other
+supported images in the same folder. [Disabling the cache](#usage) also
+turns off automatic preloading.
+
+Candela doesn't create its own log files. Its log and diagnostic output may
+contain file paths and system information. Depending on how Candela is started,
+your system may record that output. Review the output before sharing it and
+remove any private information.
+
+Your operating system and the app store you use may collect data, such as
+installation statistics and crash reports, under their own privacy policies and
+settings.
+
+## Disclaimer
+
+Candela is free of charge and, to the extent permitted by applicable law,
+provided "as is", without any warranty. There's no guarantee that it works
+correctly, suits your purpose, or doesn't infringe anyone's rights. Use it at
+your own risk. To the extent permitted by applicable law, the authors and
+contributors are not liable for any damage or loss caused by using it or being
+unable to use it, including lost data, damage to hardware or software, and
+financial loss. Nothing in this notice limits any liability that cannot be
+limited by law, such as liability for intent or gross negligence.
+
+- **Accuracy:** what you see depends on your display, operating system,
+  graphics drivers, and settings. Don't rely on Candela alone for
+  color-critical or professional work.
+- **Brightness:** HDR images and the test pattern can be very bright on HDR
+  displays. Lower the exposure or display brightness if this is uncomfortable.
+- **Resources:** very large images can use a lot of memory and graphics
+  resources and may slow down your computer.
+- **Untrusted files:** opening files from unknown sources carries some risk.
+  Only open images you trust. Candela may automatically preload other
+  supported images in the same folder.
+
+**Trademarks:** Linux is a registered trademark of Linus Torvalds. Windows and
+DirectX are trademarks of the Microsoft group of companies. macOS and Metal are
+trademarks of Apple Inc. Vulkan is a registered trademark of The Khronos Group
+Inc. Candela is an independent project and is not affiliated with or endorsed
+by these trademark owners.
 
 ## License
 

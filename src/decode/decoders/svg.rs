@@ -634,7 +634,16 @@ impl RasterBudget {
         let extra = pixmap_bytes_u64(width, height)?
             .checked_add(self.tree_bytes)
             .ok_or(DecodeError::SizeOverflow)?;
-        match validate_image_memory(width, height, extra, self.limits, self.maximum_store_bytes) {
+        // Rasterized SVGs keep straight alpha, so they store RGBA16F.
+        let channels = AlphaMode::Straight.stored_channels();
+        match validate_image_memory(
+            width,
+            height,
+            channels,
+            extra,
+            self.limits,
+            self.maximum_store_bytes,
+        ) {
             // Report total costs against the caller's original prefetch budget.
             Err(DecodeError::PrefetchTooLarge {
                 required,

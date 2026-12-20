@@ -40,6 +40,7 @@ pub(super) fn decode(
     validate_image_memory(
         width,
         height,
+        AlphaMode::Opaque.stored_channels(),
         u64_from_usize(
             decode_bytes
                 .checked_add(stride.checked_mul(4).ok_or(DecodeError::SizeOverflow)?)

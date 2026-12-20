@@ -23,7 +23,7 @@ use super::isobmff::{
 };
 use super::pipeline::{
     AlphaMode, CHUNK_PIXELS, ColorSpec, Orientation, PixelData, Primaries, RawImage, allocate_vec,
-    checked_pixel_count, resolve_hdr_intensity_target, validate_image_memory,
+    checked_pixel_count, resolve_hdr_intensity_target, stored_channels, validate_image_memory,
 };
 use super::yuv::{
     AlphaPlane, PlaneRef, YuvFrame, YuvLayout, YuvMatrix, yuv_region, yuv_to_pixel_data,
@@ -93,11 +93,13 @@ fn decode_still_container<'a>(
         maximum_retained_bytes,
     )?;
 
-    let color_planes =
-        decode_image_item(container, primary.color_id, limits, maximum_retained_bytes)?;
+    let color_planes = decode_image_item(container, primary.color_id, limits)?;
     let width = color_planes.width;
     let height = color_planes.height;
-    let (out_w, out_h) = orientation.oriented_dimensions(width, height);
+    let crop = Crop::resolve(width, height, container.item_clap(primary.color_id));
+    // The store keeps only the clean aperture, while the decoded planes count
+    // in full through `output_bytes`.
+    let (out_w, out_h) = orientation.oriented_dimensions(crop.width, crop.height);
     let output_bytes = estimated_output_bytes(
         width,
         height,
@@ -105,20 +107,21 @@ fn decode_still_container<'a>(
         color_planes.layout,
         alpha_link.is_some(),
     )?;
-    validate_image_memory(out_w, out_h, output_bytes, limits, maximum_retained_bytes)?;
-
-    let (alpha_planes, alpha_mode, alpha_full_range) = decode_optional_alpha(
-        container,
-        alpha_link,
-        width,
-        height,
+    // An alpha item always makes the image non-opaque, see `decode_optional_alpha`.
+    validate_image_memory(
+        out_w,
+        out_h,
+        stored_channels(alpha_link.is_some()),
+        output_bytes,
         limits,
         maximum_retained_bytes,
     )?;
 
+    let (alpha_planes, alpha_mode, alpha_full_range) =
+        decode_optional_alpha(container, alpha_link, width, height, limits)?;
+
     let (container_nclx, container_icc) = container.item_color_boxes(primary.color_id);
     let resolved_cicp = resolve_cicp(container_nclx, color_planes.bitstream_cicp);
-    let crop = Crop::resolve(width, height, container.item_clap(primary.color_id));
     let (color, intensity_target) = resolve_color_and_target(
         container.item_clli(primary.color_id),
         container.item_mdcv(primary.color_id),
@@ -197,25 +200,31 @@ fn decode_avis_first_frame<'a>(
     let has_alpha = sequence.alpha_track.is_some();
 
     if color_track.width > 0 && color_track.height > 0 {
-        let (out_w, out_h) = orientation.oriented_dimensions(color_track.width, color_track.height);
+        let crop = Crop::resolve(color_track.width, color_track.height, color_track.clap);
+        let (out_w, out_h) = orientation.oriented_dimensions(crop.width, crop.height);
         let est_channels: u64 = if has_alpha { 8 } else { 6 };
         let extra = u64::from(color_track.width)
             .checked_mul(u64::from(color_track.height))
             .and_then(|p| p.checked_mul(est_channels))
             .ok_or(DecodeError::SizeOverflow)?;
-        validate_image_memory(out_w, out_h, extra, limits, maximum_retained_bytes)?;
+        // Before decoding, an alpha track is assumed to yield alpha planes.
+        validate_image_memory(
+            out_w,
+            out_h,
+            stored_channels(has_alpha),
+            extra,
+            limits,
+            maximum_retained_bytes,
+        )?;
     }
 
-    let (color_planes, alpha_planes) = super::animation::decode_avis_first_frame_planes(
-        bytes,
-        sequence,
-        limits,
-        maximum_retained_bytes,
-    )?;
+    let (color_planes, alpha_planes) =
+        super::animation::decode_avis_first_frame_planes(bytes, sequence, limits)?;
     let color_track = &sequence.color_track;
     let width = color_planes.width;
     let height = color_planes.height;
-    let (out_w, out_h) = orientation.oriented_dimensions(width, height);
+    let crop = Crop::resolve(width, height, color_track.clap);
+    let (out_w, out_h) = orientation.oriented_dimensions(crop.width, crop.height);
     let output_bytes = estimated_output_bytes(
         width,
         height,
@@ -223,8 +232,6 @@ fn decode_avis_first_frame<'a>(
         color_planes.layout,
         alpha_planes.is_some(),
     )?;
-    validate_image_memory(out_w, out_h, output_bytes, limits, maximum_retained_bytes)?;
-
     let (alpha_mode, alpha_full_range) = match (&sequence.alpha_track, &alpha_planes) {
         (Some(alpha_track), Some(a)) => {
             let full_range = alpha_track
@@ -239,9 +246,16 @@ fn decode_avis_first_frame<'a>(
         }
         _ => (AlphaMode::Opaque, true),
     };
+    validate_image_memory(
+        out_w,
+        out_h,
+        alpha_mode.stored_channels(),
+        output_bytes,
+        limits,
+        maximum_retained_bytes,
+    )?;
 
     let resolved_cicp = resolve_cicp(color_track.nclx, color_planes.bitstream_cicp);
-    let crop = Crop::resolve(width, height, color_track.clap);
     let pixels = color_planes.region_pixels(
         crop,
         resolved_cicp,
@@ -288,13 +302,22 @@ fn precheck_declared_memory(
     maximum_retained_bytes: Option<u64>,
 ) -> Result<(), DecodeError> {
     if let Some((w, h)) = declared_item_dimensions(container, color_item_id)? {
-        let (out_w, out_h) = orientation.oriented_dimensions(w, h);
+        // Admit the retained clean aperture, but charge the decoded planes in full.
+        let crop = Crop::resolve(w, h, container.item_clap(color_item_id));
+        let (out_w, out_h) = orientation.oriented_dimensions(crop.width, crop.height);
         let est_channels: u64 = if has_alpha { 8 } else { 6 };
         let extra = u64::from(w)
             .checked_mul(u64::from(h))
             .and_then(|p| p.checked_mul(est_channels))
             .ok_or(DecodeError::SizeOverflow)?;
-        validate_image_memory(out_w, out_h, extra, limits, maximum_retained_bytes)?;
+        validate_image_memory(
+            out_w,
+            out_h,
+            stored_channels(has_alpha),
+            extra,
+            limits,
+            maximum_retained_bytes,
+        )?;
     }
     Ok(())
 }
@@ -326,12 +349,11 @@ fn decode_optional_alpha(
     width: u32,
     height: u32,
     limits: DecodeLimits,
-    maximum_retained_bytes: Option<u64>,
 ) -> Result<(Option<DecodedPlanes>, AlphaMode, bool), DecodeError> {
     let Some((alpha_id, premultiplied)) = alpha_link else {
         return Ok((None, AlphaMode::Opaque, true));
     };
-    let decoded_alpha = decode_image_item(container, alpha_id, limits, maximum_retained_bytes)?;
+    let decoded_alpha = decode_image_item(container, alpha_id, limits)?;
     if decoded_alpha.width != width || decoded_alpha.height != height {
         return Err(avif_err("AVIF alpha plane dimensions do not match primary"));
     }
@@ -515,8 +537,8 @@ fn decode_avif_gain_map(
             return Err(GainMapSkipReason::TooLarge);
         }
     }
-    let planes = decode_image_item(&container, gain_map_item_id, gm_limits, None).map_err(
-        |err| match err {
+    let planes =
+        decode_image_item(&container, gain_map_item_id, gm_limits).map_err(|err| match err {
             DecodeError::DecoderMemoryLimit { .. }
             | DecodeError::OutputMemoryLimit { .. }
             | DecodeError::SizeOverflow => GainMapSkipReason::TooLarge,
@@ -524,8 +546,7 @@ fn decode_avif_gain_map(
                 GainMapSkipReason::OutOfMemory
             }
             _ => GainMapSkipReason::Malformed,
-        },
-    )?;
+        })?;
     let channels = if planes.layout == YuvLayout::Monochrome {
         1_usize
     } else {
@@ -808,7 +829,6 @@ fn decode_image_item(
     container: &AvifContainer<'_>,
     item_id: u32,
     limits: DecodeLimits,
-    maximum_retained_bytes: Option<u64>,
 ) -> Result<DecodedPlanes, DecodeError> {
     let info = container
         .item_info(item_id)
@@ -816,11 +836,11 @@ fn decode_image_item(
     match &info.item_type {
         b"av01" => {
             let obu = container.read_item_bytes(item_id, limits.memory_ceiling_bytes)?;
-            let picture = decode_av1_frame(obu, limits, maximum_retained_bytes)?;
+            let picture = decode_av1_frame(obu, limits)?;
             let expected = container.item_extents(item_id);
             extract_picture_planes(&picture, expected, limits)
         }
-        b"grid" => decode_grid_item(container, item_id, limits, maximum_retained_bytes),
+        b"grid" => decode_grid_item(container, item_id, limits),
         other => Err(avif_err(format!(
             "unsupported AVIF item type '{}'",
             String::from_utf8_lossy(other)
@@ -948,7 +968,6 @@ fn decode_grid_item(
     container: &AvifContainer<'_>,
     grid_id: u32,
     limits: DecodeLimits,
-    maximum_retained_bytes: Option<u64>,
 ) -> Result<DecodedPlanes, DecodeError> {
     let (grid, tile_ids) = container.parse_grid(grid_id)?;
     // Per MIAF/AVIF spec, crop the assembled grid canvas to the grid item's
@@ -968,7 +987,7 @@ fn decode_grid_item(
     }
 
     let first_obu = container.read_item_bytes(tile_ids[0], limits.memory_ceiling_bytes)?;
-    let first_pic = decode_av1_frame(first_obu, limits, maximum_retained_bytes)?;
+    let first_pic = decode_av1_frame(first_obu, limits)?;
     let bitstream_cicp = picture_cicp(&first_pic);
     let clli = picture_clli(&first_pic);
     let mdcv = picture_mdcv(&first_pic);
@@ -984,7 +1003,6 @@ fn decode_grid_item(
             usize_from_u32(grid.columns),
             &mut canvas,
             limits,
-            maximum_retained_bytes,
         )?;
     }
 
@@ -1012,7 +1030,6 @@ fn decode_remaining_tiles(
     columns: usize,
     canvas: &mut GridCanvas,
     limits: DecodeLimits,
-    maximum_retained_bytes: Option<u64>,
 ) -> Result<(), DecodeError> {
     // Bound the number of live decoders independently of Rayon's work splitting.
     // Reserve room for a padded 12-bit 4:4:4 picture and compressed input per
@@ -1041,7 +1058,7 @@ fn decode_remaining_tiles(
             .par_chunks(chunk_len)
             .enumerate()
             .try_for_each(|(chunk, ids)| {
-                let mut decoder = create_dav1d_decoder(worker_limits, maximum_retained_bytes, 1)?;
+                let mut decoder = create_dav1d_decoder(worker_limits, 1)?;
                 for (offset, &id) in ids.iter().enumerate() {
                     if offset != 0 {
                         decoder.flush();
@@ -1218,20 +1235,18 @@ pub(super) fn extract_picture_planes(
 
 pub(super) fn create_dav1d_decoder(
     limits: DecodeLimits,
-    maximum_retained_bytes: Option<u64>,
     n_threads: u32,
 ) -> Result<Decoder, DecodeError> {
     let mut settings = Settings::new();
     settings.set_n_threads(n_threads);
     settings.set_max_frame_delay(1);
     settings.set_all_layers(false);
-    // Bound AV1 frame pixel count by both memory ceiling (min 6 bytes/px) and
-    // retained canonical RGBA16F budget (8 bytes/px) when configured.
-    let mut max_pixels = (limits.memory_ceiling_bytes / 6).min(u32::MAX as usize);
-    if let Some(retained_budget) = maximum_retained_bytes {
-        let retained_pixels = usize::try_from(retained_budget / 8).unwrap_or(usize::MAX);
-        max_pixels = max_pixels.min(retained_pixels);
-    }
+    // Bound the coded AV1 frame by the memory ceiling (at least 6 bytes/px).
+    // The prefetch budget is not applied here: coded frames can be padded or
+    // cropped beyond the visible image, and stores of opaque images are smaller
+    // than RGBA16F. `validate_image_memory` admits the retained output instead,
+    // with a typed `PrefetchTooLarge` that the coordinator retries on demand.
+    let max_pixels = (limits.memory_ceiling_bytes / 6).min(u32::MAX as usize);
     let limit = u32::try_from(max_pixels).unwrap_or(u32::MAX);
     if limit == 0 {
         return Err(DecodeError::DecoderMemoryLimit {
@@ -1242,16 +1257,12 @@ pub(super) fn create_dav1d_decoder(
     Decoder::with_settings(&settings).map_err(|err| DecodeError::Decoder(Box::new(err)))
 }
 
-fn decode_av1_frame(
-    obu: Vec<u8>,
-    limits: DecodeLimits,
-    maximum_retained_bytes: Option<u64>,
-) -> Result<Picture, DecodeError> {
+fn decode_av1_frame(obu: Vec<u8>, limits: DecodeLimits) -> Result<Picture, DecodeError> {
     // Large tiled stills benefit from additional tile workers. Avoid the
     // extra thread startup cost for small items (including grid tile zero).
     let cap = if obu.len() >= 1 << 20 { 12 } else { 8 };
     let threads = u32::try_from(rayon::current_num_threads().min(cap)).unwrap_or(1);
-    let mut decoder = create_dav1d_decoder(limits, maximum_retained_bytes, threads)?;
+    let mut decoder = create_dav1d_decoder(limits, threads)?;
     decode_av1_with_decoder(&mut decoder, obu)
 }
 

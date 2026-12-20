@@ -58,6 +58,7 @@ try {
     Copy-Item -LiteralPath $releaseExecutable -Destination (Join-Path $portableRoot "candela.exe")
 
     # Keep this list in sync with Packager.candela.toml so both packages ship the same notices.
+    # Only the Setup adds NSIS-INSTALLER-LICENSE.txt, as the ZIP contains no NSIS parts.
     $licenses = @(
         "LICENSE"
         "COPYRIGHT"

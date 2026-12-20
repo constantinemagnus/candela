@@ -1,9 +1,11 @@
 //! Shared CPU color-management, orientation, calibration, histogram, coarse
-//! preview, and canonical RGBA16F packing pipeline for non-JXL decoders.
+//! preview, and canonical RGB(A)16F packing pipeline for non-JXL decoders.
 //!
 //! Outputs the exact same [`DecodedImage`] contract as `jxl.rs` (premultiplied
-//! linear-light BT.2020/D65 RGBA16F tile store + straight-alpha linear BT.2020
-//! `f32` coarse preview, normalized so `1.0` equals 203 nits reference white).
+//! linear-light BT.2020/D65 tile store, RGB16F for opaque images and RGBA16F
+//! with alpha, + straight-alpha linear BT.2020 `f32` coarse preview,
+//! normalized so `1.0` equals 203 nits reference white). Animation frames
+//! always stay RGBA16F.
 
 use std::ops::RangeInclusive;
 use std::sync::{Arc, LazyLock};
@@ -235,6 +237,19 @@ pub(super) enum AlphaMode {
     Straight,
     /// Associated (premultiplied) alpha channel is the last sample of each pixel.
     Associated,
+}
+
+impl AlphaMode {
+    /// Samples per pixel in the canonical store, see [`stored_channels`].
+    pub(super) const fn stored_channels(self) -> usize {
+        stored_channels(!matches!(self, Self::Opaque))
+    }
+}
+
+/// Samples per pixel in the canonical store: opaque images keep RGB16F and
+/// readers add the alpha of 1, images with alpha keep RGBA16F.
+pub(super) const fn stored_channels(has_alpha: bool) -> usize {
+    if has_alpha { 4 } else { 3 }
 }
 
 /// Decoded pixel storage before color conversion and orientation.
@@ -768,18 +783,19 @@ pub(super) fn validate_dimensions(width: u32, height: u32) -> Result<(), DecodeE
     }
 }
 
-/// Validates that the decoded intermediate buffer (if any), canonical RGBA16F
-/// storage, coarse preview, and conversion scratch fit within `limits` and
-/// `maximum_retained_bytes`.
+/// Validates that the decoded intermediate buffer (if any), canonical storage
+/// of `stored_channels` (see [`AlphaMode::stored_channels`]), coarse preview,
+/// and conversion scratch fit within `limits` and `maximum_retained_bytes`.
 pub(super) fn validate_image_memory(
     width: u32,
     height: u32,
+    stored_channels: usize,
     extra_decode_bytes: u64,
     limits: DecodeLimits,
     maximum_retained_bytes: Option<u64>,
 ) -> Result<(), DecodeError> {
     validate_dimensions(width, height)?;
-    let retained = estimated_memory_cost_bytes(width, height)?;
+    let retained = estimated_memory_cost_bytes(width, height, stored_channels)?;
     let scratch = estimated_conversion_scratch_bytes(width, height)?;
     let required_with_scratch = retained
         .checked_add(scratch)
@@ -831,6 +847,7 @@ pub(super) fn allocate_vec<T: Default>(
 
 /// Converts a format-neutral [`RawImage`] into XL-View's canonical
 /// [`DecodedImage`].
+#[expect(clippy::too_many_lines)] // Keeps every memory check beside the allocations it guards.
 pub(super) fn finalize(
     mut raw: RawImage<'_>,
     limits: DecodeLimits,
@@ -839,11 +856,19 @@ pub(super) fn finalize(
 ) -> DecodeResult {
     let (out_w, out_h) = raw.orientation.oriented_dimensions(raw.width, raw.height);
     let tree_bytes = raw.svg.as_ref().map_or(0, |svg| svg.retained_bytes());
+    let stored_channels = raw.alpha.stored_channels();
     // Check prefetch against the combined retained cost below. Here the
     // tree counts towards the working memory needed during conversion.
-    validate_image_memory(out_w, out_h, u64_from_usize(tree_bytes), limits, None)?;
-    let retained =
-        estimated_memory_cost_bytes(out_w, out_h)?.saturating_add(u64_from_usize(tree_bytes));
+    validate_image_memory(
+        out_w,
+        out_h,
+        stored_channels,
+        u64_from_usize(tree_bytes),
+        limits,
+        None,
+    )?;
+    let retained = estimated_memory_cost_bytes(out_w, out_h, stored_channels)?
+        .saturating_add(u64_from_usize(tree_bytes));
     validate_retained_bytes(retained, maximum_retained_bytes)?;
     let scratch = estimated_conversion_scratch_bytes(out_w, out_h)?;
     let image_bytes = retained.saturating_add(scratch);
@@ -1430,7 +1455,11 @@ fn convert_and_orient(
     color_channels: usize,
     gain_map: Option<&PreparedGainMap>,
 ) -> Result<(DecodedTileStore, PixelStats), DecodeError> {
-    let mut pixels = allocate_vec::<CanonicalPixel>(checked_pixel_count(out_w, out_h)?, true)?;
+    let channels = raw.alpha.stored_channels();
+    let sample_count = checked_pixel_count(out_w, out_h)?
+        .checked_mul(channels)
+        .ok_or(DecodeError::SizeOverflow)?;
+    let mut samples = allocate_vec::<u16>(sample_count, true)?;
     let downsample = coarse_downsample(out_w, out_h);
     let coarse_width = out_w.div_ceil(downsample);
     let coarse_height = out_h.div_ceil(downsample);
@@ -1441,8 +1470,9 @@ fn convert_and_orient(
     let rows_per_worker = coarse_rows_per_worker
         .checked_mul(usize_from_u32(downsample))
         .ok_or(DecodeError::SizeOverflow)?;
-    let band_pixels = rows_per_worker
+    let band_samples = rows_per_worker
         .checked_mul(usize_from_u32(out_w))
+        .and_then(|pixels| pixels.checked_mul(channels))
         .ok_or(DecodeError::SizeOverflow)?;
 
     let table = if gain_map.is_none() {
@@ -1450,8 +1480,8 @@ fn convert_and_orient(
     } else {
         None
     };
-    let stats = pixels
-        .par_chunks_mut(band_pixels)
+    let stats = samples
+        .par_chunks_mut(band_samples)
         .zip(preview.par_chunks_mut(coarse_rows_per_worker * usize_from_u32(coarse_width)))
         .enumerate()
         .map(|(band, (band_dst, band_preview))| {
@@ -1480,7 +1510,8 @@ fn convert_and_orient(
             coarse_height,
             downsample,
             preview,
-            pixels,
+            samples,
+            channels,
         ),
         stats,
     ))
@@ -1494,12 +1525,14 @@ struct BandGeometry {
     src_height: usize,
     opaque: bool,
     color_channels: usize,
+    /// Samples per stored pixel, 3 when `opaque` and 4 otherwise.
+    stored_channels: usize,
 }
 
-#[expect(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, clippy::too_many_lines)] // The integer table fast path shares the band setup with both transforms.
 fn convert_band(
     raw: &RawImage<'_>,
-    pixels: &mut [CanonicalPixel],
+    samples: &mut [u16],
     preview: &mut [CoarsePixel],
     start_row: usize,
     out_w: u32,
@@ -1518,12 +1551,15 @@ fn convert_band(
         src_height: usize_from_u32(raw.height),
         opaque: raw.alpha == AlphaMode::Opaque,
         color_channels,
+        stored_channels: raw.alpha.stored_channels(),
     };
-    let rows = pixels.len() / geometry.out_width;
+    let rows = samples.len() / geometry.stored_channels / geometry.out_width;
     let mut preview = BandPreview::new(preview, out_w, downsample, geometry.opaque)?;
     let mut stats = PixelStats::EMPTY;
 
     if let Some(table) = table {
+        // The table is only built for opaque images, which store RGB16F.
+        let (pixels, _) = samples.as_chunks_mut::<3>();
         let matrix = match &processor.kind {
             ColorTransformKind::Direct { matrix, .. } => matrix.as_ref(),
             ColorTransformKind::MoxCms { .. } => unreachable!("CMS uses its own transfer"),
@@ -1535,7 +1571,7 @@ fn convert_band(
             processor.normalize(&mut rgb);
             stats.add(&rgb);
             preview.add(position, &rgb, 1.0);
-            pixels[position] = pack_already_premultiplied(&rgb, 1.0)?;
+            pixels[position] = pack_opaque(&rgb)?;
             Ok::<_, DecodeError>(())
         };
         let start = start_row * geometry.src_width * 3;
@@ -1576,7 +1612,7 @@ fn convert_band(
         } => {
             convert_band_direct(
                 raw,
-                pixels,
+                samples,
                 &geometry,
                 processor,
                 *transfer,
@@ -1596,7 +1632,7 @@ fn convert_band(
         } => {
             convert_band_cms(
                 raw,
-                pixels,
+                samples,
                 &geometry,
                 processor,
                 transform.as_ref(),
@@ -1617,7 +1653,7 @@ fn convert_band(
 #[expect(clippy::too_many_arguments)]
 fn convert_band_direct(
     raw: &RawImage<'_>,
-    pixels: &mut [CanonicalPixel],
+    samples: &mut [u16],
     geometry: &BandGeometry,
     processor: &ColorProcessor,
     transfer: TransferSpec,
@@ -1638,7 +1674,10 @@ fn convert_band_direct(
         processor.associated && matches!(transfer, TransferSpec::Linear) && gain_map.is_none();
     let unpremultiply = processor.associated && !preserve_premultiplied;
 
-    for (pos_in_band, dst) in pixels.iter_mut().enumerate() {
+    for (pos_in_band, dst) in samples
+        .chunks_exact_mut(geometry.stored_channels)
+        .enumerate()
+    {
         let dx = pos_in_band % geometry.out_width;
         let dy = geometry.start_row + pos_in_band / geometry.out_width;
         let (sx, sy) =
@@ -1716,13 +1755,13 @@ fn convert_band_direct(
                 stats.add(&rgb);
             }
             preview.add_premultiplied(pos_in_band, &rgb, alpha);
-            *dst = pack_already_premultiplied(&rgb, alpha)?;
+            store_premultiplied(dst, &rgb, alpha)?;
         } else {
             if alpha > 0.0 {
                 stats.add(&rgb);
             }
             preview.add(pos_in_band, &rgb, alpha);
-            *dst = pack_premultiplied(&rgb, alpha)?;
+            store_premultiplied(dst, &premultiply(&rgb, alpha), alpha)?;
         }
     }
     Ok(())
@@ -1731,7 +1770,7 @@ fn convert_band_direct(
 #[expect(clippy::too_many_arguments)]
 fn convert_band_cms(
     raw: &RawImage<'_>,
-    pixels: &mut [CanonicalPixel],
+    samples: &mut [u16],
     geometry: &BandGeometry,
     processor: &ColorProcessor,
     transform: &TransformF32Executor,
@@ -1745,16 +1784,18 @@ fn convert_band_cms(
     let alpha_channel = geometry.color_channels;
     let narrow_params = narrow_range.then(|| raw.pixels.narrow_range_params());
     let unpremultiply = processor.associated;
-    let scratch_pixels = pixels.len().min(CHUNK_PIXELS);
+    let channels = geometry.stored_channels;
+    let scratch_pixels = (samples.len() / channels).min(CHUNK_PIXELS);
     let mut cms_input = allocate_vec::<f32>(scratch_pixels * input_channels, false)?;
     let mut cms_output = allocate_vec::<f32>(scratch_pixels * 3, false)?;
     let mut chunk_alphas = allocate_vec::<f32>(scratch_pixels, false)?;
 
-    for (chunk_index, chunk) in pixels.chunks_mut(CHUNK_PIXELS).enumerate() {
+    for (chunk_index, chunk) in samples.chunks_mut(CHUNK_PIXELS * channels).enumerate() {
         let band_pixel_base = chunk_index * CHUNK_PIXELS;
-        let in_slice = &mut cms_input[..chunk.len() * input_channels];
-        let out_slice = &mut cms_output[..chunk.len() * 3];
-        let alphas = &mut chunk_alphas[..chunk.len()];
+        let chunk_pixels = chunk.len() / channels;
+        let in_slice = &mut cms_input[..chunk_pixels * input_channels];
+        let out_slice = &mut cms_output[..chunk_pixels * 3];
+        let alphas = &mut chunk_alphas[..chunk_pixels];
         for (offset, (dst_in, dst_alpha)) in in_slice
             .chunks_exact_mut(input_channels)
             .zip(alphas.iter_mut())
@@ -1807,7 +1848,7 @@ fn convert_band_cms(
             .transform(in_slice, out_slice)
             .map_err(profile_error)?;
         for (offset, ((dst, rgb_slice), &alpha)) in chunk
-            .iter_mut()
+            .chunks_exact_mut(channels)
             .zip(out_slice.as_chunks::<3>().0)
             .zip(alphas.iter())
             .enumerate()
@@ -1830,7 +1871,7 @@ fn convert_band_cms(
                 stats.add(&rgb);
             }
             preview.add(band_pixel_base + offset, &rgb, alpha);
-            *dst = pack_premultiplied(&rgb, alpha)?;
+            store_premultiplied(dst, &premultiply(&rgb, alpha), alpha)?;
         }
     }
     Ok(())
@@ -1984,7 +2025,7 @@ pub(super) fn finite_alpha(alpha: f32) -> f32 {
 }
 
 #[inline]
-fn premultiply(rgb: &[f32; 3], alpha: f32) -> [f32; 3] {
+pub(super) fn premultiply(rgb: &[f32; 3], alpha: f32) -> [f32; 3] {
     if alpha > 0.0 {
         [rgb[0] * alpha, rgb[1] * alpha, rgb[2] * alpha]
     } else {
@@ -2039,13 +2080,38 @@ pub(super) fn pack_already_premultiplied(
     rgb: &[f32; 3],
     alpha: f32,
 ) -> Result<CanonicalPixel, DecodeError> {
-    let [red, green, blue] = rgb.map(half::f16::from_f32);
-    let pixel = [red, green, blue, half::f16::from_f32(alpha)];
+    let [red, green, blue] = pack_opaque(rgb)?;
+    let alpha = half::f16::from_f32(alpha);
+    if alpha.is_finite() {
+        Ok([red, green, blue, alpha.to_bits()])
+    } else {
+        Err(DecodeError::NonFiniteOutput)
+    }
+}
+
+/// Packs the color of an opaque pixel, whose alpha of 1 the store leaves out.
+fn pack_opaque(rgb: &[f32; 3]) -> Result<[u16; 3], DecodeError> {
+    let pixel = rgb.map(half::f16::from_f32);
     if pixel.iter().all(|value| value.is_finite()) {
         Ok(pixel.map(half::f16::to_bits))
     } else {
         Err(DecodeError::NonFiniteOutput)
     }
+}
+
+/// Writes one pixel into a store of `pixel.len()` channels. An RGB16F store
+/// only holds opaque pixels, so `alpha` is 1 there and is not stored.
+fn store_premultiplied(
+    pixel: &mut [u16],
+    premul_rgb: &[f32; 3],
+    alpha: f32,
+) -> Result<(), DecodeError> {
+    if pixel.len() == 3 {
+        pixel.copy_from_slice(&pack_opaque(premul_rgb)?);
+    } else {
+        pixel.copy_from_slice(&pack_already_premultiplied(premul_rgb, alpha)?);
+    }
+    Ok(())
 }
 
 pub(super) fn measured_source_peak(observed_peak_linear: f32) -> SourceIntensityTarget {
@@ -2292,10 +2358,14 @@ fn conversion_workers(width: u32, height: u32) -> usize {
         .max(1)
 }
 
-fn estimated_memory_cost_bytes(width: u32, height: u32) -> Result<u64, DecodeError> {
+pub(super) fn estimated_memory_cost_bytes(
+    width: u32,
+    height: u32,
+    stored_channels: usize,
+) -> Result<u64, DecodeError> {
     let canonical = u64::from(width)
         .checked_mul(u64::from(height))
-        .and_then(|pixels| pixels.checked_mul(u64_from_usize(CANONICAL_BYTES_PER_PIXEL)))
+        .and_then(|pixels| pixels.checked_mul(u64_from_usize(stored_channels * size_of::<u16>())))
         .ok_or(DecodeError::SizeOverflow)?;
     let downsample = coarse_downsample(width, height);
     canonical
@@ -2982,16 +3052,17 @@ fn integer_transfer_tables_match_scalar_interleaved_rgb() {
             .expect("build transfer table")
             .expect("large opaque RGB should use a table");
         let count = checked_pixel_count(raw.width, raw.height).expect("valid dimensions");
-        let convert = |pixels: &mut [CanonicalPixel], preview: &mut [CoarsePixel], table| {
+        let convert = |samples: &mut [u16], preview: &mut [CoarsePixel], table| {
             convert_band(
-                &raw, pixels, preview, 0, raw.width, raw.height, 1, &processor, 3, None, table,
+                &raw, samples, preview, 0, raw.width, raw.height, 1, &processor, 3, None, table,
             )
             .expect("convert RGB band")
         };
-        let mut actual = vec![[0; 4]; count];
+        // Opaque images store RGB16F, three samples per pixel.
+        let mut actual = vec![0; count * 3];
         let mut preview = vec![[0.0; 4]; count];
         let stats = convert(&mut actual, &mut preview, Some(&table));
-        let mut expected = vec![[0; 4]; count];
+        let mut expected = vec![0; count * 3];
         let mut reference = vec![[0.0; 4]; count];
         let scalar = convert(&mut expected, &mut reference, None);
         assert_eq!(actual, expected);

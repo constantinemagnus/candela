@@ -27,7 +27,8 @@ use crate::color::{
 use crate::decode::decoders::pipeline::{
     AlphaMode, PixelStats, allocate_vec, canonical_to_rgba16f_bytes, checked_pixel_count,
     downscale_canonical_rgba16f, finite_alpha, input_range, measured_source_peak,
-    pack_premultiplied, profile_error, profile_intent, supported_input_range, validate_dimensions,
+    pack_premultiplied, premultiply, profile_error, profile_intent, supported_input_range,
+    validate_dimensions,
 };
 use crate::decode::{CANONICAL_BYTES_PER_PIXEL, CanonicalPixel, DecodeError, DecodeLimits};
 use crate::units::usize_from_u32;
@@ -35,6 +36,9 @@ use crate::units::usize_from_u32;
 const CHUNK_PIXELS: usize = 65_536;
 const HLG_SIGNAL_MIN: f32 = half::f16::from_f32_const(-0.074).to_f32_const();
 const HLG_SIGNAL_MAX: f32 = half::f16::from_f32_const(1.1).to_f32_const();
+// Up to this alpha, lossy linear XYB pixels count toward the peak with their
+// premultiplied color, matching `NOISY_XYB_ALPHA` in `src/decode/jxl.rs`.
+const NOISY_XYB_ALPHA: f32 = 0.1;
 
 struct RayonRunner;
 
@@ -45,6 +49,43 @@ impl JxlParallelRunner for RayonRunner {
 
     fn num_threads(&self) -> usize {
         rayon::current_num_threads()
+    }
+}
+
+/// How decoded color relates to alpha, matching `AlphaMode` in
+/// `src/decode/jxl.rs`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum JxlAlphaMode {
+    /// Opaque or straight alpha.
+    Straight,
+    /// Color premultiplied in the embedded encoding.
+    Associated,
+    /// Premultiplied lossy XYB with an SDR transfer.
+    AssociatedXybSdr,
+    /// Premultiplied lossy XYB in linear light.
+    AssociatedXybLinear,
+}
+
+/// The associated alpha support of `alpha_mode` in `src/decode/jxl.rs`, so
+/// animation frames decode wherever their static poster does. Associated
+/// alpha premultiplies color in the embedded encoding, so only output in that
+/// encoding can be unpremultiplied. XYB with an ICC profile or non-D65
+/// grayscale decodes to a linear fallback instead. In lossy XYB PQ and HLG,
+/// codec noise divided by a small alpha becomes a bright fringe along soft
+/// edges.
+fn jxl_alpha_mode(
+    associated: bool,
+    source: JxlSourceCalibration,
+    in_embedded_encoding: bool,
+) -> Result<JxlAlphaMode, DecodeError> {
+    if !associated {
+        return Ok(JxlAlphaMode::Straight);
+    }
+    match (in_embedded_encoding, source.xyb, source.dynamic_range) {
+        (true, false, _) => Ok(JxlAlphaMode::Associated),
+        (true, true, SourceDynamicRange::Sdr) => Ok(JxlAlphaMode::AssociatedXybSdr),
+        (true, true, SourceDynamicRange::Linear) => Ok(JxlAlphaMode::AssociatedXybLinear),
+        _ => Err(DecodeError::UnsupportedAssociatedAlphaEncoding),
     }
 }
 
@@ -104,7 +145,10 @@ impl JxlSourceCalibration {
 struct JxlColorConverter {
     transform: Option<Arc<TransformF32Executor>>,
     gray: bool,
-    alpha_mode: AlphaMode,
+    alpha_mode: JxlAlphaMode,
+    /// The alpha channel the header declares. Decoded pixels carry an alpha
+    /// sample even without one, which is then ignored.
+    header_alpha: AlphaMode,
     inverse_transfer: InverseTransfer,
     scale: f32,
     hlg_gamma: Option<f32>,
@@ -119,7 +163,8 @@ impl JxlColorConverter {
     fn new(
         output_profile: &JxlColorProfile,
         embedded_profile: &JxlColorProfile,
-        alpha_mode: AlphaMode,
+        alpha_mode: JxlAlphaMode,
+        header_alpha: AlphaMode,
         source: JxlSourceCalibration,
     ) -> Result<Self, DecodeError> {
         let intensity = source.intensity.nits() as f32;
@@ -192,6 +237,7 @@ impl JxlColorConverter {
             transform,
             gray,
             alpha_mode,
+            header_alpha,
             inverse_transfer,
             scale,
             hlg_gamma,
@@ -208,11 +254,22 @@ impl JxlColorConverter {
 
     fn unpack(&self, pixel: CanonicalPixel, channel: usize) -> f32 {
         let mut value = half::f16::from_bits(pixel[channel]).to_f32();
-        if self.clamp_to_nominal_range {
+        let alpha = if self.alpha_mode == JxlAlphaMode::Straight {
+            1.0
+        } else {
+            finite_alpha(half::f16::from_bits(pixel[3]).to_f32())
+        };
+        // The nominal range bounds stored samples. Unpremultiplication can
+        // recover valid above-white color even from integer samples. In lossy
+        // XYB with an SDR transfer, color above its alpha is codec noise
+        // instead, which linearization would turn into bright speckles along
+        // soft edges. This bound also cuts off the extended range of floats.
+        if self.alpha_mode == JxlAlphaMode::AssociatedXybSdr {
+            value = value.clamp(0.0, alpha);
+        } else if self.clamp_to_nominal_range {
             value = value.clamp(0.0, 1.0);
         }
-        if self.alpha_mode == AlphaMode::Associated {
-            let alpha = finite_alpha(half::f16::from_bits(pixel[3]).to_f32());
+        if self.alpha_mode != JxlAlphaMode::Straight {
             value = if alpha > 0.0 { value / alpha } else { 0.0 };
         }
         match self.inverse_transfer {
@@ -268,10 +325,10 @@ impl JxlColorConverter {
                 {
                     return 0.0;
                 }
-                let alpha = if self.alpha_mode == AlphaMode::Associated {
-                    finite_alpha(rgba[3])
-                } else {
+                let alpha = if self.alpha_mode == JxlAlphaMode::Straight {
                     1.0
+                } else {
+                    finite_alpha(rgba[3])
                 };
                 rgba[..channels]
                     .iter()
@@ -292,7 +349,16 @@ impl JxlColorConverter {
             self.linear_calibrated = true;
         }
         let channels = self.input_channels();
-        let opaque = self.alpha_mode == AlphaMode::Opaque;
+        let opaque = self.header_alpha == AlphaMode::Opaque;
+        // Unpremultiplied lossy XYB color under a small alpha can be amplified
+        // codec noise, which would raise the peak and with it the tone mapping
+        // of the whole frame. In linear light, premultiplying again cancels
+        // it, so such pixels count with the color they show over black.
+        let noisy_alpha = if self.alpha_mode == JxlAlphaMode::AssociatedXybLinear {
+            NOISY_XYB_ALPHA
+        } else {
+            0.0
+        };
         let stats = pixels
             .par_chunks_mut(CHUNK_PIXELS)
             .map(|chunk| -> Result<PixelStats, DecodeError> {
@@ -329,7 +395,11 @@ impl JxlColorConverter {
                         finite_alpha(half::f16::from_bits(pixel[3]).to_f32())
                     };
                     if alpha > 0.0 {
-                        stats.add(&rgb);
+                        if alpha <= noisy_alpha {
+                            stats.add(&premultiply(&rgb, alpha));
+                        } else {
+                            stats.add(&rgb);
+                        }
                     }
                     *pixel = pack_premultiplied(&rgb, alpha)?;
                 }
@@ -389,7 +459,7 @@ impl JxlAnimationStream {
             .expect("embedded profile follows BasicInfo")
             .clone();
 
-        let (width, height, alpha_mode, source, extra_count) =
+        let (width, height, header_alpha, source, extra_count) =
             validate_jxl_header(info, &embedded_profile, limits)?;
         let pixel_count = checked_pixel_count(width, height)?;
 
@@ -400,8 +470,18 @@ impl JxlAnimationStream {
             .output_color_profile()
             .expect("output profile follows BasicInfo")
             .clone();
-        let converter =
-            JxlColorConverter::new(&output_profile, &embedded_profile, alpha_mode, source)?;
+        let alpha_mode = jxl_alpha_mode(
+            header_alpha == AlphaMode::Associated,
+            source,
+            output_profile == embedded_profile,
+        )?;
+        let converter = JxlColorConverter::new(
+            &output_profile,
+            &embedded_profile,
+            alpha_mode,
+            header_alpha,
+            source,
+        )?;
         let required = jxl_frame_budget(
             pixel_count,
             width,
@@ -578,17 +658,9 @@ fn validate_jxl_header(
         Some(ch) if ch.alpha_associated => AlphaMode::Associated,
         Some(_) => AlphaMode::Straight,
     };
+    // Associated alpha support also depends on the output profile, which
+    // `jxl_alpha_mode` checks once the pixel format is set.
     let source = JxlSourceCalibration::from_header(info, embedded_profile)?;
-    if alpha_mode == AlphaMode::Associated
-        && (source.xyb
-            || embedded_profile.channels() != 3
-            || matches!(
-                source.dynamic_range,
-                SourceDynamicRange::Pq | SourceDynamicRange::Hlg
-            ))
-    {
-        return Err(DecodeError::UnsupportedAssociatedAlphaEncoding);
-    }
     let pixel_count = checked_pixel_count(width, height)?;
     let channels = embedded_profile.channels().clamp(1, 3);
     let required = jxl_frame_budget(pixel_count, width, height, width, height, channels)?;
@@ -753,4 +825,112 @@ fn jxl_output_processing(
             )));
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        AlphaMode, JxlAlphaMode, JxlColorConverter, JxlSourceCalibration, jxl_alpha_mode,
+        jxl_working_profile,
+    };
+    use crate::color::{HDR_REFERENCE_WHITE_NITS, SourceDynamicRange, SourceIntensityTarget};
+    use crate::decode::CanonicalPixel;
+
+    fn source(dynamic_range: SourceDynamicRange, xyb: bool) -> JxlSourceCalibration {
+        JxlSourceCalibration {
+            dynamic_range,
+            raw_intensity: 255.0,
+            intensity: SourceIntensityTarget::from_jxl_metadata(255.0),
+            xyb,
+            float_samples: false,
+        }
+    }
+
+    fn converter(alpha_mode: JxlAlphaMode, dynamic_range: SourceDynamicRange) -> JxlColorConverter {
+        let profile = jxl_working_profile();
+        JxlColorConverter::new(
+            &profile,
+            &profile,
+            alpha_mode,
+            AlphaMode::Associated,
+            source(dynamic_range, true),
+        )
+        .expect("linear BT.2020 output")
+    }
+
+    fn packed(rgba: [f32; 4]) -> CanonicalPixel {
+        rgba.map(|value| half::f16::from_f32(value).to_bits())
+    }
+
+    // The same table as `associated_alpha_needs_the_embedded_encoding_and_no_lossy_hdr_signal`
+    // in `src/decode/jxl/tests.rs`.
+    #[test]
+    fn associated_alpha_support_matches_static_jxl() {
+        use JxlAlphaMode::{Associated, AssociatedXybLinear, AssociatedXybSdr};
+        use SourceDynamicRange::{Hlg, Linear, Pq, Sdr};
+        // (range, XYB, decoder output in the embedded encoding, mode if supported)
+        for (dynamic_range, xyb, in_embedded_encoding, expected) in [
+            // Original-profile RGB and grayscale always output their encoding.
+            (Sdr, false, true, Some(Associated)),
+            (Linear, false, true, Some(Associated)),
+            (Pq, false, true, Some(Associated)),
+            (Hlg, false, true, Some(Associated)),
+            (Sdr, true, true, Some(AssociatedXybSdr)),
+            (Linear, true, true, Some(AssociatedXybLinear)),
+            (Pq, true, true, None),
+            (Hlg, true, true, None),
+            // XYB with an ICC profile or non-D65 grayscale outputs linear.
+            (Sdr, true, false, None),
+            (Linear, true, false, None),
+        ] {
+            let source = source(dynamic_range, xyb);
+            let case = format!("{dynamic_range:?} xyb={xyb} embedded={in_embedded_encoding}");
+            let mode = jxl_alpha_mode(true, source, in_embedded_encoding);
+            assert_eq!(mode.as_ref().ok(), expected.as_ref(), "{case}");
+            if expected.is_none() {
+                assert!(
+                    matches!(
+                        mode,
+                        Err(crate::decode::DecodeError::UnsupportedAssociatedAlphaEncoding)
+                    ),
+                    "{case}"
+                );
+            }
+            assert_eq!(
+                jxl_alpha_mode(false, source, in_embedded_encoding).ok(),
+                Some(JxlAlphaMode::Straight),
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn xyb_sdr_associated_color_is_clamped_to_its_alpha() {
+        let pixel = packed([0.8, 0.2, 0.0, 0.5]);
+        let associated = converter(JxlAlphaMode::Associated, SourceDynamicRange::Sdr);
+        let xyb_sdr = converter(JxlAlphaMode::AssociatedXybSdr, SourceDynamicRange::Sdr);
+        assert!((associated.unpack(pixel, 0) - 1.6).abs() < 1e-3);
+        // Color above alpha is codec noise in lossy XYB SDR.
+        assert!((xyb_sdr.unpack(pixel, 0) - 1.0).abs() < 1e-6);
+        assert!((xyb_sdr.unpack(pixel, 1) - 0.4).abs() < 1e-3);
+    }
+
+    #[test]
+    fn noisy_xyb_linear_alpha_counts_premultiplied_color_toward_the_peak() {
+        // Ten times reference white under 5% alpha, beside an opaque gray.
+        let pixels = [packed([0.5, 0.5, 0.5, 0.05]), packed([0.5, 0.5, 0.5, 1.0])];
+        let mut associated = converter(JxlAlphaMode::Associated, SourceDynamicRange::Linear);
+        let mut xyb_linear = converter(
+            JxlAlphaMode::AssociatedXybLinear,
+            SourceDynamicRange::Linear,
+        );
+        let peak = associated
+            .convert_in_place(&mut pixels.clone())
+            .expect("associated");
+        assert!(peak > 10.0 * HDR_REFERENCE_WHITE_NITS * 0.99);
+        let peak = xyb_linear
+            .convert_in_place(&mut pixels.clone())
+            .expect("XYB linear");
+        assert!((peak - HDR_REFERENCE_WHITE_NITS).abs() < 1e-3);
+    }
 }

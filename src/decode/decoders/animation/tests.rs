@@ -2341,6 +2341,46 @@ fn box_auxi_alpha() -> Vec<u8> {
 }
 
 #[test]
+fn cropped_avis_prefetch_admits_retained_clean_aperture_not_coded_frame() {
+    let limits = DecodeLimits::from_memory_ceiling_mib(64);
+    // A 1x1 clean aperture at (2, 1) of the opaque 4x2 coded frames.
+    let mut color = AvisTestTrack::color(
+        1,
+        4,
+        2,
+        1_000,
+        vec![(AV1_QUADRANTS_4X2, 30), (AV1_QUADRANTS_4X2, 30)],
+    );
+    color
+        .av01_extra_boxes
+        .push(box_clap((1, 1), (1, 1), (1, 2), (1, 2)));
+    let bytes = build_avis(&[color], &[]);
+    let prefetch = |budget| {
+        super::super::decode_non_jxl(
+            super::super::ImageFormat::Avif,
+            &bytes,
+            limits,
+            Some(budget),
+            &|| Rendition::Hdr,
+        )
+    };
+    // One RGB16F pixel and its RGBA f32 coarse preview pixel.
+    let cost = 6 + 16;
+    // The coded frame has more pixels than a `budget / 8` frame size limit
+    // would let dav1d decode.
+    assert!(cost / 8 < 4 * 2);
+    let image = prefetch(cost).expect("the clean aperture fits its exact cost");
+    assert_eq!((image.width, image.height), (1, 1));
+    assert_eq!(image.store.stored_bytes_per_pixel(), 6);
+    assert_eq!(image.memory_cost_bytes, 22);
+    assert!(matches!(
+        prefetch(cost - 1),
+        Err(DecodeError::PrefetchTooLarge { required, available })
+            if required == cost && available == cost - 1
+    ));
+}
+
+#[test]
 fn avis_clap_crop_alpha_fallback_overflow_and_zero_denom() {
     let limits = DecodeLimits::from_memory_ceiling_mib(64);
     // Origin-aligned 2x2 crop of 4x2 quadrants: left = (4 - 2)/2 + (-1) = 0, top = (2 - 2)/2 + 0 = 0.
@@ -3274,4 +3314,119 @@ fn avis_memory_budget_and_static_fallback_input_cap() {
         ),
         "expected static AVIS fallback memory limit error"
     );
+}
+
+// Two-frame 2x1 animations with associated alpha, encoded by `cjxl --premultiply=1`
+// (libjxl 0.13.0) from an APNG whose first frame holds a half-transparent and an
+// opaque pixel. Lossless (`-d 0`) files keep the original profile, lossy (`-d 1`)
+// files are XYB. `-x color_space` tags PQ, HLG and linear sRGB.
+const JXL_ASSOC_GRAY: &[u8] = &[
+    255, 10, 0, 112, 193, 0, 6, 64, 20, 183, 4, 8, 0, 32, 10, 0, 0, 68, 0, 75, 24, 139, 21, 194,
+    73, 38, 194, 5, 14, 0, 4, 0, 32, 127, 68, 15, 8, 0, 32, 74, 0, 0, 80, 0, 75, 24, 139, 21, 194,
+    9, 108, 92, 194, 249, 2, 7, 0, 4, 128, 200, 200, 213, 219, 32,
+];
+const JXL_ASSOC_SRGB: &[u8] = &[
+    255, 10, 0, 112, 193, 0, 6, 64, 19, 8, 0, 32, 10, 0, 0, 92, 0, 75, 24, 139, 21, 194, 9, 108,
+    92, 134, 250, 2, 34, 0, 28, 82, 247, 53, 1, 28, 165, 67, 193, 0, 8, 0, 32, 74, 0, 0, 96, 0, 75,
+    24, 139, 21, 194, 17, 236, 152, 20, 199, 5, 68, 0, 128, 100, 132, 157, 105, 252, 111, 154, 231,
+    47, 3,
+];
+const JXL_ASSOC_PQ: &[u8] = &[
+    255, 10, 0, 112, 193, 0, 6, 64, 144, 71, 143, 56, 28, 0, 0, 0, 0, 2, 8, 0, 32, 10, 0, 0, 92, 0,
+    75, 24, 139, 21, 194, 9, 108, 92, 134, 250, 2, 34, 0, 28, 82, 247, 53, 1, 28, 165, 67, 193, 0,
+    8, 0, 32, 74, 0, 0, 96, 0, 75, 24, 139, 21, 194, 17, 236, 152, 20, 199, 5, 68, 0, 128, 100,
+    132, 157, 105, 252, 111, 154, 231, 47, 3,
+];
+const JXL_ASSOC_HLG: &[u8] = &[
+    255, 10, 0, 112, 193, 0, 6, 64, 144, 103, 32, 208, 99, 0, 0, 0, 0, 8, 8, 0, 32, 10, 0, 0, 92,
+    0, 75, 24, 139, 21, 194, 9, 108, 92, 134, 250, 2, 34, 0, 28, 82, 247, 53, 1, 28, 165, 67, 193,
+    0, 8, 0, 32, 74, 0, 0, 96, 0, 75, 24, 139, 21, 194, 17, 236, 152, 20, 199, 5, 68, 0, 128, 100,
+    132, 157, 105, 252, 111, 154, 231, 47, 3,
+];
+const JXL_ASSOC_XYB_SDR: &[u8] = &[
+    255, 10, 0, 112, 193, 0, 6, 192, 19, 0, 76, 0, 81, 128, 2, 0, 200, 0, 181, 159, 224, 37, 140,
+    205, 246, 92, 40, 24, 36, 36, 28, 122, 92, 222, 156, 1, 212, 223, 28, 15, 33, 124, 96, 177,
+    170, 168, 36, 145, 16, 97, 231, 74, 18, 32, 116, 94, 238, 191, 128, 55, 0, 246, 210, 3, 52, 0,
+    25, 4, 0, 140, 0, 81, 162, 0, 0, 228, 0, 181, 159, 224, 37, 140, 205, 246, 92, 40, 24, 36, 36,
+    156, 193, 198, 133, 231, 60, 3, 232, 215, 156, 99, 95, 60, 25, 168, 102, 84, 146, 72, 73, 228,
+    237, 204, 75, 128, 194, 170, 162, 243, 18, 232, 2, 176, 139, 76, 96, 0, 80, 113, 249, 21, 56,
+    0, 96, 9,
+];
+const JXL_ASSOC_XYB_LINEAR: &[u8] = &[
+    255, 10, 0, 112, 193, 0, 6, 192, 80, 180, 18, 0, 76, 0, 81, 128, 2, 0, 184, 0, 181, 159, 224,
+    37, 140, 205, 246, 92, 40, 24, 36, 36, 28, 122, 92, 222, 156, 1, 212, 223, 156, 21, 38, 62, 8,
+    178, 106, 168, 36, 145, 10, 113, 55, 185, 128, 224, 20, 237, 11, 116, 0, 46, 178, 64, 0, 24, 0,
+    140, 0, 81, 162, 0, 0, 224, 0, 181, 159, 224, 37, 140, 205, 246, 92, 40, 24, 36, 36, 156, 193,
+    198, 133, 231, 60, 3, 232, 215, 28, 108, 95, 188, 25, 168, 38, 84, 146, 72, 73, 228, 237, 228,
+    141, 2, 139, 146, 162, 63, 3, 118, 0, 204, 168, 5, 20, 0, 35, 30, 62, 1, 151, 0, 52,
+];
+const JXL_ASSOC_XYB_PQ: &[u8] = &[
+    255, 10, 0, 112, 193, 0, 6, 192, 144, 71, 143, 56, 28, 0, 0, 0, 0, 2, 0, 84, 0, 81, 128, 2, 0,
+    208, 0, 181, 159, 224, 37, 140, 205, 246, 92, 40, 24, 36, 36, 156, 194, 198, 5, 209, 120, 6,
+    144, 191, 57, 226, 199, 99, 64, 53, 168, 36, 177, 0, 194, 206, 33, 0, 68, 137, 232, 60, 220,
+    255, 29, 240, 34, 0, 91, 161, 24, 2, 45, 0, 18, 0, 148, 0, 81, 162, 0, 0, 252, 0, 181, 159,
+    224, 37, 140, 205, 246, 92, 40, 24, 36, 36, 156, 194, 198, 5, 241, 246, 4, 80, 191, 230, 156,
+    185, 179, 55, 249, 128, 106, 80, 73, 98, 1, 34, 111, 135, 7, 128, 40, 21, 43, 139, 218, 93, 1,
+    175, 1, 112, 35, 38, 15, 0, 75, 0, 12, 226, 155, 86, 129, 242, 0, 108, 2,
+];
+const JXL_ASSOC_XYB_HLG: &[u8] = &[
+    255, 10, 0, 112, 193, 0, 6, 192, 144, 103, 32, 208, 99, 0, 0, 0, 0, 8, 0, 84, 0, 81, 128, 2, 0,
+    216, 0, 181, 159, 224, 37, 140, 205, 246, 92, 40, 24, 36, 36, 28, 130, 243, 38, 165, 206, 231,
+    0, 230, 111, 30, 190, 101, 116, 32, 234, 83, 73, 34, 49, 130, 183, 253, 142, 131, 75, 66, 81,
+    185, 251, 19, 240, 10, 128, 243, 50, 27, 96, 1, 64, 167, 8, 0, 148, 0, 81, 162, 0, 0, 240, 0,
+    181, 159, 224, 37, 140, 205, 246, 92, 40, 24, 36, 36, 28, 194, 198, 133, 231, 247, 4, 80, 191,
+    230, 228, 218, 216, 205, 29, 176, 170, 84, 146, 72, 77, 228, 237, 240, 128, 65, 89, 152, 42,
+    38, 94, 4, 38, 1, 56, 139, 69, 19, 216, 0, 80, 113, 237, 67, 96, 24, 128, 38,
+];
+
+#[test]
+fn animated_jxl_associated_alpha_matches_static_poster_support() {
+    let limits = DecodeLimits::from_memory_ceiling_mib(64);
+    for (name, bytes) in [
+        ("original-profile gray", JXL_ASSOC_GRAY),
+        ("original-profile sRGB", JXL_ASSOC_SRGB),
+        ("original-profile PQ", JXL_ASSOC_PQ),
+        ("original-profile HLG", JXL_ASSOC_HLG),
+        ("XYB SDR", JXL_ASSOC_XYB_SDR),
+        ("XYB linear", JXL_ASSOC_XYB_LINEAR),
+    ] {
+        let poster = crate::decode::decode_memory(bytes, limits).expect(name);
+        let mut expected = [0.0_f32; 8];
+        poster
+            .store
+            .read_canonical_row_range_rgba_f32(0, 0, &mut expected)
+            .expect("poster row");
+        let mut stream = AnimationStream::open_memory(bytes.to_vec(), limits)
+            .expect(name)
+            .expect("animated JXL");
+        let frame = stream.next_frame().expect(name).expect("first frame");
+        // Playback converts like the static decoder, so the first frame
+        // matches the poster exactly.
+        let actual = [0, 1]
+            .map(|x| decode_rgba16f_pixel(&frame.pixels, 2, x, 0))
+            .as_flattened()
+            .to_vec();
+        assert_eq!(actual, expected, "{name} pixels");
+        assert!(
+            (f64::from(frame.source_peak_nits) - poster.source_peak.nits()).abs() < 1e-3,
+            "{name} peak"
+        );
+        assert!(stream.next_frame().expect(name).is_some(), "{name} frame 2");
+    }
+    for (name, bytes) in [("XYB PQ", JXL_ASSOC_XYB_PQ), ("XYB HLG", JXL_ASSOC_XYB_HLG)] {
+        assert!(
+            matches!(
+                crate::decode::decode_memory(bytes, limits),
+                Err(DecodeError::UnsupportedAssociatedAlphaEncoding)
+            ),
+            "{name} poster"
+        );
+        assert!(
+            matches!(
+                AnimationStream::open_memory(bytes.to_vec(), limits),
+                Err(DecodeError::UnsupportedAssociatedAlphaEncoding)
+            ),
+            "{name} animation"
+        );
+    }
 }

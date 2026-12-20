@@ -3043,6 +3043,7 @@ fn svg_preview_floor_respects_decode_and_prefetch_limits() {
     super::pipeline::validate_image_memory(
         w,
         h,
+        4,
         u64::from(w) * u64::from(h) * 4 + tree_bytes,
         tight,
         None,
@@ -5675,10 +5676,10 @@ fn p3b_heic_preflight_security_limits_and_depth_budgeting() {
     let tight = DecodeLimits {
         memory_ceiling_bytes: 2 * 1024 * 1024,
     };
-    let err = super::heic::check_heic_preflight(16, 16, 4096, 4096, 4, tight, None)
+    let err = super::heic::check_heic_preflight(16, 16, 4096, 4096, 4, 3, tight, None)
         .expect_err("oversized ispe coded dimensions must be rejected");
     assert!(matches!(err, DecodeError::OutputMemoryLimit { .. }));
-    assert!(super::heic::check_heic_preflight(16, 16, 16, 16, 4, tight, None).is_ok());
+    assert!(super::heic::check_heic_preflight(16, 16, 16, 16, 4, 3, tight, None).is_ok());
 
     // M3: `SecurityLimits` caps `max_color_profile_size`, `max_memory_block_size`,
     // `max_total_memory`, and `max_image_size_pixels` without setting 0 (unlimited).
@@ -5710,4 +5711,221 @@ fn p3b_heic_preflight_security_limits_and_depth_budgeting() {
         super::heic::output_storage_bytes(100, 100, 2, 12).expect("bytes"),
         40_000
     );
+}
+
+/// Retained bytes of an image small enough for a full-resolution coarse
+/// preview: its canonical samples plus one straight RGBA `f32` per pixel.
+fn small_image_cost(width: u32, height: u32, stored_bytes_per_pixel: usize) -> usize {
+    let pixels = width as usize * height as usize;
+    pixels * (stored_bytes_per_pixel + size_of::<[f32; 4]>())
+}
+
+fn canonical_rows(image: &DecodedImage) -> Vec<u32> {
+    let (width, height) = image.store.dimensions();
+    let mut rows = vec![0.0_f32; width as usize * height as usize * 4];
+    for (row, destination) in (0..height).zip(rows.chunks_exact_mut(width as usize * 4)) {
+        image
+            .store
+            .read_canonical_row_range_rgba_f32(row, 0, destination)
+            .expect("row inside decoded bounds");
+    }
+    rows.into_iter().map(f32::to_bits).collect()
+}
+
+#[test]
+fn opaque_decodes_store_rgb16f_and_read_back_with_alpha_one() {
+    let (width, height) = (5_u32, 3_u32);
+    let rgb = (0..width * height * 3)
+        .map(|index| u8::try_from(index * 17 % 256).expect("byte"))
+        .collect::<Vec<_>>();
+    let rgba = rgb
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .flat_map(|&[red, green, blue]| [red, green, blue, u8::MAX])
+        .collect::<Vec<_>>();
+
+    // The same colors with an alpha channel of 255 keep RGBA16F, and must read
+    // back identically to every opaque RGB16F store.
+    let reference = decode_memory(
+        &encode_png(
+            width,
+            height,
+            PngColorType::Rgba,
+            BitDepth::Eight,
+            &rgba,
+            &[],
+        ),
+        limits(),
+    )
+    .expect("decode RGBA PNG");
+    assert_eq!(reference.store.stored_bytes_per_pixel(), 8);
+    assert_eq!(
+        reference.store.memory_cost_bytes(),
+        small_image_cost(width, height, 8)
+    );
+    let reference_rows = canonical_rows(&reference);
+    let reference_tile = reference.store.read_tile_rgba16f(0, 0).expect("tile");
+
+    let png = encode_png(width, height, PngColorType::Rgb, BitDepth::Eight, &rgb, &[]);
+    let mut ppm = format!("P6\n{width} {height}\n255\n").into_bytes();
+    ppm.extend_from_slice(&rgb);
+    let qoi = qoi::Encoder::new(&rgb, width, height)
+        .expect("QOI encoder")
+        .encode_to_vec()
+        .expect("encode QOI");
+    // Top-down BGR rows, each padded to four bytes.
+    let bmp_pixels = rgb
+        .chunks_exact(width as usize * 3)
+        .flat_map(|row| {
+            let mut bgr = row
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .flat_map(|&[red, green, blue]| [blue, green, red])
+                .collect::<Vec<_>>();
+            bgr.resize(bgr.len().next_multiple_of(4), 0);
+            bgr
+        })
+        .collect::<Vec<_>>();
+    let bmp = build_bmp(5, -3, 24, 0, &[], &bmp_pixels);
+
+    let one = half::f16::ONE.to_bits().to_le_bytes();
+    for (name, bytes) in [("PNG", png), ("PPM", ppm), ("QOI", qoi), ("BMP", bmp)] {
+        let image = decode_memory(&bytes, limits()).expect(name);
+        assert_eq!(image.store.stored_bytes_per_pixel(), 6, "{name}");
+        let cost = small_image_cost(width, height, 6);
+        assert_eq!(image.store.memory_cost_bytes(), cost, "{name}");
+        assert_eq!(image.memory_cost_bytes, cost, "{name}");
+        assert_eq!(canonical_rows(&image), reference_rows, "{name} rows");
+        let rows = canonical_rows(&image);
+        assert!(
+            rows.as_chunks::<4>()
+                .0
+                .iter()
+                .all(|pixel| pixel[3] == 1.0_f32.to_bits()),
+            "{name} rows read alpha 1"
+        );
+        let tile = image.store.read_tile_rgba16f(0, 0).expect("tile");
+        assert!(
+            tile.as_chunks::<8>()
+                .0
+                .iter()
+                .all(|pixel| pixel[6..] == one),
+            "{name} tiles read alpha 1"
+        );
+        assert_eq!(tile, reference_tile, "{name} tile");
+    }
+}
+
+#[test]
+fn opaque_prefetch_budget_charges_rgb16f_storage_exactly() {
+    let (width, height) = (16_u32, 8_u32);
+    let pixels = (width * height) as usize;
+    for (color_type, channels, bytes_per_pixel) in
+        [(PngColorType::Rgb, 3, 6), (PngColorType::Rgba, 4, 8)]
+    {
+        let png = encode_png(
+            width,
+            height,
+            color_type,
+            BitDepth::Eight,
+            &vec![90; pixels * channels],
+            &[],
+        );
+        let prefetch = |budget| {
+            super::decode_non_jxl(ImageFormat::Png, &png, limits(), Some(budget), &|| {
+                Rendition::Hdr
+            })
+        };
+        let cost = crate::units::u64_from_usize(small_image_cost(width, height, bytes_per_pixel));
+        let image = prefetch(cost).expect("an image fits a budget of its exact cost");
+        assert_eq!(image.store.stored_bytes_per_pixel(), bytes_per_pixel);
+        assert_eq!(crate::units::u64_from_usize(image.memory_cost_bytes), cost);
+        assert!(matches!(
+            prefetch(cost - 1),
+            Err(DecodeError::PrefetchTooLarge { required, available })
+                if required == cost && available == cost - 1
+        ));
+    }
+}
+
+#[test]
+fn alpha_decodes_keep_rgba16f_storage() {
+    // 32-bit BMP: semi-transparent white and a fully transparent pixel.
+    let bmp = build_bmp(2, -1, 32, 0, &[], &[255, 255, 255, 128, 0, 0, 255, 0]);
+    let image = decode_memory(&bmp, limits()).expect("decode 32-bit BMP");
+    assert_eq!(image.store.stored_bytes_per_pixel(), 8);
+    assert_eq!(image.memory_cost_bytes, small_image_cost(2, 1, 8));
+    assert_near(
+        canonical_pixel(&image, 0, 0)[3],
+        0.501_96,
+        0.003,
+        "BMP alpha",
+    );
+    assert_eq!(canonical_pixel(&image, 1, 0), [0.0; 4]);
+
+    // A 32-bit BMP whose alpha bytes are all zero is opaque, although the
+    // header alone could not tell before decoding.
+    let bmp = build_bmp(2, -1, 32, 0, &[], &[255, 255, 255, 0, 0, 0, 255, 0]);
+    let image = decode_memory(&bmp, limits()).expect("decode 32-bit BMP without alpha");
+    assert_eq!(image.store.stored_bytes_per_pixel(), 6);
+    assert_eq!(image.memory_cost_bytes, small_image_cost(2, 1, 6));
+    assert_eq!(canonical_pixel(&image, 1, 0)[3], 1.0);
+
+    let qoi = qoi::Encoder::new(&[255_u8, 0, 0, 64], 1, 1)
+        .expect("QOI encoder")
+        .encode_to_vec()
+        .expect("encode QOI");
+    let image = decode_memory(&qoi, limits()).expect("decode RGBA QOI");
+    assert_eq!(image.store.stored_bytes_per_pixel(), 8);
+    assert_eq!(image.memory_cost_bytes, small_image_cost(1, 1, 8));
+
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"/>"#;
+    let image = decode_memory(svg, limits()).expect("decode SVG");
+    let (width, height) = image.store.dimensions();
+    assert_eq!(image.store.stored_bytes_per_pixel(), 8);
+    assert_eq!(
+        image.store.memory_cost_bytes(),
+        small_image_cost(width, height, 8)
+    );
+}
+
+#[test]
+fn cropped_avif_prefetch_admits_retained_clean_aperture_not_coded_frame() {
+    let mut builder = TestAvifBuilder::new(1);
+    let size = builder.add_prop(box_ispe(4, 2));
+    // A 1x1 clean aperture at (2, 1) of the opaque 4x2 coded frame.
+    let payload: Vec<u8> = [1_i32, 1, 1, 1, 1, 2, 1, 2]
+        .into_iter()
+        .flat_map(i32::to_be_bytes)
+        .collect();
+    let aperture = builder.add_prop(mp4_box(*b"clap", &payload));
+    builder.add_item(
+        1,
+        *b"av01",
+        AV1_QUADRANTS_4X2.to_vec(),
+        vec![size, aperture],
+    );
+    let bytes = builder.build();
+    let prefetch = |budget| {
+        super::decode_non_jxl(ImageFormat::Avif, &bytes, limits(), Some(budget), &|| {
+            Rendition::Hdr
+        })
+    };
+    let cost = crate::units::u64_from_usize(small_image_cost(1, 1, 6));
+    // The coded frame has more pixels than a `budget / 8` frame size limit
+    // would let dav1d decode.
+    assert!(cost / 8 < 4 * 2);
+    let image = prefetch(cost).expect("the clean aperture fits its exact cost");
+    assert_eq!((image.width, image.height), (1, 1));
+    assert_eq!(image.store.stored_bytes_per_pixel(), 6);
+    assert_eq!(crate::units::u64_from_usize(image.memory_cost_bytes), cost);
+    // A budget below the retained cost must fail with the typed error that the
+    // coordinator retries when the prefetch is promoted to a demand decode.
+    assert!(matches!(
+        prefetch(cost - 1),
+        Err(DecodeError::PrefetchTooLarge { required, available })
+            if required == cost && available == cost - 1
+    ));
 }

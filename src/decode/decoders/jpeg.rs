@@ -87,6 +87,7 @@ pub(super) fn decode(
     validate_image_memory(
         out_w,
         out_h,
+        AlphaMode::Opaque.stored_channels(),
         u64_from_usize(decode_samples),
         limits,
         maximum_retained_bytes,

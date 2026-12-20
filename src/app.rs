@@ -1537,14 +1537,12 @@ impl ApplicationHandler for Application {
             }),
         };
         match gpu::initialize(
-            || {
-                wgpu::InstanceDescriptor::new_with_display_handle(Box::new(
-                    event_loop.owned_display_handle(),
-                ))
-            },
+            wgpu::InstanceDescriptor::new_with_display_handle(Box::new(
+                event_loop.owned_display_handle(),
+            )),
             &window,
             self.gpu_options,
-            &callbacks,
+            callbacks,
         ) {
             Ok(mut gpu) => {
                 let mut installed_initial_image = false;

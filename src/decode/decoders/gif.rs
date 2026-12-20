@@ -37,6 +37,7 @@ pub(super) fn decode(
         validate_image_memory(
             screen_w,
             screen_h,
+            AlphaMode::Straight.stored_channels(),
             u64_from_usize(screen_bytes),
             limits,
             maximum_retained_bytes,
@@ -70,6 +71,7 @@ pub(super) fn decode(
     validate_image_memory(
         canvas_w,
         canvas_h,
+        AlphaMode::Straight.stored_channels(),
         u64_from_usize(extra_bytes),
         limits,
         maximum_retained_bytes,

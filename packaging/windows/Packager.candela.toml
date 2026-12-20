@@ -39,10 +39,12 @@ file-associations = [
 ]
 
 # Keep these resources in sync with build-candela-windows.ps1's portable license list.
+# Only the Setup adds the notices for its own NSIS components.
 resources = [
     { src = "../../LICENSE", target = "licenses/LICENSE" },
     { src = "../../COPYRIGHT", target = "licenses/COPYRIGHT" },
     { src = "../../docs/legal/THIRD-PARTY-LICENSES.html", target = "licenses/THIRD-PARTY-LICENSES.html" },
+    { src = "NSIS-INSTALLER-LICENSE.txt", target = "licenses/NSIS-INSTALLER-LICENSE.txt" },
 ]
 
 [nsis]
