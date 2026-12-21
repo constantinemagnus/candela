@@ -44,7 +44,7 @@ heic = ["dep:libheif-rs"]
 brotli-decompressor = "6.4.2"
 bytemuck = "1.25.2"
 clap = { version = "4.6.10", features = ["derive"] }
-dav1d = "0.12"
+rav1d = { git = "https://github.com/josefguenther/rav1d.git", rev = "95585cc4ae1b20ceb972e8f177e2067509991122", default-features = false, features = ["bitdepth_8", "bitdepth_16", "asm"] }
 # egui-wgpu's defaults turn on every wgpu backend plus WebGL. Keep them off.
 egui = { version = "0.38.0", default-features = false }
 egui-wgpu = { version = "0.38.0", default-features = false }

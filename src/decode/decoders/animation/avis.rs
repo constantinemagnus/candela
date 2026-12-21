@@ -1,7 +1,7 @@
 //! Streaming animated AVIF (`.avis` / `msf1`) decoder powered by `isobmff` +
-//! `dav1d` (`libdav1d`).
+//! `rav1d`.
 //!
-//! Decodes AV1 track samples incrementally through stateful `dav1d::Decoder`
+//! Decodes AV1 track samples incrementally through stateful `rav1d::Decoder`
 //! instances (handling `ctts` presentation-order reordering, invisible frames,
 //! EOF draining, and optional paired `auxl` alpha tracks matched by PTS), and
 //! converts each frame through `yuv.rs` + [`FrameColorConverter`] into tightly
@@ -11,15 +11,15 @@ use std::collections::BTreeMap;
 use std::io;
 use std::sync::Arc;
 
-use dav1d::{Decoder, Error as Dav1dError, Picture, PlanarImageComponent};
+use rav1d::{Decoder, Picture, PlanarImageComponent, Rav1dError};
 
 use super::{
     AnimationFrame, AnimationInfo, LoopPolicy, check_memory_budget, clamp_jxl_delay_ms,
     conversion_peak_bytes,
 };
 use crate::decode::decoders::avif::{
-    BitstreamCicp, DecodedPlanes, create_dav1d_decoder, extract_picture_planes, resolve_cicp,
-    resolve_color_and_target,
+    BitstreamCicp, DecodedPlanes, create_rav1d_decoder, extract_picture_planes,
+    picture_plane_geometry, resolve_cicp, resolve_color_and_target,
 };
 use crate::decode::decoders::isobmff::{
     AvisSequence, CleanAperture, ContentLightLevel, Crop, MasteringDisplay, NclxColor, TrackRepeat,
@@ -33,26 +33,13 @@ use crate::decode::decoders::yuv::YuvLayout;
 use crate::decode::{CANONICAL_BYTES_PER_PIXEL, DecodeError, DecodeLimits};
 use crate::units::usize_from_u32;
 
-/// Maximum number of decoded `dav1d::Picture` frames buffered simultaneously to
+/// Maximum number of decoded `rav1d::Picture` frames buffered simultaneously to
 /// satisfy `ctts` presentation-order reordering.
 const MAX_REORDER_BUFFER_FRAMES: usize = 16;
-/// Maximum consecutive `send_pending_data -> Again` + `get_picture -> Again`
+/// Maximum consecutive `send_pending_data -> TryAgain` + `get_picture -> TryAgain`
 /// drain steps for one AV1 Temporal Unit (covers multi-frame / multi-layer TUs
 /// while bounding pathological spins).
 const MAX_PENDING_DRAIN_SPINS: u32 = 64;
-
-/// Zero-copy slice view over an `Arc<Vec<u8>>` suitable for `dav1d::Decoder::send_data`.
-struct SharedRange {
-    bytes: Arc<Vec<u8>>,
-    start: usize,
-    end: usize,
-}
-
-impl AsRef<[u8]> for SharedRange {
-    fn as_ref(&self) -> &[u8] {
-        &self.bytes[self.start..self.end]
-    }
-}
 
 struct EmittedPicture {
     picture: Picture,
@@ -68,7 +55,7 @@ fn picture_plane_bytes(pic: &Picture) -> Result<usize, DecodeError> {
         PlanarImageComponent::U,
         PlanarImageComponent::V,
     ] {
-        let (stride, height) = pic.plane_data_geometry(component);
+        let (stride, height) = picture_plane_geometry(pic, component);
         let bytes = usize_from_u32(stride)
             .checked_mul(usize_from_u32(height))
             .ok_or(DecodeError::SizeOverflow)?;
@@ -85,6 +72,7 @@ struct TrackDecoder {
     /// of `reorder_buf`.
     suffix_min_pts: Vec<i64>,
     decoder: Decoder,
+    n_threads: u32,
     next_feed_idx: usize,
     has_pending_data: bool,
     eof_drained: bool,
@@ -129,12 +117,13 @@ impl TrackDecoder {
             running_min = running_min.min(sample.pts);
             suffix_min_pts[idx] = running_min;
         }
-        let decoder = create_dav1d_decoder(limits, n_threads)?;
+        let decoder = create_rav1d_decoder(limits, n_threads)?;
         Ok(Self {
             bytes,
             samples,
             suffix_min_pts,
             decoder,
+            n_threads,
             next_feed_idx: 0,
             has_pending_data: false,
             eof_drained: false,
@@ -152,7 +141,15 @@ impl TrackDecoder {
     }
 
     fn rewind(&mut self) {
-        self.decoder.flush();
+        if self.has_pending_data
+            && let Ok(fresh) = create_rav1d_decoder(self.limits, self.n_threads)
+        {
+            // Workaround: `rav1d::Decoder::flush()` does not clear `pending_data`,
+            // which would panic on the next `send_data`.
+            self.decoder = fresh;
+        } else {
+            self.decoder.flush();
+        }
         self.next_feed_idx = 0;
         self.has_pending_data = false;
         self.eof_drained = false;
@@ -189,7 +186,7 @@ impl TrackDecoder {
         let sample_idx = usize::try_from(pic.offset())
             .ok()
             .filter(|&i| i < self.samples.len())
-            .ok_or_else(|| avis_err("AVIS dav1d emitted frame with out-of-range sample index"))?;
+            .ok_or_else(|| avis_err("AVIS rav1d emitted frame with out-of-range sample index"))?;
         let sample = self.samples[sample_idx];
         let pts = pic.timestamp().unwrap_or(sample.pts);
         let duration = u64::try_from(pic.duration())
@@ -251,8 +248,8 @@ impl TrackDecoder {
                     self.push_emitted(pic, peer_retained_bytes)?;
                     continue;
                 }
-                Err(Dav1dError::Again) => {}
-                Err(err) => return Err(map_dav1d_error(err, self.limits)),
+                Err(Rav1dError::TryAgain) => {}
+                Err(err) => return Err(map_rav1d_error(err, self.limits)),
             }
 
             if self.has_pending_data {
@@ -261,22 +258,22 @@ impl TrackDecoder {
                         self.has_pending_data = false;
                         stalled_pending_spins = 0;
                     }
-                    Err(Dav1dError::Again) => match self.decoder.get_picture() {
+                    Err(Rav1dError::TryAgain) => match self.decoder.get_picture() {
                         Ok(pic) => {
                             stalled_pending_spins = 0;
                             self.push_emitted(pic, peer_retained_bytes)?;
                         }
-                        Err(Dav1dError::Again) => {
+                        Err(Rav1dError::TryAgain) => {
                             stalled_pending_spins += 1;
                             if stalled_pending_spins > MAX_PENDING_DRAIN_SPINS {
                                 return Err(avis_err(
-                                    "AVIS dav1d stalled draining pending packet data",
+                                    "AVIS rav1d stalled draining pending packet data",
                                 ));
                             }
                         }
-                        Err(err) => return Err(map_dav1d_error(err, self.limits)),
+                        Err(err) => return Err(map_rav1d_error(err, self.limits)),
                     },
-                    Err(err) => return Err(map_dav1d_error(err, self.limits)),
+                    Err(err) => return Err(map_rav1d_error(err, self.limits)),
                 }
                 continue;
             }
@@ -295,22 +292,28 @@ impl TrackDecoder {
                 if end > self.bytes.len() {
                     return Err(avis_err("AVIS sample slice extends past end of buffer"));
                 }
-                let slice = SharedRange {
-                    bytes: Arc::clone(&self.bytes),
-                    start: sample.offset,
-                    end,
-                };
+                // `rav1d::Decoder::send_data` requires an owned `Box<[u8]>` rather than
+                // `impl AsRef<[u8]> + Send + 'static`, so zero-copy slicing over `Arc<Vec<u8>>`
+                // is not currently possible.
+                let mut sample_buf = Vec::new();
+                sample_buf
+                    .try_reserve_exact(sample.size)
+                    .map_err(|source| DecodeError::ScratchAllocation {
+                        required: sample.size,
+                        source,
+                    })?;
+                sample_buf.extend_from_slice(&self.bytes[sample.offset..end]);
                 let offset_i64 = i64::try_from(idx).map_err(|_| DecodeError::SizeOverflow)?;
                 let duration_i64 = i64::try_from(sample.duration).unwrap_or(i64::MAX);
                 match self.decoder.send_data(
-                    slice,
+                    sample_buf.into_boxed_slice(),
                     Some(offset_i64),
                     Some(sample.pts),
                     Some(duration_i64),
                 ) {
                     Ok(()) => {}
-                    Err(Dav1dError::Again) => self.has_pending_data = true,
-                    Err(err) => return Err(map_dav1d_error(err, self.limits)),
+                    Err(Rav1dError::TryAgain) => self.has_pending_data = true,
+                    Err(err) => return Err(map_rav1d_error(err, self.limits)),
                 }
                 continue;
             }
@@ -916,9 +919,9 @@ fn precheck_sequence_memory(
     check_memory_budget(required, limits.memory_ceiling_bytes)
 }
 
-fn map_dav1d_error(error: Dav1dError, limits: DecodeLimits) -> DecodeError {
+fn map_rav1d_error(error: Rav1dError, limits: DecodeLimits) -> DecodeError {
     match error {
-        Dav1dError::NotEnoughMemory => DecodeError::DecoderMemoryLimit {
+        Rav1dError::OutOfMemory => DecodeError::DecoderMemoryLimit {
             limit: limits.memory_ceiling_bytes,
         },
         other => DecodeError::Decoder(Box::new(other)),

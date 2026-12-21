@@ -1,4 +1,4 @@
-//! AVIF decoder backend powered by `isobmff` + `dav1d` (`libdav1d`).
+//! AVIF decoder backend powered by `isobmff` + `rav1d`.
 //!
 //! Supports 8/10/12-bit SDR, PQ, and HLG images, 4:0:0/4:2:0/4:2:2/4:4:4
 //! chroma subsampling, limited & full YUV range, `grid` tiled images with
@@ -9,8 +9,8 @@
 use std::io;
 use std::sync::Mutex;
 
-use dav1d::pixel::{ColorPrimaries, TransferCharacteristic, YUVRange};
-use dav1d::{Decoder, Error as Dav1dError, Picture, PixelLayout, PlanarImageComponent, Settings};
+use rav1d::pixel::{ColorPrimaries, TransferCharacteristic, YUVRange};
+use rav1d::{Decoder, Picture, PixelLayout, PlanarImageComponent, Rav1dError, Settings};
 use rayon::iter::{IndexedParallelIterator, ParallelIterator};
 use rayon::slice::ParallelSlice;
 
@@ -137,7 +137,16 @@ fn decode_still_container<'a>(
         && orientation == Orientation::Identity
         && color_planes.can_keep_planar(crop, resolved_cicp, output_bytes)
     {
-        PixelData::PlanarRgb16(Box::new(PlanarRgb16(color_planes)))
+        match color_planes.try_into_planar_rgb16() {
+            Ok(planar) => PixelData::PlanarRgb16(planar),
+            Err(color_planes) => color_planes.region_pixels(
+                crop,
+                resolved_cicp,
+                alpha_planes.as_ref(),
+                alpha_full_range,
+                alpha_link.and_then(|(id, _)| container.item_clap(id)),
+            )?,
+        }
     } else {
         color_planes.region_pixels(
             crop,
@@ -638,20 +647,12 @@ pub(super) struct BitstreamCicp {
     pub(super) full_range: bool,
 }
 
-// A dav1d plane keeps its reference-counted picture alive, including after
-// the decoder advances to the next animation frame. Only grids need a canvas.
+// A `rav1d::Picture` holds a reference-counted frame buffer (`Arc<Rav1dPicture>`),
+// staying alive after the decoder advances to the next animation frame.
+// Only grids need an assembled canvas.
 enum PlaneStorage {
-    Picture(dav1d::Plane),
-    Grid(Vec<u8>),
-}
-
-impl AsRef<[u8]> for PlaneStorage {
-    fn as_ref(&self) -> &[u8] {
-        match self {
-            Self::Picture(plane) => plane.as_ref(),
-            Self::Grid(bytes) => bytes,
-        }
-    }
+    Picture(Picture),
+    Grid { y: Vec<u8>, u: Vec<u8>, v: Vec<u8> },
 }
 
 pub(super) struct DecodedPlanes {
@@ -659,11 +660,11 @@ pub(super) struct DecodedPlanes {
     pub(super) height: u32,
     pub(super) bit_depth: u8,
     pub(super) layout: YuvLayout,
-    y: PlaneStorage,
+    storage: PlaneStorage,
     y_stride: usize,
-    u: PlaneStorage,
-    v: PlaneStorage,
+    y_len: usize,
     uv_stride: usize,
+    uv_len: usize,
     uv_width: u32,
     uv_height: u32,
     pub(super) bitstream_cicp: BitstreamCicp,
@@ -671,15 +672,24 @@ pub(super) struct DecodedPlanes {
     pub(super) mdcv: Option<MasteringDisplay>,
 }
 
-pub(super) struct PlanarRgb16(DecodedPlanes);
+pub(super) struct PlanarRgb16 {
+    width: u32,
+    height: u32,
+    bit_depth: u8,
+    y: Vec<u8>,
+    y_stride: usize,
+    u: Vec<u8>,
+    v: Vec<u8>,
+    uv_stride: usize,
+}
 
 impl PlanarRgb16 {
     pub(super) fn dimensions(&self) -> (u32, u32) {
-        (self.0.width, self.0.height)
+        (self.width, self.height)
     }
 
     pub(super) fn max_code(&self) -> u16 {
-        (1 << self.0.bit_depth) - 1
+        (1 << self.bit_depth) - 1
     }
 
     pub(super) fn normalized(&self, code: u16) -> f32 {
@@ -689,33 +699,73 @@ impl PlanarRgb16 {
     }
 
     pub(super) fn row(&self, row: usize) -> [&[[u8; 2]]; 3] {
-        let planes = &self.0;
-        let channel = |stride: usize| row * stride..row * stride + usize_from_u32(planes.width) * 2;
+        let channel = |stride: usize| row * stride..row * stride + usize_from_u32(self.width) * 2;
         [
-            planes.v.as_ref()[channel(planes.uv_stride)]
-                .as_chunks::<2>()
-                .0,
-            planes.y.as_ref()[channel(planes.y_stride)]
-                .as_chunks::<2>()
-                .0,
-            planes.u.as_ref()[channel(planes.uv_stride)]
-                .as_chunks::<2>()
-                .0,
+            self.v[channel(self.uv_stride)].as_chunks::<2>().0,
+            self.y[channel(self.y_stride)].as_chunks::<2>().0,
+            self.u[channel(self.uv_stride)].as_chunks::<2>().0,
         ]
     }
 
     pub(super) fn sample(&self, index: usize, channel: usize) -> f32 {
-        let width = usize_from_u32(self.0.width);
+        let width = usize_from_u32(self.width);
         let bytes = self.row(index / width)[channel][index % width];
         self.normalized(u16::from_ne_bytes(bytes))
     }
 }
 
 impl DecodedPlanes {
+    fn try_into_planar_rgb16(self) -> Result<Box<PlanarRgb16>, Box<Self>> {
+        match self.storage {
+            PlaneStorage::Grid { y, u, v } => Ok(Box::new(PlanarRgb16 {
+                width: self.width,
+                height: self.height,
+                bit_depth: self.bit_depth,
+                y,
+                y_stride: self.y_stride,
+                u,
+                v,
+                uv_stride: self.uv_stride,
+            })),
+            // `rav1d::Picture` is `!Send + !Sync`, so it cannot be shared across
+            // Rayon worker threads in `pipeline.rs` without `unsafe`.
+            PlaneStorage::Picture(_) => Err(Box::new(self)),
+        }
+    }
+    fn y_bytes(&self) -> &[u8] {
+        match &self.storage {
+            PlaneStorage::Picture(pic) => &pic.plane(PlanarImageComponent::Y)[..self.y_len],
+            PlaneStorage::Grid { y, .. } => y,
+        }
+    }
+
+    fn u_bytes(&self) -> &[u8] {
+        match &self.storage {
+            PlaneStorage::Picture(pic) if self.layout != YuvLayout::Monochrome => {
+                &pic.plane(PlanarImageComponent::U)[..self.uv_len]
+            }
+            PlaneStorage::Picture(_) => &[],
+            PlaneStorage::Grid { u, .. } => u,
+        }
+    }
+
+    fn v_bytes(&self) -> &[u8] {
+        match &self.storage {
+            PlaneStorage::Picture(pic) if self.layout != YuvLayout::Monochrome => {
+                &pic.plane(PlanarImageComponent::V)[..self.uv_len]
+            }
+            PlaneStorage::Picture(_) => &[],
+            PlaneStorage::Grid { v, .. } => v,
+        }
+    }
+
     fn can_keep_planar(&self, crop: Crop, cicp: BitstreamCicp, output_bytes: u64) -> bool {
         // Full-range matrix 0 stores G, B, R. Retain the planes through
-        // finalization only if padding fits the intermediate buffer budget.
-        self.layout == YuvLayout::Yuv444
+        // finalization only if padding fits the intermediate buffer budget and
+        // the backing storage is `Sync` (currently `Grid` only; `rav1d::Picture`
+        // is `!Send + !Sync`).
+        matches!(self.storage, PlaneStorage::Grid { .. })
+            && self.layout == YuvLayout::Yuv444
             && self.bit_depth > 8
             && cicp.matrix == 0
             && cicp.full_range
@@ -725,11 +775,10 @@ impl DecodedPlanes {
     }
 
     pub(super) fn plane_bytes(&self) -> usize {
-        self.y
-            .as_ref()
+        self.y_bytes()
             .len()
-            .saturating_add(self.u.as_ref().len())
-            .saturating_add(self.v.as_ref().len())
+            .saturating_add(self.u_bytes().len())
+            .saturating_add(self.v_bytes().len())
     }
 
     fn cropped_luma(&self, crop: Crop) -> Result<PlaneRef<'_>, DecodeError> {
@@ -748,7 +797,7 @@ impl DecodedPlanes {
         let offset =
             usize_from_u32(crop.y) * self.y_stride + usize_from_u32(crop.x) * bytes_per_sample;
         Ok(PlaneRef {
-            bytes: &self.y.as_ref()[offset..],
+            bytes: &self.y_bytes()[offset..],
             stride_bytes: self.y_stride,
             width: crop.width,
             height: crop.height,
@@ -799,7 +848,7 @@ impl DecodedPlanes {
 
     pub(super) fn y_ref(&self) -> PlaneRef<'_> {
         PlaneRef {
-            bytes: self.y.as_ref(),
+            bytes: self.y_bytes(),
             stride_bytes: self.y_stride,
             width: self.width,
             height: self.height,
@@ -808,7 +857,7 @@ impl DecodedPlanes {
 
     pub(super) fn u_ref(&self) -> Option<PlaneRef<'_>> {
         (self.layout != YuvLayout::Monochrome).then_some(PlaneRef {
-            bytes: self.u.as_ref(),
+            bytes: self.u_bytes(),
             stride_bytes: self.uv_stride,
             width: self.uv_width,
             height: self.uv_height,
@@ -817,7 +866,7 @@ impl DecodedPlanes {
 
     pub(super) fn v_ref(&self) -> Option<PlaneRef<'_>> {
         (self.layout != YuvLayout::Monochrome).then_some(PlaneRef {
-            bytes: self.v.as_ref(),
+            bytes: self.v_bytes(),
             stride_bytes: self.uv_stride,
             width: self.uv_width,
             height: self.uv_height,
@@ -892,7 +941,7 @@ impl GridCanvas {
         }
 
         let (sub_x, sub_y) = subsampling_shift(layout);
-        if (sub_x > 0 && tile_w % 2 != 0) || (sub_y > 0 && tile_h % 2 != 0) {
+        if (sub_x > 0 && !tile_w.is_multiple_of(2)) || (sub_y > 0 && !tile_h.is_multiple_of(2)) {
             return Err(avif_err("AVIF subsampled grid tile has odd dimension"));
         }
 
@@ -1006,16 +1055,22 @@ fn decode_grid_item(
         )?;
     }
 
+    let y_len = canvas.y_buf.len();
+    let uv_len = canvas.u_buf.len();
     Ok(DecodedPlanes {
         width: canvas.target_w,
         height: canvas.target_h,
         bit_depth: canvas.bit_depth,
         layout: canvas.layout,
-        y: PlaneStorage::Grid(canvas.y_buf),
+        storage: PlaneStorage::Grid {
+            y: canvas.y_buf,
+            u: canvas.u_buf,
+            v: canvas.v_buf,
+        },
         y_stride: canvas.y_stride,
-        u: PlaneStorage::Grid(canvas.u_buf),
-        v: PlaneStorage::Grid(canvas.v_buf),
+        y_len,
         uv_stride: canvas.uv_stride,
+        uv_len,
         uv_width: canvas.uv_width,
         uv_height: canvas.uv_height,
         bitstream_cicp,
@@ -1058,10 +1113,17 @@ fn decode_remaining_tiles(
             .par_chunks(chunk_len)
             .enumerate()
             .try_for_each(|(chunk, ids)| {
-                let mut decoder = create_dav1d_decoder(worker_limits, 1)?;
+                let mut decoder = create_rav1d_decoder(worker_limits, 1)?;
+                let mut had_pending = false;
                 for (offset, &id) in ids.iter().enumerate() {
                     if offset != 0 {
-                        decoder.flush();
+                        if had_pending {
+                            // Workaround: `rav1d::Decoder::flush()` does not clear
+                            // `pending_data`, which would panic on the next `send_data`.
+                            decoder = create_rav1d_decoder(worker_limits, 1)?;
+                        } else {
+                            decoder.flush();
+                        }
                     }
                     let index = 1 + chunk * chunk_len + offset;
                     let row =
@@ -1069,7 +1131,8 @@ fn decode_remaining_tiles(
                     let col =
                         u32::try_from(index % columns).map_err(|_| DecodeError::SizeOverflow)?;
                     let obu = container.read_item_bytes(id, worker_limits.memory_ceiling_bytes)?;
-                    let pic = decode_av1_with_decoder(&mut decoder, obu)?;
+                    let (pic, pending_left) = decode_av1_with_decoder(&mut decoder, obu)?;
+                    had_pending = pending_left;
                     // Serialize only the short row copies, never AV1 decoding.
                     let mut canvas = canvas.lock().expect("grid canvas lock poisoned");
                     if pic.width() != canvas.tile_w
@@ -1175,8 +1238,7 @@ fn blit_plane(
     dst: &mut [u8],
     dst_stride: usize,
 ) {
-    let src_plane = pic.plane(component);
-    let src_bytes: &[u8] = &src_plane;
+    let src_bytes = pic.plane(component);
     let src_stride = usize_from_u32(pic.stride(component));
     let row_bytes = usize_from_u32(copy_w) * bytes_per_sample;
     let dst_x_bytes = usize_from_u32(dst_x) * bytes_per_sample;
@@ -1185,6 +1247,17 @@ fn blit_plane(
         let dst_start = (usize_from_u32(dst_y) + y) * dst_stride + dst_x_bytes;
         dst[dst_start..dst_start + row_bytes]
             .copy_from_slice(&src_bytes[src_start..src_start + row_bytes]);
+    }
+}
+
+pub(super) fn picture_plane_geometry(pic: &Picture, component: PlanarImageComponent) -> (u32, u32) {
+    match component {
+        PlanarImageComponent::Y => (pic.stride(component), pic.height()),
+        PlanarImageComponent::U | PlanarImageComponent::V => match pic.pixel_layout() {
+            PixelLayout::I400 => (0, 0),
+            PixelLayout::I420 => (pic.stride(component), pic.height().div_ceil(2)),
+            PixelLayout::I422 | PixelLayout::I444 => (pic.stride(component), pic.height()),
+        },
     }
 }
 
@@ -1205,17 +1278,42 @@ pub(super) fn extract_picture_planes(
         return Err(DecodeError::InvalidDimensions { width, height });
     }
 
+    let (y_stride_u32, y_h) = picture_plane_geometry(pic, PlanarImageComponent::Y);
+    let y_stride = usize_from_u32(y_stride_u32);
+    let y_len = y_stride
+        .checked_mul(usize_from_u32(y_h))
+        .ok_or(DecodeError::SizeOverflow)?;
+    if pic.plane(PlanarImageComponent::Y).len() < y_len {
+        return Err(avif_err("AV1 luma plane shorter than stride * height"));
+    }
+
+    let (uv_stride, uv_len) = if layout == YuvLayout::Monochrome {
+        (0, 0)
+    } else {
+        let (u_stride_u32, u_h) = picture_plane_geometry(pic, PlanarImageComponent::U);
+        let stride = usize_from_u32(u_stride_u32);
+        let len = stride
+            .checked_mul(usize_from_u32(u_h))
+            .ok_or(DecodeError::SizeOverflow)?;
+        if pic.plane(PlanarImageComponent::U).len() < len
+            || pic.plane(PlanarImageComponent::V).len() < len
+        {
+            return Err(avif_err("AV1 chroma plane shorter than stride * height"));
+        }
+        (stride, len)
+    };
+
     let (sub_x, sub_y) = subsampling_shift(layout);
     let planes = DecodedPlanes {
         width,
         height,
         bit_depth,
         layout,
-        y: PlaneStorage::Picture(pic.plane(PlanarImageComponent::Y)),
-        y_stride: usize_from_u32(pic.stride(PlanarImageComponent::Y)),
-        u: PlaneStorage::Picture(pic.plane(PlanarImageComponent::U)),
-        v: PlaneStorage::Picture(pic.plane(PlanarImageComponent::V)),
-        uv_stride: usize_from_u32(pic.stride(PlanarImageComponent::U)),
+        storage: PlaneStorage::Picture(pic.clone()),
+        y_stride,
+        y_len,
+        uv_stride,
+        uv_len,
         uv_width: width.div_ceil(1 << sub_x),
         uv_height: height.div_ceil(1 << sub_y),
         bitstream_cicp: picture_cicp(pic),
@@ -1233,7 +1331,7 @@ pub(super) fn extract_picture_planes(
     Ok(planes)
 }
 
-pub(super) fn create_dav1d_decoder(
+pub(super) fn create_rav1d_decoder(
     limits: DecodeLimits,
     n_threads: u32,
 ) -> Result<Decoder, DecodeError> {
@@ -1262,24 +1360,32 @@ fn decode_av1_frame(obu: Vec<u8>, limits: DecodeLimits) -> Result<Picture, Decod
     // extra thread startup cost for small items (including grid tile zero).
     let cap = if obu.len() >= 1 << 20 { 12 } else { 8 };
     let threads = u32::try_from(rayon::current_num_threads().min(cap)).unwrap_or(1);
-    let mut decoder = create_dav1d_decoder(limits, threads)?;
-    decode_av1_with_decoder(&mut decoder, obu)
+    let mut decoder = create_rav1d_decoder(limits, threads)?;
+    decode_av1_with_decoder(&mut decoder, obu).map(|(pic, _)| pic)
 }
 
-fn decode_av1_with_decoder(decoder: &mut Decoder, obu: Vec<u8>) -> Result<Picture, DecodeError> {
-    match decoder.send_data(obu, None, None, None) {
-        Ok(()) | Err(Dav1dError::Again) => {}
-        Err(Dav1dError::NotEnoughMemory) => {
-            return Err(DecodeError::Decoder(Box::new(Dav1dError::NotEnoughMemory)));
+fn decode_av1_with_decoder(
+    decoder: &mut Decoder,
+    obu: Vec<u8>,
+) -> Result<(Picture, bool), DecodeError> {
+    let mut has_pending = false;
+    match decoder.send_data(obu.into_boxed_slice(), None, None, None) {
+        Ok(()) => {}
+        Err(Rav1dError::TryAgain) => has_pending = true,
+        Err(Rav1dError::OutOfMemory) => {
+            return Err(DecodeError::Decoder(Box::new(Rav1dError::OutOfMemory)));
         }
         Err(err) => return Err(DecodeError::Decoder(Box::new(err))),
     }
     loop {
         match decoder.get_picture() {
-            Ok(pic) => return Ok(pic),
-            Err(Dav1dError::Again) => match decoder.send_pending_data() {
-                Ok(()) => break,
-                Err(Dav1dError::Again) => {}
+            Ok(pic) => return Ok((pic, has_pending)),
+            Err(Rav1dError::TryAgain) => match decoder.send_pending_data() {
+                Ok(()) => {
+                    has_pending = false;
+                    break;
+                }
+                Err(Rav1dError::TryAgain) => has_pending = true,
                 Err(err) => return Err(DecodeError::Decoder(Box::new(err))),
             },
             Err(err) => return Err(DecodeError::Decoder(Box::new(err))),
@@ -1288,13 +1394,14 @@ fn decode_av1_with_decoder(decoder: &mut Decoder, obu: Vec<u8>) -> Result<Pictur
     // Drain delayed frame at end-of-stream.
     decoder
         .get_picture()
+        .map(|pic| (pic, has_pending))
         .map_err(|err| DecodeError::Decoder(Box::new(err)))
 }
 
 fn picture_bit_depth(pic: &Picture) -> Result<u8, DecodeError> {
     let bpc = pic
         .bits_per_component()
-        .map_or(pic.bit_depth(), |bits| bits.0);
+        .map_or_else(|| pic.bit_depth(), |bits| usize::from(bits.0));
     match bpc {
         8 => Ok(8),
         10 => Ok(10),
@@ -1362,24 +1469,16 @@ fn picture_cicp(pic: &Picture) -> BitstreamCicp {
     }
 }
 
-fn picture_clli(pic: &Picture) -> Option<ContentLightLevel> {
-    let clli = pic.content_light()?;
-    Some(ContentLightLevel {
-        max_cll: clli.max_content_light_level,
-        max_fall: clli.max_frame_average_light_level,
-    })
+fn picture_clli(_pic: &Picture) -> Option<ContentLightLevel> {
+    // `rav1d::Picture` does not yet expose `content_light()` despite
+    // re-exporting `ContentLightLevel` in `rav1d::rust_api`.
+    None
 }
 
-fn picture_mdcv(pic: &Picture) -> Option<MasteringDisplay> {
-    let mdcv = pic.mastering_display()?;
-    // AV1 metadata OBU stores max_luminance in 24.8 fixed point cd/m²;
-    // convert to ISOBMFF 1/10_000 cd/m² units for unified handling.
-    let nits = f64::from(mdcv.max_luminance) / 256.0;
-    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let scaled = (nits * 10_000.0).clamp(0.0, f64::from(u32::MAX)) as u32;
-    Some(MasteringDisplay {
-        max_luminance: scaled,
-    })
+fn picture_mdcv(_pic: &Picture) -> Option<MasteringDisplay> {
+    // `rav1d::Picture` does not yet expose `mastering_display()` despite
+    // re-exporting `MasteringDisplay` in `rav1d::rust_api`.
+    None
 }
 
 /// Resolves container `nclx` with AV1 sequence-header CICP fallback per AVIF spec.
@@ -1462,7 +1561,7 @@ mod tests {
     use super::super::pipeline::finalize;
     use super::{
         AlphaMode, BitstreamCicp, ColorSpec, Crop, DecodeLimits, DecodedPlanes, Orientation,
-        PixelData, PlanarRgb16, PlaneStorage, RawImage, SourceIntensityTarget, YuvLayout,
+        PixelData, PlaneStorage, RawImage, SourceIntensityTarget, YuvLayout,
     };
     use crate::decode::Rendition;
 
@@ -1475,23 +1574,27 @@ mod tests {
                 matrix: 0,
                 full_range: true,
             };
-            let plane = |factor: u16| {
+            let plane = |factor: u16| -> Vec<u8> {
                 let mask = (1 << bit_depth) - 1;
-                let bytes = (0..=u16::MAX)
+                (0..=u16::MAX)
                     .flat_map(|index| (index.wrapping_mul(factor) & mask).to_ne_bytes())
-                    .collect();
-                PlaneStorage::Grid(bytes)
+                    .collect()
             };
+            let y = plane(3);
+            let u = plane(5);
+            let v = plane(7);
+            let y_len = y.len();
+            let uv_len = u.len();
             let planes = DecodedPlanes {
                 width: 256,
                 height: 256,
                 bit_depth,
                 layout: YuvLayout::Yuv444,
-                y: plane(3),
-                u: plane(5),
-                v: plane(7),
+                storage: PlaneStorage::Grid { y, u, v },
                 y_stride: 512,
+                y_len,
                 uv_stride: 512,
+                uv_len,
                 uv_width: 256,
                 uv_height: 256,
                 bitstream_cicp: cicp,
@@ -1532,7 +1635,12 @@ mod tests {
             // A vertical flip forces the scalar orientation path for the reference.
             let reference = decode(interleaved, Orientation::FlipVertical);
             let actual = decode(
-                PixelData::PlanarRgb16(Box::new(PlanarRgb16(planes))),
+                PixelData::PlanarRgb16(
+                    planes
+                        .try_into_planar_rgb16()
+                        .ok()
+                        .expect("grid planes convert to PlanarRgb16"),
+                ),
                 Orientation::Identity,
             );
             let actual_rows = actual.store.coarse_pixels().as_chunks::<1024>().0;
