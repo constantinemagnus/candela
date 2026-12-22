@@ -8,7 +8,7 @@
 #![cfg_attr(not(test), warn(clippy::unwrap_used))]
 
 use std::collections::VecDeque;
-use std::fs::{self, File, Metadata};
+use std::fs::{File, Metadata};
 use std::io::{self, Read};
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
@@ -24,15 +24,19 @@ pub use animation::{
 pub use svg::{SvgSource, SvgViewportRenderError};
 
 mod animation;
+#[cfg(not(target_arch = "wasm32"))]
 mod avif;
 mod bmp;
 mod exr;
 mod gain_map;
 mod gif;
 mod hdr;
-#[cfg(feature = "heic")]
+#[cfg(all(feature = "heic", not(target_arch = "wasm32")))]
 mod heic;
 mod ico;
+// The AVIS/HEIC parsers are unused where those formats are, but brand probing
+// still identifies them.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 mod isobmff;
 mod jpeg;
 mod jxr;
@@ -43,12 +47,13 @@ mod qoi;
 mod svg;
 mod tiff;
 mod webp;
+#[cfg(not(target_arch = "wasm32"))]
 mod yuv;
 
 /// File extensions recognized for folder navigation, drag-and-drop, and the
 /// file picker. Decoding itself dispatches by magic bytes first so misnamed
 /// or extensionless files still open cleanly.
-#[cfg(not(feature = "heic"))]
+#[cfg(all(not(feature = "heic"), not(target_arch = "wasm32")))]
 pub const SUPPORTED_EXTENSIONS: &[&str] = &[
     "jxl", "jpg", "jpeg", "png", "webp", "tif", "tiff", "qoi", "exr", "hdr", "avif", "avis", "jxr",
     "wdp", "gif", "bmp", "ico", "svg", "svgz", "ppm", "pgm", "pbm", "pam", "pfm",
@@ -56,11 +61,19 @@ pub const SUPPORTED_EXTENSIONS: &[&str] = &[
 
 /// File extensions recognized for folder navigation, drag-and-drop, and the
 /// file picker (including HEIC/HEIF when built with `--features heic`).
-#[cfg(feature = "heic")]
+#[cfg(all(feature = "heic", not(target_arch = "wasm32")))]
 pub const SUPPORTED_EXTENSIONS: &[&str] = &[
     "jxl", "jpg", "jpeg", "png", "webp", "tif", "tiff", "qoi", "exr", "hdr", "avif", "avis",
     "heic", "heif", "jxr", "wdp", "gif", "bmp", "ico", "svg", "svgz", "ppm", "pgm", "pbm", "pam",
     "pfm",
+];
+
+/// File extensions decodable on `wasm32`, which lacks the native AV1 and HEVC
+/// decoders behind AVIF/AVIS and HEIC/HEIF.
+#[cfg(target_arch = "wasm32")]
+pub const SUPPORTED_EXTENSIONS: &[&str] = &[
+    "jxl", "jpg", "jpeg", "png", "webp", "tif", "tiff", "qoi", "exr", "hdr", "jxr", "wdp", "gif",
+    "bmp", "ico", "svg", "svgz", "ppm", "pgm", "pbm", "pam", "pfm",
 ];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -292,6 +305,7 @@ pub fn decode_memory_with_rendition(
     decode_non_jxl(format, bytes, limits, None, &|| rendition)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn decode_file_for_key(
     key: &ImageKey,
     limits: DecodeLimits,
@@ -317,7 +331,7 @@ pub(super) fn decode_file_for_key(
         return super::jxl::decode_file_for_key(key, limits, maximum_retained_bytes, rendition);
     }
     let mut bytes = read_remaining_bounded(file, header, &key.normalized_path, limits)?;
-    let after = fs::metadata(&key.normalized_path).map_err(metadata_error)?;
+    let after = std::fs::metadata(&key.normalized_path).map_err(metadata_error)?;
     verify_source_identity(key, &after)?;
     let animatable = if format == ImageFormat::Avif {
         isobmff::has_moov_box(&bytes)
@@ -337,7 +351,60 @@ fn decode_non_jxl(
     maximum_retained_bytes: Option<u64>,
     rendition: &dyn Fn() -> Rendition,
 ) -> DecodeResult {
-    let raw = match format {
+    let raw = decode_raw(format, bytes, limits, maximum_retained_bytes)?;
+    pipeline::finalize(raw, limits, maximum_retained_bytes, rendition)
+}
+
+// `decode.rs` keeps this module private, so the Zenith worker reaches it
+// through an inherent constructor of the viewer's own type, which any module
+// of the crate may implement.
+impl crate::zenith_viewer::WorkerOutput {
+    /// Decodes like [`decode_memory_with_rendition`], but streams pixels the
+    /// GPU can finalize straight to `write` instead of building the canonical
+    /// store: 8-bit SDR images as raw RGBA8 and flat HALF `OpenEXR` as raw linear
+    /// RGBA16F. Every other image, and any that exceeds `max_texture_dim`,
+    /// comes back canonical without anything written.
+    pub(crate) fn decode(
+        bytes: &[u8],
+        limits: DecodeLimits,
+        rendition: Rendition,
+        max_texture_dim: u32,
+        write: &mut dyn FnMut(&[u8]) -> Result<(), String>,
+    ) -> Result<Self, String> {
+        let error = |error: DecodeError| error.to_string();
+        let format = detect_format(bytes, None).ok_or_else(|| error(unsupported_format_error()))?;
+        if format == ImageFormat::Jxl {
+            return super::jxl::decode_memory_with_rendition(bytes, limits, rendition)
+                .map(Self::Canonical)
+                .map_err(error);
+        }
+        // `Ok(None)` falls back to the CPU decode; a size overflow or `exr`
+        // block memory beyond `limits` fails here, as it would there.
+        if format == ImageFormat::OpenExr
+            && let Some(stream) = exr::try_stream_half(bytes, limits, max_texture_dim, write)?
+        {
+            return Ok(Self::Streamed(Box::new(stream)));
+        }
+        let raw = decode_raw(format, bytes, limits, None).map_err(error)?;
+        let prepared =
+            pipeline::prepare_finalize(raw, limits, None, &|| rendition).map_err(error)?;
+        match pipeline::try_stream_raw_rgba8(prepared, max_texture_dim, write)? {
+            Ok(stream) => Ok(Self::Streamed(Box::new(stream))),
+            Err(prepared) => pipeline::finish_finalize(prepared, None)
+                .map(Self::Canonical)
+                .map_err(error),
+        }
+    }
+}
+
+/// Decodes a non-JXL source into the format-neutral image [`pipeline::finalize`] takes.
+fn decode_raw(
+    format: ImageFormat,
+    bytes: &[u8],
+    limits: DecodeLimits,
+    maximum_retained_bytes: Option<u64>,
+) -> Result<pipeline::RawImage<'_>, DecodeError> {
+    Ok(match format {
         ImageFormat::Jxl => unreachable!("JXL is handled directly by super::jxl"),
         ImageFormat::Jpeg => jpeg::decode(bytes, limits, maximum_retained_bytes)?,
         ImageFormat::Png => png::decode(bytes, limits, maximum_retained_bytes)?,
@@ -346,19 +413,21 @@ fn decode_non_jxl(
         ImageFormat::Qoi => qoi::decode(bytes, limits, maximum_retained_bytes)?,
         ImageFormat::OpenExr => exr::decode(bytes, limits, maximum_retained_bytes)?,
         ImageFormat::RadianceHdr => hdr::decode(bytes, limits, maximum_retained_bytes)?,
+        #[cfg(not(target_arch = "wasm32"))]
         ImageFormat::Avif => avif::decode(bytes, limits, maximum_retained_bytes)?,
-        #[cfg(feature = "heic")]
+        #[cfg(all(feature = "heic", not(target_arch = "wasm32")))]
         ImageFormat::Heic => heic::decode(bytes, limits, maximum_retained_bytes)?,
-        #[cfg(not(feature = "heic"))]
+        #[cfg(all(not(feature = "heic"), not(target_arch = "wasm32")))]
         ImageFormat::Heic => return Err(heic_feature_disabled_error()),
+        #[cfg(target_arch = "wasm32")]
+        ImageFormat::Avif | ImageFormat::Heic => return Err(unsupported_on_target_error(format)),
         ImageFormat::Jxr => jxr::decode(bytes, limits, maximum_retained_bytes)?,
         ImageFormat::Gif => gif::decode(bytes, limits, maximum_retained_bytes)?,
         ImageFormat::Bmp => bmp::decode(bytes, limits, maximum_retained_bytes)?,
         ImageFormat::Ico => ico::decode(bytes, limits, maximum_retained_bytes)?,
         ImageFormat::Svg => svg::decode(bytes, limits, maximum_retained_bytes)?,
         ImageFormat::Pnm => pnm::decode(bytes, limits, maximum_retained_bytes)?,
-    };
-    pipeline::finalize(raw, limits, maximum_retained_bytes, rendition)
+    })
 }
 
 #[cfg(test)]
@@ -576,11 +645,23 @@ fn unsupported_format_error() -> DecodeError {
     )))
 }
 
-#[cfg(not(feature = "heic"))]
+#[cfg(all(not(feature = "heic"), not(target_arch = "wasm32")))]
 fn heic_feature_disabled_error() -> DecodeError {
     DecodeError::Decoder(Box::new(io::Error::new(
         io::ErrorKind::Unsupported,
         "HEIC/HEIF support requires building with `--features heic`",
+    )))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn unsupported_on_target_error(format: ImageFormat) -> DecodeError {
+    let message = match format {
+        ImageFormat::Avif => "AVIF/AVIS decoding needs libdav1d, which is unavailable on wasm32",
+        _ => "HEIC/HEIF decoding needs libheif, which is unavailable on wasm32",
+    };
+    DecodeError::Decoder(Box::new(io::Error::new(
+        io::ErrorKind::Unsupported,
+        message,
     )))
 }
 
@@ -591,6 +672,7 @@ fn recorded_animatable_formats() -> &'static Mutex<VecDeque<(ImageKey, bool)>> {
     RECORDED.get_or_init(|| Mutex::new(VecDeque::with_capacity(MAX_RECORDED_FORMAT_KEYS)))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 const fn is_animatable_format(format: ImageFormat) -> bool {
     matches!(
         format,
@@ -602,6 +684,7 @@ const fn is_animatable_format(format: ImageFormat) -> bool {
     )
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn record_animatable_format(key: &ImageKey, animatable: bool) {
     let mut cache = recorded_animatable_formats()
         .lock()
@@ -609,6 +692,7 @@ fn record_animatable_format(key: &ImageKey, animatable: bool) {
     remember_format(&mut cache, key, animatable);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn remember_format(cache: &mut VecDeque<(ImageKey, bool)>, key: &ImageKey, animatable: bool) {
     if let Some(entry) = cache.iter_mut().find(|(existing, _)| existing == key) {
         entry.1 = animatable;

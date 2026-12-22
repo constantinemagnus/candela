@@ -106,6 +106,7 @@ pub(super) enum GainMapEquation {
 /// Alternate image color space when `use_base_color_space == false`.
 #[derive(Clone, Debug)]
 pub(super) enum AlternateColor {
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))] // Only AVIF/HEIC use it.
     Primaries(Primaries),
     Icc(Vec<u8>),
 }
@@ -190,6 +191,7 @@ impl GainMapPixels {
         })
     }
 
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))] // Only AVIF/HEIC use it.
     pub(super) fn from_u16_bit_depth(
         width: u32,
         height: u32,
@@ -843,6 +845,7 @@ pub(super) fn parse_iso21496_metadata(
 
 /// Parses an ISO 21496-1 `tmap` derived-item payload (leading `version: u8 = 0`
 /// followed by `minimum_version: u16`, ...).
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))] // Only AVIF/HEIC use it.
 pub(super) fn parse_tmap_payload(
     bytes: &[u8],
     alternate_color: Option<AlternateColor>,

@@ -24,17 +24,29 @@ use crate::color::{
 };
 use crate::decode::{
     CANONICAL_BYTES_PER_PIXEL, CanonicalPixel, CoarsePixel, DecodeError, DecodeLimits,
-    DecodeResult, DecodedImage, DecodedTileStore, HISTOGRAM_BINS, HISTOGRAM_BINS_PER_STOP,
-    HISTOGRAM_REFERENCE_WHITE_BIN, Histogram, ImageMetadata, LinearUnit, MAX_FINITE_F16, Rendition,
-    SourceColorEncoding, ToneMappingMetadata,
+    DecodeResult, DecodedImage, DecodedTileStore, GainMapStatus, HISTOGRAM_BINS,
+    HISTOGRAM_BINS_PER_STOP, HISTOGRAM_REFERENCE_WHITE_BIN, Histogram, ImageMetadata, LinearUnit,
+    MAX_FINITE_F16, Rendition, SourceColorEncoding, ToneMappingMetadata,
 };
 use crate::metadata::{ExifMetadata, XmpMetadata, normalize_text};
 use crate::units::{mib_to_bytes, mib_to_usize_bytes, u64_from_usize, usize_from_u32};
+use crate::zenith_viewer::{
+    GpuFinalizeParams, GpuTransfer, RawStream, STREAM_CHUNK_BYTES, StreamPixelFormat,
+    row_chunk_buffer,
+};
 
 pub(super) const CHUNK_PIXELS: usize = 65_536;
 const MAX_SCRATCH_BYTES: usize = mib_to_usize_bytes(32);
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_COARSE_BYTES: u64 = mib_to_bytes(64);
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_COARSE_DIMENSION: u32 = 4_096;
+// INVARIANT: Zenith workers have a 128 MiB hard memory cap, so the preview
+// beside a full-resolution 4K store (~64 MiB) stays at most 1 MiB.
+#[cfg(target_arch = "wasm32")]
+const MAX_COARSE_BYTES: u64 = mib_to_bytes(1);
+#[cfg(target_arch = "wasm32")]
+const MAX_COARSE_DIMENSION: u32 = 256;
 const HLG_SIGNAL_MIN: f32 = half::f16::from_f32_const(-0.074).to_f32_const();
 const HLG_SIGNAL_MAX: f32 = half::f16::from_f32_const(1.1).to_f32_const();
 // Conversion input (up to 4 channels for CMYK) + output (3 channels).
@@ -155,6 +167,7 @@ impl Orientation {
     }
 
     /// Returns the inverse orientation (`self.then(self.inverse()) == Identity`).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))] // Only AVIF/HEIC use it.
     pub(super) const fn inverse(self) -> Self {
         match self {
             Self::Rotate90 => Self::Rotate270,
@@ -254,15 +267,26 @@ pub(super) const fn stored_channels(has_alpha: bool) -> usize {
 
 /// Decoded pixel storage before color conversion and orientation.
 pub(super) enum PixelData {
+    #[cfg(not(target_arch = "wasm32"))]
     PlanarRgb16(Box<super::avif::PlanarRgb16>),
-    U8 { samples: Vec<u8>, channels: usize },
-    U16 { samples: Vec<u16>, channels: usize },
-    F32 { samples: Vec<f32>, channels: usize },
+    U8 {
+        samples: Vec<u8>,
+        channels: usize,
+    },
+    U16 {
+        samples: Vec<u16>,
+        channels: usize,
+    },
+    F32 {
+        samples: Vec<f32>,
+        channels: usize,
+    },
 }
 
 impl PixelData {
     pub(super) const fn channels(&self) -> usize {
         match self {
+            #[cfg(not(target_arch = "wasm32"))]
             Self::PlanarRgb16(_) => 3,
             Self::U8 { channels, .. } | Self::U16 { channels, .. } | Self::F32 { channels, .. } => {
                 *channels
@@ -274,7 +298,9 @@ impl PixelData {
     fn narrow_range_params(&self) -> (f32, f32) {
         match self {
             // ITU-T H.273 16-bit narrow range is [16 << 8, 235 << 8] = [4096, 60160].
-            Self::PlanarRgb16(_) | Self::U16 { .. } => (4_096.0 / 65_535.0, 65_535.0 / 56_064.0),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::PlanarRgb16(_) => (4_096.0 / 65_535.0, 65_535.0 / 56_064.0),
+            Self::U16 { .. } => (4_096.0 / 65_535.0, 65_535.0 / 56_064.0),
             Self::U8 { .. } | Self::F32 { .. } => (16.0 / 255.0, 255.0 / 219.0),
         }
     }
@@ -282,6 +308,7 @@ impl PixelData {
     #[inline]
     fn sample_f32(&self, pixel_index: usize, channel: usize) -> f32 {
         match self {
+            #[cfg(not(target_arch = "wasm32"))]
             Self::PlanarRgb16(planes) => planes.sample(pixel_index, channel),
             Self::U8 { samples, channels } => {
                 f32::from(samples[pixel_index * *channels + channel]) / 255.0
@@ -359,6 +386,7 @@ impl Primaries {
         blue: [0.155, 0.077],
     };
 
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))] // Only AVIF/HEIC use it.
     pub(super) const fn from_cicp(code: u8) -> Option<Self> {
         match code {
             1 | 2 => Some(Self::BT709),
@@ -847,13 +875,38 @@ pub(super) fn allocate_vec<T: Default>(
 
 /// Converts a format-neutral [`RawImage`] into XL-View's canonical
 /// [`DecodedImage`].
-#[expect(clippy::too_many_lines)] // Keeps every memory check beside the allocations it guards.
 pub(super) fn finalize(
-    mut raw: RawImage<'_>,
+    raw: RawImage<'_>,
     limits: DecodeLimits,
     maximum_retained_bytes: Option<u64>,
     rendition: &dyn Fn() -> Rendition,
 ) -> DecodeResult {
+    let prepared = prepare_finalize(raw, limits, maximum_retained_bytes, rendition)?;
+    finish_finalize(prepared, maximum_retained_bytes)
+}
+
+/// [`finalize`] after every memory and pixel-buffer check and the gain-map
+/// decision, before color conversion allocates the canonical store. Zenith's
+/// GPU fast path ([`try_stream_raw_rgba8`]) branches off here.
+pub(super) struct PreparedRaw<'a> {
+    raw: RawImage<'a>,
+    out_w: u32,
+    out_h: u32,
+    tree_bytes: usize,
+    color_channels: usize,
+    is_gray: bool,
+    prepared_gain_map: Option<PreparedGainMap>,
+    gain_map_status: Option<GainMapStatus>,
+}
+
+/// The first half of [`finalize`]: memory limits, pixel-buffer validation and
+/// the gain-map decision, which reads `rendition()` at most once.
+pub(super) fn prepare_finalize<'a>(
+    mut raw: RawImage<'a>,
+    limits: DecodeLimits,
+    maximum_retained_bytes: Option<u64>,
+    rendition: &dyn Fn() -> Rendition,
+) -> Result<PreparedRaw<'a>, DecodeError> {
     let (out_w, out_h) = raw.orientation.oriented_dimensions(raw.width, raw.height);
     let tree_bytes = raw.svg.as_ref().map_or(0, |svg| svg.retained_bytes());
     let stored_channels = raw.alpha.stored_channels();
@@ -893,7 +946,33 @@ pub(super) fn finalize(
         limits,
         rendition,
     );
+    Ok(PreparedRaw {
+        raw,
+        out_w,
+        out_h,
+        tree_bytes,
+        color_channels,
+        is_gray,
+        prepared_gain_map,
+        gain_map_status,
+    })
+}
 
+/// The second half of [`finalize`]: color conversion into the canonical store.
+pub(super) fn finish_finalize(
+    prepared: PreparedRaw<'_>,
+    maximum_retained_bytes: Option<u64>,
+) -> DecodeResult {
+    let PreparedRaw {
+        raw,
+        out_w,
+        out_h,
+        tree_bytes,
+        color_channels,
+        is_gray,
+        prepared_gain_map,
+        gain_map_status,
+    } = prepared;
     let cms_target = prepared_gain_map
         .as_ref()
         .and_then(|gm| gm.space.cms_target_profile.as_ref());
@@ -987,6 +1066,7 @@ fn validate_raw_pixels(raw: &RawImage<'_>) -> Result<(usize, bool), DecodeError>
         .checked_mul(total_channels)
         .ok_or(DecodeError::SizeOverflow)?;
     let actual_samples = match &raw.pixels {
+        #[cfg(not(target_arch = "wasm32"))]
         PixelData::PlanarRgb16(planes) => {
             if planes.dimensions() != (raw.width, raw.height) {
                 return Err(profile_error("planar RGB dimensions do not match image"));
@@ -1032,6 +1112,665 @@ fn resolve_peak_and_hdr(
         }
     };
     (peak, hdr)
+}
+
+const IDENTITY_MATRIX: [[f32; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+
+/// A [`ColorTransformKind::Direct`] conversion without narrow range, CMYK or
+/// HLG OOTF: transfer, optional matrix to BT.2020, then the linear scale.
+/// Zenith's GPU finalize fast paths reproduce exactly this math.
+pub(super) struct DirectPlan {
+    transfer: TransferSpec,
+    matrix: Option<[[f32; 3]; 3]>,
+    processor: ColorProcessor,
+    color_encoding: SourceColorEncoding,
+    source_dynamic_range: SourceDynamicRange,
+}
+
+impl DirectPlan {
+    /// Resolves the color of `raw` exactly like [`finalize`] (without a gain
+    /// map), or returns `None` when it is not a plain direct conversion. A
+    /// resolve error also returns `None`: the CPU path then reports it.
+    pub(super) fn resolve(
+        raw: &RawImage<'_>,
+        color_channels: usize,
+        is_gray: bool,
+    ) -> Option<Self> {
+        if raw.is_cmyk || !matches!(raw.color, ColorSpec::Enumerated { .. }) {
+            return None;
+        }
+        let resolved = ColorProcessor::resolve(raw, color_channels, is_gray, None).ok()?;
+        let ColorTransformKind::Direct {
+            transfer,
+            matrix,
+            narrow_range: false,
+            naive_cmyk: false,
+        } = resolved.processor.kind
+        else {
+            return None;
+        };
+        if resolved.processor.hlg_gamma.is_some() || !resolved.processor.scale.is_finite() {
+            return None;
+        }
+        Some(Self {
+            transfer,
+            matrix,
+            processor: resolved.processor,
+            color_encoding: resolved.color_encoding,
+            source_dynamic_range: resolved.source_dynamic_range,
+        })
+    }
+
+    pub(super) fn sanitize_non_finite(&self) -> bool {
+        self.processor.sanitize_non_finite
+    }
+
+    /// Linear BT.2020 color of one linearized pixel, as `convert_band_direct`
+    /// and the integer-table path compute it without a gain map: the fused
+    /// reference that [`DirectStats`] reproduces.
+    #[cfg(test)]
+    fn linear_rgb(&self, mut rgb: [f32; 3]) -> [f32; 3] {
+        if let Some(matrix) = &self.matrix {
+            rgb = mat3_mul_vec3_f32(matrix, rgb);
+        }
+        self.processor.normalize(&mut rgb);
+        rgb
+    }
+
+    /// Upper bound of `|linear_rgb|` for linearized inputs of at most
+    /// `max_abs_input`, before any sanitizing clamp.
+    pub(super) fn max_abs_output(&self, max_abs_input: f32) -> f32 {
+        let gain = self.matrix.as_ref().map_or(1.0, |matrix| {
+            matrix
+                .iter()
+                .map(|row| row.iter().map(|value| value.abs()).sum::<f32>())
+                .fold(0.0, f32::max)
+        });
+        max_abs_input * gain * self.processor.scale.abs()
+    }
+
+    /// The renderer's finalize parameters for a source of `src_width` by
+    /// `src_height` unoriented pixels.
+    pub(super) fn gpu_params(
+        &self,
+        src_width: u32,
+        src_height: u32,
+        orientation: Orientation,
+        premultiplied_source: bool,
+    ) -> Option<GpuFinalizeParams> {
+        let transfer = match self.transfer {
+            TransferSpec::Linear => GpuTransfer::Linear,
+            TransferSpec::Srgb => GpuTransfer::Srgb,
+            TransferSpec::Bt709 => GpuTransfer::Bt709,
+            TransferSpec::Gamma(gamma) if gamma.is_finite() => GpuTransfer::Gamma(gamma),
+            TransferSpec::Gamma(_) | TransferSpec::Pq | TransferSpec::Hlg => return None,
+        };
+        Some(GpuFinalizeParams {
+            src_width,
+            src_height,
+            orientation: orientation as u8,
+            transfer,
+            matrix: self.matrix.unwrap_or(IDENTITY_MATRIX),
+            linear_scale: self.processor.scale,
+            premultiplied_source,
+            sanitize_non_finite: self.processor.sanitize_non_finite,
+        })
+    }
+
+    /// Describes a raw stream whose pixels the GPU finalizes, with the peak and
+    /// HDR flag [`finalize`] derives from the same statistics.
+    #[expect(clippy::cast_possible_truncation)] // Peaks are at most 10,000 nits.
+    pub(super) fn into_stream(
+        self,
+        intensity_target: SourceIntensityTarget,
+        stats: &PixelStats,
+        (width, height): (u32, u32),
+        pixel_format: StreamPixelFormat,
+    ) -> RawStream {
+        let (source_peak, hdr_source) = resolve_peak_and_hdr(
+            self.source_dynamic_range,
+            intensity_target,
+            None,
+            stats.presentation_peak(),
+        );
+        RawStream {
+            width,
+            height,
+            source_peak_nits: source_peak.nits() as f32,
+            hdr_source,
+            color_encoding: self.color_encoding,
+            histogram: stats.histogram,
+            pixel_format,
+        }
+    }
+}
+
+/// The linear value of every 8-bit code, exactly as [`finalize`] evaluates
+/// `transfer` for 8-bit samples (both its integer table and per-pixel paths).
+fn linear_u8_table(transfer: TransferSpec) -> [f32; 256] {
+    let mut table = [0.0; 256];
+    for (entry, code) in table.iter_mut().zip(0..=u8::MAX) {
+        *entry = transfer.to_linear(f32::from(code) / f32::from(u8::MAX));
+    }
+    table
+}
+
+// `decode.rs` keeps the decoders private, so the Zenith renderer reaches this
+// transfer through an inherent method of its own type, which any module of the
+// crate may implement. One table serves the worker and the GPU finalize pass.
+impl GpuTransfer {
+    /// The linear value of every 8-bit code, bit-identical to the CPU pipeline.
+    pub(crate) fn linear_u8_table(self) -> [f32; 256] {
+        linear_u8_table(match self {
+            Self::Linear => TransferSpec::Linear,
+            Self::Srgb => TransferSpec::Srgb,
+            Self::Bt709 => TransferSpec::Bt709,
+            Self::Gamma(gamma) => TransferSpec::Gamma(gamma),
+        })
+    }
+}
+
+/// Zenith's 8-bit SDR fast path: streams the decoded samples as unoriented
+/// straight-alpha `Rgba8Unorm` rows for the renderer to finalize on the GPU,
+/// skipping the canonical store, and measures the exact [`finalize`]
+/// histogram, peak and HDR flag on the way.
+///
+/// Returns `Ok(Err(prepared))`, with nothing written, unless the image is a
+/// plain 8-bit Gray/RGB(A) with an enumerated full-range SDR or linear
+/// transfer, no gain map to apply, and both sizes within `max_texture_dim`.
+///
+/// # Errors
+///
+/// Returns the error of `write`, or a failed chunk allocation.
+pub(super) fn try_stream_raw_rgba8<'a>(
+    prepared: PreparedRaw<'a>,
+    max_texture_dim: u32,
+    write: &mut dyn FnMut(&[u8]) -> Result<(), String>,
+) -> Result<Result<RawStream, PreparedRaw<'a>>, String> {
+    let Some((plan, params)) = raw_rgba8_plan(&prepared, max_texture_dim) else {
+        return Ok(Err(prepared));
+    };
+    let raw = &prepared.raw;
+    let PixelData::U8 { samples, channels } = &raw.pixels else {
+        return Ok(Err(prepared));
+    };
+    let channels = *channels;
+    let width = usize_from_u32(raw.width);
+    let height = usize_from_u32(raw.height);
+    // `prepare_finalize` checked the sample count against the dimensions.
+    let samples = &samples[..width * height * channels];
+    let table = linear_u8_table(plan.transfer);
+    let source_row = width * channels;
+    let (mut buffer, rows_per_chunk) = if channels == 4 {
+        // RGBA rows already have the stream layout: send them in place.
+        (Vec::new(), (STREAM_CHUNK_BYTES / source_row.max(1)).max(1))
+    } else {
+        row_chunk_buffer(width * 4)?
+    };
+    let mut stats = DirectStats::for_codes(&plan, &table);
+    for rows in samples.chunks(rows_per_chunk * source_row) {
+        if channels == 4 {
+            add_rgba8_stats(&mut stats, rows, channels, &mut []);
+            write(rows)?;
+            continue;
+        }
+        let expanded = &mut buffer[..rows.len() / channels * 4];
+        add_rgba8_stats(&mut stats, rows, channels, expanded);
+        write(expanded)?;
+    }
+    let stats = stats.into_stats();
+    let size = (prepared.out_w, prepared.out_h);
+    let intensity_target = raw.intensity_target;
+    Ok(Ok(plan.into_stream(
+        intensity_target,
+        &stats,
+        size,
+        StreamPixelFormat::RawRgba8(params),
+    )))
+}
+
+fn raw_rgba8_plan(
+    prepared: &PreparedRaw<'_>,
+    max_texture_dim: u32,
+) -> Option<(DirectPlan, GpuFinalizeParams)> {
+    let raw = &prepared.raw;
+    let PixelData::U8 { channels, .. } = raw.pixels else {
+        return None;
+    };
+    let layout_ok = matches!(
+        (channels, raw.alpha),
+        (1 | 3, AlphaMode::Opaque) | (2 | 4, AlphaMode::Straight)
+    );
+    let transfer_ok = matches!(
+        raw.color,
+        ColorSpec::Enumerated {
+            narrow_range: false,
+            transfer: TransferSpec::Srgb
+                | TransferSpec::Bt709
+                | TransferSpec::Gamma(_)
+                | TransferSpec::Linear,
+            ..
+        }
+    );
+    if !layout_ok
+        || !transfer_ok
+        || prepared.prepared_gain_map.is_some()
+        || raw.svg.is_some()
+        || raw.is_cmyk
+        || raw.width > max_texture_dim
+        || raw.height > max_texture_dim
+    {
+        return None;
+    }
+    let plan = DirectPlan::resolve(raw, prepared.color_channels, prepared.is_gray)?;
+    // INVARIANT: the GPU never sees f16 overflow. Without sanitizing, the CPU
+    // path rejects it (`pack_opaque`'s `NonFiniteOutput`); with it, it clamps.
+    // Either way such a source stays on the CPU, which then decides.
+    let max_linear = linear_u8_table(plan.transfer)
+        .iter()
+        .map(|value| value.abs())
+        .fold(0.0, f32::max);
+    let bound = plan.max_abs_output(max_linear);
+    if !bound.is_finite() || bound >= MAX_FINITE_F16 {
+        return None;
+    }
+    let params = plan.gpu_params(raw.width, raw.height, raw.orientation, false)?;
+    Some((plan, params))
+}
+
+/// Adds the visible pixels of 8-bit Gray/RGB(A) samples to `stats`, as
+/// `convert_band_direct` does (straight alpha only gates the count), and
+/// expands Gray, Gray+alpha and RGB into `rgba` on the same pass.
+fn add_rgba8_stats(stats: &mut DirectStats<'_>, samples: &[u8], channels: usize, rgba: &mut [u8]) {
+    let destination = rgba.as_chunks_mut::<4>().0;
+    match channels {
+        1 => {
+            for (pixel, &luma) in destination.iter_mut().zip(samples) {
+                stats.add_gray_code(luma);
+                *pixel = [luma, luma, luma, u8::MAX];
+            }
+        }
+        2 => {
+            for (pixel, &[luma, alpha]) in destination.iter_mut().zip(samples.as_chunks::<2>().0) {
+                if alpha != 0 {
+                    stats.add_gray_code(luma);
+                }
+                *pixel = [luma, luma, luma, alpha];
+            }
+        }
+        3 => {
+            for (pixel, &[red, green, blue]) in
+                destination.iter_mut().zip(samples.as_chunks::<3>().0)
+            {
+                stats.add_codes([red, green, blue]);
+                *pixel = [red, green, blue, u8::MAX];
+            }
+        }
+        _ => {
+            for &[red, green, blue, alpha] in samples.as_chunks::<4>().0 {
+                if alpha != 0 {
+                    stats.add_codes([red, green, blue]);
+                }
+            }
+        }
+    }
+}
+
+/// Adds one pixel of a premultiplied linear source kept premultiplied
+/// (`convert_band_direct`'s `preserve_premultiplied`): the straight color
+/// when visible, emissive color when transparent.
+#[inline]
+pub(super) fn add_premultiplied_stats(stats: &mut PixelStats, rgb: &[f32; 3], alpha: f32) {
+    if alpha > 0.0 {
+        let straight = rgb.map(|value| sanitize_for_f16(value / alpha));
+        stats.add(&straight);
+    } else if rgb.iter().any(|&value| value > 0.0) {
+        stats.add(rgb);
+    }
+}
+
+/// `a.mul_add(b, c)`, bit for bit, without the libm call that `f32::mul_add`
+/// becomes where the target has no FMA instruction (wasm32, or CPUs built
+/// without FMA).
+///
+/// INVARIANT: the f64 product of two f32 values is exact (24 + 24 significant
+/// bits), so the f64 sum is the fused value rounded once. Rounding that to f32
+/// rounds the exact value correctly unless it landed on an f32 halfway point
+/// or lies outside the normal f32 range, which take the real fused
+/// multiply-add (musl's `fmaf`; `direct_stats_match_the_exact_statistics`).
+#[inline]
+fn fused_mul_add(a: f32, b: f32, c: f32) -> f32 {
+    const F32_HALFWAY_BITS: u64 = 0x1000_0000;
+    const F32_DROPPED_BITS: u64 = 0x1FFF_FFFF;
+    let wide = f64::from(a) * f64::from(b) + f64::from(c);
+    let magnitude = wide.abs();
+    let normal = magnitude >= f64::from(f32::MIN_POSITIVE) && magnitude <= f64::from(f32::MAX);
+    if (normal && wide.to_bits() & F32_DROPPED_BITS != F32_HALFWAY_BITS) || wide == 0.0 {
+        #[expect(clippy::cast_possible_truncation)] // Rounding to f32 is the point.
+        let rounded = wide as f32;
+        rounded
+    } else {
+        a.mul_add(b, c)
+    }
+}
+
+/// `mat3_mul_vec3_f32` through [`fused_mul_add`].
+#[inline]
+fn mat3_mul_vec3_fused(matrix: &[[f32; 3]; 3], vec: [f32; 3]) -> [f32; 3] {
+    matrix.map(|row| {
+        fused_mul_add(
+            row[0],
+            vec[0],
+            fused_mul_add(row[1], vec[1], row[2] * vec[2]),
+        )
+    })
+}
+
+/// Bound of a plain color (column tables or separate multiplies and adds,
+/// scale folded in) against the fused pipeline color, relative to
+/// `sum_i max_r |m_ri v_i| * scale`.
+///
+/// INVARIANT: with `u = 2^-24`, column-table or unfused sums lie within `5u`
+/// of the exact color and `linear_rgb` within `4u`, so the two differ by under
+/// `9u`; `2^-18 = 64u` also absorbs rounding the bracket itself
+/// (`direct_stats_match_the_exact_statistics`, and bit-exact histograms on
+/// every fixture in `gpu_finalize_matches_cpu_finalize_bit_for_bit`).
+const PLAIN_COLOR_SLACK: f32 = 1.0 / 262_144.0;
+
+/// `floors[bin]` is the smallest value whose `histogram_bin` is at least
+/// `bin`; `histogram_bin` is monotonic, so a value in
+/// `floors[bin]..floors[bin + 1]` lands in `bin`.
+fn histogram_bin_floors() -> [f32; HISTOGRAM_BINS + 1] {
+    let mut floors = [f32::INFINITY; HISTOGRAM_BINS + 1];
+    floors[0] = f32::NEG_INFINITY;
+    for (bin, floor) in floors.iter_mut().enumerate().take(HISTOGRAM_BINS).skip(1) {
+        // Non-negative f32 values order like their bits.
+        let (mut low, mut high) = (0_u32, f32::INFINITY.to_bits());
+        while low < high {
+            let middle = low + (high - low) / 2;
+            if histogram_bin(f32::from_bits(middle)) >= bin {
+                high = middle;
+            } else {
+                low = middle + 1;
+            }
+        }
+        *floor = f32::from_bits(low);
+    }
+    floors
+}
+
+/// Per 8-bit code of one input channel: its scaled contribution to linear
+/// BT.2020 red, green and blue, and that contribution's largest magnitude.
+type ColumnTable = [[f32; 4]; 256];
+
+/// The scaled matrix of a plain color, and each column's largest magnitude.
+struct PlainMatrix {
+    scaled: [[f32; 3]; 3],
+    column_magnitudes: [f32; 3],
+}
+
+/// The exact [`PixelStats`] of [`DirectPlan::linear_rgb`] outputs, mostly
+/// without its fused matrix.
+///
+/// A plain color (8-bit column tables or separate multiplies and adds) lies
+/// within a known bound of the fused one, and scaling, the f16 clamp, division
+/// by alpha, the channel maximum and `histogram_bin` are all monotonic. When
+/// the bracket stays inside one bin, that bin is exact; otherwise the pixel
+/// takes the fused path ([`fused_mul_add`]). The peak only needs the pixels
+/// whose bracket could still exceed it: they wait as candidates, pruned by the
+/// best proven lower bound, and resolve on the fused path. Gray 8-bit pixels
+/// only count codes.
+pub(super) struct DirectStats<'p> {
+    plan: &'p DirectPlan,
+    stats: PixelStats,
+    floors: [f32; HISTOGRAM_BINS + 1],
+    plain: Option<PlainMatrix>,
+    /// 8-bit sources: the linear value of every code.
+    codes: Option<CodeStats>,
+    /// A lower bound of the final peak: the largest exact value or candidate
+    /// bracket low end seen so far.
+    peak_floor: f32,
+    /// Pixels whose exact value may still be the peak.
+    peak_candidates: Vec<PeakCandidate>,
+    /// The input that produced the resolved peak: an equal input cannot
+    /// exceed it, which keeps plateaus at the peak off the fused path.
+    peak_source: Option<PeakCandidate>,
+}
+
+/// A pixel whose exact value may be the peak, with its bracket's high end.
+#[derive(Clone, Copy)]
+struct PeakCandidate {
+    high: f32,
+    linear: [f32; 3],
+    /// `None` for straight color, else the alpha a premultiplied color divides by.
+    alpha: Option<f32>,
+}
+
+/// Candidates resolve in batches of this many, keeping the list short.
+const MAX_PEAK_CANDIDATES: usize = 64;
+
+struct CodeStats {
+    table: [f32; 256],
+    /// Column tables when the color has a matrix.
+    columns: Option<Box<[ColumnTable; 3]>>,
+    /// Visible pixels per code, for gray (matrix-free) sources.
+    gray_counts: Box<[u64; 256]>,
+}
+
+impl<'p> DirectStats<'p> {
+    /// Statistics for linear float samples.
+    pub(super) fn new(plan: &'p DirectPlan) -> Self {
+        let scale = plan.processor.scale;
+        let plain_matrix = plan.matrix.filter(|_| scale > 0.0).map(|matrix| {
+            let scaled = matrix.map(|row| row.map(|value| value * scale));
+            let column_magnitudes = std::array::from_fn(|column| {
+                scaled
+                    .iter()
+                    .map(|row| row[column].abs())
+                    .fold(0.0, f32::max)
+            });
+            PlainMatrix {
+                scaled,
+                column_magnitudes,
+            }
+        });
+        Self {
+            plan,
+            stats: PixelStats::EMPTY,
+            floors: histogram_bin_floors(),
+            plain: plain_matrix,
+            codes: None,
+            peak_floor: 0.0,
+            peak_candidates: Vec::with_capacity(MAX_PEAK_CANDIDATES),
+            peak_source: None,
+        }
+    }
+
+    /// Statistics for 8-bit samples linearized through `table`.
+    pub(super) fn for_codes(plan: &'p DirectPlan, table: &[f32; 256]) -> Self {
+        let mut stats = Self::new(plan);
+        let scale = f64::from(plan.processor.scale);
+        let columns = plan.matrix.filter(|_| stats.plain.is_some()).map(|matrix| {
+            Box::new(std::array::from_fn(|column| {
+                std::array::from_fn(|code| {
+                    let value = f64::from(table[code]) * scale;
+                    let lanes = [0, 1, 2].map(|row| f64::from(matrix[row][column]) * value);
+                    let magnitude = lanes[0].abs().max(lanes[1].abs()).max(lanes[2].abs());
+                    #[expect(clippy::cast_possible_truncation)] // Rounded once to f32.
+                    let entry = [lanes[0], lanes[1], lanes[2], magnitude].map(|lane| lane as f32);
+                    entry
+                })
+            }))
+        });
+        stats.codes = Some(CodeStats {
+            table: *table,
+            columns,
+            gray_counts: Box::new([0; 256]),
+        });
+        stats
+    }
+
+    pub(super) fn into_stats(mut self) -> PixelStats {
+        self.resolve_peak_candidates();
+        if let Some(codes) = self.codes.take() {
+            for (&count, &value) in codes.gray_counts.iter().zip(&codes.table) {
+                if count > 0 {
+                    let rgb = self.linear_rgb([value; 3]);
+                    self.stats.add_repeated(&rgb, count);
+                }
+            }
+        }
+        self.stats
+    }
+
+    /// [`DirectPlan::linear_rgb`], bit for bit.
+    #[inline]
+    fn linear_rgb(&self, mut rgb: [f32; 3]) -> [f32; 3] {
+        if let Some(matrix) = &self.plan.matrix {
+            rgb = mat3_mul_vec3_fused(matrix, rgb);
+        }
+        self.plan.processor.normalize(&mut rgb);
+        rgb
+    }
+
+    /// Counts a visible pixel whose exact channel maximum lies within
+    /// `low..=high` and returns `true`, unless that range spans a bin edge.
+    /// A counted pixel that could raise the peak becomes a candidate.
+    #[inline]
+    fn count_within(&mut self, low: f32, high: f32, candidate: PeakCandidate) -> bool {
+        let bin = histogram_bin(low);
+        let exact = high < self.floors[bin + 1];
+        if exact {
+            self.stats.histogram[bin] += 1;
+            if high > self.peak_floor {
+                self.add_peak_candidate(low, candidate);
+            }
+        }
+        exact
+    }
+
+    /// INVARIANT: every candidate's exact value is at least its bracket's low
+    /// end and at most its high end, so `peak_floor` never exceeds the final
+    /// peak, and a pixel whose high end is at most `peak_floor` cannot be it.
+    /// Resolving the survivors exactly therefore yields the exact peak
+    /// (`direct_stats_match_the_exact_statistics`).
+    #[cold]
+    fn add_peak_candidate(&mut self, low: f32, candidate: PeakCandidate) {
+        // Equal inputs have equal exact values: one of them suffices.
+        let same = |other: &PeakCandidate| {
+            other.linear.map(f32::to_bits) == candidate.linear.map(f32::to_bits)
+                && other.alpha.map(f32::to_bits) == candidate.alpha.map(f32::to_bits)
+        };
+        if self.peak_source.as_ref().is_some_and(same) || self.peak_candidates.iter().any(same) {
+            return;
+        }
+        self.peak_floor = self.peak_floor.max(low);
+        let floor = self.peak_floor;
+        self.peak_candidates.retain(|pending| pending.high > floor);
+        self.peak_candidates.push(candidate);
+        if self.peak_candidates.len() >= MAX_PEAK_CANDIDATES {
+            self.resolve_peak_candidates();
+        }
+    }
+
+    /// Folds the candidates' exact values into the peak, as `PixelStats::add`.
+    fn resolve_peak_candidates(&mut self) {
+        let candidates = std::mem::take(&mut self.peak_candidates);
+        for candidate in &candidates {
+            let rgb = self.linear_rgb(candidate.linear);
+            let rgb = candidate.alpha.map_or(rgb, |alpha| {
+                rgb.map(|value| sanitize_for_f16(value / alpha))
+            });
+            let value = rgb.iter().copied().fold(0.0_f32, f32::max);
+            if value.is_finite() && value >= self.stats.peak {
+                self.stats.peak = value;
+                self.peak_source = Some(*candidate);
+            }
+        }
+        self.peak_candidates = candidates;
+        self.peak_candidates.clear();
+        self.peak_floor = self.peak_floor.max(self.stats.peak);
+    }
+
+    /// [`PixelStats::add`] on the fused path, keeping `peak_floor` current.
+    fn add_exact(&mut self, rgb: &[f32; 3]) {
+        self.stats.add(rgb);
+        self.peak_floor = self.peak_floor.max(self.stats.peak);
+    }
+
+    /// Adds a visible gray 8-bit pixel (a source without a matrix).
+    #[inline]
+    pub(super) fn add_gray_code(&mut self, code: u8) {
+        if let Some(codes) = &mut self.codes {
+            codes.gray_counts[usize::from(code)] += 1;
+        }
+    }
+
+    /// Adds a visible 8-bit RGB pixel, as `convert_band_direct`.
+    #[inline]
+    pub(super) fn add_codes(&mut self, codes: [u8; 3]) {
+        let Some(code_stats) = &self.codes else {
+            return;
+        };
+        let linear = codes.map(|code| code_stats.table[usize::from(code)]);
+        if let Some(columns) = &code_stats.columns {
+            let [red, green, blue] = codes.map(usize::from);
+            let (r, g, b) = (columns[0][red], columns[1][green], columns[2][blue]);
+            let sum: [f32; 4] = std::array::from_fn(|lane| (r[lane] + g[lane]) + b[lane]);
+            let maximum = sum[0].max(sum[1]).max(sum[2]).max(0.0);
+            let slack = sum[3] * PLAIN_COLOR_SLACK + f32::MIN_POSITIVE;
+            let high = maximum + slack;
+            let candidate = PeakCandidate {
+                high,
+                linear,
+                alpha: None,
+            };
+            if self.count_within(maximum - slack, high, candidate) {
+                return;
+            }
+        }
+        let rgb = self.linear_rgb(linear);
+        self.add_exact(&rgb);
+    }
+
+    /// Adds a premultiplied pixel kept premultiplied, as
+    /// [`add_premultiplied_stats`].
+    #[inline]
+    pub(super) fn add_premultiplied(&mut self, linear: [f32; 3], alpha: f32) {
+        if let Some(plain) = &self.plain
+            && alpha > 0.0
+        {
+            let row =
+                |row: &[f32; 3]| row[0] * linear[0] + (row[1] * linear[1] + row[2] * linear[2]);
+            let [m0, m1, m2] = plain.column_magnitudes;
+            let magnitude = m0 * linear[0].abs() + (m1 * linear[1].abs() + m2 * linear[2].abs());
+            let maximum = row(&plain.scaled[0])
+                .max(row(&plain.scaled[1]))
+                .max(row(&plain.scaled[2]))
+                .max(0.0);
+            let slack = magnitude * PLAIN_COLOR_SLACK + f32::MIN_POSITIVE;
+            let (mut low, mut high) = (maximum - slack, maximum + slack);
+            if alpha.to_bits() != 1.0_f32.to_bits() {
+                (low, high) = (low / alpha, high / alpha);
+            }
+            let candidate = PeakCandidate {
+                high,
+                linear,
+                alpha: Some(alpha),
+            };
+            if self.count_within(low, high, candidate) {
+                return;
+            }
+        }
+        let rgb = self.linear_rgb(linear);
+        if alpha.to_bits() == 1.0_f32.to_bits() && self.plan.processor.sanitize_non_finite {
+            // Sanitized color is finite f16 range: `sanitize_for_f16(v / 1.0) == v`.
+            self.add_exact(&rgb);
+        } else {
+            add_premultiplied_stats(&mut self.stats, &rgb, alpha);
+            self.peak_floor = self.peak_floor.max(self.stats.peak);
+        }
+    }
 }
 
 enum ColorTransformKind {
@@ -1431,6 +2170,7 @@ fn integer_transfer_table(
         return Ok(None);
     }
     let max = match &raw.pixels {
+        #[cfg(not(target_arch = "wasm32"))]
         PixelData::PlanarRgb16(planes) => planes.max_code(),
         PixelData::U8 { channels: 3, .. } => u16::from(u8::MAX),
         PixelData::U16 { channels: 3, .. } => u16::MAX,
@@ -1439,6 +2179,7 @@ fn integer_transfer_table(
     let mut table = allocate_vec(usize::from(max) + 1, false)?;
     for (entry, code) in table.iter_mut().zip(0..=max) {
         let sample = match &raw.pixels {
+            #[cfg(not(target_arch = "wasm32"))]
             PixelData::PlanarRgb16(planes) => planes.normalized(code),
             _ => f32::from(code) / f32::from(max),
         };
@@ -1577,6 +2318,7 @@ fn convert_band(
         let start = start_row * geometry.src_width * 3;
         let end = start + rows * geometry.src_width * 3;
         match &raw.pixels {
+            #[cfg(not(target_arch = "wasm32"))]
             PixelData::PlanarRgb16(planes) => {
                 for row in 0..rows {
                     let [red, green, blue] = planes.row(start_row + row);
@@ -1748,12 +2490,7 @@ fn convert_band_direct(
             processor.normalize(&mut rgb);
         }
         if preserve_premultiplied {
-            if alpha > 0.0 {
-                let straight = rgb.map(|value| sanitize_for_f16(value / alpha));
-                stats.add(&straight);
-            } else if rgb.iter().any(|&value| value > 0.0) {
-                stats.add(&rgb);
-            }
+            add_premultiplied_stats(stats, &rgb, alpha);
             preview.add_premultiplied(pos_in_band, &rgb, alpha);
             store_premultiplied(dst, &rgb, alpha)?;
         } else {
@@ -2142,6 +2879,14 @@ impl PixelStats {
         let value = if value.is_finite() { value } else { 0.0 };
         self.peak = self.peak.max(value);
         self.histogram[histogram_bin(value)] += 1;
+    }
+
+    /// [`Self::add`] for `count` pixels of the same color.
+    fn add_repeated(&mut self, rgb: &[f32; 3], count: u64) {
+        let value = rgb.iter().copied().fold(0.0_f32, f32::max);
+        let value = if value.is_finite() { value } else { 0.0 };
+        self.peak = self.peak.max(value);
+        self.histogram[histogram_bin(value)] += count;
     }
 
     pub(super) fn merge(mut self, other: &Self) -> Self {
@@ -3134,4 +3879,176 @@ fn animation_converter_filters_pq_glints_before_downscaling() {
     assert_eq!(peak, HDR_REFERENCE_WHITE_NITS);
     let red = half::f16::from_le_bytes([bytes[0], bytes[1]]).to_f32();
     assert!((red - 1.0 / HDR_REFERENCE_WHITE_NITS).abs() < 0.00001);
+}
+
+#[cfg(test)]
+mod direct_stats_tests {
+    use super::*;
+
+    /// A xorshift stream of test bits.
+    fn bits() -> impl FnMut() -> [u8; 8] {
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state.to_le_bytes()
+        }
+    }
+
+    fn plan(color: ColorSpec, alpha: AlphaMode, nits: f32) -> DirectPlan {
+        let raw = RawImage {
+            svg: None,
+            width: 1,
+            height: 1,
+            pixels: PixelData::F32 {
+                samples: Vec::new(),
+                channels: 3 + usize::from(alpha != AlphaMode::Opaque),
+            },
+            alpha,
+            is_cmyk: false,
+            orientation: Orientation::Identity,
+            color,
+            intensity_target: SourceIntensityTarget::REFERENCE_WHITE,
+            linear_unit: Some(LinearUnit {
+                nits,
+                assumed: false,
+            }),
+            exif: None,
+            xmp: None,
+            sanitize_non_finite: alpha == AlphaMode::Associated,
+            clamp_to_nominal_range: false,
+            gain_map: None,
+        };
+        DirectPlan::resolve(&raw, 3, false).expect("a direct plan")
+    }
+
+    #[test]
+    fn fused_mul_add_matches_mul_add_bit_for_bit() {
+        // Halfway points, subnormal and non-finite sums take the real fused
+        // multiply-add; everything else must match it too.
+        let halfway = f32::from_bits(0x3F80_0001);
+        for (a, b, c) in [
+            (1.0, 1.0, f32::EPSILON / 2.0),
+            (halfway, halfway, -1.0),
+            (1.0e-30, 1.0e-10, 0.0),
+            (f32::MAX, 2.0, -f32::MAX),
+            (f32::NAN, 1.0, 0.0),
+            (-0.0, 0.0, -0.0),
+        ] {
+            assert_eq!(fused_mul_add(a, b, c).to_bits(), a.mul_add(b, c).to_bits());
+        }
+        let mut next = bits();
+        for _ in 0..1_000_000 {
+            let [b0, b1, b2, b3, b4, b5, b6, b7] = next();
+            // Nearby magnitudes with random mantissas and signs, so sums
+            // cancel and round in every way.
+            let a = f32::from_bits(u32::from_le_bytes([b0, b1, b2 & 0x7F, 0x3E]));
+            let b = f32::from_bits(u32::from_le_bytes([b3, b4, b5 & 0x7F, 0x3F]));
+            let c = f32::from_bits(u32::from_le_bytes([b6, b7, b2 >> 1, 0x3E | (b5 & 0x80)]));
+            assert_eq!(fused_mul_add(a, b, c).to_bits(), a.mul_add(b, c).to_bits());
+        }
+    }
+
+    #[test]
+    fn direct_stats_match_the_exact_statistics() {
+        let gamma = ColorSpec::Enumerated {
+            primaries: Primaries::EBU_3213,
+            transfer: TransferSpec::Gamma(2.2),
+            primaries_label: String::new(),
+            white_point_label: String::new(),
+            transfer_label: String::new(),
+            narrow_range: false,
+        };
+        let mut next = bits();
+        for plan in [
+            plan(ColorSpec::srgb(), AlphaMode::Straight, 203.0),
+            plan(gamma, AlphaMode::Opaque, 203.0),
+            plan(ColorSpec::linear_rec709(), AlphaMode::Opaque, 2_000.0),
+        ] {
+            let table = linear_u8_table(plan.transfer);
+            let mut fast = DirectStats::for_codes(&plan, &table);
+            let mut exact = PixelStats::EMPTY;
+            for _ in 0..200_000 {
+                let [red, green, blue, ..] = next();
+                fast.add_codes([red, green, blue]);
+                let linear = [red, green, blue].map(|code| table[usize::from(code)]);
+                exact.add(&plan.linear_rgb(linear));
+            }
+            let fast = fast.into_stats();
+            assert_eq!(fast.histogram, exact.histogram);
+            assert_eq!(fast.peak.to_bits(), exact.peak.to_bits());
+        }
+        // Gray sources count codes and add each code's exact color once.
+        let mut gray_raw = plan(ColorSpec::srgb(), AlphaMode::Opaque, 203.0);
+        gray_raw.matrix = None;
+        let table = linear_u8_table(TransferSpec::Srgb);
+        let mut fast = DirectStats::for_codes(&gray_raw, &table);
+        let mut exact = PixelStats::EMPTY;
+        for _ in 0..50_000 {
+            let code = next()[0];
+            fast.add_gray_code(code);
+            exact.add(&gray_raw.linear_rgb([table[usize::from(code)]; 3]));
+        }
+        let fast = fast.into_stats();
+        assert_eq!(fast.histogram, exact.histogram);
+        assert_eq!(fast.peak.to_bits(), exact.peak.to_bits());
+        let finite = |low: u8, high: u8| {
+            let value = half::f16::from_bits(u16::from_le_bytes([low, high])).to_f32();
+            if value.is_finite() { value } else { 0.0 }
+        };
+        for plan in [
+            plan(ColorSpec::linear_rec709(), AlphaMode::Associated, 203.0),
+            plan(
+                ColorSpec::linear_primaries(Primaries::DISPLAY_P3),
+                AlphaMode::Associated,
+                400.0,
+            ),
+            // A DCI white adds Bradford adaptation to the matrix.
+            plan(
+                ColorSpec::linear_primaries(Primaries::DCI_P3),
+                AlphaMode::Associated,
+                80.0,
+            ),
+        ] {
+            let mut fast = DirectStats::new(&plan);
+            let mut exact = PixelStats::EMPTY;
+            // Gray inputs aimed at every bin edge, a few ULPs either side, so
+            // brackets straddle edges and take the fused path.
+            let floors = histogram_bin_floors();
+            for &floor in &floors[1..HISTOGRAM_BINS] {
+                let target = floor / plan.processor.scale;
+                for step in -6_i32..=6 {
+                    let bits = target.to_bits().wrapping_add_signed(step);
+                    let value = f32::from_bits(bits);
+                    for alpha in [1.0, 0.5, 0.25] {
+                        let linear = [value; 3];
+                        fast.add_premultiplied(linear, alpha);
+                        add_premultiplied_stats(&mut exact, &plan.linear_rgb(linear), alpha);
+                    }
+                }
+            }
+            // A rising ramp keeps raising the peak, churning the candidates.
+            for step in 0..20_000_u16 {
+                let value = half::f16::from_bits(0x2000 + step).to_f32();
+                let linear = [value, value * 0.75, value * 0.5];
+                fast.add_premultiplied(linear, 1.0);
+                add_premultiplied_stats(&mut exact, &plan.linear_rgb(linear), 1.0);
+            }
+            for _ in 0..200_000 {
+                let [r0, r1, g0, g1, b0, b1, a0, a1] = next();
+                let linear = [finite(r0, r1), finite(g0, g1), finite(b0, b1)];
+                let alpha = match a1 >> 4 {
+                    0..=3 => 0.0,
+                    4..=7 => 1.0,
+                    _ => finite_alpha(finite(a0, a1 & 0x3F)),
+                };
+                fast.add_premultiplied(linear, alpha);
+                add_premultiplied_stats(&mut exact, &plan.linear_rgb(linear), alpha);
+            }
+            let fast = fast.into_stats();
+            assert_eq!(fast.histogram, exact.histogram);
+            assert_eq!(fast.peak.to_bits(), exact.peak.to_bits());
+        }
+    }
 }

@@ -1,0 +1,11 @@
+# Enable WebAssembly SIMD128 for the Zenith guest so decoders (notably
+# `jxl_simd::Simd128Descriptor`, `simd-adler32`, and `zlib-rs`) and LLVM
+# auto-vectorization emit v128 instructions. Relaxed SIMD is intentionally
+# omitted: M4.5 A/B benchmarks showed no measurable speedup over +simd128
+# while trading away cross-host determinism.
+#
+# Note: Cargo reads `.cargo/config.toml` relative to the current working
+# directory, so build from `crates/candela-zenith/` (`cargo build --target
+# wasm32-wasip3 --release --locked`).
+[target.wasm32-wasip3]
+rustflags = ["-C", "target-feature=+simd128"]

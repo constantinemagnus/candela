@@ -25,6 +25,7 @@ LegalCopyright = "Copyright 2026 Andrin Brunner and contributors, 2026 Constanti
 
 [workspace]
 members = ["crates/vulkan-hdr-metadata", "crates/winit-macos-open"]
+exclude = ["crates/candela-zenith", "crates/rayon-seq"]
 resolver = "3"
 
 [workspace.package]
@@ -43,16 +44,6 @@ heic = ["dep:libheif-rs"]
 # boxes within a byte limit.
 brotli-decompressor = "6.4.2"
 bytemuck = "1.25.2"
-clap = { version = "4.6.10", features = ["derive"] }
-dav1d = "0.12"
-# egui-wgpu's defaults turn on every wgpu backend plus WebGL. Keep them off.
-egui = { version = "0.38.0", default-features = false }
-egui-wgpu = { version = "0.38.0", default-features = false }
-# With "subset", only the icons named in the UI's theme are embedded
-egui-phosphor = { version = "0.15.0", default-features = false, features = [
-    "subset",
-] }
-exr = "1.74"
 flate2 = "1.1.11"
 gif = { version = "0.14.2", default-features = false, features = [
     "raii_no_panic",
@@ -63,22 +54,38 @@ image-webp = "0.2"
 jxl = { version = "=0.8.0", features = ["brotli"] }
 jxr = "0.5.3"
 kamadak-exif = "0.6.2"
-libheif-rs = { version = "3.0", optional = true, default-features = false, features = ["v1_23"] }
 moxcms = { version = "=0.9.3", features = ["extended_range"] }
 png = "0.18"
-pollster = "1.0.3"
 qoi = "0.4"
 quick-xml = "0.42.0"
-rayon = "1.12.0"
 resvg = { version = "0.51.0", default-features = false }
+thiserror = "2.0.21"
+tiff = "0.11"
+tracing = "0.1.44"
+zune-core = "0.5"
+zune-jpeg = "0.5"
+
+# Desktop-only dependencies: windowing, native codecs, threads and system queries.
+# `wasm32` builds (Zenith workers) use only the pure-Rust decoders.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+clap = { version = "4.6.10", features = ["derive"] }
+dav1d = "0.12"
+# egui-wgpu's defaults turn on every wgpu backend plus WebGL. Keep them off.
+egui = { version = "0.38.0", default-features = false }
+egui-wgpu = { version = "0.38.0", default-features = false }
+# With "subset", only the icons named in the UI's theme are embedded
+egui-phosphor = { version = "0.15.0", default-features = false, features = [
+    "subset",
+] }
+exr = "1.74"
+libheif-rs = { version = "3.0", optional = true, default-features = false, features = ["v1_23"] }
+pollster = "1.0.3"
+rayon = "1.12.0"
 rfd = { version = "0.18.0", default-features = false, features = [
     "wayland",
     "xdg-portal",
 ] }
 sysinfo = { version = "0.40.5", default-features = false, features = ["system"] }
-thiserror = "2.0.21"
-tiff = "0.11"
-tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 # Converts the `file:` URIs of dropped files to paths.
 url = "2.5.9"
@@ -89,8 +96,21 @@ winit = { version = "=0.31.0-beta.5", default-features = false, features = [
     "wayland-csd-adwaita",
     "wayland-dlopen",
 ] }
-zune-core = "0.5"
-zune-jpeg = "0.5"
+
+# Zenith's `wasm32-wasip3` workers are single-threaded and provide their own
+# WebGPU implementation through wgpu's `custom` backend.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# exr's default features add rayon-core thread pools.
+exr = { version = "1.74", default-features = false }
+# Sequential stand-in so upstream `src/decode/jxl.rs` compiles unchanged.
+# Cargo rejects one dependency key with per-target sources, so `src/lib.rs`
+# aliases it as `rayon` with `extern crate`.
+candela-rayon-seq = { path = "crates/rayon-seq" }
+wgpu = { version = "30.0.2", default-features = false, features = [
+    "custom",
+    "fragile-send-sync-non-atomic-wasm",
+    "wgsl",
+] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 wgpu = { version = "30.0.2", default-features = false, features = [

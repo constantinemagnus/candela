@@ -94,7 +94,7 @@ makepkg -si
 Candela is structured to keep rebases onto upstream `andrinbr/xl-view` mechanical and low-conflict:
 
 - **Library vs. binary split:** `[lib] name = "xl_view"` in [Cargo.toml](Cargo.toml) stays untouched so every `use xl_view::` import remains identical to upstream, while `[[bin]] name = "candela"` builds the `candela` executable with Wayland `app_id = "io.github.constantinemagnus.candela"`.
-- **Self-contained fork modules:** Multi-format decoders live under `src/decode/decoders/`, and animation playback lives in `src/app/animation.rs` and `src/gpu/animation.rs`, wired into upstream code via minimal hooks.
+- **Self-contained fork modules:** Multi-format decoders live under `src/decode/decoders/`, and animation playback lives in `src/app/animation.rs` and `src/gpu/animation.rs`, wired into upstream code via minimal hooks. Zenith (`wasm32-wasip3`) viewer, renderer, and worker-decode hooks live in `src/zenith_viewer.rs` and `src/zenith_viewer/`, and `crates/rayon-seq` is a sequential `rayon` stand-in that `src/lib.rs` aliases on `wasm32` so upstream `src/decode/jxl.rs` compiles unchanged.
 - **Sibling packaging files:** Linux desktop/AppStream files (`packaging/linux/io.github.constantinemagnus.candela.*`) and `packaging/arch/PKGBUILD` sit alongside upstream's `packaging/linux/io.github.andrinbr.xl-view.*`, keeping upstream packaging files at zero diff against `main`.
 - **Frozen upstream core files:** The following upstream files are kept strictly untouched so upstream GPU/UI/JXL improvements rebase cleanly:
   - `src/gpu/presentation.rs`
@@ -109,7 +109,7 @@ Candela is structured to keep rebases onto upstream `andrinbr/xl-view` mechanica
   - (`src/decode/jxl.rs` carries only the single-line `svg: None` field initializer in `DecodedImage`.)
 - **Candela-modified upstream files:**
   - GPU & rendering: `src/gpu.rs`, `src/gpu/resampling.rs`, `src/gpu/resampling/convolution.rs`, `src/gpu/surface.rs`, `src/gpu/surface/tests.rs`, `src/gpu/view.rs`
-  - App & decode integration: `src/app.rs`, `src/app/files.rs`, `src/app/info.rs`, `src/app/input.rs`, `src/app/session.rs`, `src/app/session/tests.rs`, `src/app/tests.rs`, `src/decode.rs`
+  - App & decode integration: `src/app.rs`, `src/app/files.rs`, `src/app/info.rs`, `src/app/input.rs`, `src/app/session.rs`, `src/app/session/tests.rs`, `src/app/tests.rs`, `src/decode.rs`, `src/lib.rs`, `src/memory.rs`
   - Branding, build, legal & CI: `src/main.rs`, `src/cli.rs`, `src/app_icon.rs`, `src/diagnostics.rs`, `src/error.rs`, `tests/cli.rs`, `Cargo.toml`, `about.toml`, `build.rs`, `README.md`, `COPYRIGHT`, `docs/legal/*`, `.github/workflows/ci.yml`
 
 ## Modification notice

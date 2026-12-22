@@ -1,14 +1,23 @@
 //! System memory information shared by decode and application budget policies.
 
+#[cfg(not(target_arch = "wasm32"))]
 use sysinfo::System;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum MemoryQueryError {
+    #[cfg(not(target_arch = "wasm32"))]
     #[error("failed to initialize the system memory query: {0}")]
     Initialization(#[from] sysinfo::Error),
 
-    #[error("system reported zero total memory")]
+    #[cfg_attr(
+        not(target_arch = "wasm32"),
+        error("system reported zero total memory")
+    )]
+    #[cfg_attr(
+        target_arch = "wasm32",
+        error("system memory size is unavailable on this target")
+    )]
     Unavailable,
 }
 
@@ -17,12 +26,25 @@ pub enum MemoryQueryError {
 /// # Errors
 ///
 /// Returns an error if sysinfo cannot initialize or reports zero total memory.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn total_system_memory_bytes() -> Result<u64, MemoryQueryError> {
     let mut system = System::new()?;
     system.refresh_memory();
     validate_total_memory_bytes(system.total_memory())
 }
 
+/// Returns total system RAM in bytes.
+///
+/// # Errors
+///
+/// Always returns [`MemoryQueryError::Unavailable`]: `wasm32` sandboxes expose
+/// no host memory size, so callers must supply their own budget.
+#[cfg(target_arch = "wasm32")]
+pub fn total_system_memory_bytes() -> Result<u64, MemoryQueryError> {
+    Err(MemoryQueryError::Unavailable)
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn validate_total_memory_bytes(total: u64) -> Result<u64, MemoryQueryError> {
     if total == 0 {
         return Err(MemoryQueryError::Unavailable);

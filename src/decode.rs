@@ -40,15 +40,21 @@ use std::time::SystemTime;
 
 use half::prelude::{HalfBitsSliceExt, HalfFloatSliceExt};
 
+// The coordinator runs decodes on worker threads, which single-threaded `wasm32`
+// hosts cannot spawn. They call the synchronous decoders directly.
+#[cfg(not(target_arch = "wasm32"))]
 mod coordinator;
 mod decoders;
 mod gain_map;
+// Upstream file: its keyed entry points serve only the coordinator.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 mod jxl;
 
 use crate::metadata::{ExifMetadata, XmpMetadata};
 use crate::units::{mib_to_bytes, usize_from_u32};
 
 pub use crate::color::SourceDynamicRange;
+#[cfg(not(target_arch = "wasm32"))]
 pub use coordinator::{DecodeCompletion, DecodeCoordinator, DecodePurpose, DecodeQueueDisposition};
 pub use decoders::{
     AnimationFrame, AnimationInfo, AnimationStream, LEGACY_FALLBACK_DELAY, LoopPolicy,
@@ -298,6 +304,44 @@ impl DecodedTileStore {
             {
                 *rgba = [rgb[0], rgb[1], rgb[2], 1.0];
             }
+        }
+        Ok(())
+    }
+
+    /// Writes one row as tightly packed little-endian premultiplied RGBA16F,
+    /// with an alpha of 1 for opaque images.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the row is outside the image or `destination`
+    /// is not exactly `width * 8` bytes.
+    pub fn read_rgba16f_row(&self, row: u32, destination: &mut [u8]) -> Result<(), io::Error> {
+        if row >= self.height {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "canonical row is outside the decoded image",
+            ));
+        }
+        let width = usize_from_u32(self.width);
+        if width.checked_mul(CANONICAL_BYTES_PER_PIXEL) != Some(destination.len()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "RGBA16F row destination must hold exactly one row",
+            ));
+        }
+        let row_samples = width
+            .checked_mul(self.channels)
+            .ok_or_else(|| io::Error::other("canonical row size overflowed"))?;
+        let source = usize_from_u32(row)
+            .checked_mul(row_samples)
+            .and_then(|start| self.samples.get(start..start.checked_add(row_samples)?))
+            .ok_or_else(|| io::Error::other("canonical row storage is incomplete"))?;
+        for (pixel, encoded) in source
+            .chunks_exact(self.channels)
+            .zip(destination.as_chunks_mut::<CANONICAL_BYTES_PER_PIXEL>().0)
+        {
+            let alpha = pixel.get(3).copied().unwrap_or(half::f16::ONE.to_bits());
+            *encoded = bytemuck::cast([pixel[0], pixel[1], pixel[2], alpha].map(u16::to_le));
         }
         Ok(())
     }
@@ -674,6 +718,39 @@ mod tests {
             row
         };
         assert_eq!(read_row(&opaque), read_row(&rgba));
+    }
+
+    #[test]
+    fn rgba16f_rows_match_tiles_and_add_opaque_alpha() {
+        let (width, height) = (5_u32, 3_u32);
+        let rgb: Vec<[u16; 3]> = (0..15_u16).map(|i| [i, i + 100, i + 200]).collect();
+        let opaque = tile_store(width, height, 3, rgb.clone().into_flattened());
+        let rgba = tile_store(
+            width,
+            height,
+            4,
+            rgb.iter()
+                .map(|&[red, green, blue]| [red, green, blue, half::f16::ONE.to_bits()])
+                .collect::<Vec<_>>()
+                .into_flattened(),
+        );
+        let row_bytes = usize::try_from(width).unwrap() * CANONICAL_BYTES_PER_PIXEL;
+        let tile = rgba.read_tile_rgba16f(0, 0).unwrap();
+        let tile_row_bytes = usize::try_from(TILE_SIZE + TILE_GUTTER * 2).unwrap() * 8;
+        let gutter_bytes = usize::try_from(TILE_GUTTER).unwrap() * 8;
+        for store in [&opaque, &rgba] {
+            for row in 0..height {
+                let mut actual = vec![0; row_bytes];
+                store.read_rgba16f_row(row, &mut actual).unwrap();
+                let tile_row = usize::try_from(row + TILE_GUTTER).unwrap();
+                let start = tile_row * tile_row_bytes + gutter_bytes;
+                assert_eq!(actual, tile[start..start + row_bytes]);
+            }
+        }
+        let mut short = vec![0; row_bytes - 1];
+        assert!(opaque.read_rgba16f_row(0, &mut short).is_err());
+        let mut row = vec![0; row_bytes];
+        assert!(opaque.read_rgba16f_row(height, &mut row).is_err());
     }
 
     #[test]

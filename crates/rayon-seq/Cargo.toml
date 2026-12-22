@@ -1,0 +1,14 @@
+[package]
+name = "candela-rayon-seq"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+description = "Sequential stand-in for the subset of rayon's API that Candela's decoders use on single-threaded targets"
+publish = false
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = "warn"
+pedantic = "warn"

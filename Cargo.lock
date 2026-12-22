@@ -344,6 +344,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "candela-rayon-seq"
+version = "0.1.0"
+
+[[package]]
 name = "cc"
 version = "1.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3859,6 +3863,7 @@ version = "0.2.0"
 dependencies = [
  "brotli-decompressor",
  "bytemuck",
+ "candela-rayon-seq",
  "clap",
  "dav1d",
  "egui",

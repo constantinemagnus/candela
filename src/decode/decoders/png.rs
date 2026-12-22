@@ -2,8 +2,9 @@
 //! iCCP, sRGB, gAMA+cHRM, eXIf, iTXt XMP, 16-bit samples, and APNG first-frame
 //! decoding.
 
-use std::io::Cursor;
+use std::io::{Cursor, Read};
 
+use flate2::read::ZlibDecoder;
 use png::{BitDepth, ColorType, Decoder, Limits, Transformations};
 
 use super::pipeline::{
@@ -21,6 +22,7 @@ pub(super) fn decode(
     limits: DecodeLimits,
     maximum_retained_bytes: Option<u64>,
 ) -> Result<RawImage<'_>, DecodeError> {
+    validate_png_compressed_metadata(bytes, limits)?;
     let mut decoder = Decoder::new_with_limits(
         Cursor::new(bytes),
         Limits {
@@ -165,6 +167,110 @@ pub(super) struct PngHeaderMetadata {
 
 /// Resolves PNG color encoding using strict PNG 3rd Edition precedence:
 /// `cICP` > `iCCP` > `sRGB` > `gAMA` + `cHRM` > default sRGB.
+/// Maximum total decompressed bytes permitted across PNG compressed metadata
+/// chunks (`iCCP`, `zTXt`, compressed `iTXt`) before `png::Decoder::read_info`
+/// allocates. Capped at `memory_ceiling_bytes / 4` so `fdeflate`'s doubling
+/// `Vec` growth cannot push a bounded worker instance past its hard cap.
+fn max_inflated_metadata_bytes(limits: DecodeLimits) -> usize {
+    crate::metadata::MAX_METADATA_BYTES.min(limits.memory_ceiling_bytes / 4)
+}
+
+/// Pre-scans PNG chunks and streams-inflates `iCCP`, `zTXt`, and compressed
+/// `iTXt` payloads into a fixed stack buffer to reject decompression bombs
+/// before `png::Decoder::read_info` or `ITXtChunk::get_text` allocates.
+pub(super) fn validate_png_compressed_metadata(
+    bytes: &[u8],
+    limits: DecodeLimits,
+) -> Result<(), DecodeError> {
+    const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    if !bytes.starts_with(&PNG_SIGNATURE) {
+        return Ok(());
+    }
+    let max_inflated = max_inflated_metadata_bytes(limits);
+    let mut total_inflated = 0_usize;
+    let mut offset = 8_usize;
+    let mut scratch = [0_u8; 8_192];
+
+    while let Some(header) = bytes.get(offset..offset + 8) {
+        let len = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
+        let kind = &header[4..8];
+        let data_start = offset + 8;
+        let Some(data_end) = data_start.checked_add(len) else {
+            break;
+        };
+        let Some(next) = data_end.checked_add(4) else {
+            break;
+        };
+        let Some(data) = bytes.get(data_start..data_end) else {
+            break;
+        };
+        let compressed = match kind {
+            b"iCCP" | b"zTXt" => compressed_after_keyword_and_method(data),
+            b"iTXt" => compressed_itxt_payload(data),
+            b"IEND" => break,
+            _ => None,
+        };
+        if let Some(zlib_bytes) = compressed {
+            let mut decoder = ZlibDecoder::new(zlib_bytes);
+            loop {
+                match decoder.read(&mut scratch) {
+                    // EOF or malformed zlib (let `png::Decoder` surface malformed zlib consistently).
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        total_inflated = total_inflated.saturating_add(n);
+                        if total_inflated > max_inflated {
+                            return Err(DecodeError::DecoderMemoryLimit {
+                                limit: max_inflated,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        offset = next;
+    }
+    Ok(())
+}
+
+fn compressed_after_keyword_and_method(data: &[u8]) -> Option<&[u8]> {
+    let nul = data.iter().position(|&b| b == 0)?;
+    // Skip keyword, NUL, and compression method byte.
+    data.get(nul + 2..)
+}
+
+fn compressed_itxt_payload(data: &[u8]) -> Option<&[u8]> {
+    let nul1 = data.iter().position(|&b| b == 0)?;
+    let flag = *data.get(nul1 + 1)?;
+    if flag != 1 {
+        return None;
+    }
+    // Skip keyword\0, compression_flag, compression_method, language_tag\0, translated_keyword\0.
+    let rest = data.get(nul1 + 3..)?;
+    let nul2 = rest.iter().position(|&b| b == 0)?;
+    let rest = rest.get(nul2 + 1..)?;
+    let nul3 = rest.iter().position(|&b| b == 0)?;
+    rest.get(nul3 + 1..)
+}
+
+fn copy_bounded_icc(icc: &[u8], limits: DecodeLimits) -> Result<Vec<u8>, DecodeError> {
+    // INVARIANT: bound ICC duplication against both `MAX_METADATA_BYTES` and
+    // `memory_ceiling_bytes / 4` so an inflated iCCP chunk plus its copied
+    // buffer cannot exceed bounded worker linear memory.
+    let max_icc = max_inflated_metadata_bytes(limits);
+    if icc.len() > max_icc {
+        return Err(DecodeError::DecoderMemoryLimit { limit: max_icc });
+    }
+    let mut owned = Vec::new();
+    owned
+        .try_reserve_exact(icc.len())
+        .map_err(|source| DecodeError::ScratchAllocation {
+            required: icc.len(),
+            source,
+        })?;
+    owned.extend_from_slice(icc);
+    Ok(owned)
+}
+
 pub(super) fn extract_header_metadata(
     info: &png::Info<'_>,
     bytes: &[u8],
@@ -196,7 +302,7 @@ pub(super) fn extract_header_metadata(
 
     if let Some(icc) = &info.icc_profile {
         return Ok(PngHeaderMetadata {
-            color: ColorSpec::Icc(icc.to_vec()),
+            color: ColorSpec::Icc(copy_bounded_icc(icc, limits)?),
             intensity_target: SourceIntensityTarget::REFERENCE_WHITE,
             exif_raw,
             xmp_raw,

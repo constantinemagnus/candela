@@ -1,0 +1,29 @@
+[package]
+name = "candela-zenith"
+version = "0.2.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+description = "Candela as a Zenith (wasm32-wasip3) component: scoped host-fs, worker decode, zero-UI-copy blob pipeline"
+
+# Standalone: never a member of the root (native) workspace.
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+xl-view = { path = "../..", default-features = false }
+zenith-sdk = { path = "../../../zenith/guest/zenith-sdk" }
+zenith-egui = { path = "../../../zenith/guest/zenith-egui" }
+zenith-wgpu = { path = "../../../zenith/guest/zenith-wgpu", features = ["web"] }
+wgpu = { version = "30.0.2", default-features = false, features = ["custom", "wgsl", "fragile-send-sync-non-atomic-wasm"] }
+
+[profile.release]
+lto = true
+opt-level = 3
+codegen-units = 1
+strip = true
+
+[lints.rust]
+unsafe_code = "forbid"

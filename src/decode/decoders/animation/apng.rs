@@ -17,7 +17,9 @@ use crate::decode::decoders::pipeline::{
     allocate_vec, canonical_to_rgba16f_bytes, checked_pixel_count, downscale_canonical_rgba16f,
     extract_exif_orientation, pack_already_premultiplied, validate_dimensions,
 };
-use crate::decode::decoders::png::{PngHeaderMetadata, extract_header_metadata};
+use crate::decode::decoders::png::{
+    PngHeaderMetadata, extract_header_metadata, validate_png_compressed_metadata,
+};
 use crate::decode::{CANONICAL_BYTES_PER_PIXEL, DecodeError, DecodeLimits, LinearUnit};
 use crate::units::usize_from_u32;
 
@@ -56,6 +58,7 @@ impl ApngAnimation {
         limits: DecodeLimits,
     ) -> Result<Option<(AnimationInfo, Self)>, DecodeError> {
         let bytes: Arc<[u8]> = Arc::from(bytes);
+        validate_png_compressed_metadata(&bytes, limits)?;
         let reader = create_png_reader(Arc::clone(&bytes), limits, limits.memory_ceiling_bytes)?;
         let Some(actl) = reader.info().animation_control() else {
             return Ok(None);

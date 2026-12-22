@@ -18,11 +18,13 @@ use crate::decode::{DecodeError, DecodeLimits, ImageKey};
 use crate::units::u64_from_usize;
 
 mod apng;
+#[cfg(not(target_arch = "wasm32"))]
 mod avis;
 mod gif;
 mod jxl;
 mod webp;
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) use avis::decode_avis_first_frame_planes;
 
 pub(super) fn check_memory_budget(required: usize, limit: usize) -> Result<(), DecodeError> {
@@ -204,6 +206,7 @@ enum AnimationBackend {
     Apng(Box<apng::ApngAnimation>),
     Webp(Box<webp::WebpAnimation>),
     Jxl(Box<jxl::JxlAnimationStream>),
+    #[cfg(not(target_arch = "wasm32"))]
     Avis(Box<avis::AvisAnimation>),
 }
 
@@ -313,6 +316,7 @@ impl AnimationStream {
                 .map(|(info, decoder)| (info, AnimationBackend::Webp(Box::new(decoder)))),
             ImageFormat::Jxl => jxl::JxlAnimationStream::open(bytes, limits)?
                 .map(|(info, decoder)| (info, AnimationBackend::Jxl(Box::new(decoder)))),
+            #[cfg(not(target_arch = "wasm32"))]
             ImageFormat::Avif => avis::AvisAnimation::open(bytes, limits)?
                 .map(|(info, decoder)| (info, AnimationBackend::Avis(Box::new(decoder)))),
             _ => None,
@@ -349,6 +353,7 @@ impl AnimationStream {
             AnimationBackend::Apng(decoder) => decoder.next_frame(target_w, target_h),
             AnimationBackend::Webp(decoder) => decoder.next_frame(target_w, target_h),
             AnimationBackend::Jxl(decoder) => decoder.next_frame(target_w, target_h),
+            #[cfg(not(target_arch = "wasm32"))]
             AnimationBackend::Avis(decoder) => decoder.next_frame(target_w, target_h),
         }
     }
@@ -366,6 +371,7 @@ impl AnimationStream {
                 Ok(())
             }
             AnimationBackend::Jxl(decoder) => decoder.rewind(),
+            #[cfg(not(target_arch = "wasm32"))]
             AnimationBackend::Avis(decoder) => {
                 decoder.rewind();
                 Ok(())
@@ -382,6 +388,7 @@ impl AnimationStream {
             AnimationBackend::Apng(decoder) => Some(decoder.frame_count()),
             AnimationBackend::Webp(decoder) => Some(decoder.frame_count()),
             AnimationBackend::Jxl(decoder) => decoder.discovered_frame_count(),
+            #[cfg(not(target_arch = "wasm32"))]
             AnimationBackend::Avis(decoder) => decoder.discovered_frame_count(),
         }
     }
