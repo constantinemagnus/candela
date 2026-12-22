@@ -1,9 +1,9 @@
 //! Multi-format image format detection and decoder dispatch.
 //!
 //! JPEG XL is forwarded directly to [`super::jxl`] with zero behavior change.
-//! Non-JXL formats decode through focused backends and finalize through
-//! [`pipeline::finalize`] into the same canonical linear BT.2020 RGBA16F
-//! [`DecodedImage`] contract.
+//! Non-JXL formats finalize into the same canonical linear BT.2020 RGB(A)16F
+//! [`DecodedImage`](super::DecodedImage) contract via [`pipeline::finalize`]
+//! (or direct HALF finalization in [`exr`] / [`pipeline`]).
 
 #![cfg_attr(not(test), warn(clippy::unwrap_used))]
 
@@ -337,14 +337,18 @@ fn decode_non_jxl(
     maximum_retained_bytes: Option<u64>,
     rendition: &dyn Fn() -> Rendition,
 ) -> DecodeResult {
+    if format == ImageFormat::OpenExr {
+        return exr::decode_image(bytes, limits, maximum_retained_bytes, rendition);
+    }
     let raw = match format {
-        ImageFormat::Jxl => unreachable!("JXL is handled directly by super::jxl"),
+        ImageFormat::Jxl | ImageFormat::OpenExr => {
+            unreachable!("JXL and OpenEXR are handled before generic raw decoding")
+        }
         ImageFormat::Jpeg => jpeg::decode(bytes, limits, maximum_retained_bytes)?,
         ImageFormat::Png => png::decode(bytes, limits, maximum_retained_bytes)?,
         ImageFormat::WebP => webp::decode(bytes, limits, maximum_retained_bytes)?,
         ImageFormat::Tiff => tiff::decode(bytes, limits, maximum_retained_bytes)?,
         ImageFormat::Qoi => qoi::decode(bytes, limits, maximum_retained_bytes)?,
-        ImageFormat::OpenExr => exr::decode(bytes, limits, maximum_retained_bytes)?,
         ImageFormat::RadianceHdr => hdr::decode(bytes, limits, maximum_retained_bytes)?,
         ImageFormat::Avif => avif::decode(bytes, limits, maximum_retained_bytes)?,
         #[cfg(feature = "heic")]

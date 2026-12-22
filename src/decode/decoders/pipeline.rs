@@ -7,10 +7,12 @@
 //! normalized so `1.0` equals 203 nits reference white). Animation frames
 //! always stay RGBA16F.
 
+use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 
 use exif::{In, Tag};
+use half::prelude::{HalfBitsSliceExt, HalfFloatSliceExt};
 use moxcms::{
     CicpColorPrimaries, CicpProfile, ColorProfile, DataColorSpace, Layout, MatrixCoefficients,
     ProfileText, TransferCharacteristics, TransformF32Executor, TransformOptions,
@@ -1748,12 +1750,7 @@ fn convert_band_direct(
             processor.normalize(&mut rgb);
         }
         if preserve_premultiplied {
-            if alpha > 0.0 {
-                let straight = rgb.map(|value| sanitize_for_f16(value / alpha));
-                stats.add(&straight);
-            } else if rgb.iter().any(|&value| value > 0.0) {
-                stats.add(&rgb);
-            }
+            add_premultiplied_stats(stats, &rgb, alpha);
             preview.add_premultiplied(pos_in_band, &rgb, alpha);
             store_premultiplied(dst, &rgb, alpha)?;
         } else {
@@ -2483,13 +2480,932 @@ fn mat3_mul_vec3_f64(matrix: [[f64; 3]; 3], vec: [f64; 3]) -> [f64; 3] {
     matrix.map(|row| row[0] * vec[0] + row[1] * vec[1] + row[2] * vec[2])
 }
 
+/// Adds one pixel of a premultiplied linear source kept premultiplied
+/// (`convert_band_direct`'s `preserve_premultiplied`): the straight color
+/// when visible, emissive color when transparent.
+#[inline]
+fn add_premultiplied_stats(stats: &mut PixelStats, rgb: &[f32; 3], alpha: f32) {
+    if alpha > 0.0 {
+        let straight = rgb.map(|value| sanitize_for_f16(value / alpha));
+        stats.add(&straight);
+    } else if rgb.iter().any(|&value| value > 0.0) {
+        stats.add(rgb);
+    }
+}
+
+/// `a.mul_add(b, c)`, bit for bit, without the libm call that `f32::mul_add`
+/// becomes where the target has no hardware FMA instruction.
+///
+/// INVARIANT: the f64 product of two f32 values is exact (24 + 24 significant
+/// bits), so the f64 sum is the fused value rounded once. Rounding that to f32
+/// rounds the exact value correctly unless it landed on an f32 halfway point
+/// or lies outside the normal f32 range, which take the real fused
+/// multiply-add (`fused_mul_add_matches_mul_add_bit_for_bit`).
+#[inline]
+fn fused_mul_add(a: f32, b: f32, c: f32) -> f32 {
+    #[cfg(any(target_feature = "fma", target_arch = "aarch64"))]
+    {
+        a.mul_add(b, c)
+    }
+    #[cfg(not(any(target_feature = "fma", target_arch = "aarch64")))]
+    {
+        const F32_HALFWAY_BITS: u64 = 0x1000_0000;
+        const F32_DROPPED_BITS: u64 = 0x1FFF_FFFF;
+        let wide = f64::from(a) * f64::from(b) + f64::from(c);
+        let magnitude = wide.abs();
+        let normal = magnitude >= f64::from(f32::MIN_POSITIVE) && magnitude <= f64::from(f32::MAX);
+        if (normal && wide.to_bits() & F32_DROPPED_BITS != F32_HALFWAY_BITS) || wide == 0.0 {
+            #[expect(clippy::cast_possible_truncation)] // Rounding to f32 is the point.
+            let rounded = wide as f32;
+            rounded
+        } else {
+            a.mul_add(b, c)
+        }
+    }
+}
+
 #[inline]
 fn mat3_mul_vec3_f32(matrix: &[[f32; 3]; 3], vec: [f32; 3]) -> [f32; 3] {
     [
-        matrix[0][0].mul_add(vec[0], matrix[0][1].mul_add(vec[1], matrix[0][2] * vec[2])),
-        matrix[1][0].mul_add(vec[0], matrix[1][1].mul_add(vec[1], matrix[1][2] * vec[2])),
-        matrix[2][0].mul_add(vec[0], matrix[2][1].mul_add(vec[1], matrix[2][2] * vec[2])),
+        fused_mul_add(
+            matrix[0][0],
+            vec[0],
+            fused_mul_add(matrix[0][1], vec[1], matrix[0][2] * vec[2]),
+        ),
+        fused_mul_add(
+            matrix[1][0],
+            vec[0],
+            fused_mul_add(matrix[1][1], vec[1], matrix[1][2] * vec[2]),
+        ),
+        fused_mul_add(
+            matrix[2][0],
+            vec[0],
+            fused_mul_add(matrix[2][1], vec[1], matrix[2][2] * vec[2]),
+        ),
     ]
+}
+
+const HALF_BATCH_PIXELS: usize = 256;
+
+/// Precomputed sanitized `f16 -> f32` lookup tables for every 16-bit bit
+/// pattern, matching `sanitize_float` (color) and `finite_alpha` (alpha)
+/// bit for bit.
+struct HalfSanitizedTables {
+    color: Box<[f32; 65_536]>,
+    alpha: Box<[f32; 65_536]>,
+}
+
+fn half_sanitized_tables() -> &'static HalfSanitizedTables {
+    static TABLES: OnceLock<HalfSanitizedTables> = OnceLock::new();
+    TABLES.get_or_init(|| {
+        let color: Vec<f32> = (0..=u16::MAX)
+            .map(|bits| sanitize_float(half::f16::from_bits(bits).to_f32()))
+            .collect();
+        let alpha: Vec<f32> = (0..=u16::MAX)
+            .map(|bits| finite_alpha(half::f16::from_bits(bits).to_f32()))
+            .collect();
+        HalfSanitizedTables {
+            color: color
+                .into_boxed_slice()
+                .try_into()
+                .expect("65536 f16 color entries"),
+            alpha: alpha
+                .into_boxed_slice()
+                .try_into()
+                .expect("65536 f16 alpha entries"),
+        }
+    })
+}
+
+/// Byte offsets of the HALF display channels within one decompressed scanline.
+#[derive(Clone, Copy)]
+pub(super) struct LinearHalfLineOffsets {
+    pub(super) color: [usize; 3],
+    pub(super) alpha: Option<usize>,
+    pub(super) is_gray: bool,
+}
+
+/// Direct linear-HALF finalization plan that writes canonical RGB(A)16F
+/// samples, straight-alpha coarse preview, and exact statistics straight from
+/// HALF scanlines without an intermediate `Vec<f32>`.
+pub(super) struct LinearHalfPlan {
+    width: u32,
+    height: u32,
+    opaque: bool,
+    stored_channels: usize,
+    matrix: Option<[[f32; 3]; 3]>,
+    scale: f32,
+    downsample: u32,
+    coarse_width: u32,
+    coarse_height: u32,
+    color_encoding: SourceColorEncoding,
+    linear_unit: LinearUnit,
+    intensity_target: SourceIntensityTarget,
+}
+
+impl LinearHalfPlan {
+    pub(super) fn resolve(
+        raw: &RawImage<'_>,
+        color_channels: usize,
+        is_gray: bool,
+    ) -> Result<Self, DecodeError> {
+        let ResolvedColor {
+            processor,
+            color_encoding,
+            source_dynamic_range,
+        } = ColorProcessor::resolve(raw, color_channels, is_gray, None)?;
+        let ColorTransformKind::Direct {
+            transfer: TransferSpec::Linear,
+            matrix,
+            narrow_range: false,
+            naive_cmyk: false,
+        } = processor.kind
+        else {
+            return Err(profile_error(
+                "direct HALF finalization requires linear enumerated color",
+            ));
+        };
+        if source_dynamic_range != SourceDynamicRange::Linear
+            || processor.hlg_gamma.is_some()
+            || !processor.sanitize_non_finite
+        {
+            return Err(profile_error(
+                "direct HALF finalization requires sanitized linear color",
+            ));
+        }
+        let downsample = coarse_downsample(raw.width, raw.height);
+        let coarse_width = raw.width.div_ceil(downsample);
+        let coarse_height = raw.height.div_ceil(downsample);
+        let linear_unit = raw.linear_unit.unwrap_or(LinearUnit {
+            nits: HDR_REFERENCE_WHITE_NITS,
+            assumed: true,
+        });
+        Ok(Self {
+            width: raw.width,
+            height: raw.height,
+            opaque: raw.alpha == AlphaMode::Opaque,
+            stored_channels: raw.alpha.stored_channels(),
+            matrix,
+            scale: processor.scale,
+            downsample,
+            coarse_width,
+            coarse_height,
+            color_encoding,
+            linear_unit,
+            intensity_target: raw.intensity_target,
+        })
+    }
+
+    /// Finalizes HALF scanlines in parallel across `rayon` bands directly from
+    /// validated scanline slices (e.g. uncompressed `OpenEXR` rows in place).
+    pub(super) fn finalize_rows_parallel<'a, F>(
+        self,
+        offsets: LinearHalfLineOffsets,
+        decode_sample: fn([u8; 2]) -> u16,
+        row_slice: F,
+        maximum_retained_bytes: Option<u64>,
+    ) -> DecodeResult
+    where
+        F: Fn(usize) -> &'a [u8] + Sync,
+    {
+        let width_usize = usize_from_u32(self.width);
+        let sample_count = checked_pixel_count(self.width, self.height)?
+            .checked_mul(self.stored_channels)
+            .ok_or(DecodeError::SizeOverflow)?;
+        let mut samples = allocate_vec::<u16>(sample_count, true)?;
+        let mut preview = allocate_vec::<CoarsePixel>(
+            checked_pixel_count(self.coarse_width, self.coarse_height)?,
+            false,
+        )?;
+        let coarse_rows_per_worker = usize_from_u32(self.coarse_height)
+            .div_ceil(conversion_workers(self.width, self.height));
+        let rows_per_worker = coarse_rows_per_worker
+            .checked_mul(usize_from_u32(self.downsample))
+            .ok_or(DecodeError::SizeOverflow)?;
+        let row_samples = width_usize
+            .checked_mul(self.stored_channels)
+            .ok_or(DecodeError::SizeOverflow)?;
+        let band_samples = rows_per_worker
+            .checked_mul(row_samples)
+            .ok_or(DecodeError::SizeOverflow)?;
+        let coarse_band = coarse_rows_per_worker * usize_from_u32(self.coarse_width);
+        let tables = half_sanitized_tables();
+        let downsample_usize = usize_from_u32(self.downsample);
+
+        let stats = samples
+            .par_chunks_mut(band_samples)
+            .zip(preview.par_chunks_mut(coarse_band))
+            .enumerate()
+            .map(
+                |(band, (band_dst, band_preview))| -> Result<PixelStats, DecodeError> {
+                    let start_row = band * rows_per_worker;
+                    let rows = band_dst.len() / row_samples;
+                    let mut band_preview =
+                        BandPreview::new(band_preview, self.width, self.downsample, self.opaque)?;
+                    let mut stats = PixelStats::EMPTY;
+                    for (local_y, dst_row) in band_dst.chunks_exact_mut(row_samples).enumerate() {
+                        let line = row_slice(start_row + local_y);
+                        if downsample_usize == 1 {
+                            let preview_row = &mut band_preview.preview
+                                [local_y * width_usize..(local_y + 1) * width_usize];
+                            convert_half_line(
+                                line,
+                                dst_row,
+                                width_usize,
+                                offsets,
+                                decode_sample,
+                                self.matrix.as_ref(),
+                                self.scale,
+                                self.opaque,
+                                tables,
+                                &mut stats,
+                                |x, rgb, alpha| {
+                                    preview_row[x] = coarse_pixel_unit(rgb, alpha, self.opaque);
+                                },
+                            );
+                        } else {
+                            let target_coarse_y = local_y / downsample_usize;
+                            if target_coarse_y != band_preview.coarse_y {
+                                band_preview.finish_row(downsample_usize);
+                            }
+                            let sums = &mut band_preview.sums;
+                            let mut cx = 0_usize;
+                            let mut step = 0_usize;
+                            convert_half_line(
+                                line,
+                                dst_row,
+                                width_usize,
+                                offsets,
+                                decode_sample,
+                                self.matrix.as_ref(),
+                                self.scale,
+                                self.opaque,
+                                tables,
+                                &mut stats,
+                                |_x, rgb, alpha| {
+                                    accumulate_coarse_pixel(&mut sums[cx], rgb, alpha, self.opaque);
+                                    step += 1;
+                                    if step == downsample_usize {
+                                        step = 0;
+                                        cx += 1;
+                                    }
+                                },
+                            );
+                        }
+                    }
+                    band_preview.finish(rows);
+                    Ok(stats)
+                },
+            )
+            .try_reduce(|| PixelStats::EMPTY, |left, right| Ok(left.merge(&right)))?;
+
+        self.into_decoded_image(samples, preview, &stats, maximum_retained_bytes)
+    }
+
+    pub(super) fn start_block_sink(
+        self,
+        offsets: LinearHalfLineOffsets,
+        decode_sample: fn([u8; 2]) -> u16,
+        extra_used_bytes: u64,
+        limits: DecodeLimits,
+    ) -> Result<LinearHalfBlockSink, DecodeError> {
+        let retained = estimated_memory_cost_bytes(self.width, self.height, self.stored_channels)?;
+        let scratch = estimated_conversion_scratch_bytes(self.width, self.height)?;
+        let base_used_bytes = retained
+            .checked_add(scratch)
+            .and_then(|total| total.checked_add(extra_used_bytes))
+            .ok_or(DecodeError::SizeOverflow)?;
+        let memory_limit = u64_from_usize(limits.memory_ceiling_bytes);
+        if base_used_bytes > memory_limit {
+            return Err(DecodeError::OutputMemoryLimit {
+                required: base_used_bytes,
+                limit: memory_limit,
+            });
+        }
+        let partial_budget = memory_limit.saturating_sub(base_used_bytes);
+        let sample_count = checked_pixel_count(self.width, self.height)?
+            .checked_mul(self.stored_channels)
+            .ok_or(DecodeError::SizeOverflow)?;
+        let samples = allocate_vec::<u16>(sample_count, true)?;
+        let preview = allocate_vec::<CoarsePixel>(
+            checked_pixel_count(self.coarse_width, self.coarse_height)?,
+            false,
+        )?;
+        let seen_rows = allocate_vec::<bool>(usize_from_u32(self.height), false)?;
+        let aligned_sums = if self.downsample > 1 {
+            allocate_vec::<[f64; 4]>(usize_from_u32(self.coarse_width), false)?
+        } else {
+            Vec::new()
+        };
+        Ok(LinearHalfBlockSink {
+            plan: self,
+            offsets,
+            decode_sample,
+            samples,
+            preview,
+            stats: PixelStats::EMPTY,
+            seen_rows,
+            seen_count: 0,
+            aligned_sums,
+            partial_coarse: BTreeMap::new(),
+            partial_bytes: 0,
+            partial_budget,
+            base_used_bytes,
+            memory_limit,
+            recycled_sums: None,
+        })
+    }
+
+    fn into_decoded_image(
+        self,
+        samples: Vec<u16>,
+        preview: Vec<CoarsePixel>,
+        stats: &PixelStats,
+        maximum_retained_bytes: Option<u64>,
+    ) -> DecodeResult {
+        let store = DecodedTileStore::new(
+            self.width,
+            self.height,
+            self.coarse_width,
+            self.coarse_height,
+            self.downsample,
+            preview,
+            samples,
+            self.stored_channels,
+        );
+        let (source_peak, hdr_source) = resolve_peak_and_hdr(
+            SourceDynamicRange::Linear,
+            self.intensity_target,
+            None,
+            stats.presentation_peak(),
+        );
+        let memory_cost_bytes = store.memory_cost_bytes();
+        validate_retained_bytes(u64_from_usize(memory_cost_bytes), maximum_retained_bytes)?;
+        #[expect(clippy::cast_possible_truncation)] // ToneMappingMetadata stores f32 nits.
+        let intensity_target_nits = self.intensity_target.nits() as f32;
+        let metadata = ImageMetadata {
+            color_encoding: self.color_encoding,
+            tone_mapping: ToneMappingMetadata {
+                intensity_target_nits,
+            },
+            exif: None,
+            xmp: None,
+        };
+        Ok(Arc::new(DecodedImage {
+            svg: None,
+            store: Arc::new(store),
+            width: self.width,
+            height: self.height,
+            source_dynamic_range: SourceDynamicRange::Linear,
+            source_peak,
+            histogram: stats.histogram,
+            intensity_target: self.intensity_target,
+            linear_unit: Some(self.linear_unit),
+            hdr_source,
+            gain_map: None,
+            metadata,
+            memory_cost_bytes,
+        }))
+    }
+}
+
+struct CoarseRowAccum {
+    sums: Vec<[f64; 4]>,
+    remaining_rows: usize,
+    total_rows: usize,
+}
+
+/// Receives decompressed HALF scanline blocks in arbitrary order and writes
+/// them straight into canonical RGB(A)16F storage, coarse preview, and stats.
+pub(super) struct LinearHalfBlockSink {
+    plan: LinearHalfPlan,
+    offsets: LinearHalfLineOffsets,
+    decode_sample: fn([u8; 2]) -> u16,
+    samples: Vec<u16>,
+    preview: Vec<CoarsePixel>,
+    stats: PixelStats,
+    seen_rows: Vec<bool>,
+    seen_count: usize,
+    aligned_sums: Vec<[f64; 4]>,
+    partial_coarse: BTreeMap<usize, CoarseRowAccum>,
+    partial_bytes: u64,
+    partial_budget: u64,
+    base_used_bytes: u64,
+    memory_limit: u64,
+    recycled_sums: Option<Vec<[f64; 4]>>,
+}
+
+impl LinearHalfBlockSink {
+    pub(super) fn push_block(
+        &mut self,
+        top: usize,
+        lines: usize,
+        block_data: &[u8],
+        line_bytes: usize,
+    ) -> Result<(), DecodeError> {
+        let height = usize_from_u32(self.plan.height);
+        if lines == 0
+            || top.checked_add(lines).is_none_or(|bottom| bottom > height)
+            || lines.checked_mul(line_bytes) != Some(block_data.len())
+        {
+            return Err(DecodeError::Decoder(Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "OpenEXR block lies outside its layer or has the wrong size",
+            ))));
+        }
+        for seen in &mut self.seen_rows[top..top + lines] {
+            if *seen {
+                return Err(DecodeError::Decoder(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "OpenEXR contains duplicate scanline blocks",
+                ))));
+            }
+            *seen = true;
+        }
+        self.seen_count += lines;
+
+        let tables = half_sanitized_tables();
+        let downsample = usize_from_u32(self.plan.downsample);
+
+        if downsample == 1 {
+            self.push_unit_block(top, lines, block_data, line_bytes, tables);
+            return Ok(());
+        }
+
+        // Split into optional leading partial coarse row, interior complete
+        // coarse rows (parallelized across rayon), and optional trailing
+        // partial coarse row.
+        let bottom = top + lines;
+        let mid_top = top.div_ceil(downsample) * downsample;
+        let mid_end = if bottom == height {
+            bottom
+        } else {
+            (bottom / downsample) * downsample
+        };
+        if mid_top >= mid_end {
+            return self.push_unaligned_block(top, block_data, line_bytes);
+        }
+        if mid_top > top {
+            let lead_lines = mid_top - top;
+            self.push_unaligned_block(top, &block_data[..lead_lines * line_bytes], line_bytes)?;
+        }
+        let mid_offset = (mid_top - top) * line_bytes;
+        let mid_lines = mid_end - mid_top;
+        self.push_aligned_block(
+            mid_top,
+            mid_lines,
+            &block_data[mid_offset..mid_offset + mid_lines * line_bytes],
+            line_bytes,
+        )?;
+        if bottom > mid_end {
+            let tail_offset = (mid_end - top) * line_bytes;
+            self.push_unaligned_block(mid_end, &block_data[tail_offset..], line_bytes)?;
+        }
+        Ok(())
+    }
+
+    fn push_unit_block(
+        &mut self,
+        top: usize,
+        lines: usize,
+        block_data: &[u8],
+        line_bytes: usize,
+        tables: &HalfSanitizedTables,
+    ) {
+        let width = usize_from_u32(self.plan.width);
+        let row_samples = width * self.plan.stored_channels;
+        let opaque = self.plan.opaque;
+        let dst_slice = &mut self.samples[top * row_samples..(top + lines) * row_samples];
+        let preview_slice = &mut self.preview[top * width..(top + lines) * width];
+        let matrix = self.plan.matrix.as_ref();
+        let scale = self.plan.scale;
+        let offsets = self.offsets;
+        let decode_sample = self.decode_sample;
+        if lines >= 2 && lines.saturating_mul(width) >= CHUNK_PIXELS / 4 {
+            let block_stats = dst_slice
+                .par_chunks_mut(row_samples)
+                .zip(preview_slice.par_chunks_mut(width))
+                .zip(block_data.par_chunks_exact(line_bytes))
+                .map(|((dst_row, preview_row), line)| {
+                    let mut row_stats = PixelStats::EMPTY;
+                    convert_half_line(
+                        line,
+                        dst_row,
+                        width,
+                        offsets,
+                        decode_sample,
+                        matrix,
+                        scale,
+                        opaque,
+                        tables,
+                        &mut row_stats,
+                        |x, rgb, alpha| {
+                            preview_row[x] = coarse_pixel_unit(rgb, alpha, opaque);
+                        },
+                    );
+                    row_stats
+                })
+                .reduce(|| PixelStats::EMPTY, |left, right| left.merge(&right));
+            self.stats = std::mem::replace(&mut self.stats, PixelStats::EMPTY).merge(&block_stats);
+        } else {
+            for ((dst_row, preview_row), line) in dst_slice
+                .chunks_exact_mut(row_samples)
+                .zip(preview_slice.chunks_exact_mut(width))
+                .zip(block_data.chunks_exact(line_bytes))
+            {
+                convert_half_line(
+                    line,
+                    dst_row,
+                    width,
+                    offsets,
+                    decode_sample,
+                    matrix,
+                    scale,
+                    opaque,
+                    tables,
+                    &mut self.stats,
+                    |x, rgb, alpha| {
+                        preview_row[x] = coarse_pixel_unit(rgb, alpha, opaque);
+                    },
+                );
+            }
+        }
+    }
+
+    fn push_aligned_block(
+        &mut self,
+        top: usize,
+        lines: usize,
+        block_data: &[u8],
+        line_bytes: usize,
+    ) -> Result<(), DecodeError> {
+        let tables = half_sanitized_tables();
+        let width = usize_from_u32(self.plan.width);
+        let row_samples = width * self.plan.stored_channels;
+        let downsample = usize_from_u32(self.plan.downsample);
+        let coarse_width = usize_from_u32(self.plan.coarse_width);
+        let opaque = self.plan.opaque;
+        let coarse_groups = lines.div_ceil(downsample);
+        let dst_slice = &mut self.samples[top * row_samples..(top + lines) * row_samples];
+        let first_cy = top / downsample;
+        let preview_slice =
+            &mut self.preview[first_cy * coarse_width..(first_cy + coarse_groups) * coarse_width];
+        let matrix = self.plan.matrix.as_ref();
+        let scale = self.plan.scale;
+        let offsets = self.offsets;
+        let decode_sample = self.decode_sample;
+        let workers = conversion_workers(self.plan.width, self.plan.height).min(coarse_groups);
+        if workers > 1 && lines.saturating_mul(width) >= CHUNK_PIXELS / 4 {
+            let groups_per_worker = coarse_groups.div_ceil(workers);
+            let rows_per_worker = groups_per_worker * downsample;
+            let block_stats = dst_slice
+                .par_chunks_mut(rows_per_worker * row_samples)
+                .zip(preview_slice.par_chunks_mut(groups_per_worker * coarse_width))
+                .zip(block_data.par_chunks(rows_per_worker * line_bytes))
+                .map(
+                    |((band_dst, band_preview), band_data)| -> Result<PixelStats, DecodeError> {
+                        let mut sums = allocate_vec::<[f64; 4]>(coarse_width, false)?;
+                        let mut band_stats = PixelStats::EMPTY;
+                        convert_aligned_coarse_band(
+                            band_data,
+                            band_dst,
+                            band_preview,
+                            &mut sums,
+                            line_bytes,
+                            width,
+                            row_samples,
+                            downsample,
+                            coarse_width,
+                            offsets,
+                            decode_sample,
+                            matrix,
+                            scale,
+                            opaque,
+                            tables,
+                            &mut band_stats,
+                        );
+                        Ok(band_stats)
+                    },
+                )
+                .try_reduce(|| PixelStats::EMPTY, |left, right| Ok(left.merge(&right)))?;
+            self.stats = std::mem::replace(&mut self.stats, PixelStats::EMPTY).merge(&block_stats);
+            return Ok(());
+        }
+        convert_aligned_coarse_band(
+            block_data,
+            dst_slice,
+            preview_slice,
+            &mut self.aligned_sums,
+            line_bytes,
+            width,
+            row_samples,
+            downsample,
+            coarse_width,
+            offsets,
+            decode_sample,
+            matrix,
+            scale,
+            opaque,
+            tables,
+            &mut self.stats,
+        );
+        Ok(())
+    }
+
+    fn push_unaligned_block(
+        &mut self,
+        top: usize,
+        block_data: &[u8],
+        line_bytes: usize,
+    ) -> Result<(), DecodeError> {
+        let tables = half_sanitized_tables();
+        let width = usize_from_u32(self.plan.width);
+        let height = usize_from_u32(self.plan.height);
+        let row_samples = width * self.plan.stored_channels;
+        let downsample = usize_from_u32(self.plan.downsample);
+        let coarse_width = usize_from_u32(self.plan.coarse_width);
+        let opaque = self.plan.opaque;
+        let coarse_row_bytes = u64_from_usize(coarse_width)
+            .checked_mul(u64_from_usize(size_of::<[f64; 4]>()))
+            .ok_or(DecodeError::SizeOverflow)?;
+        for (dy, line) in block_data.chunks_exact(line_bytes).enumerate() {
+            let y = top + dy;
+            let cy = y / downsample;
+            if !self.partial_coarse.contains_key(&cy) {
+                let next_bytes = self
+                    .partial_bytes
+                    .checked_add(coarse_row_bytes)
+                    .ok_or(DecodeError::SizeOverflow)?;
+                if next_bytes > self.partial_budget {
+                    return Err(DecodeError::OutputMemoryLimit {
+                        required: self.base_used_bytes.saturating_add(next_bytes),
+                        limit: self.memory_limit,
+                    });
+                }
+                let sums = if let Some(mut reused) = self.recycled_sums.take() {
+                    reused.fill([0.0; 4]);
+                    reused
+                } else {
+                    allocate_vec::<[f64; 4]>(coarse_width, false)?
+                };
+                let total_rows = (height - cy * downsample).min(downsample);
+                self.partial_bytes = next_bytes;
+                self.partial_coarse.insert(
+                    cy,
+                    CoarseRowAccum {
+                        sums,
+                        remaining_rows: total_rows,
+                        total_rows,
+                    },
+                );
+            }
+            let Some(accum) = self.partial_coarse.get_mut(&cy) else {
+                continue;
+            };
+            let dst_row = &mut self.samples[y * row_samples..(y + 1) * row_samples];
+            let sums = &mut accum.sums;
+            let mut cx = 0_usize;
+            let mut step = 0_usize;
+            convert_half_line(
+                line,
+                dst_row,
+                width,
+                self.offsets,
+                self.decode_sample,
+                self.plan.matrix.as_ref(),
+                self.plan.scale,
+                opaque,
+                tables,
+                &mut self.stats,
+                |_x, rgb, alpha| {
+                    accumulate_coarse_pixel(&mut sums[cx], rgb, alpha, opaque);
+                    step += 1;
+                    if step == downsample {
+                        step = 0;
+                        cx += 1;
+                    }
+                },
+            );
+            accum.remaining_rows -= 1;
+            if accum.remaining_rows == 0
+                && let Some(done) = self.partial_coarse.remove(&cy)
+            {
+                self.partial_bytes = self.partial_bytes.saturating_sub(coarse_row_bytes);
+                finish_preview_row(
+                    &done.sums,
+                    &mut self.preview[cy * coarse_width..(cy + 1) * coarse_width],
+                    width,
+                    downsample,
+                    done.total_rows,
+                    opaque,
+                );
+                if self.recycled_sums.is_none() {
+                    self.recycled_sums = Some(done.sums);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish(self, maximum_retained_bytes: Option<u64>) -> DecodeResult {
+        let height = usize_from_u32(self.plan.height);
+        if self.seen_count != height || !self.partial_coarse.is_empty() {
+            return Err(DecodeError::Decoder(Box::new(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "OpenEXR file is missing scanline blocks",
+            ))));
+        }
+        self.plan.into_decoded_image(
+            self.samples,
+            self.preview,
+            &self.stats,
+            maximum_retained_bytes,
+        )
+    }
+}
+
+#[expect(clippy::too_many_arguments)]
+fn convert_aligned_coarse_band(
+    band_data: &[u8],
+    band_dst: &mut [u16],
+    band_preview: &mut [CoarsePixel],
+    sums: &mut [[f64; 4]],
+    line_bytes: usize,
+    width: usize,
+    row_samples: usize,
+    downsample: usize,
+    coarse_width: usize,
+    offsets: LinearHalfLineOffsets,
+    decode_sample: fn([u8; 2]) -> u16,
+    matrix: Option<&[[f32; 3]; 3]>,
+    scale: f32,
+    opaque: bool,
+    tables: &HalfSanitizedTables,
+    stats: &mut PixelStats,
+) {
+    let band_lines = band_dst.len() / row_samples;
+    let mut dy = 0_usize;
+    let mut local_cy = 0_usize;
+    while dy < band_lines {
+        let group_rows = (band_lines - dy).min(downsample);
+        sums.fill([0.0; 4]);
+        for row_offset in 0..group_rows {
+            let row = dy + row_offset;
+            let line = &band_data[row * line_bytes..][..line_bytes];
+            let dst_row = &mut band_dst[row * row_samples..(row + 1) * row_samples];
+            let mut cx = 0_usize;
+            let mut step = 0_usize;
+            convert_half_line(
+                line,
+                dst_row,
+                width,
+                offsets,
+                decode_sample,
+                matrix,
+                scale,
+                opaque,
+                tables,
+                stats,
+                |_x, rgb, alpha| {
+                    accumulate_coarse_pixel(&mut sums[cx], rgb, alpha, opaque);
+                    step += 1;
+                    if step == downsample {
+                        step = 0;
+                        cx += 1;
+                    }
+                },
+            );
+        }
+        finish_preview_row(
+            sums,
+            &mut band_preview[local_cy * coarse_width..(local_cy + 1) * coarse_width],
+            width,
+            downsample,
+            group_rows,
+            opaque,
+        );
+        dy += group_rows;
+        local_cy += 1;
+    }
+}
+
+#[inline]
+fn coarse_pixel_unit(rgb: &[f32; 3], alpha: f32, opaque: bool) -> CoarsePixel {
+    if opaque {
+        [rgb[0], rgb[1], rgb[2], 1.0]
+    } else if alpha > 0.0 {
+        [
+            sanitize_float(rgb[0] / alpha),
+            sanitize_float(rgb[1] / alpha),
+            sanitize_float(rgb[2] / alpha),
+            alpha,
+        ]
+    } else {
+        [0.0; 4]
+    }
+}
+
+#[inline]
+fn accumulate_coarse_pixel(sum: &mut [f64; 4], rgb: &[f32; 3], alpha: f32, opaque: bool) {
+    if opaque {
+        sum[0] += f64::from(rgb[0]);
+        sum[1] += f64::from(rgb[1]);
+        sum[2] += f64::from(rgb[2]);
+        sum[3] += 1.0;
+    } else if alpha > 0.0 {
+        sum[0] += f64::from(rgb[0]);
+        sum[1] += f64::from(rgb[1]);
+        sum[2] += f64::from(rgb[2]);
+        sum[3] += f64::from(alpha);
+    }
+}
+
+#[inline]
+#[expect(clippy::too_many_arguments)]
+fn convert_half_line<P>(
+    line: &[u8],
+    dst_row: &mut [u16],
+    width: usize,
+    offsets: LinearHalfLineOffsets,
+    decode_sample: fn([u8; 2]) -> u16,
+    matrix: Option<&[[f32; 3]; 3]>,
+    scale: f32,
+    opaque: bool,
+    tables: &HalfSanitizedTables,
+    stats: &mut PixelStats,
+    mut on_pixel: P,
+) where
+    P: FnMut(usize, &[f32; 3], f32),
+{
+    let color_table = &tables.color;
+    let alpha_table = &tables.alpha;
+    let channel_bytes = width * 2;
+    let r_pairs = line[offsets.color[0]..offsets.color[0] + channel_bytes]
+        .as_chunks::<2>()
+        .0;
+    let g_pairs = line[offsets.color[1]..offsets.color[1] + channel_bytes]
+        .as_chunks::<2>()
+        .0;
+    let b_pairs = line[offsets.color[2]..offsets.color[2] + channel_bytes]
+        .as_chunks::<2>()
+        .0;
+    let a_pairs = offsets
+        .alpha
+        .map(|offset| line[offset..offset + channel_bytes].as_chunks::<2>().0);
+    let stored_channels = if opaque { 3 } else { 4 };
+    let mut f32_batch = [0.0_f32; HALF_BATCH_PIXELS * 4];
+
+    for (chunk_idx, dst_chunk) in dst_row
+        .chunks_mut(HALF_BATCH_PIXELS * stored_channels)
+        .enumerate()
+    {
+        let base_x = chunk_idx * HALF_BATCH_PIXELS;
+        let batch_pixels = dst_chunk.len() / stored_channels;
+        let batch_floats = &mut f32_batch[..batch_pixels * stored_channels];
+        for i in 0..batch_pixels {
+            let x = base_x + i;
+            let mut rgb = if offsets.is_gray {
+                let y = color_table[usize::from(decode_sample(r_pairs[x]))];
+                [y, y, y]
+            } else {
+                [
+                    color_table[usize::from(decode_sample(r_pairs[x]))],
+                    color_table[usize::from(decode_sample(g_pairs[x]))],
+                    color_table[usize::from(decode_sample(b_pairs[x]))],
+                ]
+            };
+            let alpha = a_pairs.map_or(1.0, |pairs| {
+                alpha_table[usize::from(decode_sample(pairs[x]))]
+            });
+            if let Some(matrix) = matrix {
+                rgb = mat3_mul_vec3_f32(matrix, rgb);
+            }
+            rgb = [
+                sanitize_for_f16(rgb[0] * scale),
+                sanitize_for_f16(rgb[1] * scale),
+                sanitize_for_f16(rgb[2] * scale),
+            ];
+            if opaque || alpha.to_bits() == 1.0_f32.to_bits() {
+                stats.add(&rgb);
+            } else {
+                add_premultiplied_stats(stats, &rgb, alpha);
+            }
+            on_pixel(x, &rgb, alpha);
+            let out_base = i * stored_channels;
+            batch_floats[out_base] = rgb[0];
+            batch_floats[out_base + 1] = rgb[1];
+            batch_floats[out_base + 2] = rgb[2];
+            if !opaque {
+                batch_floats[out_base + 3] = alpha;
+            }
+        }
+        // INVARIANT: every value in `batch_floats` passed through
+        // `sanitize_for_f16` ([-MAX_FINITE_F16, MAX_FINITE_F16]) or
+        // `finite_alpha` ([0.0, 1.0]), so conversion to f16 is always finite.
+        dst_chunk
+            .reinterpret_cast_mut::<half::f16>()
+            .convert_from_f32_slice(batch_floats);
+    }
 }
 
 /// Borrowed interleaved pixel view for zero-copy per-frame animation conversion.
@@ -3134,4 +4050,53 @@ fn animation_converter_filters_pq_glints_before_downscaling() {
     assert_eq!(peak, HDR_REFERENCE_WHITE_NITS);
     let red = half::f16::from_le_bytes([bytes[0], bytes[1]]).to_f32();
     assert!((red - 1.0 / HDR_REFERENCE_WHITE_NITS).abs() < 0.00001);
+}
+
+#[test]
+fn fused_mul_add_matches_mul_add_bit_for_bit() {
+    let halfway = f32::from_bits(0x3F80_0001);
+    for (a, b, c) in [
+        (1.0, 1.0, f32::EPSILON / 2.0),
+        (halfway, halfway, -1.0),
+        (1.0e-30, 1.0e-10, 0.0),
+        (f32::MAX, 2.0, -f32::MAX),
+        (f32::NAN, 1.0, 0.0),
+        (-0.0, 0.0, -0.0),
+    ] {
+        assert_eq!(fused_mul_add(a, b, c).to_bits(), a.mul_add(b, c).to_bits());
+    }
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut next_f32 = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        #[expect(clippy::cast_possible_truncation)]
+        f32::from_bits(state as u32)
+    };
+    for _ in 0..200_000 {
+        let (a, b, c) = (next_f32(), next_f32(), next_f32());
+        let expected = a.mul_add(b, c);
+        let actual = fused_mul_add(a, b, c);
+        if expected.is_nan() {
+            assert!(actual.is_nan());
+        } else {
+            assert_eq!(actual.to_bits(), expected.to_bits());
+        }
+    }
+}
+
+#[test]
+fn half_sanitized_tables_match_scalar_functions_exhaustively() {
+    let tables = half_sanitized_tables();
+    for bits in 0..=u16::MAX {
+        let value = half::f16::from_bits(bits).to_f32();
+        assert_eq!(
+            tables.color[usize::from(bits)].to_bits(),
+            sanitize_float(value).to_bits()
+        );
+        assert_eq!(
+            tables.alpha[usize::from(bits)].to_bits(),
+            finite_alpha(value).to_bits()
+        );
+    }
 }
