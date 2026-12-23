@@ -1,0 +1,19 @@
+schema = 1
+
+[app]
+id = "io.github.constantinemagnus.candela.zenith"
+name = "Candela"
+version = "0.2.0"
+summary = "HDR/SDR image viewer"
+
+[runtime]
+world = "desktop-with-workers"
+worker_memory_mib = 384
+
+[integration]
+command = "candela-zenith"
+categories = ["Graphics", "Viewer"]
+
+[capabilities]
+profile = "scoped"
+clipboard = false
