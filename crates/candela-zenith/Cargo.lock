@@ -4040,6 +4040,7 @@ dependencies = [
 [[package]]
 name = "zenith-egui"
 version = "0.1.0"
+source = "git+https://github.com/constantinemagnus/zenith?tag=v0.1.0-alpha#82c57afdaa6c7302c30c90446cc1e7d58b9c2716"
 dependencies = [
  "egui",
  "egui-wgpu",
@@ -4052,6 +4053,7 @@ dependencies = [
 [[package]]
 name = "zenith-sdk"
 version = "0.1.0"
+source = "git+https://github.com/constantinemagnus/zenith?tag=v0.1.0-alpha#82c57afdaa6c7302c30c90446cc1e7d58b9c2716"
 dependencies = [
  "wit-bindgen",
 ]
@@ -4059,6 +4061,7 @@ dependencies = [
 [[package]]
 name = "zenith-wgpu"
 version = "0.1.0"
+source = "git+https://github.com/constantinemagnus/zenith?tag=v0.1.0-alpha#82c57afdaa6c7302c30c90446cc1e7d58b9c2716"
 dependencies = [
  "wgpu",
  "zenith-sdk",

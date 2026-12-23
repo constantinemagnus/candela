@@ -14,9 +14,9 @@ crate-type = ["cdylib"]
 
 [dependencies]
 xl-view = { path = "../..", default-features = false }
-zenith-sdk = { path = "../../../zenith/guest/zenith-sdk" }
-zenith-egui = { path = "../../../zenith/guest/zenith-egui" }
-zenith-wgpu = { path = "../../../zenith/guest/zenith-wgpu", features = ["web"] }
+zenith-sdk = { git = "https://github.com/constantinemagnus/zenith", tag = "v0.1.0-alpha" }
+zenith-egui = { git = "https://github.com/constantinemagnus/zenith", tag = "v0.1.0-alpha" }
+zenith-wgpu = { git = "https://github.com/constantinemagnus/zenith", tag = "v0.1.0-alpha", features = ["web"] }
 wgpu = { version = "30.0.2", default-features = false, features = ["custom", "wgsl", "fragile-send-sync-non-atomic-wasm"] }
 
 [profile.release]
