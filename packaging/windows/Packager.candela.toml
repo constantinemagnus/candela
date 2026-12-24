@@ -48,5 +48,10 @@ resources = [
 ]
 
 [nsis]
+# cargo-packager's default template with the changes marked "Candela:".
+template = "installer.nsi"
 installer-icon = "../../assets/icons/candela.ico"
+# Both are 24-bit uncompressed BMPs rendered from assets/icons/candela.png.
+sidebar-image = "nsis-sidebar.bmp"
+header-image = "nsis-header.bmp"
 installer-mode = "currentUser"
