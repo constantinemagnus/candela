@@ -17,8 +17,7 @@ use super::{DecodeError, DecodeLimits, DecodeResult, ImageKey, Rendition};
 
 pub use animation::{
     AnimationFrame, AnimationInfo, AnimationStream, LEGACY_FALLBACK_DELAY, LoopPolicy,
-    MIN_FRAME_DELAY, can_path_animate, clamp_apng_delay, clamp_gif_delay_cs, clamp_jxl_delay_ms,
-    clamp_webp_delay_ms,
+    MIN_FRAME_DELAY, clamp_apng_delay, clamp_gif_delay_cs, clamp_jxl_delay_ms, clamp_webp_delay_ms,
 };
 
 pub use svg::{SvgSource, SvgViewportRenderError};

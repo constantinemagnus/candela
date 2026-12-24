@@ -5,7 +5,6 @@
 //! workspace and outputs tightly packed premultiplied linear-light BT.2020
 //! RGBA16F pixels (`8` bytes/pixel) ready for direct in-place GPU upload.
 
-use std::ffi::OsStr;
 use std::fs;
 use std::path::Path;
 use std::time::Duration;
@@ -107,47 +106,6 @@ impl AnimationFrame {
     pub fn memory_bytes(&self) -> usize {
         self.pixels.len()
     }
-}
-
-/// Fast path check so non-animatable formats (JPEG, EXR, TIFF, BMP, SVG, etc.)
-/// incur zero extra disk I/O after static decode.
-#[must_use]
-pub fn can_path_animate(path: &Path) -> bool {
-    let Some(ext) = path.extension().and_then(OsStr::to_str) else {
-        // Extensionless files may still be animated; inspect magic bytes.
-        return true;
-    };
-    if ext.eq_ignore_ascii_case("gif")
-        || ext.eq_ignore_ascii_case("png")
-        || ext.eq_ignore_ascii_case("webp")
-        || ext.eq_ignore_ascii_case("jxl")
-        || ext.eq_ignore_ascii_case("avif")
-        || ext.eq_ignore_ascii_case("avis")
-    {
-        return true;
-    }
-    // Known non-animatable formats skip animation probing completely.
-    let known_static = ext.eq_ignore_ascii_case("jpg")
-        || ext.eq_ignore_ascii_case("jpeg")
-        || ext.eq_ignore_ascii_case("tif")
-        || ext.eq_ignore_ascii_case("tiff")
-        || ext.eq_ignore_ascii_case("qoi")
-        || ext.eq_ignore_ascii_case("exr")
-        || ext.eq_ignore_ascii_case("hdr")
-        || ext.eq_ignore_ascii_case("heic")
-        || ext.eq_ignore_ascii_case("heif")
-        || ext.eq_ignore_ascii_case("jxr")
-        || ext.eq_ignore_ascii_case("wdp")
-        || ext.eq_ignore_ascii_case("bmp")
-        || ext.eq_ignore_ascii_case("ico")
-        || ext.eq_ignore_ascii_case("svg")
-        || ext.eq_ignore_ascii_case("svgz")
-        || ext.eq_ignore_ascii_case("ppm")
-        || ext.eq_ignore_ascii_case("pgm")
-        || ext.eq_ignore_ascii_case("pbm")
-        || ext.eq_ignore_ascii_case("pam")
-        || ext.eq_ignore_ascii_case("pfm");
-    !known_static
 }
 
 /// Clamps GIF frame delay (in centiseconds): `<= 1` (`<= 10 ms`) becomes `100 ms`.

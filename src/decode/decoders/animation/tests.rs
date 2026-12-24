@@ -1,5 +1,4 @@
 use std::io::Write;
-use std::path::Path;
 use std::time::Duration;
 
 use flate2::Compression;
@@ -8,8 +7,8 @@ use gif::{DisposalMethod, Encoder as GifEncoder, Frame as GifFrame, Repeat};
 use image_webp::{ColorType as WebpColorType, WebPEncoder};
 
 use super::{
-    AnimationStream, LEGACY_FALLBACK_DELAY, LoopPolicy, MIN_FRAME_DELAY, can_path_animate,
-    clamp_apng_delay, clamp_gif_delay_cs, clamp_jxl_delay_ms, clamp_webp_delay_ms,
+    AnimationStream, LEGACY_FALLBACK_DELAY, LoopPolicy, MIN_FRAME_DELAY, clamp_apng_delay,
+    clamp_gif_delay_cs, clamp_jxl_delay_ms, clamp_webp_delay_ms,
 };
 use crate::color::{
     HDR_REFERENCE_WHITE_NITS, PQ_PEAK_NITS, hlg_inverse_oetf, hlg_system_gamma, pq_eotf,
@@ -86,33 +85,6 @@ fn delay_clamping_rules_match_per_format_contracts() {
     assert_eq!(clamp_jxl_delay_ms(f64::NAN), MIN_FRAME_DELAY);
     assert_eq!(clamp_jxl_delay_ms(4.0), MIN_FRAME_DELAY);
     assert_eq!(clamp_jxl_delay_ms(40.0), Duration::from_millis(40));
-}
-
-#[test]
-fn can_path_animate_skips_known_static_formats_without_io() {
-    for static_name in [
-        "photo.jpg",
-        "photo.JPEG",
-        "render.exr",
-        "scan.tiff",
-        "icon.bmp",
-        "vector.svg",
-        "hdr.hdr",
-        "qoi.qoi",
-    ] {
-        assert!(!can_path_animate(Path::new(static_name)), "{static_name}");
-    }
-    for anim_name in [
-        "a.gif",
-        "a.PNG",
-        "a.webp",
-        "a.jxl",
-        "clip.avif",
-        "clip.AVIS",
-        "extensionless",
-    ] {
-        assert!(can_path_animate(Path::new(anim_name)), "{anim_name}");
-    }
 }
 
 struct GifTestFrame {
@@ -1179,7 +1151,6 @@ fn misnamed_animated_gif_with_jpg_extension_is_marked_animatable_and_opens() {
         assert!(!isolated.iter().any(|(cached, _)| cached == &key));
         cache.retain(|(cached, _)| cached != &key);
     }
-    assert!(!can_path_animate(&path));
     assert!(can_image_animate(&key, &path));
     let mut stream = AnimationStream::open_for_key(&key, limits)
         .unwrap()
