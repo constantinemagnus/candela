@@ -3,6 +3,7 @@
 //! (`urn:com:apple:photo:2020:aux:hdrgainmap`).
 
 use std::io;
+use std::sync::OnceLock;
 
 use libheif_rs::{
     AuxiliaryImagesFilter, Chroma, ColorPrimaries, ColorProfileNCLX, ColorSpace, DecodingOptions,
@@ -29,13 +30,20 @@ use crate::units::{u64_from_usize, usize_from_u32};
 const APPLE_HDR_GAIN_MAP_URN: &str = "urn:com:apple:photo:2020:aux:hdrgainmap";
 const MAX_METADATA_BLOCKS: usize = 1_024;
 
+/// The process's one `libheif` instance. Dropping the last instance unloads
+/// the codec plugins, and the next one searches the plugin folders again.
+fn lib_heif() -> &'static LibHeif {
+    static LIB_HEIF: OnceLock<LibHeif> = OnceLock::new();
+    LIB_HEIF.get_or_init(LibHeif::new)
+}
+
 #[expect(clippy::too_many_lines)] // Top-level orchestration of primary decode, metadata, and gain map.
 pub(super) fn decode(
     bytes: &[u8],
     limits: DecodeLimits,
     maximum_retained_bytes: Option<u64>,
 ) -> Result<RawImage<'_>, DecodeError> {
-    let lib_heif = LibHeif::new();
+    let lib_heif = lib_heif();
     let max_pixels = u64_from_usize(limits.memory_ceiling_bytes) / 4;
     let ctx = open_heif_context(bytes, limits.memory_ceiling_bytes, Some(max_pixels))
         .map_err(heif_err)?;
@@ -70,7 +78,7 @@ pub(super) fn decode(
     // Decode in `ColorSpace::Undefined` so `libheif` keeps native YCbCr/RGB/Monochrome
     // planes without silently converting PQ/HLG HDR inputs to sRGB.
     // `libheif` applies `irot`/`imir`/`clap` by default (`ignore_transformations == false`).
-    let image = decode_native(&lib_heif, &handle)?;
+    let image = decode_native(lib_heif, &handle)?;
     let dec_w = image.width();
     let dec_h = image.height();
     let (plane_w, plane_h, channels, max_bpc) = decoded_output_spec(&image)?;
@@ -190,7 +198,7 @@ fn decode_iso_gain_map(
     id: u32,
     budget: usize,
 ) -> Result<GainMapPixels, GainMapSkipReason> {
-    let lib = LibHeif::new();
+    let lib = lib_heif();
     let max_pixels = u64_from_usize(budget);
     let ctx = open_heif_context(bytes, budget, Some(max_pixels))
         .map_err(|_| GainMapSkipReason::Malformed)?;
@@ -208,7 +216,7 @@ fn decode_iso_gain_map(
     };
     check_size(handle.width(), handle.height(), 6)?;
     check_ispe_budget(handle.ispe_width(), handle.ispe_height(), 6, budget)?;
-    let image = decode_native(&lib, &handle).map_err(|_| GainMapSkipReason::Malformed)?;
+    let image = decode_native(lib, &handle).map_err(|_| GainMapSkipReason::Malformed)?;
     let (plane_w, plane_h, channels, max_bpc) =
         decoded_output_spec(&image).map_err(|_| GainMapSkipReason::Malformed)?;
     let bps = if max_bpc > 8 { 2_usize } else { 1_usize };
@@ -286,7 +294,7 @@ fn decode_apple_gain_map_pixels(
     align_orientation: Orientation,
     budget: usize,
 ) -> Result<GainMapPixels, GainMapSkipReason> {
-    let lib_heif = LibHeif::new();
+    let lib_heif = lib_heif();
     let max_pixels = u64_from_usize(budget);
     let ctx = open_heif_context(file_bytes, budget, Some(max_pixels))
         .map_err(|_| GainMapSkipReason::Malformed)?;
