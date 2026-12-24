@@ -26,9 +26,9 @@ use crate::color::{
 };
 use crate::decode::{
     CANONICAL_BYTES_PER_PIXEL, CanonicalPixel, CoarsePixel, DecodeError, DecodeLimits,
-    DecodeResult, DecodedImage, DecodedTileStore, HISTOGRAM_BINS, HISTOGRAM_BINS_PER_STOP,
-    HISTOGRAM_REFERENCE_WHITE_BIN, Histogram, ImageMetadata, LinearUnit, MAX_FINITE_F16, Rendition,
-    SourceColorEncoding, ToneMappingMetadata,
+    DecodeResult, DecodedImage, DecodedPreview, DecodedTileStore, GainMapStatus, HISTOGRAM_BINS,
+    HISTOGRAM_BINS_PER_STOP, HISTOGRAM_REFERENCE_WHITE_BIN, Histogram, ImageMetadata, LinearUnit,
+    MAX_FINITE_F16, Rendition, SourceColorEncoding, ToneMappingMetadata,
 };
 use crate::metadata::{ExifMetadata, XmpMetadata, normalize_text};
 use crate::units::{mib_to_bytes, mib_to_usize_bytes, u64_from_usize, usize_from_u32};
@@ -269,6 +269,15 @@ impl PixelData {
             Self::U8 { channels, .. } | Self::U16 { channels, .. } | Self::F32 { channels, .. } => {
                 *channels
             }
+        }
+    }
+
+    fn byte_len(&self) -> usize {
+        match self {
+            Self::PlanarRgb16(planes) => planes.byte_len(),
+            Self::U8 { samples, .. } => samples.len(),
+            Self::U16 { samples, .. } => size_of_val(samples.as_slice()),
+            Self::F32 { samples, .. } => size_of_val(samples.as_slice()),
         }
     }
 
@@ -815,6 +824,64 @@ pub(super) fn validate_dimensions(width: u32, height: u32) -> Result<(), DecodeE
     }
 }
 
+/// What a decode produces, which decides the memory it is checked for.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum DecodeTarget {
+    /// The whole image. A prefetched one must fit `maximum_retained_bytes`.
+    Image { maximum_retained_bytes: Option<u64> },
+    /// Only the coarse preview, which [`finalize_preview`] makes.
+    Preview,
+}
+
+impl DecodeTarget {
+    /// Checks the memory for an oriented image before its decoder allocates it.
+    /// `decoded_bytes` is the size of the pixels in [`RawImage`], and
+    /// `codec_bytes` of what is only needed to decode them.
+    ///
+    /// INVARIANT: only previews charge `codec_bytes`. The check for a whole
+    /// image includes the canonical store, which is allocated after the codec is
+    /// done and leaves it room. Without that store, a decoder must name every
+    /// buffer that grows with the image (`previews_charge_codec_buffers`).
+    pub(super) fn validate_memory(
+        self,
+        width: u32,
+        height: u32,
+        stored_channels: usize,
+        decoded_bytes: u64,
+        codec_bytes: u64,
+        limits: DecodeLimits,
+    ) -> Result<(), DecodeError> {
+        match self {
+            Self::Image {
+                maximum_retained_bytes,
+            } => validate_image_memory(
+                width,
+                height,
+                stored_channels,
+                decoded_bytes,
+                limits,
+                maximum_retained_bytes,
+            ),
+            Self::Preview => {
+                validate_dimensions(width, height)?;
+                let conversion = estimated_preview_bytes(width, height, stored_channels)?;
+                let required = decoded_bytes
+                    .checked_add(codec_bytes.max(conversion))
+                    .ok_or(DecodeError::SizeOverflow)?;
+                validate_ceiling(required, limits)
+            }
+        }
+    }
+}
+
+fn validate_ceiling(required: u64, limits: DecodeLimits) -> Result<(), DecodeError> {
+    let limit = u64_from_usize(limits.memory_ceiling_bytes);
+    if required > limit {
+        return Err(DecodeError::OutputMemoryLimit { required, limit });
+    }
+    Ok(())
+}
+
 /// Validates that the decoded intermediate buffer (if any), canonical storage
 /// of `stored_channels` (see [`AlphaMode::stored_channels`]), coarse preview,
 /// and conversion scratch fit within `limits` and `maximum_retained_bytes`.
@@ -833,13 +900,7 @@ pub(super) fn validate_image_memory(
         .checked_add(scratch)
         .and_then(|bytes| bytes.checked_add(extra_decode_bytes))
         .ok_or(DecodeError::SizeOverflow)?;
-    let limit = u64_from_usize(limits.memory_ceiling_bytes);
-    if required_with_scratch > limit {
-        return Err(DecodeError::OutputMemoryLimit {
-            required: required_with_scratch,
-            limit,
-        });
-    }
+    validate_ceiling(required_with_scratch, limits)?;
     validate_retained_bytes(retained, maximum_retained_bytes)
 }
 
@@ -877,9 +938,73 @@ pub(super) fn allocate_vec<T: Default>(
     Ok(buffer)
 }
 
+/// How to convert the pixels of a [`RawImage`].
+struct Conversion {
+    processor: ColorProcessor,
+    color_encoding: SourceColorEncoding,
+    source_dynamic_range: SourceDynamicRange,
+    color_channels: usize,
+    gain_map: Option<PreparedGainMap>,
+    gain_map_status: Option<GainMapStatus>,
+}
+
+impl Conversion {
+    /// Checks the pixels, decodes the gain map if `rendition` needs it, and
+    /// resolves the color profile.
+    fn prepare(
+        raw: &mut RawImage<'_>,
+        gain_map_budget: usize,
+        limits: DecodeLimits,
+        rendition: &dyn Fn() -> Rendition,
+    ) -> Result<Self, DecodeError> {
+        let (color_channels, is_gray) = validate_raw_pixels(raw)?;
+
+        let base_dynamic_range = match &raw.color {
+            ColorSpec::Enumerated { transfer, .. } => transfer.dynamic_range(),
+            ColorSpec::XyzLinear { .. } => SourceDynamicRange::Linear,
+            ColorSpec::Icc(_) | ColorSpec::CicpFallback { .. } => SourceDynamicRange::Sdr,
+        };
+        let gain_map_candidate = raw.gain_map.take();
+        let (gain_map, gain_map_status) = gain_map::prepare(
+            gain_map_candidate,
+            &raw.color,
+            base_dynamic_range,
+            is_gray || raw.is_cmyk,
+            gain_map_budget,
+            limits,
+            rendition,
+        );
+
+        let cms_target = gain_map
+            .as_ref()
+            .and_then(|gm| gm.space.cms_target_profile.as_ref());
+        let ResolvedColor {
+            processor,
+            color_encoding,
+            source_dynamic_range,
+        } = ColorProcessor::resolve(raw, color_channels, is_gray, cms_target)?;
+
+        if raw.alpha == AlphaMode::Associated
+            && matches!(
+                source_dynamic_range,
+                SourceDynamicRange::Pq | SourceDynamicRange::Hlg
+            )
+        {
+            return Err(DecodeError::UnsupportedAssociatedAlphaEncoding);
+        }
+        Ok(Self {
+            processor,
+            color_encoding,
+            source_dynamic_range,
+            color_channels,
+            gain_map,
+            gain_map_status,
+        })
+    }
+}
+
 /// Converts a format-neutral [`RawImage`] into XL-View's canonical
 /// [`DecodedImage`].
-#[expect(clippy::too_many_lines)] // Keeps every memory check beside the allocations it guards.
 pub(super) fn finalize(
     mut raw: RawImage<'_>,
     limits: DecodeLimits,
@@ -908,41 +1033,14 @@ pub(super) fn finalize(
         usize::try_from(u64_from_usize(limits.memory_ceiling_bytes).saturating_sub(image_bytes))
             .unwrap_or(usize::MAX);
 
-    let (color_channels, is_gray) = validate_raw_pixels(&raw)?;
-
-    let base_dynamic_range = match &raw.color {
-        ColorSpec::Enumerated { transfer, .. } => transfer.dynamic_range(),
-        ColorSpec::XyzLinear { .. } => SourceDynamicRange::Linear,
-        ColorSpec::Icc(_) | ColorSpec::CicpFallback { .. } => SourceDynamicRange::Sdr,
-    };
-    let gain_map_candidate = raw.gain_map.take();
-    let (prepared_gain_map, gain_map_status) = gain_map::prepare(
-        gain_map_candidate,
-        &raw.color,
-        base_dynamic_range,
-        is_gray || raw.is_cmyk,
-        gain_map_budget,
-        limits,
-        rendition,
-    );
-
-    let cms_target = prepared_gain_map
-        .as_ref()
-        .and_then(|gm| gm.space.cms_target_profile.as_ref());
-    let ResolvedColor {
+    let Conversion {
         processor,
         color_encoding,
         source_dynamic_range,
-    } = ColorProcessor::resolve(&raw, color_channels, is_gray, cms_target)?;
-
-    if raw.alpha == AlphaMode::Associated
-        && matches!(
-            source_dynamic_range,
-            SourceDynamicRange::Pq | SourceDynamicRange::Hlg
-        )
-    {
-        return Err(DecodeError::UnsupportedAssociatedAlphaEncoding);
-    }
+        color_channels,
+        gain_map,
+        gain_map_status,
+    } = Conversion::prepare(&mut raw, gain_map_budget, limits, rendition)?;
 
     let linear_unit = if source_dynamic_range == SourceDynamicRange::Linear {
         Some(raw.linear_unit.unwrap_or(LinearUnit {
@@ -959,13 +1057,13 @@ pub(super) fn finalize(
         out_h,
         &processor,
         color_channels,
-        prepared_gain_map.as_ref(),
+        gain_map.as_ref(),
     )?;
 
     let (source_peak, hdr_source) = resolve_peak_and_hdr(
         source_dynamic_range,
         raw.intensity_target,
-        prepared_gain_map.as_ref(),
+        gain_map.as_ref(),
         stats.presentation_peak(),
     );
 
@@ -1001,6 +1099,39 @@ pub(super) fn finalize(
         metadata,
         memory_cost_bytes,
     }))
+}
+
+/// Makes only the coarse preview of the SDR rendition, bit for bit the one that
+/// [`finalize`] makes, without ever holding the canonical image.
+pub(super) fn finalize_preview(
+    mut raw: RawImage<'_>,
+    limits: DecodeLimits,
+) -> Result<DecodedPreview, DecodeError> {
+    let (out_w, out_h) = raw.orientation.oriented_dimensions(raw.width, raw.height);
+    validate_dimensions(out_w, out_h)?;
+    let tree_bytes = raw.svg.as_ref().map_or(0, |svg| svg.retained_bytes());
+    let required = estimated_preview_bytes(out_w, out_h, raw.alpha.stored_channels())?
+        .saturating_add(u64_from_usize(raw.pixels.byte_len()))
+        .saturating_add(u64_from_usize(tree_bytes));
+    validate_ceiling(required, limits)?;
+    let gain_map_budget =
+        usize::try_from(u64_from_usize(limits.memory_ceiling_bytes).saturating_sub(required))
+            .unwrap_or(usize::MAX);
+    let conversion = Conversion::prepare(&mut raw, gain_map_budget, limits, &|| Rendition::Sdr)?;
+
+    let (width, height, pixels, stats) = convert_preview(&raw, out_w, out_h, &conversion)?;
+    let (source_peak, _) = resolve_peak_and_hdr(
+        conversion.source_dynamic_range,
+        raw.intensity_target,
+        conversion.gain_map.as_ref(),
+        stats.presentation_peak(),
+    );
+    Ok(DecodedPreview {
+        width,
+        height,
+        pixels,
+        source_peak,
+    })
 }
 
 fn validate_raw_pixels(raw: &RawImage<'_>) -> Result<(usize, bool), DecodeError> {
@@ -1547,6 +1678,78 @@ fn convert_and_orient(
         ),
         stats,
     ))
+}
+
+/// [`convert_and_orient`] without the canonical image: each worker converts its
+/// rows in strips into one small buffer and keeps only their preview. A strip
+/// holds whole preview rows, so each preview pixel sums the same pixels in the
+/// same order.
+fn convert_preview(
+    raw: &RawImage<'_>,
+    out_w: u32,
+    out_h: u32,
+    conversion: &Conversion,
+) -> Result<(u32, u32, Vec<CoarsePixel>, PixelStats), DecodeError> {
+    let downsample = coarse_downsample(out_w, out_h);
+    let coarse_width = out_w.div_ceil(downsample);
+    let coarse_height = out_h.div_ceil(downsample);
+    let mut preview =
+        allocate_vec::<CoarsePixel>(checked_pixel_count(coarse_width, coarse_height)?, false)?;
+    let coarse_rows_per_worker =
+        usize_from_u32(coarse_height).div_ceil(conversion_workers(out_w, out_h));
+    let coarse_rows_per_strip = preview_strip_coarse_rows(out_w, downsample);
+    let coarse_row = usize_from_u32(coarse_width);
+    let row_samples = usize_from_u32(out_w) * raw.alpha.stored_channels();
+    let table = if conversion.gain_map.is_none() {
+        integer_transfer_table(raw, &conversion.processor)?
+    } else {
+        None
+    };
+
+    let stats = preview
+        .par_chunks_mut(coarse_rows_per_worker * coarse_row)
+        .enumerate()
+        .map(|(band, band_preview)| {
+            let mut strip = Vec::new();
+            let mut stats = PixelStats::EMPTY;
+            for (index, strip_preview) in band_preview
+                .chunks_mut(coarse_rows_per_strip * coarse_row)
+                .enumerate()
+            {
+                let start_row = (band * coarse_rows_per_worker + index * coarse_rows_per_strip)
+                    * usize_from_u32(downsample);
+                let rows = (strip_preview.len() / coarse_row * usize_from_u32(downsample))
+                    .min(usize_from_u32(out_h) - start_row);
+                // The first strip of a band is its largest.
+                if strip.is_empty() {
+                    strip = allocate_vec::<u16>(rows * row_samples, false)?;
+                }
+                let strip_stats = convert_band(
+                    raw,
+                    &mut strip[..rows * row_samples],
+                    strip_preview,
+                    start_row,
+                    out_w,
+                    out_h,
+                    downsample,
+                    &conversion.processor,
+                    conversion.color_channels,
+                    conversion.gain_map.as_ref(),
+                    table.as_deref(),
+                )?;
+                stats = stats.merge(&strip_stats);
+            }
+            Ok::<_, DecodeError>(stats)
+        })
+        .try_reduce(|| PixelStats::EMPTY, |left, right| Ok(left.merge(&right)))?;
+    Ok((coarse_width, coarse_height, preview, stats))
+}
+
+/// Preview rows that a worker converts at a time: about [`CHUNK_PIXELS`], but
+/// at least one row.
+fn preview_strip_coarse_rows(width: u32, downsample: u32) -> usize {
+    let coarse_row_pixels = usize_from_u32(width).saturating_mul(usize_from_u32(downsample));
+    (CHUNK_PIXELS / coarse_row_pixels).max(1)
 }
 
 struct BandGeometry {
@@ -2423,6 +2626,31 @@ fn estimated_conversion_scratch_bytes(width: u32, height: u32) -> Result<u64, De
         (pixels * CONVERSION_FLOATS_PER_PIXEL * size_of::<f32>() + row)
             * conversion_workers(width, height),
     ))
+}
+
+/// Size of a coarse preview, its conversion scratch, and one strip per worker
+/// of [`convert_preview`].
+fn estimated_preview_bytes(
+    width: u32,
+    height: u32,
+    stored_channels: usize,
+) -> Result<u64, DecodeError> {
+    let downsample = coarse_downsample(width, height);
+    let preview = u64::from(width.div_ceil(downsample))
+        * u64::from(height.div_ceil(downsample))
+        * u64_from_usize(size_of::<CoarsePixel>());
+    let strip_rows = u64_from_usize(preview_strip_coarse_rows(width, downsample))
+        .saturating_mul(u64::from(downsample))
+        .min(u64::from(height));
+    let strips = (u64::from(width) * strip_rows)
+        .checked_mul(u64_from_usize(
+            stored_channels * size_of::<u16>() * conversion_workers(width, height),
+        ))
+        .ok_or(DecodeError::SizeOverflow)?;
+    estimated_conversion_scratch_bytes(width, height)?
+        .checked_add(preview)
+        .and_then(|bytes| bytes.checked_add(strips))
+        .ok_or(DecodeError::SizeOverflow)
 }
 
 fn near_pair(left: [f64; 2], right: [f64; 2], tolerance: f64) -> bool {

@@ -3,10 +3,11 @@ use std::io::Cursor;
 use moxcms::ColorProfile;
 use png::{BitDepth, ColorType as PngColorType, Encoder as PngEncoder};
 
+use super::pipeline::{DecodeTarget, finalize_preview};
 use super::{
     FILE_READ_CHUNK_BYTES, ImageFormat, decode_file, decode_file_preview,
-    decode_file_with_rendition, decode_memory, decode_memory_with_rendition, detect_format,
-    open_file, read_exact_or_eof, read_remaining_bounded,
+    decode_file_with_rendition, decode_memory, decode_memory_with_rendition, decode_raw,
+    detect_format, open_file, read_exact_or_eof, read_remaining_bounded,
 };
 use crate::color::{HDR_REFERENCE_WHITE_NITS, PQ_PEAK_NITS, SourceDynamicRange, pq_oetf};
 use crate::decode::{
@@ -5794,10 +5795,13 @@ fn p3b_heic_preflight_security_limits_and_depth_budgeting() {
     let tight = DecodeLimits {
         memory_ceiling_bytes: 2 * 1024 * 1024,
     };
-    let err = super::heic::check_heic_preflight(16, 16, 4096, 4096, 4, 3, tight, None)
+    let whole = DecodeTarget::Image {
+        maximum_retained_bytes: None,
+    };
+    let err = super::heic::check_heic_preflight(16, 16, 4096, 4096, 4, 3, tight, whole)
         .expect_err("oversized ispe coded dimensions must be rejected");
     assert!(matches!(err, DecodeError::OutputMemoryLimit { .. }));
-    assert!(super::heic::check_heic_preflight(16, 16, 16, 16, 4, 3, tight, None).is_ok());
+    assert!(super::heic::check_heic_preflight(16, 16, 16, 16, 4, 3, tight, whole).is_ok());
 
     // M3: `SecurityLimits` caps `max_color_profile_size`, `max_memory_block_size`,
     // `max_total_memory`, and `max_image_size_pixels` without setting 0 (unlimited).
@@ -6078,5 +6082,264 @@ fn previews_of_jxl_files_match_their_sdr_image() {
         let full = decode_file_with_rendition(&path, limits(), Rendition::Sdr).expect(name);
         let preview = decode_file_preview(&path, limits(), (80, 56)).expect(name);
         assert_same_preview(&preview, &full, name);
+    }
+}
+
+fn decode_preview(bytes: &[u8], limits: DecodeLimits) -> Result<DecodedPreview, DecodeError> {
+    let format = detect_format(bytes, None).expect("known format");
+    decode_raw(format, bytes.into(), limits, DecodeTarget::Preview, |raw| {
+        finalize_preview(raw, limits)
+    })
+}
+
+/// The pixels fill several strips per worker, and rows end inside the last
+/// SIMD vector of a color transform.
+#[test]
+#[expect(clippy::too_many_lines)] // One raw image per conversion path.
+fn previews_match_the_full_conversion_bit_for_bit() {
+    use super::gain_map::{
+        GainMapCandidate, GainMapEquation, GainMapMetadata, GainMapPixels, IsoChannel,
+    };
+    use super::pipeline::{AlphaMode, ColorSpec, Orientation, PixelData, RawImage, finalize};
+
+    type MakeRaw<'a> = &'a dyn Fn() -> RawImage<'static>;
+    const LONG: u32 = 4_201;
+    const SHORT: u32 = 151;
+    let count = LONG as usize * SHORT as usize;
+    let codes = |channels: usize| {
+        (0..count * channels).map(|i| u16::try_from(i * 7_919 % 65_521).expect("16-bit code"))
+    };
+    let u8_samples = |channels| PixelData::U8 {
+        samples: codes(channels).map(|v| v.to_le_bytes()[0]).collect(),
+        channels,
+    };
+    let u16_samples = |channels| PixelData::U16 {
+        samples: codes(channels).collect(),
+        channels,
+    };
+    let f32_samples = |channels| PixelData::F32 {
+        samples: codes(channels).map(|v| f32::from(v) / 30_000.0).collect(),
+        channels,
+    };
+    let raw = |pixels, alpha, color| RawImage {
+        svg: None,
+        width: LONG,
+        height: SHORT,
+        pixels,
+        alpha,
+        is_cmyk: false,
+        orientation: Orientation::Identity,
+        color,
+        intensity_target: crate::color::SourceIntensityTarget::new(1_000.0).expect("valid nits"),
+        linear_unit: None,
+        exif: None,
+        xmp: None,
+        sanitize_non_finite: false,
+        clamp_to_nominal_range: true,
+        gain_map: None,
+    };
+    let opaque = AlphaMode::Opaque;
+    let icc = || {
+        ColorSpec::Icc(
+            ColorProfile::new_display_p3()
+                .encode()
+                .expect("encode P3 ICC"),
+        )
+    };
+    let pq = || ColorSpec::from_cicp(9, 16, 0, true).expect("PQ");
+    let linear = || ColorSpec::linear_primaries(super::pipeline::Primaries::BT2020);
+    let rotated = |mut raw: RawImage<'static>, orientation| {
+        (raw.width, raw.height) = (SHORT, LONG);
+        raw.orientation = orientation;
+        raw
+    };
+    let gain_map_from_hdr_base = || RawImage {
+        gain_map: Some(GainMapCandidate::Deferred {
+            metadata: GainMapMetadata {
+                use_base_color_space: true,
+                equation: GainMapEquation::Iso21496 {
+                    channels: [IsoChannel::validated(0.0, 2.0, 1.0, 0.0, 0.0).expect("chan"); 3],
+                    base_headroom: 2.0,
+                    alternate_headroom: 0.0,
+                },
+                alternate_color: None,
+            },
+            decode: Box::new(|_, _| GainMapPixels::from_u8(2, 2, 1, &[0, 80, 160, 255])),
+        }),
+        ..raw(f32_samples(3), opaque, linear())
+    };
+    let cases: [(&str, MakeRaw<'_>); 11] = [
+        ("opaque 8-bit", &|| {
+            raw(u8_samples(3), opaque, ColorSpec::srgb())
+        }),
+        ("opaque 16-bit", &|| {
+            raw(u16_samples(3), opaque, ColorSpec::srgb())
+        }),
+        ("straight alpha", &|| {
+            raw(u8_samples(4), AlphaMode::Straight, ColorSpec::srgb())
+        }),
+        ("associated linear alpha", &|| {
+            raw(f32_samples(4), AlphaMode::Associated, linear())
+        }),
+        ("ICC", &|| raw(u8_samples(3), opaque, icc())),
+        ("ICC with alpha", &|| {
+            raw(u8_samples(4), AlphaMode::Straight, icc())
+        }),
+        ("CMYK", &|| RawImage {
+            is_cmyk: true,
+            ..raw(u8_samples(4), opaque, ColorSpec::srgb())
+        }),
+        ("gray", &|| raw(u8_samples(1), opaque, ColorSpec::srgb())),
+        ("PQ", &|| raw(u16_samples(3), opaque, pq())),
+        ("rotated ICC", &|| {
+            rotated(raw(u8_samples(3), opaque, icc()), Orientation::Rotate90)
+        }),
+        ("gain map on an HDR base", &gain_map_from_hdr_base),
+    ];
+    let limits = DecodeLimits::from_memory_ceiling_mib(256);
+    for (name, make) in cases {
+        let full = finalize(make(), limits, None, &|| Rendition::Sdr).expect(name);
+        assert_eq!(full.store.coarse_downsample(), 2, "{name}");
+        let preview = finalize_preview(make(), limits).expect(name);
+        assert_same_preview(&preview, &full, name);
+        let above_white = full.source_peak.nits() > f64::from(HDR_REFERENCE_WHITE_NITS);
+        assert_eq!(
+            above_white,
+            ["PQ", "associated linear alpha"].contains(&name),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn previews_of_decoded_files_match_their_sdr_image() {
+    let samples: Vec<u8> = (0..=250).cycle().take(64 * 48 * 8).collect();
+    let png = |color, depth, channels: usize| {
+        encode_png(64, 48, color, depth, &samples[..64 * 48 * channels], &[])
+    };
+    let mut avif = TestAvifBuilder::new(1);
+    let extent = avif.add_prop(box_ispe(4, 2));
+    let rotation = avif.add_prop(box_irot(1));
+    let alpha = avif.add_prop(box_auxc(super::isobmff::ALPHA_AUX_URN));
+    avif.add_item(
+        1,
+        *b"av01",
+        AV1_QUADRANTS_4X2.to_vec(),
+        vec![extent, rotation],
+    );
+    avif.add_item(
+        2,
+        *b"av01",
+        AV1_ALPHA_4X2_HALF.to_vec(),
+        vec![extent, alpha],
+    );
+    avif.add_iref(*b"auxl", 2, vec![1]);
+    let mut webp = Vec::new();
+    image_webp::WebPEncoder::new(&mut webp)
+        .encode(
+            &samples[..64 * 48 * 4],
+            64,
+            48,
+            image_webp::ColorType::Rgba8,
+        )
+        .expect("encode WebP");
+    let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="16"><circle cx="9" cy="9" r="7" fill="#c42"/></svg>"##;
+    let files = [
+        ("PNG", png(PngColorType::Rgb, BitDepth::Eight, 3)),
+        ("16-bit PNG", png(PngColorType::Rgba, BitDepth::Sixteen, 8)),
+        ("rotated AVIF with alpha", avif.build()),
+        ("WebP", webp),
+        ("SVG", svg.to_vec()),
+        #[cfg(feature = "heic")]
+        ("HEIC with a gain map", white_heic(13, 1, Vec::new(), true)),
+    ];
+    for (name, bytes) in files {
+        let full = decode_memory_with_rendition(&bytes, limits(), Rendition::Sdr).expect(name);
+        let preview = decode_preview(&bytes, limits()).expect(name);
+        assert_same_preview(&preview, &full, name);
+    }
+}
+
+const THUMBNAIL_CEILING_MIB: u64 = 512;
+
+/// An AVIF that declares `width` x `height`, but holds a 4x2 picture.
+fn avif_declaring(item_type: [u8; 4], width: u32, height: u32) -> Vec<u8> {
+    let mut avif = TestAvifBuilder::new(1);
+    let extent = avif.add_prop(box_ispe(width, height));
+    avif.add_item(1, item_type, AV1_QUADRANTS_4X2.to_vec(), vec![extent]);
+    avif.build()
+}
+
+#[test]
+fn a_50_megapixel_avif_fits_the_thumbnail_limit_only_as_a_preview() {
+    let limits = DecodeLimits::from_memory_ceiling_mib(THUMBNAIL_CEILING_MIB);
+    let too_large = |result: Result<(), DecodeError>| {
+        assert!(
+            matches!(result, Err(DecodeError::OutputMemoryLimit { .. })),
+            "{result:?}"
+        );
+    };
+    let avif = avif_declaring(*b"av01", 8_688, 5_792);
+    too_large(decode_memory(&avif, limits).map(drop));
+    decode_preview(&avif, limits).expect("the planes and the preview fit");
+
+    // A grid's first tile may need as much as its canvas.
+    let grid = avif_declaring(*b"grid", 8_688, 5_792);
+    too_large(decode_preview(&grid, limits).map(drop));
+    let oversized = avif_declaring(*b"av01", 12_000, 8_000);
+    too_large(decode_preview(&oversized, limits).map(drop));
+}
+
+/// Without the canonical store in the check, only the named buffers keep these
+/// headers from taking more than the limit.
+#[test]
+fn previews_charge_codec_buffers() {
+    let limits = DecodeLimits::from_memory_ceiling_mib(THUMBNAIL_CEILING_MIB);
+    let validate = |decoded, codec| {
+        DecodeTarget::Preview.validate_memory(8_688, 5_792, 3, decoded, codec, limits)
+    };
+    let half = crate::units::u64_from_usize(limits.memory_ceiling_bytes) / 2;
+    validate(half, 0).expect("the conversion fits beside the pixels");
+    validate(half, half).expect("the conversion starts after the codec is done");
+    assert!(matches!(
+        validate(half, half + 1),
+        Err(DecodeError::OutputMemoryLimit { required, .. }) if required == 2 * half + 1
+    ));
+
+    // 16-bit samples are held twice while their byte order changes.
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut header = [8_688_u32, 5_792].map(u32::to_be_bytes).concat();
+    header.extend([16, 2, 0, 0, 0]);
+    write_png_chunk(&mut png, *b"IHDR", &header);
+    write_png_chunk(&mut png, *b"IDAT", &[]);
+
+    // Lossless with alpha: 14 bits each for the size, then the alpha flag.
+    let bits = (8_688_u32 - 1) | ((5_792 - 1) << 14) | (1 << 28);
+    let mut webp = b"RIFF\x12\0\0\0WEBPVP8L\x05\0\0\0\x2f".to_vec();
+    webp.extend(bits.to_le_bytes());
+    webp.push(0);
+    for (name, bytes) in [("PNG", png), ("WebP", webp)] {
+        let result = decode_preview(&bytes, limits);
+        assert!(
+            matches!(result, Err(DecodeError::OutputMemoryLimit { .. })),
+            "{name}: {result:?}"
+        );
+    }
+    #[cfg(feature = "heic")]
+    {
+        let preflight = |bytes_per_pixel, target| {
+            super::heic::check_heic_preflight(
+                8_688,
+                5_792,
+                8_688,
+                5_792,
+                bytes_per_pixel,
+                3,
+                limits,
+                target,
+            )
+        };
+        preflight(4, DecodeTarget::Preview).expect("8-bit planes, held twice");
+        assert!(preflight(8, DecodeTarget::Preview).is_err());
     }
 }

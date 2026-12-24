@@ -22,8 +22,8 @@ use super::isobmff::{
     NclxColor, has_moov_box, strip_isobmff_exif_header,
 };
 use super::pipeline::{
-    AlphaMode, CHUNK_PIXELS, ColorSpec, Orientation, PixelData, Primaries, RawImage, allocate_vec,
-    checked_pixel_count, resolve_hdr_intensity_target, stored_channels, validate_image_memory,
+    AlphaMode, CHUNK_PIXELS, ColorSpec, DecodeTarget, Orientation, PixelData, Primaries, RawImage,
+    allocate_vec, checked_pixel_count, resolve_hdr_intensity_target, stored_channels,
 };
 use super::yuv::{
     AlphaPlane, PlaneRef, YuvFrame, YuvLayout, YuvMatrix, yuv_region, yuv_to_pixel_data,
@@ -42,20 +42,15 @@ pub(super) struct PrimaryAvifItems {
 pub(super) fn decode(
     bytes: &[u8],
     limits: DecodeLimits,
-    maximum_retained_bytes: Option<u64>,
+    target: DecodeTarget,
 ) -> Result<RawImage<'_>, DecodeError> {
     match AvifContainer::parse(bytes, limits) {
-        Ok(container) => decode_still_container(&container, bytes, limits, maximum_retained_bytes),
+        Ok(container) => decode_still_container(&container, bytes, limits, target),
         Err(still_err) => {
             if has_moov_box(bytes)
                 && let Some(mut sequence) = AvisSequence::parse(bytes, limits)?
             {
-                return decode_avis_first_frame(
-                    bytes,
-                    &mut sequence,
-                    limits,
-                    maximum_retained_bytes,
-                );
+                return decode_avis_first_frame(bytes, &mut sequence, limits, target);
             }
             Err(still_err)
         }
@@ -67,7 +62,7 @@ fn decode_still_container<'a>(
     container: &AvifContainer<'a>,
     bytes: &'a [u8],
     limits: DecodeLimits,
-    maximum_retained_bytes: Option<u64>,
+    target: DecodeTarget,
 ) -> Result<RawImage<'a>, DecodeError> {
     let primary = resolve_primary_and_tmap(container)?;
     // Preserve MIAF derivation semantics: input item `color_id`'s transforms
@@ -90,7 +85,7 @@ fn decode_still_container<'a>(
         orientation,
         alpha_link.is_some(),
         limits,
-        maximum_retained_bytes,
+        target,
     )?;
 
     let color_planes = decode_image_item(container, primary.color_id, limits)?;
@@ -108,17 +103,30 @@ fn decode_still_container<'a>(
         alpha_link.is_some(),
     )?;
     // An alpha item always makes the image non-opaque, see `decode_optional_alpha`.
-    validate_image_memory(
-        out_w,
-        out_h,
-        stored_channels(alpha_link.is_some()),
-        output_bytes,
-        limits,
-        maximum_retained_bytes,
-    )?;
+    let validate_memory = |plane_bytes| {
+        target.validate_memory(
+            out_w,
+            out_h,
+            stored_channels(alpha_link.is_some()),
+            output_bytes,
+            plane_bytes,
+            limits,
+        )
+    };
+    let color_bytes = u64_from_usize(color_planes.plane_bytes());
+    // Alpha planes should be monochrome, with at most 2 bytes per pixel.
+    let estimated_alpha_bytes = if alpha_link.is_some() {
+        u64::from(width) * u64::from(height) * 2
+    } else {
+        0
+    };
+    validate_memory(color_bytes.saturating_add(estimated_alpha_bytes))?;
 
     let (alpha_planes, alpha_mode, alpha_full_range) =
         decode_optional_alpha(container, alpha_link, width, height, limits)?;
+    if let Some(alpha) = &alpha_planes {
+        validate_memory(color_bytes.saturating_add(u64_from_usize(alpha.plane_bytes())))?;
+    }
 
     let (container_nclx, container_icc) = container.item_color_boxes(primary.color_id);
     let resolved_cicp = resolve_cicp(container_nclx, color_planes.bitstream_cicp);
@@ -193,7 +201,7 @@ fn decode_avis_first_frame<'a>(
     bytes: &'a [u8],
     sequence: &mut AvisSequence,
     limits: DecodeLimits,
-    maximum_retained_bytes: Option<u64>,
+    target: DecodeTarget,
 ) -> Result<RawImage<'a>, DecodeError> {
     let color_track = &sequence.color_track;
     let orientation = color_track.orientation;
@@ -208,14 +216,7 @@ fn decode_avis_first_frame<'a>(
             .and_then(|p| p.checked_mul(est_channels))
             .ok_or(DecodeError::SizeOverflow)?;
         // Before decoding, an alpha track is assumed to yield alpha planes.
-        validate_image_memory(
-            out_w,
-            out_h,
-            stored_channels(has_alpha),
-            extra,
-            limits,
-            maximum_retained_bytes,
-        )?;
+        target.validate_memory(out_w, out_h, stored_channels(has_alpha), extra, 0, limits)?;
     }
 
     let (color_planes, alpha_planes) =
@@ -246,13 +247,16 @@ fn decode_avis_first_frame<'a>(
         }
         _ => (AlphaMode::Opaque, true),
     };
-    validate_image_memory(
+    let plane_bytes = color_planes
+        .plane_bytes()
+        .saturating_add(alpha_planes.as_ref().map_or(0, DecodedPlanes::plane_bytes));
+    target.validate_memory(
         out_w,
         out_h,
         alpha_mode.stored_channels(),
         output_bytes,
+        u64_from_usize(plane_bytes),
         limits,
-        maximum_retained_bytes,
     )?;
 
     let resolved_cicp = resolve_cicp(color_track.nclx, color_planes.bitstream_cicp);
@@ -299,7 +303,7 @@ fn precheck_declared_memory(
     orientation: Orientation,
     has_alpha: bool,
     limits: DecodeLimits,
-    maximum_retained_bytes: Option<u64>,
+    target: DecodeTarget,
 ) -> Result<(), DecodeError> {
     if let Some((w, h)) = declared_item_dimensions(container, color_item_id)? {
         // Admit the retained clean aperture, but charge the decoded planes in full.
@@ -310,13 +314,18 @@ fn precheck_declared_memory(
             .checked_mul(u64::from(h))
             .and_then(|p| p.checked_mul(est_channels))
             .ok_or(DecodeError::SizeOverflow)?;
-        validate_image_memory(
+        // The planes come first, and the RGB buffer is checked once their size is
+        // known. A grid's first tile can be as large as its whole canvas.
+        let is_grid = container
+            .item_info(color_item_id)
+            .is_some_and(|item| item.item_type == *b"grid");
+        target.validate_memory(
             out_w,
             out_h,
             stored_channels(has_alpha),
             extra,
+            if is_grid { extra } else { 0 },
             limits,
-            maximum_retained_bytes,
         )?;
     }
     Ok(())
@@ -676,6 +685,10 @@ pub(super) struct PlanarRgb16(DecodedPlanes);
 impl PlanarRgb16 {
     pub(super) fn dimensions(&self) -> (u32, u32) {
         (self.0.width, self.0.height)
+    }
+
+    pub(super) fn byte_len(&self) -> usize {
+        self.0.plane_bytes()
     }
 
     pub(super) fn max_code(&self) -> u16 {
@@ -1244,7 +1257,7 @@ pub(super) fn create_dav1d_decoder(
     // Bound the coded AV1 frame by the memory ceiling (at least 6 bytes/px).
     // The prefetch budget is not applied here: coded frames can be padded or
     // cropped beyond the visible image, and stores of opaque images are smaller
-    // than RGBA16F. `validate_image_memory` admits the retained output instead,
+    // than RGBA16F. `DecodeTarget` admits the retained output instead,
     // with a typed `PrefetchTooLarge` that the coordinator retries on demand.
     let max_pixels = (limits.memory_ceiling_bytes / 6).min(u32::MAX as usize);
     let limit = u32::try_from(max_pixels).unwrap_or(u32::MAX);

@@ -16,8 +16,8 @@ use super::gain_map::{
 };
 use super::isobmff::{AvifContainer, strip_isobmff_exif_header};
 use super::pipeline::{
-    AlphaMode, ColorSpec, Orientation, PixelData, RawImage, allocate_vec, stored_channels,
-    validate_image_memory,
+    AlphaMode, ColorSpec, DecodeTarget, Orientation, PixelData, RawImage, allocate_vec,
+    stored_channels,
 };
 use super::yuv::{
     AlphaPlane, PlaneRef, YuvFrame, YuvLayout, YuvMatrix, validate_plane_bounds, yuv_to_pixel_data,
@@ -44,7 +44,7 @@ fn lib_heif() -> &'static LibHeif {
 pub(super) fn decode(
     bytes: &[u8],
     limits: DecodeLimits,
-    maximum_retained_bytes: Option<u64>,
+    target: DecodeTarget,
 ) -> Result<RawImage<'_>, DecodeError> {
     let lib_heif = lib_heif();
     let max_pixels = u64_from_usize(limits.memory_ceiling_bytes) / 4;
@@ -75,7 +75,7 @@ pub(super) fn decode(
         est_bytes_per_px,
         stored_channels(has_alpha),
         limits,
-        maximum_retained_bytes,
+        target,
     )?;
 
     // Decode in `ColorSpace::Undefined` so `libheif` keeps native YCbCr/RGB/Monochrome
@@ -89,22 +89,23 @@ pub(super) fn decode(
     let actual_extra_bytes = output_storage_bytes(plane_w, plane_h, channels, max_bpc)?;
     // Decoded planes have an even channel count exactly when they carry alpha.
     let decoded_stored_channels = stored_channels(has_alpha || channels % 2 == 0);
-    validate_image_memory(
+    let plane_bytes = plane_bytes(&image);
+    target.validate_memory(
         dec_w,
         dec_h,
         decoded_stored_channels,
         actual_extra_bytes,
+        plane_bytes,
         limits,
-        maximum_retained_bytes,
     )?;
     if plane_w != dec_w || plane_h != dec_h {
-        validate_image_memory(
+        target.validate_memory(
             plane_w,
             plane_h,
             decoded_stored_channels,
             actual_extra_bytes,
+            plane_bytes,
             limits,
-            maximum_retained_bytes,
         )?;
     }
 
@@ -783,7 +784,7 @@ pub(super) fn check_heic_preflight(
     bytes_per_px: u64,
     stored_channels: usize,
     limits: DecodeLimits,
-    maximum_retained_bytes: Option<u64>,
+    target: DecodeTarget,
 ) -> Result<(), DecodeError> {
     let transformed_extra = u64::from(width)
         .checked_mul(u64::from(height))
@@ -798,14 +799,9 @@ pub(super) fn check_heic_preflight(
     } else {
         0
     };
-    validate_image_memory(
-        width,
-        height,
-        stored_channels,
-        transformed_extra.max(coded_extra),
-        limits,
-        maximum_retained_bytes,
-    )
+    let planes = transformed_extra.max(coded_extra);
+    // The HEVC decoder's picture is copied into `libheif`'s planes.
+    target.validate_memory(width, height, stored_channels, planes, planes, limits)
 }
 
 fn check_ispe_budget(
@@ -842,6 +838,25 @@ pub(super) fn output_storage_bytes(
         .and_then(|p| p.checked_mul(u64_from_usize(channels)))
         .and_then(|samples| samples.checked_mul(bps))
         .ok_or(DecodeError::SizeOverflow)
+}
+
+/// Size of the planes that `libheif` holds while they are converted.
+fn plane_bytes(image: &Image) -> u64 {
+    let planes = image.planes();
+    [
+        planes.y,
+        planes.cb,
+        planes.cr,
+        planes.r,
+        planes.g,
+        planes.b,
+        planes.a,
+        planes.interleaved,
+    ]
+    .iter()
+    .flatten()
+    .map(|plane| u64_from_usize(plane.data.len()))
+    .sum()
 }
 
 fn decoded_output_spec(image: &Image) -> Result<(u32, u32, usize, u8), DecodeError> {

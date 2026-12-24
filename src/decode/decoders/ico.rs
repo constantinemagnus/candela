@@ -9,7 +9,7 @@
 use std::io;
 
 use super::bmp;
-use super::pipeline::RawImage;
+use super::pipeline::{DecodeTarget, RawImage};
 use super::png;
 use crate::decode::{DecodeError, DecodeLimits};
 use crate::units::usize_from_u32;
@@ -113,7 +113,10 @@ pub(super) fn decode(
 
     let selected = best.ok_or_else(|| invalid_ico("ICO contains no valid image entries"))?;
     if selected.is_png {
-        png::decode(selected.data, limits, maximum_retained_bytes)
+        let target = DecodeTarget::Image {
+            maximum_retained_bytes,
+        };
+        png::decode(selected.data, limits, target)
     } else {
         bmp::decode_ico_dib(selected.data, limits, maximum_retained_bytes)
     }

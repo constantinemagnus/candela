@@ -5,8 +5,8 @@ use std::io::Cursor;
 use image_webp::{DecodingError, WebPDecoder};
 
 use super::pipeline::{
-    AlphaMode, ColorSpec, PixelData, RawImage, allocate_vec, extract_exif_orientation,
-    stored_channels, strip_exif_prefix, validate_image_memory,
+    AlphaMode, ColorSpec, DecodeTarget, PixelData, RawImage, allocate_vec,
+    extract_exif_orientation, stored_channels, strip_exif_prefix,
 };
 use crate::color::SourceIntensityTarget;
 use crate::decode::{DecodeError, DecodeLimits};
@@ -16,7 +16,7 @@ use crate::units::u64_from_usize;
 pub(super) fn decode(
     bytes: &[u8],
     limits: DecodeLimits,
-    maximum_retained_bytes: Option<u64>,
+    target: DecodeTarget,
 ) -> Result<RawImage<'_>, DecodeError> {
     let mut decoder =
         WebPDecoder::new(Cursor::new(bytes)).map_err(|error| webp_error(error, limits))?;
@@ -38,13 +38,21 @@ pub(super) fn decode(
     let out_bytes = decoder
         .output_buffer_size()
         .ok_or(DecodeError::SizeOverflow)?;
-    validate_image_memory(
+    // `image-webp` decodes opaque lossless images through an RGBA buffer. Lossy
+    // images with alpha take YUV planes and the alpha as RGBA, and animations
+    // take a canvas beside the first frame.
+    let codec_bytes_per_pixel = if decoder.has_alpha() || decoder.is_animated() {
+        8
+    } else {
+        4
+    };
+    target.validate_memory(
         out_w,
         out_h,
         stored_channels(decoder.has_alpha()),
         u64_from_usize(out_bytes),
+        u64::from(width) * u64::from(height) * codec_bytes_per_pixel,
         limits,
-        maximum_retained_bytes,
     )?;
 
     let mut samples = allocate_vec::<u8>(out_bytes, false)?;

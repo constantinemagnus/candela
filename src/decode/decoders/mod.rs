@@ -15,6 +15,7 @@ use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
 use super::{DecodeError, DecodeLimits, DecodeResult, DecodedPreview, ImageKey, Rendition};
+use pipeline::{DecodeTarget, RawImage};
 
 pub use animation::{
     AnimationFrame, AnimationInfo, AnimationStream, LEGACY_FALLBACK_DELAY, LoopPolicy,
@@ -289,7 +290,8 @@ pub fn decode_file_with_rendition(
 
 /// Decodes the SDR rendition of a filesystem source for a thumbnail that fits
 /// `bounds`. The preview is not shrunk to them: they only allow decoding fewer
-/// pixels than the image has, which no format does yet.
+/// pixels than the image has, which no format does yet. The canonical image is
+/// never made, except for JPEG XL and `OpenEXR`.
 ///
 /// # Errors
 /// Returns a typed error for I/O, malformed input, unsupported content, or a
@@ -299,7 +301,19 @@ pub fn decode_file_preview(
     limits: DecodeLimits,
     _bounds: (u32, u32),
 ) -> Result<DecodedPreview, DecodeError> {
-    decode_file_with_rendition(path, limits, Rendition::Sdr).map(DecodedPreview::from_image)
+    let mut file = open_file(path)?;
+    let (header, format) =
+        probe_file_and_detect(&mut file, path, limits.memory_ceiling_bytes, true)?;
+    let format = format.ok_or_else(unsupported_format_error)?;
+    if matches!(format, ImageFormat::Jxl | ImageFormat::OpenExr) {
+        drop(file);
+        return decode_file_with_rendition(path, limits, Rendition::Sdr)
+            .map(DecodedPreview::from_image);
+    }
+    let bytes = read_remaining_bounded(file, header, path, limits)?;
+    decode_raw(format, bytes.into(), limits, DecodeTarget::Preview, |raw| {
+        pipeline::finalize_preview(raw, limits)
+    })
 }
 
 /// Decodes an in-memory image source within the supplied limits. Gain map
@@ -370,7 +384,6 @@ pub(super) fn decode_file_for_key(
     decode_non_jxl(format, bytes, limits, maximum_retained_bytes, rendition)
 }
 
-/// Owned `bytes` are freed as soon as the decoder no longer needs them.
 fn decode_non_jxl<'a>(
     format: ImageFormat,
     bytes: impl Into<Cow<'a, [u8]>>,
@@ -378,24 +391,50 @@ fn decode_non_jxl<'a>(
     maximum_retained_bytes: Option<u64>,
     rendition: &dyn Fn() -> Rendition,
 ) -> DecodeResult {
-    let file_bytes = bytes.into();
-    let bytes = file_bytes.as_ref();
+    let bytes = bytes.into();
     if format == ImageFormat::OpenExr {
-        return exr::decode_image(bytes, limits, maximum_retained_bytes, rendition);
+        return exr::decode_image(&bytes, limits, maximum_retained_bytes, rendition);
     }
+    let target = DecodeTarget::Image {
+        maximum_retained_bytes,
+    };
+    decode_raw(format, bytes, limits, target, |raw| {
+        pipeline::finalize(raw, limits, maximum_retained_bytes, rendition)
+    })
+}
+
+/// Decodes the pixels and hands them to `finalize`. Owned bytes are freed as
+/// soon as the decoder no longer needs them.
+fn decode_raw<T>(
+    format: ImageFormat,
+    file_bytes: Cow<'_, [u8]>,
+    limits: DecodeLimits,
+    target: DecodeTarget,
+    finalize: impl FnOnce(RawImage<'_>) -> Result<T, DecodeError>,
+) -> Result<T, DecodeError> {
+    let bytes = file_bytes.as_ref();
+    // Formats that do not take a `target` are checked as whole images, which
+    // need more memory than a preview. An SVG would also be drawn larger if it
+    // had more memory.
+    let maximum_retained_bytes = match target {
+        DecodeTarget::Image {
+            maximum_retained_bytes,
+        } => maximum_retained_bytes,
+        DecodeTarget::Preview => None,
+    };
     let raw = match format {
         ImageFormat::Jxl | ImageFormat::OpenExr => {
             unreachable!("JXL and OpenEXR are handled before generic raw decoding")
         }
         ImageFormat::Jpeg => jpeg::decode(bytes, limits, maximum_retained_bytes)?,
-        ImageFormat::Png => png::decode(bytes, limits, maximum_retained_bytes)?,
-        ImageFormat::WebP => webp::decode(bytes, limits, maximum_retained_bytes)?,
+        ImageFormat::Png => png::decode(bytes, limits, target)?,
+        ImageFormat::WebP => webp::decode(bytes, limits, target)?,
         ImageFormat::Tiff => tiff::decode(bytes, limits, maximum_retained_bytes)?,
         ImageFormat::Qoi => qoi::decode(bytes, limits, maximum_retained_bytes)?,
         ImageFormat::RadianceHdr => hdr::decode(bytes, limits, maximum_retained_bytes)?,
-        ImageFormat::Avif => avif::decode(bytes, limits, maximum_retained_bytes)?,
+        ImageFormat::Avif => avif::decode(bytes, limits, target)?,
         #[cfg(feature = "heic")]
-        ImageFormat::Heic => heic::decode(bytes, limits, maximum_retained_bytes)?,
+        ImageFormat::Heic => heic::decode(bytes, limits, target)?,
         #[cfg(not(feature = "heic"))]
         ImageFormat::Heic => return Err(heic_feature_disabled_error()),
         ImageFormat::Jxr => jxr::decode(bytes, limits, maximum_retained_bytes)?,
@@ -407,11 +446,11 @@ fn decode_non_jxl<'a>(
     };
     let raw = match raw.into_owned() {
         Ok(raw) => raw,
-        Err(raw) => return pipeline::finalize(raw, limits, maximum_retained_bytes, rendition),
+        Err(raw) => return finalize(raw),
     };
-    // Memory use peaks in `finalize`, which allocates the canonical image.
+    // Memory use peaks in `finalize`, which allocates the converted image.
     drop(file_bytes);
-    pipeline::finalize(raw, limits, maximum_retained_bytes, rendition)
+    finalize(raw)
 }
 
 #[cfg(test)]

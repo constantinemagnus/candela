@@ -7,9 +7,9 @@ use std::io::{self, BufRead, Cursor, Read, Seek, SeekFrom};
 use png::{BitDepth, ColorType, Decoder, Limits, Reader, Transformations};
 
 use super::pipeline::{
-    AlphaMode, ColorSpec, PixelData, Primaries, RawImage, TransferSpec, allocate_vec,
+    AlphaMode, ColorSpec, DecodeTarget, PixelData, Primaries, RawImage, TransferSpec, allocate_vec,
     extract_exif_orientation, resolve_hdr_intensity_target, stored_channels, strip_exif_prefix,
-    validate_image_memory, white_point_label,
+    white_point_label,
 };
 use crate::color::{HDR_REFERENCE_WHITE_NITS, SourceIntensityTarget};
 use crate::decode::{DecodeError, DecodeLimits, LinearUnit};
@@ -19,7 +19,7 @@ use crate::units::{u64_from_usize, usize_from_u32};
 pub(super) fn decode(
     bytes: &[u8],
     limits: DecodeLimits,
-    maximum_retained_bytes: Option<u64>,
+    target: DecodeTarget,
 ) -> Result<RawImage<'_>, DecodeError> {
     let mut reader = open_reader(Cursor::new(bytes), limits, limits.memory_ceiling_bytes)?;
 
@@ -44,17 +44,21 @@ pub(super) fn decode(
         .output_buffer_size()
         .ok_or(DecodeError::SizeOverflow)?;
     // EXPAND turns tRNS into an alpha channel, which the output color type includes.
-    let has_alpha = matches!(
-        reader.output_color_type().0,
-        ColorType::GrayscaleAlpha | ColorType::Rgba
-    );
-    validate_image_memory(
+    let (color_type, bit_depth) = reader.output_color_type();
+    let has_alpha = matches!(color_type, ColorType::GrayscaleAlpha | ColorType::Rgba);
+    // `decode_pixel_buffer` copies 16-bit samples to change their byte order.
+    let copied_bytes = if bit_depth == BitDepth::Sixteen {
+        frame_bytes
+    } else {
+        0
+    };
+    target.validate_memory(
         out_w,
         out_h,
         stored_channels(has_alpha),
         u64_from_usize(frame_bytes),
+        u64_from_usize(copied_bytes),
         limits,
-        maximum_retained_bytes,
     )?;
 
     let mut buf = allocate_vec::<u8>(frame_bytes, false)?;
