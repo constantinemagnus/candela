@@ -114,7 +114,7 @@ Candela is structured to keep rebases onto upstream `andrinbr/xl-view` mechanica
 - **Candela-modified upstream files:**
   - GPU & rendering: `src/gpu.rs`, `src/gpu/resampling.rs`, `src/gpu/resampling/convolution.rs`, `src/gpu/surface.rs`, `src/gpu/surface/tests.rs`, `src/gpu/view.rs`
   - Thumbnail strip hooks: `src/ui/mod.rs` (module), `src/ui/theme.rs` (two icons), `src/ui/runtime.rs` (texture upload, visible range), `src/ui/view.rs` (toolbar button, strip and its wider panel, toast offset above the strip). The strip shares the toolbar's panel, so `MAX_BLUR_PANELS` stays 3.
-  - App & decode integration: `src/app.rs`, `src/app/files.rs`, `src/app/info.rs`, `src/app/input.rs`, `src/app/session.rs`, `src/app/session/tests.rs`, `src/app/tests.rs`, `src/decode.rs`
+  - App & decode integration: `src/app.rs`, `src/app/decoded_cache.rs`, `src/app/files.rs`, `src/app/info.rs`, `src/app/input.rs`, `src/app/session.rs`, `src/app/session/tests.rs`, `src/app/tests.rs`, `src/decode.rs`
   - Branding, build, legal & CI: `src/main.rs`, `src/cli.rs`, `src/app_icon.rs`, `src/diagnostics.rs`, `src/error.rs`, `tests/cli.rs`, `Cargo.toml`, `about.toml`, `build.rs`, `README.md`, `COPYRIGHT`, `docs/legal/*`, `.github/workflows/ci.yml`
 
 ## Modification notice

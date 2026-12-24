@@ -1389,8 +1389,9 @@ mod tests {
     fn resizing_the_window_keeps_the_active_image_in_view() {
         let ctx = context();
         let items = loading_items(200);
-        let view = |scroll_to_active| {
+        let view = |scroll_to_active, info_visible| {
             let mut view = strip_view(&items, ToolbarMode::Pinned);
+            view.info_visible = info_visible;
             view.gallery = Some(GalleryView {
                 items: &items,
                 active_index: Some(100),
@@ -1399,20 +1400,34 @@ mod tests {
             Screen::Image(view)
         };
         let mut time = 0.0;
-        let mut settle = |scroll, height| {
+        let mut settle = |scroll, info_visible, size| {
             let mut out = ViewOutput::default();
             for pass in 0..30 {
                 time += 0.1;
-                let screen = view(scroll && pass == 0);
-                out = run_sized(&ctx, &screen, &[], time, vec2(1200.0, height));
+                let screen = view(scroll && pass == 0, info_visible);
+                out = run_sized(&ctx, &screen, &[], time, size);
             }
             out.visible_thumbnail_range.unwrap()
         };
-        for (scroll, height) in [(true, 600.0), (false, 1200.0), (false, 600.0)] {
-            let range = settle(scroll, height);
+        for (scroll, info_visible, size) in [
+            (true, false, vec2(1200.0, 600.0)),
+            // Only the height, and with it the tiles.
+            (false, false, vec2(1200.0, 1200.0)),
+            (false, false, vec2(1200.0, 600.0)),
+            // Only the width.
+            (false, false, vec2(500.0, 600.0)),
+            (false, false, vec2(1300.0, 600.0)),
+            // The sidebar takes most of the room.
+            (false, true, vec2(1300.0, 600.0)),
+            (false, true, vec2(860.0, 600.0)),
+        ] {
+            let range = settle(scroll, info_visible, size);
             // The range has four more tiles on each side than are in view.
             let in_view = range.start + 4..range.end - 4;
-            assert!(in_view.contains(&100), "{height}: {in_view:?}");
+            assert!(
+                in_view.contains(&100),
+                "{size:?} {info_visible}: {in_view:?}"
+            );
         }
     }
 

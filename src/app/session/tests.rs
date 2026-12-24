@@ -396,6 +396,73 @@ fn decoding_is_busy_until_the_preload_has_nothing_left_to_decode() {
 }
 
 #[test]
+fn selecting_the_shown_image_again_cancels_a_pending_open() {
+    let (mut session, _, _) = session_with_pending_neighbor_lookup();
+    let (shown, _, image) = decoded_fixture();
+    let slow = fixture_path("alpha.jxl");
+    assert!(!session.is_opening());
+    let next = Some(FolderDirection::Next);
+    assert!(matches!(
+        session.select_path(slow.clone(), next),
+        SelectionEffect::Pending
+    ));
+    assert!(session.is_opening());
+    let slow_generation = session.selection_generation;
+    // The shown image is in memory, so it is ready at once.
+    let SelectionEffect::Install(install) = session.select_path(shown.clone(), next) else {
+        panic!("the shown image should be cached");
+    };
+    session.commit_install(install, false);
+    assert!(!session.is_opening());
+    let effect = session.handle_decode_completion(DecodeCompletion {
+        decode_time: Duration::from_millis(10),
+        key: ImageKey::from_path(&slow).unwrap(),
+        path: slow,
+        purpose: DecodePurpose::Demand {
+            selection_generation: slow_generation,
+        },
+        result: Ok(image),
+    });
+    assert!(matches!(effect, DecodeEffect::None));
+    assert_eq!(session.current_path(), Some(shown.as_path()));
+    // A folder lookup also counts as opening.
+    assert!(session.begin_navigation(FolderDirection::Next).is_some());
+    assert!(session.is_opening());
+}
+
+#[test]
+fn decoded_images_are_found_by_their_listed_file() {
+    let (mut session, _, _) = session_with_pending_neighbor_lookup();
+    let (shown, shown_key, image) = decoded_fixture();
+    // The shown image is found by the path it was opened with.
+    let linked = Path::new("/linked/image.jxl");
+    session.current_path = Some(linked.to_path_buf());
+    let found = |session: &ImageSession, path: &Path, key: &ImageKey| {
+        session
+            .decoded_image(&ImageFile::from_key(path, key))
+            .is_some()
+    };
+    assert!(found(&session, linked, &shown_key));
+    session.current_path = Some(shown);
+
+    let neighbor = ImageKey::from_path(&fixture_path("alpha.jxl")).unwrap();
+    let path = neighbor.normalized_path.clone();
+    assert!(!found(&session, &path, &neighbor));
+    assert!(session.decoded_cache.admit_inactive(
+        neighbor.clone(),
+        CachedDecodedImage::new(image, Duration::from_millis(5)),
+        &[],
+    ));
+    assert!(found(&session, &path, &neighbor));
+    // The file has changed since it was decoded.
+    let changed = ImageKey {
+        source_len: neighbor.source_len + 1,
+        ..neighbor
+    };
+    assert!(!found(&session, &path, &changed));
+}
+
+#[test]
 fn neighbor_lookup_failure_is_silent_and_clears_the_current_plan() {
     let (mut session, request, queue_state) = session_with_pending_neighbor_lookup();
     session.status_message = Some("ready".to_owned());

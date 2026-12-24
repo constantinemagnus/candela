@@ -100,15 +100,17 @@ pub(super) fn show(
     let tile_size = tile_size(ui.ctx());
     let pitch = tile_size.x + TILE_GAP;
     let width = (count as f32) * pitch - TILE_GAP;
-    // The scroll offset is in points. When the tiles change size with the
-    // window, it would move to other images.
-    let pitch_id = Id::unique("gallery-strip-pitch");
-    let last_pitch = ui.data_mut(|data| {
-        let last = data.get_temp::<f32>(pitch_id);
-        data.insert_temp(pitch_id, pitch);
+    // The scroll offset is in points from the left. When the window or the
+    // sidebar changes the size of the tiles or the strip, other images would
+    // be in view.
+    let size_id = Id::unique("gallery-strip-size");
+    let size = vec2(pitch, ui.available_width());
+    let last_size = ui.data_mut(|data| {
+        let last = data.get_temp::<Vec2>(size_id);
+        data.insert_temp(size_id, size);
         last
     });
-    let resized = last_pitch.is_some_and(|last| last.to_bits() != pitch.to_bits());
+    let resized = last_size.is_some_and(|last| last != size);
     // A plain mouse wheel only turns vertically.
     ui.style_mut().always_scroll_the_only_direction = true;
     let output = ScrollArea::horizontal()

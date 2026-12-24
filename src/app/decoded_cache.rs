@@ -50,6 +50,11 @@ where
         Some(entry.value.clone())
     }
 
+    /// Like `get`, but does not count as a use.
+    fn peek(&self, key: &K) -> Option<&V> {
+        self.entries.get(key).map(|entry| &entry.value)
+    }
+
     fn contains(&self, key: &K) -> bool {
         self.entries.contains_key(key)
     }
@@ -198,6 +203,11 @@ impl DecodedImageCache {
         self.entries.get(key)
     }
 
+    /// Like `get`, but does not count as a use.
+    pub(super) fn peek(&self, key: &ImageKey) -> Option<&CachedDecodedImage> {
+        self.entries.peek(key)
+    }
+
     pub(super) fn contains(&self, key: &ImageKey) -> bool {
         self.entries.contains(key)
     }
@@ -262,6 +272,8 @@ mod tests {
         assert!(cache.admit_inactive("old", 2, 3, &[]));
         assert!(cache.admit_inactive("recent", 3, 3, &[]));
         let _ = cache.get(&"recent");
+        // Peeking is not a use.
+        assert_eq!(cache.peek(&"old"), Some(&2));
         assert!(cache.admit_inactive("replacement", 4, 3, &[]));
         assert!(!cache.contains(&"old"));
         assert!(cache.contains(&"recent"));

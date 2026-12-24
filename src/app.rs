@@ -62,7 +62,7 @@ mod thumbnails;
 use self::animation::{AnimationController, AnimationTick, RING_MAX_BYTES};
 use self::decoded_cache::automatic_decoded_cache_bytes;
 use self::files::{
-    FilePickerResult, FolderDirection, FolderListing, FolderPosition, FolderReadError,
+    FilePickerResult, FolderDirection, FolderListing, FolderPosition, FolderReadError, ImageFile,
     NeighborPaths, absolute_path, adjacent_image_path, dropped_file_paths, file_name,
     first_image_path, folder_listing, neighboring_image_paths, open_failure, select_image_file,
 };
@@ -126,7 +126,11 @@ impl GalleryState {
     /// Shows another folder, another current image or changed files. The
     /// cache keeps what it has, since it evicts by use.
     fn set_listing(&mut self, listing: FolderListing) {
-        self.file_names = listing.paths.iter().map(|path| file_name(path)).collect();
+        self.file_names = listing
+            .files
+            .iter()
+            .map(|file| file_name(&file.path))
+            .collect();
         self.listing = Some(listing);
         self.last_visible_range = None;
         self.scroll_to_active = true;
@@ -274,7 +278,7 @@ impl Application {
             }
         }
 
-        self.offer_thumbnail_source(install.path(), install.image());
+        self.offer_thumbnail_source(install.file(), install.image());
         let retain_decoded_image = self.gpu.is_none();
         self.session.commit_install(install, retain_decoded_image);
         self.gallery.scroll_to_active = true;
@@ -435,7 +439,7 @@ impl Application {
             self.folder_position = Some(position);
             // Moves the strip's outline at once.
             if let Some(listing) = self.gallery.listing.as_mut() {
-                listing.current_index = listing.paths.iter().position(|entry| *entry == path);
+                listing.current_index = listing.files.iter().position(|file| file.path == path);
             }
             // The strip also shows files that were added or removed since.
             if !self.gallery.visible {
@@ -472,7 +476,7 @@ impl Application {
                 self.folder_position = listing.current_index.map(|index| FolderPosition {
                     path,
                     index: index + 1,
-                    count: listing.paths.len(),
+                    count: listing.files.len(),
                 });
                 if self.gallery.listing.as_ref() != Some(&listing) {
                     self.gallery.set_listing(listing);
@@ -763,12 +767,12 @@ impl Application {
                 .as_ref()
                 .map_or_else(Vec::new, |listing| {
                     listing
-                        .paths
+                        .files
                         .iter()
                         .zip(&self.gallery.file_names)
-                        .map(|(path, name)| GalleryItem {
+                        .map(|(file, name)| GalleryItem {
                             file_name: name.as_str(),
-                            state: self.gallery.cache.status(path),
+                            state: self.gallery.cache.status(file),
                         })
                         .collect()
                 })
@@ -834,14 +838,10 @@ impl Application {
             .set_paused(self.session.is_decode_busy());
     }
 
-    /// Makes the strip's thumbnail from an image that was decoded for viewing,
-    /// which saves decoding its file again.
-    fn offer_thumbnail_source(&self, path: &Path, image: &Arc<DecodedImage>) {
-        // Thumbnails show the SDR image of gain map files.
-        let other_rendition = image
-            .gain_map
-            .is_some_and(|status| status.differs_for(Rendition::Sdr));
-        if !self.gallery.visible || other_rendition || self.gallery.cache.is_ready(path) {
+    /// Makes the strip's thumbnail from an image that was just decoded for
+    /// viewing, which saves decoding its file again.
+    fn offer_thumbnail_source(&self, file: ImageFile, image: &Arc<DecodedImage>) {
+        if !self.gallery.visible || !is_sdr_rendition(image) || self.gallery.cache.is_ready(&file) {
             return;
         }
         let scale_factor = self
@@ -849,7 +849,7 @@ impl Application {
             .as_ref()
             .map_or(1.0, |window| window.scale_factor());
         self.gallery.worker.convert(
-            path.to_path_buf(),
+            file,
             Arc::clone(image),
             thumbnail_pixel_bounds(scale_factor),
         );
@@ -871,11 +871,20 @@ impl Application {
             return;
         };
         self.gallery.last_visible_range = Some(range.clone());
-        let visible_paths = listing.paths.get(range).unwrap_or(&[]);
-        let missing = self.gallery.cache.touch_and_find_missing(visible_paths);
+        let visible = listing.files.get(range).unwrap_or(&[]);
+        let missing = self.gallery.cache.touch_and_find_missing(visible);
+        // Images still in memory need no decode, such as the shown one and
+        // its neighbors when the strip opens.
+        let mut decoded: Vec<_> = missing
+            .iter()
+            .filter_map(|file| Some((file.clone(), Arc::clone(self.session.decoded_image(file)?))))
+            .filter(|(_, image)| is_sdr_rendition(image))
+            .collect();
+        // Only the last few are kept, and the shown image matters most.
+        decoded.sort_by_key(|(file, _)| Some(file.path.as_path()) == self.session.current_path());
         self.gallery
             .worker
-            .set_requests(missing, thumbnail_pixel_bounds(scale_factor));
+            .set_requests(missing, decoded, thumbnail_pixel_bounds(scale_factor));
     }
 
     fn handle_thumbnail_ready(&mut self, ready: ThumbnailReady) {
@@ -885,14 +894,14 @@ impl Application {
         match ready.image {
             Some(image) => {
                 let texture = ui.load_thumbnail(
-                    &ready.path.to_string_lossy(),
+                    &ready.file.path.to_string_lossy(),
                     image.width as usize,
                     image.height as usize,
                     &image.rgba,
                 );
-                self.gallery.cache.insert_ready(ready.path, texture);
+                self.gallery.cache.insert_ready(ready.file, texture);
             }
-            None => self.gallery.cache.insert_failed(ready.path),
+            None => self.gallery.cache.insert_failed(ready.file),
         }
         if self.gallery.visible {
             self.request_ui_pass();
@@ -918,18 +927,11 @@ impl Application {
             Action::ToggleGallery => self.toggle_gallery(),
             Action::SelectImage(index) => {
                 if let Some(listing) = self.gallery.listing.as_ref()
-                    && let Some(path) = listing.paths.get(index).cloned()
+                    && let Some(file) = listing.files.get(index)
+                    && let Some(direction) =
+                        tile_direction(listing.current_index, index, self.session.is_opening())
                 {
-                    if listing.current_index == Some(index) {
-                        return;
-                    }
-                    // Pass a folder direction so `ImageSession::commit_install`
-                    // keeps the decoded-image cache for same-folder browsing.
-                    let direction = match listing.current_index {
-                        Some(current) if index < current => FolderDirection::Previous,
-                        _ => FolderDirection::Next,
-                    };
-                    self.select_path(path, Some(direction));
+                    self.select_path(file.path.clone(), Some(direction));
                 }
             }
             Action::ToggleToolbarPin => {
@@ -1036,7 +1038,8 @@ impl Application {
         if let (DecodePurpose::Prefetch { .. }, Ok(image)) =
             (completion.purpose, &completion.result)
         {
-            self.offer_thumbnail_source(&completion.path, image);
+            let file = ImageFile::from_key(&completion.path, &completion.key);
+            self.offer_thumbnail_source(file, image);
         }
         match self.session.handle_decode_completion(completion) {
             DecodeEffect::Install(install) => self.install_image(install),
@@ -1684,6 +1687,29 @@ fn next_wake_deadline(
         .into_iter()
         .flatten()
         .min()
+}
+
+/// The direction to open the clicked tile in, which keeps the decoded images
+/// of the folder in memory. `None` when that image is shown already. While
+/// another image is being opened, a click on the shown one goes back to it.
+fn tile_direction(
+    current: Option<usize>,
+    clicked: usize,
+    opening: bool,
+) -> Option<FolderDirection> {
+    match current {
+        Some(current) if clicked == current && !opening => None,
+        Some(current) if clicked < current => Some(FolderDirection::Previous),
+        _ => Some(FolderDirection::Next),
+    }
+}
+
+/// Whether `image` can give a thumbnail, which always shows the SDR image of
+/// a gain map file.
+fn is_sdr_rendition(image: &DecodedImage) -> bool {
+    !image
+        .gain_map
+        .is_some_and(|status| status.differs_for(Rendition::Sdr))
 }
 
 /// The strip and the toolbar mode after the strip's button or key. A hidden

@@ -1,10 +1,12 @@
 use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use rfd::FileDialog;
 use winit::data_transfer::TypedData;
 use winit::window::Window;
+use xl_view::decode::ImageKey;
 
 pub(super) fn dropped_file_paths(value: &dyn TypedData) -> std::io::Result<Vec<PathBuf>> {
     // Preserve transfer errors so the caller can retry an unfinished drop.
@@ -88,11 +90,60 @@ pub(super) struct FolderPosition {
     pub(super) count: usize,
 }
 
+/// An image file as it was when it was listed or decoded. Once the file has
+/// changed, it is no longer equal to this one.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(super) struct ImageFile {
+    pub(super) path: PathBuf,
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+impl ImageFile {
+    /// `None` when `path` is not a file or cannot be inspected.
+    fn inspect(path: PathBuf) -> Option<Self> {
+        let metadata = path.metadata().ok()?;
+        metadata.is_file().then(|| Self {
+            path,
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+        })
+    }
+
+    /// The file at `path` that was decoded as `key`.
+    pub(super) fn from_key(path: &Path, key: &ImageKey) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            len: key.source_len,
+            modified: Some(key.source_modified),
+        }
+    }
+
+    /// The key that decoding this file uses, if its path has no symbolic
+    /// links.
+    pub(super) fn key(&self) -> Option<ImageKey> {
+        Some(ImageKey {
+            normalized_path: self.path.clone(),
+            source_len: self.len,
+            source_modified: self.modified?,
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn for_test(path: impl Into<PathBuf>, len: u64) -> Self {
+        Self {
+            path: path.into(),
+            len,
+            modified: Some(SystemTime::UNIX_EPOCH),
+        }
+    }
+}
+
 /// Ordered navigable images in the current folder and the current image's
 /// zero-based index within them.
 #[derive(Debug, Eq, PartialEq)]
 pub(super) struct FolderListing {
-    pub(super) paths: Vec<PathBuf>,
+    pub(super) files: Vec<ImageFile>,
     pub(super) current_index: Option<usize>,
 }
 
@@ -271,41 +322,46 @@ pub(super) fn neighboring_image_paths(
 /// The navigable images in `current_path`'s folder, in navigation order,
 /// along with `current_path`'s zero-based index.
 pub(super) fn folder_listing(current_path: &Path) -> Result<FolderListing, FolderReadError> {
-    let paths = sorted_folder_images(current_path)?;
+    let files = sorted_folder_files(current_path)?;
     let current_name = current_path.file_name();
-    let current_index = paths
+    let current_index = files
         .iter()
-        .position(|path| path.file_name() == current_name);
+        .position(|file| file.path.file_name() == current_name);
     Ok(FolderListing {
-        paths,
+        files,
         current_index,
     })
 }
 
 /// The images that folder navigation visits from `current_path`, in order.
 fn sorted_folder_images(current_path: &Path) -> Result<Vec<PathBuf>, FolderReadError> {
+    let files = sorted_folder_files(current_path)?;
+    Ok(files.into_iter().map(|file| file.path).collect())
+}
+
+fn sorted_folder_files(current_path: &Path) -> Result<Vec<ImageFile>, FolderReadError> {
     let parent = current_path.parent().unwrap_or_else(|| Path::new("."));
     let current_name = current_path.file_name();
     let entries =
         std::fs::read_dir(parent).map_err(|source| FolderReadError::new(parent, source))?;
     // Once the directory is open, scan it best-effort: one entry may disappear
     // or become unreadable without hiding the other navigable images.
-    let mut paths = entries
+    let mut files = entries
         .filter_map(Result::ok)
         .map(|entry| entry.path())
         .filter(|path| {
             is_supported_image_path(path)
-                && path.is_file()
                 && (path.file_name() == current_name || !is_hidden_path(path))
         })
+        .filter_map(ImageFile::inspect)
         .collect::<Vec<_>>();
     // The exact name orders names that differ only in case, which the
     // directory may list in any order.
-    paths.sort_by_cached_key(|path| {
-        let name = file_name(path);
+    files.sort_by_cached_key(|file| {
+        let name = file_name(&file.path);
         (name.to_lowercase(), name)
     });
-    Ok(paths)
+    Ok(files)
 }
 
 fn choose_adjacent_path(
@@ -351,6 +407,20 @@ mod tests {
     }
 
     #[test]
+    fn a_listing_tells_when_a_file_was_overwritten() {
+        let directory = TestTempDir::new("xl-view-overwritten-file");
+        let path = directory.path().join("a.jxl");
+        std::fs::write(&path, [1]).unwrap();
+        let before = folder_listing(&path).unwrap();
+        assert_eq!(folder_listing(&path).unwrap(), before);
+        let key = ImageKey::from_path(&path).unwrap();
+        assert_eq!(ImageFile::from_key(&path, &key), before.files[0]);
+        // The length differs, so the test does not depend on the clock.
+        std::fs::write(&path, [1, 2]).unwrap();
+        assert_ne!(folder_listing(&path).unwrap(), before);
+    }
+
+    #[test]
     fn dot_prefixed_names_are_hidden_on_every_platform() {
         assert!(is_hidden_path(Path::new(".image.jxl")));
         assert!(is_hidden_path(Path::new("folder/._image.jxl")));
@@ -379,7 +449,7 @@ mod tests {
         // counts only while it is the one shown.
         let position = |path: &Path| {
             let listing = folder_listing(path).unwrap();
-            (listing.current_index, listing.paths.len())
+            (listing.current_index, listing.files.len())
         };
         assert_eq!(position(&first), (Some(0), 2));
         assert_eq!(position(&second), (Some(1), 2));

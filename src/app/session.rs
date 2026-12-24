@@ -15,7 +15,8 @@ use xl_view::units::milliseconds;
 
 use super::decoded_cache::{CachedDecodedImage, DecodedImageCache};
 use super::files::{
-    FolderDirection, FolderReadError, NeighborPaths, file_name, io_failure_reason, open_failure,
+    FolderDirection, FolderReadError, ImageFile, NeighborPaths, file_name, io_failure_reason,
+    open_failure,
 };
 use super::info::{DecodeTiming, LoadedImageSummary};
 use crate::ui::Notice;
@@ -231,6 +232,11 @@ impl PendingImageInstall {
 
     pub(super) fn path(&self) -> &Path {
         &self.context.path
+    }
+
+    /// The decoded file.
+    pub(super) fn file(&self) -> ImageFile {
+        ImageFile::from_key(&self.context.path, &self.context.key)
     }
 
     pub(super) fn direction(&self) -> Option<FolderDirection> {
@@ -1015,6 +1021,26 @@ impl ImageSession {
     /// while the preload waits to start.
     pub(super) const fn is_decode_busy(&self) -> bool {
         self.pending_open.is_some() || self.prefetch_plan.is_some()
+    }
+
+    /// Whether another image is being opened or looked up. A rendition swap
+    /// does not count, since it shows the same image.
+    pub(super) const fn is_opening(&self) -> bool {
+        self.status_message.is_some()
+    }
+
+    /// The decoded image of `file`, if it is still in memory. The cache knows
+    /// images by their real path, so except for the shown one, this does not
+    /// find images in a folder that was opened through a symbolic link.
+    pub(super) fn decoded_image(&self, file: &ImageFile) -> Option<&Arc<DecodedImage>> {
+        let current = self
+            .current_path
+            .as_deref()
+            .zip(self.current_key.as_ref())
+            .filter(|(path, key)| ImageFile::from_key(path, key) == *file)
+            .map(|(_, key)| key.clone());
+        let key = current.or_else(|| file.key())?;
+        self.decoded_cache.peek(&key).map(|cached| &cached.image)
     }
 
     pub(super) fn current_key(&self) -> Option<&ImageKey> {

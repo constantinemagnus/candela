@@ -89,6 +89,18 @@ fn dropped_file_waits_for_both_drop_confirmation_and_transfer_data() {
 }
 
 #[test]
+fn clicking_the_shown_tile_matters_only_while_another_image_opens() {
+    use FolderDirection::{Next, Previous};
+    for opening in [false, true] {
+        assert_eq!(tile_direction(Some(5), 4, opening), Some(Previous));
+        assert_eq!(tile_direction(Some(5), 6, opening), Some(Next));
+        assert_eq!(tile_direction(None, 0, opening), Some(Next));
+    }
+    assert_eq!(tile_direction(Some(5), 5, false), None);
+    assert!(tile_direction(Some(5), 5, true).is_some());
+}
+
+#[test]
 fn toggling_the_strip_brings_back_a_hidden_toolbar() {
     use ToolbarMode::{Auto, Hidden, Pinned};
     for mode in [Auto, Pinned] {

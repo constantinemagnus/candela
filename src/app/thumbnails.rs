@@ -7,7 +7,7 @@
 //! a thumbnail never depends on where its image was decoded.
 
 use std::collections::{HashMap, VecDeque};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use egui::TextureHandle;
@@ -18,6 +18,7 @@ use xl_view::decode::{
     DecodeLimits, DecodeResult, DecodedImage, Rendition, decode_file_with_rendition,
 };
 
+use super::files::ImageFile;
 use crate::ui::strip::GalleryItemState;
 
 /// Maximum number of thumbnail textures retained in GPU memory.
@@ -26,8 +27,9 @@ const MAX_CACHED_THUMBNAILS: usize = 128;
 const THUMBNAIL_DECODE_LIMIT_MIB: u64 = 512;
 /// Images decoded elsewhere that may wait for conversion. Each keeps its full
 /// pixels alive outside the decoded-image cache's budget. One that is dropped
-/// is still decoded from its file while its tile is in view.
-const MAX_WAITING_DECODED: usize = 2;
+/// is still decoded from its file while its tile is in view. This is enough for
+/// the shown image and its neighbors.
+const MAX_WAITING_DECODED: usize = 3;
 
 /// Straight-alpha sRGB RGBA8 thumbnail ready to upload to egui.
 #[derive(Debug)]
@@ -40,7 +42,7 @@ pub(super) struct ThumbnailImage {
 /// Result delivered from the background worker to the main loop.
 #[derive(Debug)]
 pub(super) struct ThumbnailReady {
-    pub(super) path: PathBuf,
+    pub(super) file: ImageFile,
     /// `None` when the image could not be decoded within the limits.
     pub(super) image: Option<ThumbnailImage>,
 }
@@ -48,18 +50,18 @@ pub(super) struct ThumbnailReady {
 #[derive(Debug)]
 enum Job {
     /// Shrinks an image that was already decoded for viewing.
-    Convert(PathBuf, Arc<DecodedImage>),
-    Decode(PathBuf),
+    Convert(ImageFile, Arc<DecodedImage>),
+    Decode(ImageFile),
 }
 
 #[derive(Debug, Default)]
 struct WorkerState {
     /// The largest thumbnail size in physical pixels.
     bounds: (u32, u32),
-    decoded: VecDeque<(PathBuf, Arc<DecodedImage>)>,
-    pending: VecDeque<PathBuf>,
-    /// The path of the running job.
-    active: Option<PathBuf>,
+    decoded: VecDeque<(ImageFile, Arc<DecodedImage>)>,
+    pending: VecDeque<ImageFile>,
+    /// The file of the running job.
+    active: Option<ImageFile>,
     paused: bool,
     shutdown: bool,
 }
@@ -68,18 +70,26 @@ impl WorkerState {
     /// Images that are already decoded go first and also run while paused,
     /// because shrinking one takes only milliseconds.
     fn next_job(&mut self) -> Option<Job> {
-        let job = if let Some((path, image)) = self.decoded.pop_front() {
-            self.pending.retain(|pending| *pending != path);
-            self.active = Some(path.clone());
-            Job::Convert(path, image)
+        let job = if let Some((file, image)) = self.decoded.pop_front() {
+            self.pending.retain(|pending| *pending != file);
+            self.active = Some(file.clone());
+            Job::Convert(file, image)
         } else if self.paused {
             return None;
         } else {
-            let path = self.pending.pop_front()?;
-            self.active = Some(path.clone());
-            Job::Decode(path)
+            let file = self.pending.pop_front()?;
+            self.active = Some(file.clone());
+            Job::Decode(file)
         };
         Some(job)
+    }
+
+    fn add_decoded(&mut self, file: ImageFile, image: Arc<DecodedImage>) {
+        self.decoded.retain(|(waiting, _)| *waiting != file);
+        self.decoded.push_back((file, image));
+        if self.decoded.len() > MAX_WAITING_DECODED {
+            self.decoded.pop_front();
+        }
     }
 }
 
@@ -120,28 +130,33 @@ impl ThumbnailWorker {
         Ok(Self { shared })
     }
 
-    /// Replaces the queue with `paths`, which must be every thumbnail in view
+    /// Replaces the queue with `files`, which must be every thumbnail in view
     /// that is still missing. The one being made right now is not repeated.
-    pub(super) fn set_requests(&self, paths: Vec<PathBuf>, bounds: (u32, u32)) {
+    /// `decoded` holds those of them that are already decoded.
+    pub(super) fn set_requests(
+        &self,
+        files: Vec<ImageFile>,
+        decoded: Vec<(ImageFile, Arc<DecodedImage>)>,
+        bounds: (u32, u32),
+    ) {
         let mut state = lock(&self.shared);
         state.bounds = bounds;
-        state.pending = paths.into();
+        state.pending = files.into();
         if let Some(active) = state.active.take() {
-            state.pending.retain(|path| *path != active);
+            state.pending.retain(|file| *file != active);
             state.active = Some(active);
+        }
+        for (file, image) in decoded {
+            state.add_decoded(file, image);
         }
         self.shared.1.notify_one();
     }
 
     /// Makes a thumbnail from an image that was decoded for viewing.
-    pub(super) fn convert(&self, path: PathBuf, image: Arc<DecodedImage>, bounds: (u32, u32)) {
+    pub(super) fn convert(&self, file: ImageFile, image: Arc<DecodedImage>, bounds: (u32, u32)) {
         let mut state = lock(&self.shared);
         state.bounds = bounds;
-        state.decoded.retain(|(waiting, _)| *waiting != path);
-        state.decoded.push_back((path, image));
-        if state.decoded.len() > MAX_WAITING_DECODED {
-            state.decoded.pop_front();
-        }
+        state.add_decoded(file, image);
         self.shared.1.notify_one();
     }
 
@@ -192,15 +207,15 @@ fn run_worker(
                 state = shared.1.wait(state).unwrap_or_else(PoisonError::into_inner);
             }
         };
-        let (path, decoded) = match job {
-            Job::Convert(path, image) => (path, Some(image)),
-            Job::Decode(path) => {
-                let decoded = decode(&path)
+        let (file, decoded) = match job {
+            Job::Convert(file, image) => (file, Some(image)),
+            Job::Decode(file) => {
+                let decoded = decode(&file.path)
                     .inspect_err(|error| {
-                        tracing::debug!(path = %path.display(), %error, "failed to decode a thumbnail");
+                        tracing::debug!(path = %file.path.display(), %error, "failed to decode a thumbnail");
                     })
                     .ok();
-                (path, decoded)
+                (file, decoded)
             }
         };
         let image = decoded.map(|decoded| thumbnail_from_decoded(&decoded, bounds));
@@ -210,7 +225,7 @@ fn run_worker(
             return;
         }
         drop(state);
-        deliver(ThumbnailReady { path, image });
+        deliver(ThumbnailReady { file, image });
     }
 }
 
@@ -224,49 +239,50 @@ struct CacheEntry {
     last_used: u64,
 }
 
-/// Bounded LRU cache of uploaded thumbnail textures and failed files.
+/// Bounded LRU cache of uploaded thumbnail textures and failed files. A file
+/// that has changed has no entry here until its new thumbnail is made.
 #[derive(Default)]
 pub(super) struct ThumbnailCache {
-    entries: HashMap<PathBuf, CacheEntry>,
+    entries: HashMap<ImageFile, CacheEntry>,
     clock: u64,
 }
 
 impl ThumbnailCache {
-    pub(super) fn status(&self, path: &Path) -> GalleryItemState<'_> {
-        match self.entries.get(path).map(|entry| &entry.value) {
+    pub(super) fn status(&self, file: &ImageFile) -> GalleryItemState<'_> {
+        match self.entries.get(file).map(|entry| &entry.value) {
             Some(CacheValue::Ready(texture)) => GalleryItemState::Ready(texture),
             Some(CacheValue::Failed) => GalleryItemState::Failed,
             None => GalleryItemState::Loading,
         }
     }
 
-    pub(super) fn is_ready(&self, path: &Path) -> bool {
-        matches!(self.status(path), GalleryItemState::Ready(_))
+    pub(super) fn is_ready(&self, file: &ImageFile) -> bool {
+        matches!(self.status(file), GalleryItemState::Ready(_))
     }
 
-    /// Marks the thumbnails of `paths` as used and returns the paths that
-    /// have none yet.
-    pub(super) fn touch_and_find_missing(&mut self, paths: &[PathBuf]) -> Vec<PathBuf> {
+    /// Marks the thumbnails of `files` as used and returns the files that have
+    /// none yet.
+    pub(super) fn touch_and_find_missing(&mut self, files: &[ImageFile]) -> Vec<ImageFile> {
         let mut missing = Vec::new();
-        for path in paths {
+        for file in files {
             self.clock += 1;
-            match self.entries.get_mut(path) {
+            match self.entries.get_mut(file) {
                 Some(entry) => entry.last_used = self.clock,
-                None => missing.push(path.clone()),
+                None => missing.push(file.clone()),
             }
         }
         missing
     }
 
-    pub(super) fn insert_ready(&mut self, path: PathBuf, texture: TextureHandle) {
-        self.insert(path, CacheValue::Ready(texture));
+    pub(super) fn insert_ready(&mut self, file: ImageFile, texture: TextureHandle) {
+        self.insert(file, CacheValue::Ready(texture));
     }
 
     /// Keeps a thumbnail that was already made from the decoded image, such
     /// as for a file over the thumbnail memory limit.
-    pub(super) fn insert_failed(&mut self, path: PathBuf) {
-        if !self.is_ready(&path) {
-            self.insert(path, CacheValue::Failed);
+    pub(super) fn insert_failed(&mut self, file: ImageFile) {
+        if !self.is_ready(&file) {
+            self.insert(file, CacheValue::Failed);
         }
     }
 
@@ -275,16 +291,16 @@ impl ThumbnailCache {
         self.entries.clear();
     }
 
-    fn insert(&mut self, path: PathBuf, value: CacheValue) {
+    fn insert(&mut self, file: ImageFile, value: CacheValue) {
         self.clock += 1;
         let last_used = self.clock;
-        self.entries.insert(path, CacheEntry { value, last_used });
+        self.entries.insert(file, CacheEntry { value, last_used });
         if self.entries.len() > MAX_CACHED_THUMBNAILS
             && let Some(oldest) = self
                 .entries
                 .iter()
                 .min_by_key(|(_, entry)| entry.last_used)
-                .map(|(path, _)| path.clone())
+                .map(|(file, _)| file.clone())
         {
             self.entries.remove(&oldest);
         }
@@ -368,6 +384,7 @@ fn to_u8(value: f64) -> u8 {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
     use std::sync::mpsc::{self, Receiver, Sender};
     use std::time::{Duration, Instant};
 
@@ -383,8 +400,10 @@ mod tests {
         DecodeLimits::from_memory_ceiling_mib(256)
     }
 
-    fn paths(range: std::ops::Range<usize>) -> Vec<PathBuf> {
-        range.map(|i| PathBuf::from(format!("{i:03}"))).collect()
+    fn files(range: std::ops::Range<usize>) -> Vec<ImageFile> {
+        range
+            .map(|i| ImageFile::for_test(format!("{i:03}"), 1))
+            .collect()
     }
 
     /// A worker whose decodes report their start, wait to be released and
@@ -416,12 +435,16 @@ mod tests {
     fn scrolling_keeps_every_missing_thumbnail_queued_once() {
         let (worker, started, release, ready) = blocking_worker();
         let mut cache = ThumbnailCache::default();
-        let all = paths(0..40);
+        let all = files(0..40);
         let view = |cache: &mut ThumbnailCache, range: std::ops::Range<usize>| {
-            worker.set_requests(cache.touch_and_find_missing(&all[range]), BOUNDS);
+            worker.set_requests(
+                cache.touch_and_find_missing(&all[range]),
+                Vec::new(),
+                BOUNDS,
+            );
         };
         view(&mut cache, 0..13);
-        assert_eq!(started.recv_timeout(TIMEOUT).unwrap(), all[0]);
+        assert_eq!(started.recv_timeout(TIMEOUT).unwrap(), all[0].path);
         // The views overlap, like those of the scroll animation.
         for start in 0..=5 {
             view(&mut cache, start..start + 13);
@@ -431,11 +454,11 @@ mod tests {
         for _ in 0..14 {
             release.send(()).unwrap();
             let thumbnail = ready.recv_timeout(TIMEOUT).unwrap();
-            made.push(thumbnail.path.clone());
-            cache.insert_failed(thumbnail.path);
+            made.push(thumbnail.file.clone());
+            cache.insert_failed(thumbnail.file);
         }
         assert_eq!(made, all[..14]);
-        assert_eq!(cache.touch_and_find_missing(&all[..14]), paths(0..0));
+        assert_eq!(cache.touch_and_find_missing(&all[..14]), files(0..0));
         assert!(lock(&worker.shared).pending.is_empty());
     }
 
@@ -443,15 +466,26 @@ mod tests {
     fn a_paused_worker_converts_decoded_images_but_decodes_nothing() {
         let (worker, started, release, ready) = blocking_worker();
         worker.set_paused(true);
-        let shown = fixture_path("alpha.jxl");
-        let image = decode_file(&shown, limits()).unwrap();
-        worker.set_requests(vec![shown.clone(), PathBuf::from("other")], BOUNDS);
-        worker.convert(shown.clone(), image, BOUNDS);
-        let thumbnail = ready.recv_timeout(TIMEOUT).unwrap();
-        assert_eq!(thumbnail.path, shown);
-        assert!(thumbnail.image.is_some());
+        let image = decode_file(&fixture_path("alpha.jxl"), limits()).unwrap();
+        let [shown, neighbor, other] = ["shown", "neighbor", "other"].map(|name| {
+            // Neither exists, so only the decoded image can give a thumbnail.
+            ImageFile::for_test(name, 1)
+        });
+        // The strip opens on an image in memory, and another one is decoded
+        // for viewing.
+        worker.set_requests(
+            vec![neighbor.clone(), shown.clone(), other],
+            vec![(shown.clone(), Arc::clone(&image))],
+            BOUNDS,
+        );
+        worker.convert(neighbor.clone(), image, BOUNDS);
+        for file in [shown, neighbor] {
+            let thumbnail = ready.recv_timeout(TIMEOUT).unwrap();
+            assert_eq!(thumbnail.file, file);
+            assert!(thumbnail.image.is_some());
+        }
         assert!(started.try_recv().is_err());
-        // The converted image is not decoded again after the pause.
+        // The converted images are not decoded again after the pause.
         worker.set_paused(false);
         assert_eq!(
             started.recv_timeout(TIMEOUT).unwrap(),
@@ -466,21 +500,25 @@ mod tests {
     fn few_decoded_images_wait_and_a_dropped_one_stays_queued() {
         let image = decode_file(&fixture_path("alpha.jxl"), limits()).unwrap();
         let (worker, started, _release, _ready) = blocking_worker();
-        worker.set_requests(paths(9..10), BOUNDS);
+        worker.set_requests(files(9..10), Vec::new(), BOUNDS);
         started.recv_timeout(TIMEOUT).unwrap();
-        worker.set_requests(paths(0..3), BOUNDS);
-        for path in paths(0..3) {
-            worker.convert(path, Arc::clone(&image), BOUNDS);
-        }
+        let all = files(0..MAX_WAITING_DECODED + 1);
+        let decoded = all
+            .iter()
+            .map(|file| (file.clone(), Arc::clone(&image)))
+            .collect();
+        worker.set_requests(all.clone(), decoded, BOUNDS);
         let state = lock(&worker.shared);
-        assert_eq!(state.decoded.len(), MAX_WAITING_DECODED);
-        assert!(state.pending.contains(&PathBuf::from("000")));
+        // The last ones are kept.
+        let waiting: Vec<_> = state.decoded.iter().map(|(file, _)| file).collect();
+        assert_eq!(waiting, all[1..].iter().collect::<Vec<_>>());
+        assert_eq!(state.pending, all);
     }
 
     #[test]
     fn dropping_the_worker_does_not_wait_for_a_running_decode() {
         let (worker, started, release, ready) = blocking_worker();
-        worker.set_requests(paths(0..1), BOUNDS);
+        worker.set_requests(files(0..1), Vec::new(), BOUNDS);
         started.recv_timeout(TIMEOUT).unwrap();
         let (dropped_sender, dropped) = mpsc::channel();
         std::thread::spawn(move || {
@@ -496,9 +534,9 @@ mod tests {
     #[test]
     fn the_least_recently_viewed_thumbnail_is_evicted() {
         let mut cache = ThumbnailCache::default();
-        let all = paths(0..MAX_CACHED_THUMBNAILS + 1);
-        for path in &all[..MAX_CACHED_THUMBNAILS] {
-            cache.insert_failed(path.clone());
+        let all = files(0..MAX_CACHED_THUMBNAILS + 1);
+        for file in &all[..MAX_CACHED_THUMBNAILS] {
+            cache.insert_failed(file.clone());
         }
         cache.touch_and_find_missing(&all[..1]);
         cache.insert_failed(all[MAX_CACHED_THUMBNAILS].clone());
@@ -506,22 +544,40 @@ mod tests {
         assert_eq!(cache.touch_and_find_missing(&all), [all[1].clone()]);
     }
 
-    #[test]
-    fn an_opened_image_replaces_its_failed_thumbnail_for_good() {
-        let ctx = egui::Context::default();
-        let texture = ctx.load_texture(
+    fn texture() -> TextureHandle {
+        egui::Context::default().load_texture(
             "thumbnail",
             egui::ColorImage::filled([1, 1], egui::Color32::WHITE),
             egui::TextureOptions::LINEAR,
-        );
-        let path = PathBuf::from("large");
+        )
+    }
+
+    #[test]
+    fn an_opened_image_replaces_its_failed_thumbnail_for_good() {
+        let file = ImageFile::for_test("large", 1);
         let mut cache = ThumbnailCache::default();
-        cache.insert_failed(path.clone());
-        assert!(!cache.is_ready(&path));
-        cache.insert_ready(path.clone(), texture);
+        cache.insert_failed(file.clone());
+        assert!(!cache.is_ready(&file));
+        cache.insert_ready(file.clone(), texture());
         // A decode that was already running may still fail afterwards.
-        cache.insert_failed(path.clone());
-        assert!(cache.is_ready(&path));
+        cache.insert_failed(file.clone());
+        assert!(cache.is_ready(&file));
+    }
+
+    #[test]
+    fn an_overwritten_file_gets_a_new_thumbnail() {
+        let [before, after] = [1, 2].map(|len| ImageFile::for_test("image", len));
+        let mut cache = ThumbnailCache::default();
+        cache.insert_ready(before, texture());
+        let missing = cache.touch_and_find_missing(std::slice::from_ref(&after));
+        assert_eq!(missing, std::slice::from_ref(&after));
+        assert!(matches!(cache.status(&after), GalleryItemState::Loading));
+        // It is also made when the old file is being decoded right now.
+        let (worker, started, _release, _ready) = blocking_worker();
+        worker.set_requests(vec![ImageFile::for_test("image", 1)], Vec::new(), BOUNDS);
+        started.recv_timeout(TIMEOUT).unwrap();
+        worker.set_requests(missing, Vec::new(), BOUNDS);
+        assert_eq!(lock(&worker.shared).pending, [after]);
     }
 
     #[test]
