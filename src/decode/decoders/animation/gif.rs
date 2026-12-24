@@ -2,18 +2,16 @@
 //! precomputed sRGB -> linear BT.2020 RGBA16F LUT conversion.
 
 use std::io::Cursor;
-use std::num::NonZeroU64;
 use std::sync::Arc;
 
-use gif::{
-    ColorOutput, DecodeOptions, Decoder, DecodingError, DisposalMethod, MemoryLimit, Repeat,
-};
+use gif::{Decoder, DisposalMethod, Repeat};
 
 use super::{
     AnimationFrame, AnimationInfo, ClippedRect, LoopPolicy, check_memory_budget,
     clamp_gif_delay_cs, clipped_rect, conversion_peak_bytes,
 };
 use crate::color::HDR_REFERENCE_WHITE_NITS;
+use crate::decode::decoders::gif::{map_gif_error, open_decoder};
 use crate::decode::decoders::pipeline::{
     AlphaMode, ColorSpec, FrameColorConverter, Orientation, PixelSlice, Primaries, allocate_vec,
     canonical_to_rgba16f_bytes, checked_pixel_count, downscale_canonical_rgba16f,
@@ -54,8 +52,11 @@ impl GifAnimation {
     ) -> Result<Option<(AnimationInfo, Self)>, DecodeError> {
         let bytes: Arc<[u8]> = Arc::from(bytes);
         // Probe frame metadata without allocating full pixel buffers.
-        let mut probe =
-            create_gif_decoder(Arc::clone(&bytes), limits, limits.memory_ceiling_bytes)?;
+        let mut probe = open_decoder(
+            Cursor::new(Arc::clone(&bytes)),
+            limits,
+            limits.memory_ceiling_bytes,
+        )?;
         let screen_w = u32::from(probe.width());
         let screen_h = u32::from(probe.height());
         let Some(first) = probe
@@ -105,7 +106,7 @@ impl GifAnimation {
         check_memory_budget(required, limits.memory_ceiling_bytes)?;
         let decoder_budget = limits.memory_ceiling_bytes.saturating_sub(owned_reserved);
 
-        let decoder = create_gif_decoder(Arc::clone(&bytes), limits, decoder_budget)?;
+        let decoder = open_decoder(Cursor::new(Arc::clone(&bytes)), limits, decoder_budget)?;
         let canvas = allocate_vec::<u8>(canvas_bytes, false)?;
         let srgb_to_bt2020_lut = SrgbToBt2020Lut::new()?;
         let icc_converter = decoder
@@ -302,8 +303,11 @@ impl GifAnimation {
     }
 
     pub(super) fn rewind(&mut self) -> Result<(), DecodeError> {
-        self.decoder =
-            create_gif_decoder(Arc::clone(&self.bytes), self.limits, self.decoder_budget)?;
+        self.decoder = open_decoder(
+            Cursor::new(Arc::clone(&self.bytes)),
+            self.limits,
+            self.decoder_budget,
+        )?;
         self.canvas.fill(0);
         self.previous_backup.clear();
         self.pending_disposal = None;
@@ -464,31 +468,5 @@ impl SrgbToBt2020Lut {
             *dst = pack_premultiplied(&rgb, alpha)?;
         }
         Ok(output)
-    }
-}
-
-fn create_gif_decoder(
-    bytes: Arc<[u8]>,
-    limits: DecodeLimits,
-    budget_bytes: usize,
-) -> Result<Decoder<Cursor<Arc<[u8]>>>, DecodeError> {
-    let mut options = DecodeOptions::new();
-    options.set_color_output(ColorOutput::RGBA);
-    let memory_limit = NonZeroU64::new(u64_from_usize(budget_bytes).max(1))
-        .expect("memory limit is clamped to at least 1 byte");
-    options.set_memory_limit(MemoryLimit::Bytes(memory_limit));
-    options
-        .read_info(Cursor::new(bytes))
-        .map_err(|error| map_gif_error(error, limits))
-}
-
-fn map_gif_error(error: DecodingError, limits: DecodeLimits) -> DecodeError {
-    match error {
-        DecodingError::MemoryLimit | DecodingError::OutOfMemory => {
-            DecodeError::DecoderMemoryLimit {
-                limit: limits.memory_ceiling_bytes,
-            }
-        }
-        other => DecodeError::Decoder(Box::new(other)),
     }
 }

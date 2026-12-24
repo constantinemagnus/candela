@@ -3,10 +3,10 @@
 //! Composites the first frame onto the logical screen canvas, preserving frame
 //! offsets smaller than the logical screen as well as palette transparency.
 
-use std::io::{self, Cursor};
+use std::io::{self, Cursor, Read};
 use std::num::NonZeroU64;
 
-use gif::{ColorOutput, DecodeOptions, DecodingError, MemoryLimit};
+use gif::{ColorOutput, DecodeOptions, Decoder, DecodingError, MemoryLimit};
 
 use super::pipeline::{
     AlphaMode, ColorSpec, Orientation, PixelData, RawImage, allocate_vec, validate_image_memory,
@@ -20,15 +20,7 @@ pub(super) fn decode(
     limits: DecodeLimits,
     maximum_retained_bytes: Option<u64>,
 ) -> Result<RawImage<'_>, DecodeError> {
-    let mut options = DecodeOptions::new();
-    options.set_color_output(ColorOutput::RGBA);
-    let memory_limit = NonZeroU64::new(u64_from_usize(limits.memory_ceiling_bytes).max(1))
-        .expect("memory limit is clamped to at least 1 byte");
-    options.set_memory_limit(MemoryLimit::Bytes(memory_limit));
-
-    let mut decoder = options
-        .read_info(Cursor::new(bytes))
-        .map_err(|error| map_gif_error(error, limits))?;
+    let mut decoder = open_decoder(Cursor::new(bytes), limits, limits.memory_ceiling_bytes)?;
 
     let screen_w = u32::from(decoder.width());
     let screen_h = u32::from(decoder.height());
@@ -106,6 +98,23 @@ pub(super) fn decode(
     })
 }
 
+/// Reads the header. `budget_bytes` limits what the `gif` crate allocates, and
+/// errors report the limit in `limits`.
+pub(super) fn open_decoder<R: Read>(
+    input: R,
+    limits: DecodeLimits,
+    budget_bytes: usize,
+) -> Result<Decoder<R>, DecodeError> {
+    let mut options = DecodeOptions::new();
+    options.set_color_output(ColorOutput::RGBA);
+    let memory_limit = NonZeroU64::new(u64_from_usize(budget_bytes).max(1))
+        .expect("memory limit is clamped to at least 1 byte");
+    options.set_memory_limit(MemoryLimit::Bytes(memory_limit));
+    options
+        .read_info(input)
+        .map_err(|error| map_gif_error(error, limits))
+}
+
 fn blit_frame(canvas: &mut [u8], canvas_w: u32, canvas_h: u32, frame: &gif::Frame<'_>) {
     let canvas_w = usize_from_u32(canvas_w);
     let canvas_h = usize_from_u32(canvas_h);
@@ -143,7 +152,7 @@ fn rgba_byte_len(width: u32, height: u32) -> Result<usize, DecodeError> {
         .ok_or(DecodeError::SizeOverflow)
 }
 
-fn map_gif_error(error: DecodingError, limits: DecodeLimits) -> DecodeError {
+pub(super) fn map_gif_error(error: DecodingError, limits: DecodeLimits) -> DecodeError {
     match error {
         DecodingError::MemoryLimit | DecodingError::OutOfMemory => {
             DecodeError::DecoderMemoryLimit {
