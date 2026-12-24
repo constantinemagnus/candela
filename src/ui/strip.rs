@@ -39,13 +39,22 @@ pub enum GalleryItemState<'a> {
     Failed,
 }
 
+#[derive(Clone, Copy)]
 pub struct GalleryItem<'a> {
     pub file_name: &'a str,
     pub state: GalleryItemState<'a>,
 }
 
+/// Where the strip finds its images. It asks only for the tiles it draws, so a
+/// large folder costs no more than a small one.
+pub trait GalleryItems {
+    fn count(&self) -> usize;
+    /// `None` when `index` is not below `count`.
+    fn item(&self, index: usize) -> Option<GalleryItem<'_>>;
+}
+
 pub struct GalleryView<'a> {
-    pub items: &'a [GalleryItem<'a>],
+    pub items: &'a dyn GalleryItems,
     pub active_index: Option<usize>,
     pub scroll_to_active: bool,
 }
@@ -96,7 +105,7 @@ pub(super) fn show(
     gallery: &GalleryView<'_>,
     actions: &mut Vec<Action>,
 ) -> Range<usize> {
-    let count = gallery.items.len();
+    let count = gallery.items.count();
     let tile_size = tile_size(ui.ctx());
     let pitch = tile_size.x + TILE_GAP;
     let width = (count as f32) * pitch - TILE_GAP;
@@ -131,9 +140,11 @@ pub(super) fn show(
             }
             let first = ((viewport.min.x / pitch).floor().max(0.0) as usize).min(count);
             let last = ((viewport.max.x / pitch).ceil().max(0.0) as usize).min(count);
-            for (index, item) in gallery.items.iter().enumerate().take(last).skip(first) {
+            for index in first..last {
                 let active = gallery.active_index == Some(index);
-                if tile(ui, tile_rect(index), index, item, active) {
+                if let Some(item) = gallery.items.item(index)
+                    && tile(ui, tile_rect(index), index, &item, active)
+                {
                     actions.push(Action::SelectImage(index));
                 }
             }
@@ -197,6 +208,17 @@ fn tile(ui: &Ui, rect: Rect, index: usize, item: &GalleryItem<'_>, active: bool)
         );
     }
     response.clicked()
+}
+
+#[cfg(test)]
+impl GalleryItems for Vec<GalleryItem<'_>> {
+    fn count(&self) -> usize {
+        self.len()
+    }
+
+    fn item(&self, index: usize) -> Option<GalleryItem<'_>> {
+        self.get(index).copied()
+    }
 }
 
 #[cfg(test)]

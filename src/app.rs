@@ -40,7 +40,7 @@ use crate::cli::{BackgroundMode, Cli, ToolbarMode};
 use crate::diagnostics;
 use crate::error::{AppError, RuntimeError};
 use crate::gpu;
-use crate::ui::strip::{GalleryItem, GalleryView, MAX_TILE_SIZE};
+use crate::ui::strip::{GalleryItem, GalleryItems, GalleryView, MAX_TILE_SIZE};
 use crate::ui::view::{Action, ImageView, OutputStatusLine, Screen};
 use crate::ui::{Notice, UiRuntime};
 use xl_view::color::HDR_REFERENCE_WHITE_NITS;
@@ -134,6 +134,22 @@ impl GalleryState {
         self.listing = Some(listing);
         self.last_visible_range = None;
         self.scroll_to_active = true;
+    }
+}
+
+impl GalleryItems for GalleryState {
+    fn count(&self) -> usize {
+        self.listing
+            .as_ref()
+            .map_or(0, |listing| listing.files.len())
+    }
+
+    fn item(&self, index: usize) -> Option<GalleryItem<'_>> {
+        let file = self.listing.as_ref()?.files.get(index)?;
+        Some(GalleryItem {
+            file_name: self.file_names.get(index)?,
+            state: self.cache.status(file),
+        })
     }
 }
 
@@ -783,26 +799,8 @@ impl Application {
             .into_iter()
             .chain(tone_mapped.then_some(HDR_SHOWN_IN_SDR))
             .collect();
-        let gallery_items: Vec<GalleryItem<'_>> = if self.gallery.visible {
-            self.gallery
-                .listing
-                .as_ref()
-                .map_or_else(Vec::new, |listing| {
-                    listing
-                        .files
-                        .iter()
-                        .zip(&self.gallery.file_names)
-                        .map(|(file, name)| GalleryItem {
-                            file_name: name.as_str(),
-                            state: self.gallery.cache.status(file),
-                        })
-                        .collect()
-                })
-        } else {
-            Vec::new()
-        };
-        let gallery = (self.gallery.visible && !gallery_items.is_empty()).then(|| GalleryView {
-            items: &gallery_items,
+        let gallery = (self.gallery.visible && self.gallery.count() > 0).then(|| GalleryView {
+            items: &self.gallery,
             active_index: self
                 .gallery
                 .listing
@@ -834,7 +832,6 @@ impl Application {
             return false;
         };
         let pass = ui.run(size, &screen);
-        drop(gallery_items);
         if self.gallery.visible && pass.visible_thumbnail_range.is_some() {
             self.gallery.scroll_to_active = false;
         }

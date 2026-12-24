@@ -1440,7 +1440,7 @@ mod tests {
             .collect()
     }
 
-    fn strip_view<'a>(items: &'a [strip::GalleryItem<'a>], toolbar: ToolbarMode) -> ImageView<'a> {
+    fn strip_view(items: &dyn strip::GalleryItems, toolbar: ToolbarMode) -> ImageView<'_> {
         ImageView {
             toolbar,
             gallery_visible: true,
