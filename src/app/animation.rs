@@ -6,9 +6,8 @@
 use std::collections::VecDeque;
 use std::io;
 use std::ops::Deref;
-use std::path::Path;
 #[cfg(test)]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -347,9 +346,9 @@ impl AnimationController {
     /// worker, since an evicted hint may have described a misnamed animation.
     /// Carry [`ImageKey`] into the worker so a replaced file cannot overwrite
     /// the installed static image.
-    pub(super) fn start_for_image(&mut self, key: &ImageKey, path: &Path) {
+    pub(super) fn start_for_image(&mut self, key: &ImageKey) {
         self.stop();
-        if !can_image_animate(key, path) {
+        if !can_image_animate(key) {
             return;
         }
         self.start_source(AnimationSource::Key(key.clone()));

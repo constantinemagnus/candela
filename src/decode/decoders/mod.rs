@@ -649,7 +649,7 @@ fn remember_format(cache: &mut VecDeque<(ImageKey, bool)>, key: &ImageKey, anima
 /// Skip the worker only for a known static format. A decoded image can outlive
 /// its FIFO entry, and its extension may disagree with the file contents.
 #[must_use]
-pub fn can_image_animate(key: &ImageKey, _path: &Path) -> bool {
+pub fn can_image_animate(key: &ImageKey) -> bool {
     let cache = recorded_animatable_formats()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);

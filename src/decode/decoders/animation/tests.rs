@@ -1134,7 +1134,7 @@ fn misnamed_animated_gif_with_jpg_extension_is_marked_animatable_and_opens() {
     let key = ImageKey::from_path(&path).unwrap();
     let limits = DecodeLimits::from_memory_ceiling_mib(64);
     let _static_img = decode_file_for_key(&key, limits, None, &|| Rendition::Sdr).unwrap();
-    assert!(can_image_animate(&key, &path));
+    assert!(can_image_animate(&key));
 
     // Keep the decoded poster alive while unrelated decodes evict its hint.
     {
@@ -1151,7 +1151,7 @@ fn misnamed_animated_gif_with_jpg_extension_is_marked_animatable_and_opens() {
         assert!(!isolated.iter().any(|(cached, _)| cached == &key));
         cache.retain(|(cached, _)| cached != &key);
     }
-    assert!(can_image_animate(&key, &path));
+    assert!(can_image_animate(&key));
     let mut stream = AnimationStream::open_for_key(&key, limits)
         .unwrap()
         .expect("misnamed animated GIF with .jpg extension must animate");
@@ -1994,7 +1994,7 @@ fn avis_static_pitm_alongside_moov_and_static_avif_fast_skip() {
     let key = ImageKey::from_path(&static_path).unwrap();
     let _still = decode_file_for_key(&key, limits, None, &|| Rendition::Hdr).unwrap();
     assert!(
-        !can_image_animate(&key, &static_path),
+        !can_image_animate(&key),
         "static single-frame AVIF without moov must skip animation worker"
     );
     assert!(
@@ -2713,7 +2713,7 @@ fn avis_open_file_seek_probe_zero_visible_and_alpha_mismatches() {
 
     let key = ImageKey::from_path(&path).unwrap();
     let _static = decode_file_for_key(&key, limits, None, &|| Rendition::Hdr).unwrap();
-    assert!(can_image_animate(&key, &path));
+    assert!(can_image_animate(&key));
     let mut file_stream = AnimationStream::open_file(&path, limits).unwrap().unwrap();
     let f0 = file_stream.next_frame().unwrap().unwrap();
     let f1 = file_stream.next_frame().unwrap().unwrap();

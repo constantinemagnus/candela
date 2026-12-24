@@ -285,12 +285,9 @@ impl Application {
         self.clear_present_retry();
         self.animation.stop();
         if self.gpu.is_some()
-            && let (Some(key), Some(path)) = (
-                self.session.current_key().cloned(),
-                self.session.current_path().map(Path::to_path_buf),
-            )
+            && let Some(key) = self.session.current_key()
         {
-            self.animation.start_for_image(&key, &path);
+            self.animation.start_for_image(key);
         }
         self.update_window_title();
         self.start_folder_position_lookup();
@@ -1857,13 +1854,8 @@ impl ApplicationHandler for Application {
                     window.set_cursor_visible(self.cursor_visibility == CursorVisibility::Visible);
                 }
                 self.sync_image_rendition();
-                if installed_initial_image
-                    && let (Some(key), Some(path)) = (
-                        self.session.current_key().cloned(),
-                        self.session.current_path().map(Path::to_path_buf),
-                    )
-                {
-                    self.animation.start_for_image(&key, &path);
+                if installed_initial_image && let Some(key) = self.session.current_key() {
+                    self.animation.start_for_image(key);
                 }
             }
             Err(error) => {
