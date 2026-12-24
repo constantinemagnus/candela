@@ -157,6 +157,39 @@ pub fn clamp_jxl_delay_ms(duration_ms: f64) -> Duration {
     Duration::from_secs_f64(secs)
 }
 
+/// The part of a frame that lies on the canvas.
+#[derive(Clone, Copy)]
+struct ClippedRect {
+    left: usize,
+    top: usize,
+    width: usize,
+    height: usize,
+}
+
+fn clipped_rect(
+    left: usize,
+    top: usize,
+    width: usize,
+    height: usize,
+    canvas_w: usize,
+    canvas_h: usize,
+) -> ClippedRect {
+    if left >= canvas_w || top >= canvas_h || width == 0 || height == 0 {
+        return ClippedRect {
+            left: 0,
+            top: 0,
+            width: 0,
+            height: 0,
+        };
+    }
+    ClippedRect {
+        left,
+        top,
+        width: width.min(canvas_w - left),
+        height: height.min(canvas_h - top),
+    }
+}
+
 enum AnimationBackend {
     Gif(Box<gif::GifAnimation>),
     Apng(Box<apng::ApngAnimation>),

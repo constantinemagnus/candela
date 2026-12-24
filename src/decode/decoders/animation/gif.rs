@@ -10,8 +10,8 @@ use gif::{
 };
 
 use super::{
-    AnimationFrame, AnimationInfo, LoopPolicy, check_memory_budget, clamp_gif_delay_cs,
-    conversion_peak_bytes,
+    AnimationFrame, AnimationInfo, ClippedRect, LoopPolicy, check_memory_budget,
+    clamp_gif_delay_cs, clipped_rect, conversion_peak_bytes,
 };
 use crate::color::HDR_REFERENCE_WHITE_NITS;
 use crate::decode::decoders::pipeline::{
@@ -313,38 +313,6 @@ impl GifAnimation {
 
     pub(super) const fn discovered_frame_count(&self) -> Option<u32> {
         self.discovered_frame_count
-    }
-}
-
-#[derive(Clone, Copy)]
-struct ClippedRect {
-    left: usize,
-    top: usize,
-    width: usize,
-    height: usize,
-}
-
-fn clipped_rect(
-    left: usize,
-    top: usize,
-    width: usize,
-    height: usize,
-    canvas_w: usize,
-    canvas_h: usize,
-) -> ClippedRect {
-    if left >= canvas_w || top >= canvas_h || width == 0 || height == 0 {
-        return ClippedRect {
-            left: 0,
-            top: 0,
-            width: 0,
-            height: 0,
-        };
-    }
-    ClippedRect {
-        left,
-        top,
-        width: width.min(canvas_w - left),
-        height: height.min(canvas_h - top),
     }
 }
 
