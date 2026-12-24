@@ -16,7 +16,7 @@ use super::gain_map::{
     parse_iso21496_metadata,
 };
 use super::pipeline::{
-    AlphaMode, ColorSpec, DecodeTarget, PixelData, RawImage, allocate_vec,
+    AlphaMode, ColorSpec, DecodeTarget, PREVIEW_OVERSAMPLING, PixelData, RawImage, allocate_vec,
     extract_exif_orientation, strip_exif_prefix, validate_image_memory,
 };
 use crate::color::SourceIntensityTarget;
@@ -25,11 +25,6 @@ use crate::metadata::{parse_exif, parse_xmp};
 use crate::units::{u64_from_usize, usize_from_u32};
 
 const MAX_MPF_SECONDARY_ENTRIES: usize = 32;
-/// Pixels that a preview keeps per thumbnail pixel in each direction. The codec
-/// averages encoded values, while the thumbnail averages light in boxes of
-/// whole pixels, so fine detail comes out darker and less even the smaller the
-/// preview is. With 2, small text looked visibly uneven.
-const PREVIEW_OVERSAMPLING: u32 = 4;
 
 #[expect(clippy::too_many_lines)] // Top-level orchestration of primary decode, metadata, and MPF gain map.
 pub(super) fn decode(

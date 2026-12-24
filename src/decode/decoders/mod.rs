@@ -289,11 +289,11 @@ pub fn decode_file_with_rendition(
 }
 
 /// Decodes the SDR rendition of a filesystem source for a thumbnail that fits
-/// `bounds`. The preview is not shrunk to them, but a large JPEG is decoded at a
-/// reduced size that still has several pixels per thumbnail pixel. Its fine
-/// detail then differs slightly from the full decode. Every other preview is
-/// exactly that of the full decode. The canonical image is never made, except
-/// for JPEG XL and `OpenEXR`.
+/// `bounds`. The preview is not shrunk to them, but a large JPEG is decoded, and
+/// an SVG drawn, at a reduced size that still has several pixels per thumbnail
+/// pixel. Fine detail then differs slightly from the full decode. Every other
+/// preview is exactly that of the full decode. The canonical image is never
+/// made, except for JPEG XL and `OpenEXR`.
 ///
 /// # Errors
 /// Returns a typed error for I/O, malformed input, unsupported content, or a
@@ -450,7 +450,7 @@ fn decode_raw<T>(
         ImageFormat::Gif => gif::decode(bytes, limits, maximum_retained_bytes)?,
         ImageFormat::Bmp => bmp::decode(bytes, limits, maximum_retained_bytes)?,
         ImageFormat::Ico => ico::decode(bytes, limits, maximum_retained_bytes)?,
-        ImageFormat::Svg => svg::decode(bytes, limits, maximum_retained_bytes)?,
+        ImageFormat::Svg => svg::decode(bytes, limits, target)?,
         ImageFormat::Pnm => pnm::decode(bytes, limits, maximum_retained_bytes)?,
     };
     let raw = match raw.into_owned() {

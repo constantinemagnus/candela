@@ -14,9 +14,11 @@ use std::sync::{Arc, OnceLock};
 use flate2::read::MultiGzDecoder;
 use resvg::{tiny_skia, usvg};
 
+use super::fit_dimensions;
 use super::pipeline::{
-    AlphaMode, ColorSpec, Orientation, PixelData, RawImage,
-    convert_straight_srgb_u8_rgba_row_to_canonical_rgba16f, validate_image_memory,
+    AlphaMode, ColorSpec, DecodeTarget, Orientation, PREVIEW_OVERSAMPLING, PixelData, RawImage,
+    coarse_dimensions, convert_straight_srgb_u8_rgba_row_to_canonical_rgba16f,
+    validate_image_memory,
 };
 use crate::color::SourceIntensityTarget;
 use crate::decode::{CANONICAL_BYTES_PER_PIXEL, DecodeError, DecodeLimits};
@@ -345,8 +347,9 @@ const fn is_ascii_ws(b: u8) -> bool {
 pub(super) fn decode(
     bytes: &[u8],
     limits: DecodeLimits,
-    maximum_retained_bytes: Option<u64>,
+    target: DecodeTarget,
 ) -> Result<RawImage<'_>, DecodeError> {
+    let maximum_retained_bytes = target.maximum_retained_bytes();
     let xml = maybe_gunzip_svg(bytes, limits)?;
     // Reject impossible budgets before parsing, including for compressed sources.
     let xml_floor = xml.len().saturating_mul(2);
@@ -382,9 +385,29 @@ pub(super) fn decode(
     let scale = |w: u32, h: u32| {
         tiny_skia::Transform::from_scale(w as f32 / size.width(), h as f32 / size.height())
     };
+    let preview_size = if let DecodeTarget::Preview { bounds } = target {
+        // Derived from the whole image's preview, so the thumbnail keeps its
+        // size and small icons are still enlarged.
+        let (width, height) = coarse_dimensions(raster_w, raster_h);
+        let (width, height) = fit_dimensions(width, height, bounds);
+        let width = raster_w.min(width.saturating_mul(PREVIEW_OVERSAMPLING));
+        let height = raster_h.min(height.saturating_mul(PREVIEW_OVERSAMPLING));
+        // Drawn this small, content may vanish that the whole image shows, such
+        // as patterns with tiny tiles. Those keep the size of the whole image.
+        let viewport = RenderTarget::Viewport;
+        let transform = scale(width, height);
+        validate_svg_effects(&tree, transform, width, height, effect_limits, viewport)
+            .is_ok()
+            .then_some((width, height))
+    } else {
+        None
+    };
     let mut transform = scale(raster_w, raster_h);
     let canvas = RenderTarget::Canvas;
-    if let Err(error) =
+    if let Some((width, height)) = preview_size {
+        (raster_w, raster_h) = (width, height);
+        transform = scale(raster_w, raster_h);
+    } else if let Err(error) =
         validate_svg_effects(&tree, transform, raster_w, raster_h, effect_limits, canvas)
     {
         if raster_w <= logical_dimensions.0 && raster_h <= logical_dimensions.1 {
@@ -839,7 +862,8 @@ impl From<EffectError> for SvgViewportRenderError {
 }
 
 /// What a validated render draws. A viewport render must also match the full
-/// canvas, because the coarse preview can stand in for it.
+/// canvas, because the coarse preview can stand in for it. So must a smaller
+/// render for a thumbnail.
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum RenderTarget {
     Canvas,

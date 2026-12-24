@@ -824,6 +824,13 @@ pub(super) fn validate_dimensions(width: u32, height: u32) -> Result<(), DecodeE
     }
 }
 
+/// Pixels that a preview keeps per thumbnail pixel in each direction when it is
+/// decoded or drawn at a reduced size. Codecs and antialiasing average encoded
+/// values, while the thumbnail averages light in boxes of whole pixels, so fine
+/// detail changes more the smaller the preview is. With 2, small text in JPEGs
+/// and thin lines in SVGs looked visibly uneven.
+pub(super) const PREVIEW_OVERSAMPLING: u32 = 4;
+
 /// What a decode produces, which decides the memory it is checked for.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum DecodeTarget {
@@ -2591,6 +2598,12 @@ fn coarse_downsample(width: u32, height: u32) -> u32 {
         }
     }
     minimum
+}
+
+/// Size of the coarse preview of a `width` x `height` image.
+pub(super) fn coarse_dimensions(width: u32, height: u32) -> (u32, u32) {
+    let downsample = coarse_downsample(width, height);
+    (width.div_ceil(downsample), height.div_ceil(downsample))
 }
 
 fn conversion_workers(width: u32, height: u32) -> usize {

@@ -408,7 +408,7 @@ mod tests {
     use xl_view::decode::{Rendition, decode_file, decode_file_with_rendition};
 
     use super::*;
-    use crate::test_utils::fixture_path;
+    use crate::test_utils::{TestTempDir, fixture_path};
 
     const BOUNDS: (u32, u32) = (80, 56);
     const TIMEOUT: Duration = Duration::from_secs(10);
@@ -648,6 +648,25 @@ mod tests {
         let (largest, mean) = preview_error(&fixture_path("zone-plate.jpg"), (20, 14));
         assert!(largest <= 50, "largest difference {largest}");
         assert!(mean <= 13.0, "mean difference {mean}");
+    }
+
+    /// Antialiasing also averages encoded values.
+    #[test]
+    fn an_svg_thumbnail_from_a_reduced_drawing_stays_close() {
+        use std::fmt::Write;
+
+        let mut svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="600" height="400"><filter id="blur"><feGaussianBlur stdDeviation="6"/></filter><rect width="600" height="400" fill="#fff"/><circle cx="450" cy="200" r="90" fill="#c42" filter="url(#blur)"/>"##.to_owned();
+        for line in 0..40 {
+            let x = line * 7;
+            write!(svg, r##"<path d="M{x} 0l60 400" stroke="#024"/>"##).unwrap();
+        }
+        svg.push_str("</svg>");
+        let directory = TestTempDir::new("svg-thumbnail");
+        let path = directory.path().join("lines.svg");
+        std::fs::write(&path, svg).unwrap();
+        let (largest, mean) = preview_error(&path, BOUNDS);
+        assert!(largest <= 28, "largest difference {largest}");
+        assert!(mean <= 3.5, "mean difference {mean}");
     }
 
     #[test]

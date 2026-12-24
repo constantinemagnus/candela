@@ -3253,7 +3253,9 @@ fn svg_nested_use_charges_expanded_paths_against_decode_and_prefetch_limits() {
     let prefetch = super::svg::decode(
         xml.as_bytes(),
         limits(),
-        Some(crate::units::u64_from_usize(cap)),
+        DecodeTarget::Image {
+            maximum_retained_bytes: Some(crate::units::u64_from_usize(cap)),
+        },
     );
     assert!(matches!(
         prefetch,
@@ -6271,13 +6273,11 @@ fn previews_of_decoded_files_match_their_sdr_image() {
             image_webp::ColorType::Rgba8,
         )
         .expect("encode WebP");
-    let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="16"><circle cx="9" cy="9" r="7" fill="#c42"/></svg>"##;
     let files = [
         ("PNG", png(PngColorType::Rgb, BitDepth::Eight, 3)),
         ("16-bit PNG", png(PngColorType::Rgba, BitDepth::Sixteen, 8)),
         ("rotated AVIF with alpha", avif.build()),
         ("WebP", webp),
-        ("SVG", svg.to_vec()),
         #[cfg(feature = "heic")]
         ("HEIC with a gain map", white_heic(13, 1, Vec::new(), true)),
     ];
@@ -6627,5 +6627,77 @@ fn cmyk_jpeg_previews_invert_the_same_channels() {
                 "{name} at {x}, {y}: {pixel:?} instead of {expected:?}"
             );
         }
+    }
+}
+
+#[test]
+fn svg_previews_are_drawn_at_a_reduced_size() {
+    let svg = |width: u32, height: u32, content: &str| {
+        format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}">{content}</svg>"#
+        )
+    };
+    let sizes = |svg: &str| {
+        let full = decode_memory(svg.as_bytes(), limits()).expect("SVG");
+        let preview = decode_preview(svg.as_bytes(), limits()).expect("SVG preview");
+        (
+            full.store.coarse_dimensions(),
+            (preview.width, preview.height),
+        )
+    };
+    // The bounds are 80x56. Small icons are enlarged, and extreme shapes keep
+    // the few pixels they have.
+    let square = r##"<rect width="50%" height="100%" fill="#c42"/>"##;
+    assert_eq!(sizes(&svg(24, 16, square)), ((1024, 683), (320, 212)));
+    assert_eq!(sizes(&svg(1200, 600, square)), ((1200, 600), (320, 160)));
+    assert_eq!(sizes(&svg(1, 1, square)), ((1024, 1024), (224, 224)));
+    assert_eq!(sizes(&svg(2000, 1, square)), ((2000, 1), (320, 1)));
+
+    let icon = svg(24, 16, square);
+    let full = decode_memory(icon.as_bytes(), limits()).expect("SVG");
+    let preview = decode_preview(icon.as_bytes(), limits()).expect("SVG preview");
+    for (x, full_x) in [(80, 256), (240, 768)] {
+        let pixel = preview.pixels[100 * 320 + x];
+        assert_eq!(pixel, coarse_pixel(&full, full_x, 320));
+    }
+
+    // Tiles of one pixel would round to nothing at the smaller size, where
+    // resvg leaves them out.
+    let pattern = r#"<defs><pattern id="p" width="1" height="1" patternUnits="userSpaceOnUse"><rect width="1" height="1"/></pattern></defs><rect width="100%" height="100%" fill="url(#p)"/>"#;
+    let pattern = svg(1200, 800, pattern);
+    let full = decode_memory(pattern.as_bytes(), limits()).expect("SVG");
+    assert!(full.store.coarse_pixels()[3] > 0.0);
+    let preview = decode_preview(pattern.as_bytes(), limits()).expect("SVG preview");
+    assert_same_preview(&preview, &full, "pattern with tiny tiles");
+}
+
+#[test]
+fn svg_previews_keep_the_effect_budget() {
+    // Every group needs its own layer while the inner ones are drawn.
+    let nested = |depth: usize| {
+        format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="4000" height="4000">{}<rect width="4000" height="4000"/>{}</svg>"#,
+            r#"<g opacity="0.9">"#.repeat(depth),
+            "</g>".repeat(depth)
+        )
+    };
+    let limits = DecodeLimits::from_memory_ceiling_mib(8);
+    decode_preview(nested(20).as_bytes(), limits).expect("20 layers of 224x224");
+    let result = decode_preview(nested(50).as_bytes(), limits);
+    assert!(
+        matches!(result, Err(DecodeError::DecoderMemoryLimit { .. })),
+        "{result:?}"
+    );
+    for damaged in [&nested(1)[..90], "<svg", "<svg width='0' height='0'/>"] {
+        assert!(
+            decode_raw(
+                ImageFormat::Svg,
+                damaged.as_bytes().into(),
+                limits,
+                PREVIEW,
+                |raw| finalize_preview(raw, limits)
+            )
+            .is_err()
+        );
     }
 }
