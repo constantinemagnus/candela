@@ -803,8 +803,13 @@ impl GpuState {
 
             let viewport = PhysicalSize::new(self.config.width, self.config.height);
             let image = self.image.loaded_mut().expect("checked loaded above");
-            dimensions_changed =
-                update_animation_logical_dimensions(image, logical_width, logical_height, viewport);
+            dimensions_changed = reconcile_animation_logical_dimensions(
+                &mut image.dimensions,
+                &mut image.view_transform,
+                logical_width,
+                logical_height,
+                viewport,
+            );
             image.coarse_gpu_bytes = upload.gpu_bytes();
             image.base_gpu_budget_bytes = upload.gpu_bytes();
             image.coarse_mip_levels = upload.mip_levels();
@@ -1502,21 +1507,6 @@ fn reconcile_animation_logical_dimensions(
     *view_transform =
         ViewTransform::fit(PhysicalSize::new(logical_width, logical_height), viewport);
     true
-}
-
-fn update_animation_logical_dimensions(
-    image: &mut ImageState,
-    logical_width: u32,
-    logical_height: u32,
-    viewport: PhysicalSize<u32>,
-) -> bool {
-    reconcile_animation_logical_dimensions(
-        &mut image.dimensions,
-        &mut image.view_transform,
-        logical_width,
-        logical_height,
-        viewport,
-    )
 }
 
 fn create_image_state(
