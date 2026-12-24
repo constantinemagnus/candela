@@ -3,6 +3,7 @@
 
 mod input;
 mod runtime;
+pub mod strip;
 mod theme;
 pub mod view;
 

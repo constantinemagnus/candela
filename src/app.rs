@@ -4,6 +4,7 @@
 
 #[cfg(target_os = "linux")]
 use std::ffi::OsStr;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -39,10 +40,14 @@ use crate::cli::{Cli, ToolbarMode};
 use crate::diagnostics;
 use crate::error::{AppError, RuntimeError};
 use crate::gpu;
+use crate::ui::strip::{GalleryItem, GalleryView, MAX_TILE_SIZE};
 use crate::ui::view::{Action, ImageView, OutputStatusLine, Screen};
 use crate::ui::{Notice, UiRuntime};
 use xl_view::color::HDR_REFERENCE_WHITE_NITS;
-use xl_view::decode::{DecodeCompletion, DecodeCoordinator, DecodeLimits, ImageKey};
+use xl_view::decode::{
+    DecodeCompletion, DecodeCoordinator, DecodeLimits, DecodePurpose, DecodedImage, ImageKey,
+    Rendition,
+};
 use xl_view::memory::total_system_memory_bytes;
 use xl_view::units::{BYTES_PER_MIB, mib_to_bytes, milliseconds, u64_from_usize};
 
@@ -52,13 +57,14 @@ mod files;
 mod info;
 mod input;
 mod session;
+mod thumbnails;
 
 use self::animation::{AnimationController, AnimationTick, RING_MAX_BYTES};
 use self::decoded_cache::automatic_decoded_cache_bytes;
 use self::files::{
-    FilePickerResult, FolderDirection, FolderPosition, FolderReadError, NeighborPaths,
-    absolute_path, adjacent_image_path, dropped_file_paths, first_image_path, folder_position,
-    neighboring_image_paths, open_failure, select_image_file,
+    FilePickerResult, FolderDirection, FolderListing, FolderPosition, FolderReadError,
+    NeighborPaths, absolute_path, adjacent_image_path, dropped_file_paths, file_name,
+    first_image_path, folder_listing, neighboring_image_paths, open_failure, select_image_file,
 };
 use self::input::{
     FullscreenState, KeyboardAction, PrimaryClickTracker, image_cursor, keyboard_action,
@@ -66,6 +72,7 @@ use self::input::{
 use self::session::{
     DecodeEffect, ImageSession, NavigationEffect, PendingImageInstall, SelectionEffect,
 };
+use self::thumbnails::{ThumbnailCache, ThumbnailReady, ThumbnailWorker};
 
 const FULLSCREEN_CURSOR_HIDE_DELAY: Duration = Duration::from_secs(2);
 const HDR_SHOWN_IN_SDR: &str = "HDR image shown in standard range";
@@ -85,6 +92,45 @@ const MAX_SURFACE_TIMEOUT_RETRY_DELAY: Duration = Duration::from_millis(250);
 enum PinchDirection {
     In,
     Out,
+}
+
+/// The thumbnail strip, which shows the folder of the current image.
+struct GalleryState {
+    visible: bool,
+    scroll_to_active: bool,
+    listing: Option<FolderListing>,
+    /// The names of the listing's paths, for the tooltips.
+    file_names: Vec<String>,
+    /// The part of the listing whose thumbnails were last requested.
+    last_visible_range: Option<Range<usize>>,
+    cache: ThumbnailCache,
+    worker: ThumbnailWorker,
+}
+
+impl GalleryState {
+    fn spawn(event_sender: UserEventSender) -> Result<Self, std::io::Error> {
+        let worker = ThumbnailWorker::spawn(move |ready| {
+            event_sender.send(UserEvent::ThumbnailReady(ready));
+        })?;
+        Ok(Self {
+            visible: false,
+            scroll_to_active: false,
+            listing: None,
+            file_names: Vec::new(),
+            last_visible_range: None,
+            cache: ThumbnailCache::default(),
+            worker,
+        })
+    }
+
+    /// Shows another folder, another current image or changed files. The
+    /// cache keeps what it has, since it evicts by use.
+    fn set_listing(&mut self, listing: FolderListing) {
+        self.file_names = listing.paths.iter().map(|path| file_name(path)).collect();
+        self.listing = Some(listing);
+        self.last_visible_range = None;
+        self.scroll_to_active = true;
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -112,6 +158,7 @@ struct Application {
     /// `folder_position` when that image is shown, without another lookup.
     navigation_position: Option<FolderPosition>,
     fullscreen: FullscreenState,
+    gallery: GalleryState,
     gpu: Option<gpu::GpuState>,
     gpu_options: gpu::GpuOptions,
     info_visible: bool,
@@ -203,6 +250,7 @@ impl Application {
                 self.update_window_title();
             }
         }
+        self.sync_thumbnail_pause();
     }
 
     fn install_image(&mut self, install: PendingImageInstall) {
@@ -226,8 +274,10 @@ impl Application {
             }
         }
 
+        self.offer_thumbnail_source(install.path(), install.image());
         let retain_decoded_image = self.gpu.is_none();
         self.session.commit_install(install, retain_decoded_image);
+        self.gallery.scroll_to_active = true;
         self.clear_present_retry();
         self.animation.stop();
         if self.gpu.is_some()
@@ -383,35 +433,58 @@ impl Application {
             .filter(|position| position.path == path)
         {
             self.folder_position = Some(position);
-            return;
+            // Moves the strip's outline at once.
+            if let Some(listing) = self.gallery.listing.as_mut() {
+                listing.current_index = listing.paths.iter().position(|entry| *entry == path);
+            }
+            // The strip also shows files that were added or removed since.
+            if !self.gallery.visible {
+                return;
+            }
         }
+        self.start_folder_listing(path);
+    }
+
+    /// Lists the folder of `path` for the toolbar's position and the strip.
+    fn start_folder_listing(&self, path: PathBuf) {
         let event_sender = self.event_sender.clone();
         let spawn = std::thread::Builder::new()
             .name("xl-view-folder-position".to_owned())
             .spawn(move || {
-                let result = folder_position(&path);
-                event_sender.send(UserEvent::FolderPositionComplete { path, result });
+                let result = folder_listing(&path);
+                event_sender.send(UserEvent::FolderListingComplete { path, result });
             });
         if let Err(error) = spawn {
             tracing::debug!(%error, "failed to start the folder position lookup");
         }
     }
 
-    fn handle_folder_position(
+    fn handle_folder_listing(
         &mut self,
         path: PathBuf,
-        result: Result<Option<(usize, usize)>, FolderReadError>,
+        result: Result<FolderListing, FolderReadError>,
     ) {
         if self.session.current_path() != Some(path.as_path()) {
             return;
         }
-        self.folder_position = match result {
-            Ok(position) => position.map(|(index, count)| FolderPosition { path, index, count }),
-            Err(error) => {
-                tracing::debug!(%error, "failed to find the image's folder position");
-                None
+        match result {
+            Ok(listing) => {
+                self.folder_position = listing.current_index.map(|index| FolderPosition {
+                    path,
+                    index: index + 1,
+                    count: listing.paths.len(),
+                });
+                if self.gallery.listing.as_ref() != Some(&listing) {
+                    self.gallery.set_listing(listing);
+                }
             }
-        };
+            Err(error) => {
+                tracing::debug!(%error, "failed to list the image folder");
+                self.folder_position = None;
+                self.gallery.listing = None;
+                self.gallery.file_names.clear();
+            }
+        }
         self.request_ui_pass();
     }
 
@@ -629,6 +702,22 @@ impl Application {
         self.request_ui_pass();
     }
 
+    /// Toggles the thumbnail strip above the toolbar's buttons.
+    fn toggle_gallery(&mut self) {
+        (self.gallery.visible, self.toolbar) = toggled_gallery(self.gallery.visible, self.toolbar);
+        self.gallery.last_visible_range = None;
+        if self.gallery.visible {
+            self.gallery.scroll_to_active = true;
+            // While the strip was closed, the folder may have changed.
+            if let Some(path) = self.session.current_path().map(Path::to_path_buf) {
+                self.start_folder_listing(path);
+            }
+        } else {
+            self.gallery.worker.clear();
+        }
+        self.request_ui_pass();
+    }
+
     /// Runs UI passes that are due: after input, after something the UI
     /// shows changed, or when an animation asked for one. A pass draws only
     /// when it looks different, and its actions may ask for one more.
@@ -668,6 +757,33 @@ impl Application {
             .into_iter()
             .chain(tone_mapped.then_some(HDR_SHOWN_IN_SDR))
             .collect();
+        let gallery_items: Vec<GalleryItem<'_>> = if self.gallery.visible {
+            self.gallery
+                .listing
+                .as_ref()
+                .map_or_else(Vec::new, |listing| {
+                    listing
+                        .paths
+                        .iter()
+                        .zip(&self.gallery.file_names)
+                        .map(|(path, name)| GalleryItem {
+                            file_name: name.as_str(),
+                            state: self.gallery.cache.status(path),
+                        })
+                        .collect()
+                })
+        } else {
+            Vec::new()
+        };
+        let gallery = (self.gallery.visible && !gallery_items.is_empty()).then(|| GalleryView {
+            items: &gallery_items,
+            active_index: self
+                .gallery
+                .listing
+                .as_ref()
+                .and_then(|listing| listing.current_index),
+            scroll_to_active: self.gallery.scroll_to_active,
+        });
         let screen = match self.session.loaded_image() {
             Some(image) => Screen::Image(ImageView {
                 file_name: &image.file_name,
@@ -682,14 +798,22 @@ impl Application {
                 exposure_stops,
                 background,
                 toolbar: self.toolbar,
+                gallery_visible: self.gallery.visible,
+                gallery,
             }),
             None if self.gpu_options.diagnostics => Screen::Blank,
             None => Screen::Welcome,
         };
+        let scale_factor = window.scale_factor();
         let Some(ui) = self.ui.as_mut() else {
             return false;
         };
         let pass = ui.run(size, &screen);
+        drop(gallery_items);
+        if self.gallery.visible && pass.visible_thumbnail_range.is_some() {
+            self.gallery.scroll_to_active = false;
+        }
+        self.sync_visible_thumbnails(pass.visible_thumbnail_range, scale_factor);
         let changed = self
             .gpu
             .as_mut()
@@ -700,6 +824,79 @@ impl Application {
             self.handle_ui_action(action);
         }
         changed
+    }
+
+    /// Lets the thumbnail worker decode only while no image is being opened
+    /// or preloaded.
+    fn sync_thumbnail_pause(&self) {
+        self.gallery
+            .worker
+            .set_paused(self.session.is_decode_busy());
+    }
+
+    /// Makes the strip's thumbnail from an image that was decoded for viewing,
+    /// which saves decoding its file again.
+    fn offer_thumbnail_source(&self, path: &Path, image: &Arc<DecodedImage>) {
+        // Thumbnails show the SDR image of gain map files.
+        let other_rendition = image
+            .gain_map
+            .is_some_and(|status| status.differs_for(Rendition::Sdr));
+        if !self.gallery.visible || other_rendition || self.gallery.cache.is_ready(path) {
+            return;
+        }
+        let scale_factor = self
+            .window
+            .as_ref()
+            .map_or(1.0, |window| window.scale_factor());
+        self.gallery.worker.convert(
+            path.to_path_buf(),
+            Arc::clone(image),
+            thumbnail_pixel_bounds(scale_factor),
+        );
+    }
+
+    /// Requests the missing thumbnails in view after the strip scrolled or its
+    /// folder changed.
+    fn sync_visible_thumbnails(&mut self, range: Option<Range<usize>>, scale_factor: f64) {
+        if !self.gallery.visible {
+            return;
+        }
+        let Some(range) = range else {
+            return;
+        };
+        if self.gallery.last_visible_range.as_ref() == Some(&range) {
+            return;
+        }
+        let Some(listing) = self.gallery.listing.as_ref() else {
+            return;
+        };
+        self.gallery.last_visible_range = Some(range.clone());
+        let visible_paths = listing.paths.get(range).unwrap_or(&[]);
+        let missing = self.gallery.cache.touch_and_find_missing(visible_paths);
+        self.gallery
+            .worker
+            .set_requests(missing, thumbnail_pixel_bounds(scale_factor));
+    }
+
+    fn handle_thumbnail_ready(&mut self, ready: ThumbnailReady) {
+        let Some(ui) = self.ui.as_ref() else {
+            return;
+        };
+        match ready.image {
+            Some(image) => {
+                let texture = ui.load_thumbnail(
+                    &ready.path.to_string_lossy(),
+                    image.width as usize,
+                    image.height as usize,
+                    &image.rgba,
+                );
+                self.gallery.cache.insert_ready(ready.path, texture);
+            }
+            None => self.gallery.cache.insert_failed(ready.path),
+        }
+        if self.gallery.visible {
+            self.request_ui_pass();
+        }
     }
 
     fn handle_ui_action(&mut self, action: Action) {
@@ -718,6 +915,23 @@ impl Application {
                 }
             }
             Action::ToggleInfo => self.toggle_info(),
+            Action::ToggleGallery => self.toggle_gallery(),
+            Action::SelectImage(index) => {
+                if let Some(listing) = self.gallery.listing.as_ref()
+                    && let Some(path) = listing.paths.get(index).cloned()
+                {
+                    if listing.current_index == Some(index) {
+                        return;
+                    }
+                    // Pass a folder direction so `ImageSession::commit_install`
+                    // keeps the decoded-image cache for same-folder browsing.
+                    let direction = match listing.current_index {
+                        Some(current) if index < current => FolderDirection::Previous,
+                        _ => FolderDirection::Next,
+                    };
+                    self.select_path(path, Some(direction));
+                }
+            }
             Action::ToggleToolbarPin => {
                 self.toolbar = match self.toolbar {
                     ToolbarMode::Auto => ToolbarMode::Pinned,
@@ -818,6 +1032,12 @@ impl Application {
     }
 
     fn handle_decode_completion(&mut self, completion: DecodeCompletion) {
+        // An opened image is offered when it is installed.
+        if let (DecodePurpose::Prefetch { .. }, Ok(image)) =
+            (completion.purpose, &completion.result)
+        {
+            self.offer_thumbnail_source(&completion.path, image);
+        }
         match self.session.handle_decode_completion(completion) {
             DecodeEffect::Install(install) => self.install_image(install),
             DecodeEffect::StatusChanged => self.update_window_title(),
@@ -893,8 +1113,11 @@ impl Application {
                 };
                 self.note_display_refresh(refresh);
             }
-            UserEvent::FolderPositionComplete { path, result } => {
-                self.handle_folder_position(path, result);
+            UserEvent::FolderListingComplete { path, result } => {
+                self.handle_folder_listing(path, result);
+            }
+            UserEvent::ThumbnailReady(ready) => {
+                self.handle_thumbnail_ready(ready);
             }
             UserEvent::AnimationReady(generation) => {
                 if generation == self.animation.generation() {
@@ -932,6 +1155,7 @@ impl Application {
                 return;
             }
             KeyboardAction::Open => self.open_file_picker(),
+            KeyboardAction::ToggleGallery => self.toggle_gallery(),
             KeyboardAction::ToggleMetadata => self.toggle_info(),
             KeyboardAction::CycleToolbar => {
                 let (toolbar, message) = match self.toolbar {
@@ -1060,6 +1284,9 @@ impl Application {
         if let Some(ui) = self.ui.as_mut() {
             ui.set_scale_factor(scale_factor);
         }
+        // The thumbnails were made for the size of a tile at the old scale.
+        self.gallery.cache.clear();
+        self.gallery.last_visible_range = None;
         if let (Some(gpu), Some(window)) = (self.gpu.as_mut(), self.window.as_ref()) {
             if let Err(error) = gpu.resize(window.surface_size()) {
                 self.fail(event_loop, RuntimeError::SurfaceScaleFactor(error));
@@ -1459,6 +1686,23 @@ fn next_wake_deadline(
         .min()
 }
 
+/// The strip and the toolbar mode after the strip's button or key. A hidden
+/// toolbar also hides an open strip, which this brings back.
+const fn toggled_gallery(visible: bool, toolbar: ToolbarMode) -> (bool, ToolbarMode) {
+    match toolbar {
+        ToolbarMode::Hidden => (true, ToolbarMode::Auto),
+        ToolbarMode::Auto | ToolbarMode::Pinned => (!visible, toolbar),
+    }
+}
+
+/// The largest thumbnail in physical pixels, the size of the largest tile.
+#[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // Bounded positive thumbnail size.
+fn thumbnail_pixel_bounds(scale_factor: f64) -> (u32, u32) {
+    let scale = scale_factor.clamp(1.0, 4.0);
+    let pixels = |points: f32| (f64::from(points) * scale).round() as u32;
+    (pixels(MAX_TILE_SIZE.x), pixels(MAX_TILE_SIZE.y))
+}
+
 #[derive(Debug)]
 enum UserEvent {
     DecodeComplete(Box<DecodeCompletion>),
@@ -1480,10 +1724,11 @@ enum UserEvent {
         anchor_key: ImageKey,
         result: Result<NeighborPaths, FolderReadError>,
     },
-    FolderPositionComplete {
+    FolderListingComplete {
         path: PathBuf,
-        result: Result<Option<(usize, usize)>, FolderReadError>,
+        result: Result<FolderListing, FolderReadError>,
     },
+    ThumbnailReady(ThumbnailReady),
     DisplayChanged,
     GpuFailure(gpu::GpuFailure),
     GpuWorkReady,
@@ -1634,6 +1879,9 @@ impl ApplicationHandler for Application {
         {
             ui.show_notice(notice);
         }
+        // Likewise, an event that started or ended decoding reaches the
+        // thumbnail worker here, before a pass can request thumbnails.
+        self.sync_thumbnail_pause();
         if self.run_due_ui_passes(now)
             && let Some(window) = self.window.as_ref()
         {
@@ -1812,11 +2060,12 @@ pub(super) fn run(cli: &Cli) -> Result<(), AppError> {
         },
         fatal_error: None,
         event_receiver,
-        event_sender,
+        event_sender: event_sender.clone(),
         file_picker_state: FilePickerState::Closed,
         folder_position: None,
         navigation_position: None,
         fullscreen: FullscreenState::Windowed,
+        gallery: GalleryState::spawn(event_sender).map_err(RuntimeError::DecodeCoordinator)?,
         gpu: None,
         gpu_options: gpu::GpuOptions {
             output_mode: cli.output,

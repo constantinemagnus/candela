@@ -261,6 +261,29 @@ pub fn decode_file(path: &Path, limits: DecodeLimits) -> DecodeResult {
     decode_non_jxl(format, &bytes, limits, None, &|| Rendition::Hdr)
 }
 
+/// Decodes a filesystem source as the requested rendition.
+///
+/// # Errors
+/// Returns a typed error for I/O, malformed input, unsupported content, or a
+/// configured resource limit.
+pub fn decode_file_with_rendition(
+    path: &Path,
+    limits: DecodeLimits,
+    rendition: Rendition,
+) -> DecodeResult {
+    let mut file = open_file(path)?;
+    let (header, format) =
+        probe_file_and_detect(&mut file, path, limits.memory_ceiling_bytes, true)?;
+    let format = format.ok_or_else(unsupported_format_error)?;
+    if format == ImageFormat::Jxl {
+        drop(file);
+        let key = ImageKey::from_path(path)?;
+        return super::jxl::decode_file_for_key(&key, limits, None, &|| rendition);
+    }
+    let bytes = read_remaining_bounded(file, header, path, limits)?;
+    decode_non_jxl(format, &bytes, limits, None, &|| rendition)
+}
+
 /// Decodes an in-memory image source within the supplied limits. Gain map
 /// files decode as their HDR rendition.
 ///

@@ -27,7 +27,7 @@
 - **True HDR output:** present images via BT.2100 PQ on HDR displays, or tone-map cleanly to sRGB on SDR screens.
 - **Color-accurate pipeline:** preserve embedded color profiles, HDR transfer functions, gain maps, and wide-gamut data end-to-end.
 - **Smooth large-image handling:** decode off the UI thread and pan across huge panoramas without stutters, followed by high-quality resampling when motion settles.
-- **Instant folder browsing:** keep recently viewed images in a bounded memory cache and preload neighbors in the background.
+- **Instant folder browsing:** keep recently viewed images in a bounded memory cache and preload neighbors in the background, or pick an image from the folder's thumbnail strip.
 - **Inspector and HDR histogram:** view image, output, and EXIF metadata in the sidebar alongside a live histogram marking SDR white (203 nits), each stop above it, and the declared peak luminance.
 - **Quick visual checks:** adjust exposure in real time, switch transparency backdrops (black, middle gray, white, checkerboard), or inspect runtime display capabilities with `--diagnostics`.
 
@@ -114,6 +114,7 @@ Output defaults to HDR when supported by the display environment and falls back 
 | `[` / `]` | Decrease / increase exposure |
 | `R` | Reset view and exposure |
 | `B` | Cycle background (black, middle gray, white, checkerboard) |
+| `G` | Toggle thumbnail strip (hides with the toolbar) |
 | `I` | Toggle info sidebar |
 | `T` | Cycle toolbar (auto-hide, pinned, hidden) |
 | `F11` / `Enter` | Toggle fullscreen |
@@ -125,7 +126,7 @@ Output defaults to HDR when supported by the display environment and falls back 
 | Input | Action |
 | --- | --- |
 | Left-drag | Pan |
-| Scroll wheel | Zoom in / out |
+| Scroll wheel | Zoom in / out, or scroll the thumbnail strip when over it |
 | Two-finger scroll | Pan |
 | Pinch | Zoom in / out |
 | Primary double-click | Toggle fullscreen |

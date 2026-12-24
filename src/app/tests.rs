@@ -89,6 +89,18 @@ fn dropped_file_waits_for_both_drop_confirmation_and_transfer_data() {
 }
 
 #[test]
+fn toggling_the_strip_brings_back_a_hidden_toolbar() {
+    use ToolbarMode::{Auto, Hidden, Pinned};
+    for mode in [Auto, Pinned] {
+        assert_eq!(toggled_gallery(false, mode), (true, mode));
+        assert_eq!(toggled_gallery(true, mode), (false, mode));
+    }
+    // An open strip hides with the toolbar, so it is shown again, not closed.
+    assert_eq!(toggled_gallery(false, Hidden), (true, Auto));
+    assert_eq!(toggled_gallery(true, Hidden), (true, Auto));
+}
+
+#[test]
 fn surface_timeout_retry_delay_backs_off_within_bounds() {
     assert_eq!(surface_timeout_retry_delay(0), Duration::from_millis(16));
     assert_eq!(surface_timeout_retry_delay(1), Duration::from_millis(32));

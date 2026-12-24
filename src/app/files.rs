@@ -88,6 +88,14 @@ pub(super) struct FolderPosition {
     pub(super) count: usize,
 }
 
+/// Ordered navigable images in the current folder and the current image's
+/// zero-based index within them.
+#[derive(Debug, Eq, PartialEq)]
+pub(super) struct FolderListing {
+    pub(super) paths: Vec<PathBuf>,
+    pub(super) current_index: Option<usize>,
+}
+
 #[derive(Debug)]
 pub(super) struct NeighborPaths {
     pub(super) previous: Option<PathBuf>,
@@ -227,7 +235,7 @@ fn classify_picked_file(picked: Option<PathBuf>) -> FilePickerResult {
 }
 
 /// The image before or after `current_path`, with its place in the folder
-/// like `folder_position` finds it.
+/// like `folder_listing` finds it.
 pub(super) fn adjacent_image_path(
     current_path: &Path,
     direction: FolderDirection,
@@ -260,17 +268,18 @@ pub(super) fn neighboring_image_paths(
     })
 }
 
-/// The one-based index of `current_path` among the images that folder
-/// navigation visits, and their count.
-pub(super) fn folder_position(
-    current_path: &Path,
-) -> Result<Option<(usize, usize)>, FolderReadError> {
+/// The navigable images in `current_path`'s folder, in navigation order,
+/// along with `current_path`'s zero-based index.
+pub(super) fn folder_listing(current_path: &Path) -> Result<FolderListing, FolderReadError> {
     let paths = sorted_folder_images(current_path)?;
     let current_name = current_path.file_name();
-    Ok(paths
+    let current_index = paths
         .iter()
-        .position(|path| path.file_name() == current_name)
-        .map(|index| (index + 1, paths.len())))
+        .position(|path| path.file_name() == current_name);
+    Ok(FolderListing {
+        paths,
+        current_index,
+    })
 }
 
 /// The images that folder navigation visits from `current_path`, in order.
@@ -368,11 +377,14 @@ mod tests {
 
         // The position counts what navigation visits, so a hidden image
         // counts only while it is the one shown.
-        assert_eq!(folder_position(&first).unwrap(), Some((1, 2)));
-        assert_eq!(folder_position(&second).unwrap(), Some((2, 2)));
-        assert_eq!(folder_position(&hidden).unwrap(), Some((1, 3)));
-        let missing = directory.path().join("missing.jxl");
-        assert_eq!(folder_position(&missing).unwrap(), None);
+        let position = |path: &Path| {
+            let listing = folder_listing(path).unwrap();
+            (listing.current_index, listing.paths.len())
+        };
+        assert_eq!(position(&first), (Some(0), 2));
+        assert_eq!(position(&second), (Some(1), 2));
+        assert_eq!(position(&hidden), (Some(0), 3));
+        assert_eq!(position(&directory.path().join("missing.jxl")), (None, 2));
         // Navigation finds the same place for the image it opens.
         let next = |path: &Path| adjacent_image_path(path, FolderDirection::Next).unwrap();
         let place = |path: &Path, index| FolderPosition {

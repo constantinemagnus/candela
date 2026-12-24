@@ -1011,6 +1011,12 @@ impl ImageSession {
         self.current_path.as_deref()
     }
 
+    /// Whether an image is being opened or neighbors are being preloaded, also
+    /// while the preload waits to start.
+    pub(super) const fn is_decode_busy(&self) -> bool {
+        self.pending_open.is_some() || self.prefetch_plan.is_some()
+    }
+
     pub(super) fn current_key(&self) -> Option<&ImageKey> {
         self.current_key.as_ref()
     }

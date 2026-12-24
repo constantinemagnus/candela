@@ -1,6 +1,7 @@
 //! What the UI shows: the info sidebar, the toolbar, the toast and the
 //! welcome screen.
 
+use std::ops::Range;
 use std::time::Duration;
 
 use egui::epaint::{BandPoint, BandShape};
@@ -12,6 +13,7 @@ use egui::{
 use xl_view::color::{HDR_REFERENCE_WHITE_NITS, PQ_PEAK_NITS, SourceIntensityTarget};
 use xl_view::decode::{HISTOGRAM_BINS_PER_STOP, HISTOGRAM_REFERENCE_WHITE_BIN, Histogram};
 
+use super::strip::{self, GalleryView};
 use super::theme::icons::bold as icons;
 use super::theme::{self, BadgeStyle};
 use super::{InfoRow, InfoSection, InfoSectionKind, Notice, NoticeLevel};
@@ -33,6 +35,10 @@ const TOOLBAR_WIDTH_SHARE: f32 = 0.5;
 /// Below this, the file name would have little room on narrow windows.
 const TOOLBAR_MIN_WIDTH: f32 = 400.0;
 const TOOLBAR_MAX_WIDTH: f32 = 640.0;
+/// With the thumbnail strip, the toolbar's panel takes this share of the
+/// space beside the sidebar, up to `STRIP_MAX_WIDTH`.
+const STRIP_WIDTH_SHARE: f32 = 0.8;
+const STRIP_MAX_WIDTH: f32 = 1040.0;
 /// The icons on the toolbar's buttons.
 const TOOLBAR_ICON_SIZE: f32 = 17.0;
 /// An icon's line is only as tall as the icon, so the buttons are set
@@ -90,6 +96,16 @@ pub struct ImageView<'a> {
     pub exposure_stops: f32,
     pub background: BackgroundMode,
     pub toolbar: ToolbarMode,
+    pub gallery_visible: bool,
+    /// The strip's images, once the folder is listed.
+    pub gallery: Option<GalleryView<'a>>,
+}
+
+impl ImageView<'_> {
+    /// Whether the toolbar holds the strip whenever it shows.
+    fn shows_strip(&self) -> bool {
+        self.gallery_visible && self.gallery.is_some() && self.toolbar != ToolbarMode::Hidden
+    }
 }
 
 /// What the display shows, at the top of the sidebar: an HDR or SDR badge
@@ -117,6 +133,8 @@ pub enum Action {
     SetBackground(BackgroundMode),
     ToggleInfo,
     ToggleToolbarPin,
+    ToggleGallery,
+    SelectImage(usize),
 }
 
 /// A panel, in points, that the presentation shader frosts the image behind.
@@ -132,11 +150,13 @@ pub struct Panel {
 pub struct ViewOutput {
     pub actions: Vec<Action>,
     pub panels: Vec<Panel>,
+    pub visible_thumbnail_range: Option<Range<usize>>,
 }
 
 pub fn show(ctx: &Context, screen: &Screen<'_>, toast: Option<&Toast<'_>>) -> ViewOutput {
     let mut out = ViewOutput::default();
     let mut info_visible = false;
+    let mut toolbar_height = TOOLBAR_HEIGHT;
     match screen {
         Screen::Blank => {}
         Screen::Welcome => welcome(ctx, &mut out.actions),
@@ -145,14 +165,21 @@ pub fn show(ctx: &Context, screen: &Screen<'_>, toast: Option<&Toast<'_>>) -> Vi
             if view.info_visible {
                 out.panels.push(sidebar(ctx, view, &mut out.actions));
             }
-            out.panels.extend(toolbar(ctx, view, &mut out.actions));
+            if let Some((panel, visible_range)) = toolbar(ctx, view, &mut out.actions) {
+                out.panels.push(panel);
+                out.visible_thumbnail_range = visible_range;
+            }
             info_visible = view.info_visible;
+            if view.shows_strip() {
+                toolbar_height += strip::added_height(ctx);
+            }
         }
     }
     // On every screen, so an image that fails to open before any other is
     // shown still reports it.
     if let Some(toast) = toast {
-        out.panels.extend(show_toast(ctx, toast, info_visible));
+        out.panels
+            .extend(show_toast(ctx, toast, info_visible, toolbar_height));
     }
     out
 }
@@ -503,13 +530,20 @@ fn axis_position(nits: f64) -> f32 {
     HISTOGRAM_REFERENCE_WHITE_BIN as f32 + HISTOGRAM_BINS_PER_STOP as f32 * stops
 }
 
-/// The bottom bar: previous, position, next, file name, the Info toggle and
-/// the pin. Unless pinned or hidden, it hides while the pointer rests.
-fn toolbar(ctx: &Context, view: &ImageView<'_>, actions: &mut Vec<Action>) -> Option<Panel> {
+/// The bottom bar: previous, position, next, file name, the strip and Info
+/// toggles and the pin, with the open thumbnail strip above them. Unless
+/// pinned or hidden, it hides while the pointer rests. Also returns the range
+/// of thumbnails that the strip needs.
+fn toolbar(
+    ctx: &Context,
+    view: &ImageView<'_>,
+    actions: &mut Vec<Action>,
+) -> Option<(Panel, Option<Range<usize>>)> {
     let id = Id::unique(TOOLBAR);
+    let strip_opened = strip::just_opened(ctx, view.shows_strip(), CHROME_IDLE);
     // Every mode shares one fade, so switching modes fades the bar too.
     let shown = match view.toolbar {
-        ToolbarMode::Auto => pointer_active(ctx),
+        ToolbarMode::Auto => pointer_active(ctx) || strip_opened,
         ToolbarMode::Pinned => true,
         ToolbarMode::Hidden => false,
     };
@@ -517,8 +551,15 @@ fn toolbar(ctx: &Context, view: &ImageView<'_>, actions: &mut Vec<Action>) -> Op
     if opacity <= 0.0 {
         return None;
     }
-    let span = toolbar_span(ctx, view.info_visible);
+    let toolbar = toolbar_span(ctx, view.info_visible);
+    let row_width = toolbar.span();
+    let span = if view.shows_strip() {
+        strip_span(ctx, view.info_visible)
+    } else {
+        toolbar
+    };
     let frame = theme::panel_frame().inner_margin(Margin::symmetric(8, 6));
+    let mut visible_range = None;
     let bar = egui::Area::new(id)
         // In front of the sidebar where a narrow window makes them overlap.
         // A newly opened sidebar would otherwise come to the front.
@@ -533,16 +574,35 @@ fn toolbar(ctx: &Context, view: &ImageView<'_>, actions: &mut Vec<Action>) -> Op
             ui.multiply_opacity(opacity);
             frame.show(ui, |ui| {
                 ui.set_width((span.span() - frame.total_margin().sum().x).max(0.0));
-                ui.horizontal(|ui| toolbar_contents(ui, view, actions));
+                // The bar grows upward and to the sides, with its buttons in
+                // the middle. They stay under the pointer when one of them
+                // toggles the strip, unless the sidebar moves the wider panel.
+                if view.gallery_visible
+                    && let Some(gallery) = view.gallery.as_ref()
+                {
+                    visible_range = Some(strip::show(ui, gallery, actions));
+                }
+                ui.horizontal(|ui| {
+                    ui.add_space((span.span() - row_width) / 2.0);
+                    // In a layout of its own, because setting the width moves
+                    // the cursor back to the layout's start.
+                    ui.horizontal(|ui| {
+                        ui.set_max_width((row_width - frame.total_margin().sum().x).max(0.0));
+                        toolbar_contents(ui, view, actions);
+                    });
+                });
             });
         });
     // A new bar is laid out unseen first. This shows it in the same pass.
     redo_pass_if_resized(ctx, &bar.response);
-    Some(Panel {
-        rect: bar.response.rect,
-        corner_radius: theme::PANEL_CORNER_RADIUS,
-        opacity,
-    })
+    Some((
+        Panel {
+            rect: bar.response.rect,
+            corner_radius: theme::PANEL_CORNER_RADIUS,
+            opacity,
+        },
+        visible_range,
+    ))
 }
 
 /// Whether the toolbar shows in auto mode: while the pointer moves or rests
@@ -561,24 +621,41 @@ fn pointer_active(ctx: &Context) -> bool {
     moving || over_ui
 }
 
+/// The space left of the sidebar, or the whole window without it.
+fn free_span(ctx: &Context, info_visible: bool) -> Rangef {
+    let window = ctx.content_rect();
+    Rangef::new(
+        window.left() + MARGIN,
+        window.right() - if info_visible { SIDEBAR_SPACE } else { MARGIN },
+    )
+}
+
 /// Where the toolbar lies across the window, in points. The toast lines up
 /// with it.
 fn toolbar_span(ctx: &Context, info_visible: bool) -> Rangef {
-    let window = ctx.content_rect();
-    // The space left of the sidebar, or the whole window without it.
-    let free = Rangef::new(
-        window.left() + MARGIN,
-        window.right() - if info_visible { SIDEBAR_SPACE } else { MARGIN },
-    );
-    let width = (window.width() * TOOLBAR_WIDTH_SHARE)
-        .clamp(TOOLBAR_MIN_WIDTH, TOOLBAR_MAX_WIDTH)
-        .min(free.span())
-        .max(0.0);
+    let width = (ctx.content_rect().width() * TOOLBAR_WIDTH_SHARE)
+        .clamp(TOOLBAR_MIN_WIDTH, TOOLBAR_MAX_WIDTH);
+    bottom_span(ctx, info_visible, width)
+}
+
+/// Where the toolbar's panel lies while it holds the strip. It is never
+/// narrower than `toolbar_span`, the width of the buttons' row.
+fn strip_span(ctx: &Context, info_visible: bool) -> Rangef {
+    let width = (free_span(ctx, info_visible).span() * STRIP_WIDTH_SHARE)
+        .clamp(TOOLBAR_MIN_WIDTH, STRIP_MAX_WIDTH)
+        .max(toolbar_span(ctx, info_visible).span());
+    bottom_span(ctx, info_visible, width)
+}
+
+/// Places a panel of `width`, or as wide as fits, at the window's bottom.
+fn bottom_span(ctx: &Context, info_visible: bool, width: f32) -> Rangef {
+    let free = free_span(ctx, info_visible);
+    let width = width.min(free.span()).max(0.0);
     // Centered on the window, so opening the sidebar leaves the bar in
     // place. It moves left only where it would reach under the sidebar.
     // In a window too narrow for the sidebar, the bar's left edge still
     // stays on screen.
-    let left = (window.center().x - width / 2.0)
+    let left = (ctx.content_rect().center().x - width / 2.0)
         .min(free.max - width)
         .max(free.min);
     Rangef::new(left, left + width)
@@ -630,14 +707,20 @@ fn toolbar_contents(ui: &mut Ui, view: &ImageView<'_>, actions: &mut Vec<Action>
             .x
             + 2.0 * ui.spacing().button_padding.x
     };
-    let buttons = button_width(icons::INFO) + button_width(icons::PUSH_PIN_SIMPLE);
-    let after_name = 3.0 * ui.spacing().item_spacing.x + separator + buttons;
+    let buttons = button_width(icons::FILM_STRIP)
+        + button_width(icons::INFO)
+        + button_width(icons::PUSH_PIN_SIMPLE);
+    let after_name = 4.0 * ui.spacing().item_spacing.x + separator + buttons;
     let name_width = (ui.available_width() - after_name).max(0.0);
     ui.add_sized(
         vec2(name_width, height),
         Label::new(RichText::new(view.file_name).color(theme::TEXT_VALUE)).truncate(),
     );
     ui.separator();
+    let gallery = icon_button(icons::FILM_STRIP).selected(view.gallery_visible);
+    if ui.add(gallery).on_hover_text("Thumbnails (G)").clicked() {
+        actions.push(Action::ToggleGallery);
+    }
     // Filled with the accent color while the sidebar is open.
     let info = icon_button(icons::INFO).selected(view.info_visible);
     if ui.add(info).on_hover_text("Image info (I)").clicked() {
@@ -676,7 +759,12 @@ fn position_width(ui: &Ui, position: Option<(usize, usize)>) -> f32 {
 /// A notice above the toolbar, in the same place whether the toolbar shows
 /// or not. It fades in, holds and fades out. Clicks pass through it to the
 /// image.
-fn show_toast(ctx: &Context, toast: &Toast<'_>, info_visible: bool) -> Option<Panel> {
+fn show_toast(
+    ctx: &Context,
+    toast: &Toast<'_>,
+    info_visible: bool,
+    toolbar_height: f32,
+) -> Option<Panel> {
     let time = toast_time(toast.notice.level);
     if toast.age >= time {
         return None;
@@ -709,7 +797,7 @@ fn show_toast(ctx: &Context, toast: &Toast<'_>, info_visible: bool) -> Option<Pa
             Align2::CENTER_BOTTOM,
             vec2(
                 span.center() - window.center().x,
-                -(MARGIN + TOOLBAR_HEIGHT + TOAST_GAP),
+                -(MARGIN + toolbar_height + TOAST_GAP),
             ),
         )
         // Shrunk only across, so the anchor still counts from the bottom
@@ -839,6 +927,8 @@ mod tests {
             exposure_stops: 0.0,
             background: BackgroundMode::Black,
             toolbar: ToolbarMode::Auto,
+            gallery_visible: false,
+            gallery: None,
         }
     }
 
@@ -1139,6 +1229,261 @@ mod tests {
             points.iter().all(|point| point.x <= sdr_white),
             "{points:?}"
         );
+    }
+
+    #[test]
+    fn gallery_strip_expands_upward_shifts_toast_and_handles_clicks() {
+        use super::strip::{GalleryItem, GalleryItemState};
+
+        let ctx = context();
+        let sections = sections();
+        let closed_bar = toolbar_rect(&ctx, image_view(&sections, false), SCREEN);
+        let items: Vec<GalleryItem<'_>> = (0..20)
+            .map(|i| GalleryItem {
+                file_name: if i == 0 { "first.jxl" } else { "other.jxl" },
+                state: if i == 1 {
+                    GalleryItemState::Failed
+                } else {
+                    GalleryItemState::Loading
+                },
+            })
+            .collect();
+        let make_view = || ImageView {
+            gallery_visible: true,
+            gallery: Some(GalleryView {
+                items: &items,
+                active_index: Some(0),
+                scroll_to_active: false,
+            }),
+            ..image_view(&sections, false)
+        };
+        let moved = [Event::PointerMoved(pos2(300.0, 400.0))];
+        let out = run_sized(&ctx, &Screen::Image(make_view()), &moved, 0.0, SCREEN);
+        assert_eq!(out.panels.len(), 1);
+        let bar = out.panels[0].rect;
+        // Wider than the closed toolbar and anchored like it. It grows upward.
+        assert!((bar.width() - (SCREEN.x - 2.0 * MARGIN) * STRIP_WIDTH_SHARE).abs() < 0.5);
+        assert!((bar.center().x - closed_bar.center().x).abs() < 0.5);
+        assert!((bar.bottom() - closed_bar.bottom()).abs() < 0.5);
+        assert!((bar.height() - TOOLBAR_HEIGHT - strip::added_height(&ctx)).abs() < 0.5);
+        let range = out.visible_thumbnail_range.expect("visible range reported");
+        assert_eq!(range.start, 0);
+        assert!(range.end > 0 && range.end <= items.len());
+
+        // Clicking the second tile emits Action::SelectImage(1).
+        let tile = strip::tile_size(&ctx);
+        let click = click_at(pos2(
+            bar.left() + 8.0 + tile.x * 1.5 + strip::TILE_GAP,
+            bar.top() + 6.0 + tile.y * 0.5,
+        ));
+        let out_click = run_sized(&ctx, &Screen::Image(make_view()), &click, 0.02, SCREEN);
+        assert!(out_click.actions.contains(&Action::SelectImage(1)));
+
+        // Toast floats cleanly above the expanded bottom panel.
+        let toast = Toast {
+            notice: &Notice::info("Opened"),
+            age: Duration::from_secs(1),
+        };
+        let out_toast = run_with_toast(
+            &ctx,
+            &Screen::Image(make_view()),
+            &moved,
+            0.05,
+            SCREEN,
+            Some(&toast),
+        );
+        assert_eq!(out_toast.panels.len(), 2);
+        let toast_rect = out_toast.panels[1].rect;
+        assert!((toast_rect.bottom() - (bar.top() - TOAST_GAP)).abs() < 0.5);
+        // It stays there after the bar has hidden.
+        let screen = Screen::Image(make_view());
+        run(&ctx, &screen, &[], 10.0);
+        let out_toast = run_with_toast(&ctx, &screen, &[], 11.0, SCREEN, Some(&toast));
+        assert_eq!(out_toast.panels.len(), 1);
+        assert_eq!(out_toast.panels[0].rect, toast_rect);
+    }
+
+    fn click_at(pos: Pos2) -> [Event; 3] {
+        let button = |pressed| Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        [Event::PointerMoved(pos), button(true), button(false)]
+    }
+
+    #[test]
+    fn the_strip_widens_the_panel_and_centers_the_buttons_in_it() {
+        let items = loading_items(40);
+        for info_visible in [false, true] {
+            for width in [600.0, 1024.0, 1200.0, 1600.0, 2560.0] {
+                let ctx = context();
+                let size = vec2(width, 800.0);
+                let open = Screen::Image(ImageView {
+                    info_visible,
+                    ..strip_view(&items, ToolbarMode::Pinned)
+                });
+                let closed = Screen::Image(ImageView {
+                    toolbar: ToolbarMode::Pinned,
+                    ..image_view(&[], info_visible)
+                });
+                let bar = |screen| {
+                    let out = run_sized(&ctx, screen, &[], 0.0, size);
+                    out.panels.last().unwrap().rect
+                };
+                let row = bar(&closed);
+                let panel = bar(&open);
+                let case = format!("{width} {info_visible}: {row:?} {panel:?}");
+                assert!(panel.left() <= row.left() + 0.5, "{case}");
+                assert!(panel.right() >= row.right() - 0.5, "{case}");
+                if width >= 1024.0 {
+                    assert!(panel.width() <= STRIP_MAX_WIDTH + 0.5, "{case}");
+                    let free = free_span(&ctx, info_visible);
+                    assert!(panel.left() >= free.min - 0.5, "{case}");
+                    assert!(panel.right() <= free.max + 0.5, "{case}");
+                }
+                // Without the sidebar, both are centered in the window, so
+                // toggling the strip leaves the buttons in place.
+                if !info_visible {
+                    let distance = panel.center().x - row.center().x;
+                    assert!(distance.abs() < 0.5, "{case}");
+                }
+                // The first and the last button lie as far from the middle of
+                // the panel with the strip as without it.
+                let mut time = 0.0;
+                for (screen, rect) in [(&closed, row), (&open, panel)] {
+                    let edge = row.width() / 2.0 - 20.0;
+                    for (x, action) in [
+                        (rect.center().x - edge, Action::Previous),
+                        (rect.center().x + edge, Action::ToggleToolbarPin),
+                    ] {
+                        time += 1.0;
+                        run_sized(&ctx, screen, &[], time, size);
+                        let click = click_at(pos2(x, row.center().y));
+                        let out = run_sized(&ctx, screen, &click, time, size);
+                        assert_eq!(out.actions, [action], "{case}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tiles_follow_the_window_height_within_the_thumbnail_size() {
+        let ctx = context();
+        let items = loading_items(40);
+        let screen = Screen::Image(strip_view(&items, ToolbarMode::Pinned));
+        for (height, expected) in [
+            (400.0, vec2(78.0, 56.0)),
+            (800.0, vec2(90.0, 64.0)),
+            (2000.0, strip::MAX_TILE_SIZE),
+        ] {
+            run_sized(&ctx, &screen, &[], 0.0, vec2(1200.0, height));
+            let tile = strip::tile_size(&ctx);
+            assert!((tile - expected).length() < 0.01, "{tile:?}");
+        }
+    }
+
+    #[test]
+    fn resizing_the_window_keeps_the_active_image_in_view() {
+        let ctx = context();
+        let items = loading_items(200);
+        let view = |scroll_to_active| {
+            let mut view = strip_view(&items, ToolbarMode::Pinned);
+            view.gallery = Some(GalleryView {
+                items: &items,
+                active_index: Some(100),
+                scroll_to_active,
+            });
+            Screen::Image(view)
+        };
+        let mut time = 0.0;
+        let mut settle = |scroll, height| {
+            let mut out = ViewOutput::default();
+            for pass in 0..30 {
+                time += 0.1;
+                let screen = view(scroll && pass == 0);
+                out = run_sized(&ctx, &screen, &[], time, vec2(1200.0, height));
+            }
+            out.visible_thumbnail_range.unwrap()
+        };
+        for (scroll, height) in [(true, 600.0), (false, 1200.0), (false, 600.0)] {
+            let range = settle(scroll, height);
+            // The range has four more tiles on each side than are in view.
+            let in_view = range.start + 4..range.end - 4;
+            assert!(in_view.contains(&100), "{height}: {in_view:?}");
+        }
+    }
+
+    fn loading_items(count: usize) -> Vec<strip::GalleryItem<'static>> {
+        (0..count)
+            .map(|_| strip::GalleryItem {
+                file_name: "image.jxl",
+                state: strip::GalleryItemState::Loading,
+            })
+            .collect()
+    }
+
+    fn strip_view<'a>(items: &'a [strip::GalleryItem<'a>], toolbar: ToolbarMode) -> ImageView<'a> {
+        ImageView {
+            toolbar,
+            gallery_visible: true,
+            gallery: Some(GalleryView {
+                items,
+                active_index: Some(0),
+                scroll_to_active: false,
+            }),
+            ..image_view(&[], false)
+        }
+    }
+
+    #[test]
+    fn opening_the_strip_shows_the_toolbar_while_the_pointer_rests() {
+        let ctx = context();
+        let items = loading_items(20);
+        let auto = Screen::Image(strip_view(&items, ToolbarMode::Auto));
+        let hidden = Screen::Image(strip_view(&items, ToolbarMode::Hidden));
+        let panels = |screen: &Screen<'_>, time| run(&ctx, screen, &[], time).panels.len();
+        let closed = Screen::Image(image_view(&[], false));
+        // The pointer has rested for long.
+        assert_eq!(panels(&closed, 100.0), 0);
+        for start in [101.0, 201.0] {
+            panels(&auto, start);
+            assert_eq!(panels(&auto, start + 1.0), 1);
+            // It then hides like it does after a pointer movement.
+            panels(&auto, start + 3.0);
+            assert_eq!(panels(&auto, start + 4.0), 0);
+            // Coming back from a hidden toolbar opens it again.
+            assert_eq!(panels(&hidden, start + 5.0), 0);
+        }
+    }
+
+    #[test]
+    fn a_vertical_and_a_horizontal_wheel_scroll_the_strip() {
+        for delta in [vec2(0.0, -5.0), vec2(-5.0, 0.0)] {
+            let ctx = context();
+            let items = loading_items(40);
+            let screen = Screen::Image(strip_view(&items, ToolbarMode::Pinned));
+            let bar = run(&ctx, &screen, &[], 0.0).panels[0].rect;
+            let over_strip = pos2(bar.center().x, bar.top() + 20.0);
+            let before = run(&ctx, &screen, &[Event::PointerMoved(over_strip)], 0.1);
+            let wheel = Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta,
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: egui::Modifiers::NONE,
+            };
+            run(&ctx, &screen, &[wheel], 0.2);
+            // The wheel scrolls smoothly over several passes.
+            let mut after = ViewOutput::default();
+            for step in 3..30 {
+                after = run(&ctx, &screen, &[], f64::from(step) * 0.1);
+            }
+            let end = |out: &ViewOutput| out.visible_thumbnail_range.clone().unwrap().end;
+            assert!(end(&after) > end(&before), "{delta:?}");
+        }
     }
 
     #[test]

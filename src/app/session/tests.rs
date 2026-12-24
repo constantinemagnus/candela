@@ -367,6 +367,35 @@ fn neighbor_lookup_start_failure_clears_the_current_plan() {
 }
 
 #[test]
+fn decoding_is_busy_until_the_preload_has_nothing_left_to_decode() {
+    let (mut session, request, queue_state) = session_with_pending_neighbor_lookup();
+    assert!(session.is_decode_busy());
+    let neighbor = fixture_path("alpha.jxl");
+    let image = decode_file(&neighbor, DecodeLimits::from_memory_ceiling_mib(64)).unwrap();
+    assert!(session.decoded_cache.admit_inactive(
+        ImageKey::from_path(&neighbor).unwrap(),
+        CachedDecodedImage::new(image, Duration::from_millis(5)),
+        &[],
+    ));
+    // The only neighbor is cached, so no decode completion follows.
+    session.handle_neighbor_paths(
+        request.generation,
+        &request.anchor_key,
+        Ok(NeighborPaths {
+            previous: None,
+            next: Some(neighbor),
+        }),
+    );
+    assert!(!session.is_decode_busy());
+    let _ = session.select_path(fixture_path("grayscale.jxl"), None);
+    assert!(session.is_decode_busy());
+    let state = queue_state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    assert_eq!((state.prefetches.len(), state.demands.len()), (0, 1));
+}
+
+#[test]
 fn neighbor_lookup_failure_is_silent_and_clears_the_current_plan() {
     let (mut session, request, queue_state) = session_with_pending_neighbor_lookup();
     session.status_message = Some("ready".to_owned());

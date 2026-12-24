@@ -2,10 +2,11 @@
 //! redraw only when they did. Hovering the image or panning it therefore
 //! costs no UI work and no extra frames.
 
+use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use egui::epaint::ClippedShape;
-use egui::{Context, ViewportId};
+use egui::{ColorImage, Context, TextureHandle, TextureOptions, ViewportId};
 use winit::cursor::CursorIcon;
 use winit::dpi::PhysicalSize;
 use winit::event::WindowEvent;
@@ -43,6 +44,8 @@ pub struct UiPass {
     pub blur_radius: f32,
     /// egui's cursor, while the pointer is over the UI.
     pub cursor: Option<CursorIcon>,
+    /// Visible range of gallery strip items, when the gallery strip is drawn.
+    pub visible_thumbnail_range: Option<Range<usize>>,
 }
 
 impl UiRuntime {
@@ -91,6 +94,18 @@ impl UiRuntime {
         self.request_pass();
     }
 
+    /// Uploads a decoded sRGB thumbnail texture into egui.
+    pub fn load_thumbnail(
+        &self,
+        name: &str,
+        width: usize,
+        height: usize,
+        rgba: &[u8],
+    ) -> TextureHandle {
+        let image = ColorImage::from_rgba_unmultiplied([width, height], rgba);
+        self.ctx.load_texture(name, image, TextureOptions::LINEAR)
+    }
+
     /// Runs a pass at the next opportunity, after something it shows changed.
     pub fn request_pass(&mut self) {
         self.pass_requested = true;
@@ -120,6 +135,7 @@ impl UiRuntime {
             let pass = view::show(ui.ctx(), screen, toast.as_ref());
             view_output.actions.extend(pass.actions);
             view_output.panels = pass.panels;
+            view_output.visible_thumbnail_range = pass.visible_thumbnail_range;
         });
         let repaint_delay = output
             .viewport_output
@@ -163,6 +179,7 @@ impl UiRuntime {
                 .collect(),
             blur_radius: view::BLUR_RADIUS * pixels_per_point,
             cursor,
+            visible_thumbnail_range: view_output.visible_thumbnail_range,
         }
     }
 }
@@ -223,6 +240,8 @@ mod tests {
             exposure_stops: 0.0,
             background: BackgroundMode::Black,
             toolbar: ToolbarMode::Auto,
+            gallery_visible: false,
+            gallery: None,
         })
     }
 
