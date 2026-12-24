@@ -5,13 +5,13 @@
 //! workspace and outputs tightly packed premultiplied linear-light BT.2020
 //! RGBA16F pixels (`8` bytes/pixel) ready for direct in-place GPU upload.
 
-use std::fs;
 use std::path::Path;
 use std::time::Duration;
+use std::{fs, io};
 
 use super::{
-    ImageFormat, detect_format, open_file, probe_file_and_detect, read_remaining_bounded,
-    verify_source_identity,
+    ImageFormat, detect_format, is_animatable_format, open_file, probe_file_and_detect,
+    read_remaining_bounded, verify_source_identity,
 };
 use crate::decode::{DecodeError, DecodeLimits, ImageKey};
 use crate::units::u64_from_usize;
@@ -214,37 +214,7 @@ impl AnimationStream {
     /// # Errors
     /// Returns a [`DecodeError`] on I/O, source change, malformed stream, or limit violations.
     pub fn open_for_key(key: &ImageKey, limits: DecodeLimits) -> Result<Option<Self>, DecodeError> {
-        let path = &key.normalized_path;
-        let metadata_error = |source| DecodeError::SourceMetadata {
-            path: path.clone(),
-            source,
-        };
-        let mut file = open_file(path)?;
-        verify_source_identity(key, &file.metadata().map_err(metadata_error)?)?;
-        let (header, Some(format)) =
-            probe_file_and_detect(&mut file, path, limits.memory_ceiling_bytes, true)?
-        else {
-            return Ok(None);
-        };
-        if !matches!(
-            format,
-            ImageFormat::Gif
-                | ImageFormat::Png
-                | ImageFormat::WebP
-                | ImageFormat::Jxl
-                | ImageFormat::Avif
-        ) {
-            return Ok(None);
-        }
-        // Static single-frame `.avif` files have no top-level `moov` box; check
-        // top-level box headers via seek so probing skips reading `mdat`.
-        if format == ImageFormat::Avif && !super::isobmff::file_has_moov_box(&mut file, path)? {
-            return Ok(None);
-        }
-        let bytes = read_remaining_bounded(file, header, path, limits)?;
-        let after = fs::metadata(path).map_err(metadata_error)?;
-        verify_source_identity(key, &after)?;
-        Self::open_format_memory(format, bytes, limits)
+        Self::open_path(&key.normalized_path, limits, Some(key))
     }
 
     /// Opens an animation stream from disk if the file is an animated GIF,
@@ -253,20 +223,32 @@ impl AnimationStream {
     /// # Errors
     /// Returns a [`DecodeError`] on I/O, malformed stream, or limit violations.
     pub fn open_file(path: &Path, limits: DecodeLimits) -> Result<Option<Self>, DecodeError> {
+        Self::open_path(path, limits, None)
+    }
+
+    /// Verifies the file's identity before and after reading when `key` is given.
+    fn open_path(
+        path: &Path,
+        limits: DecodeLimits,
+        key: Option<&ImageKey>,
+    ) -> Result<Option<Self>, DecodeError> {
+        let verify = |metadata: io::Result<fs::Metadata>, key: &ImageKey| {
+            let metadata = metadata.map_err(|source| DecodeError::SourceMetadata {
+                path: path.to_owned(),
+                source,
+            })?;
+            verify_source_identity(key, &metadata)
+        };
         let mut file = open_file(path)?;
+        if let Some(key) = key {
+            verify(file.metadata(), key)?;
+        }
         let (header, Some(format)) =
             probe_file_and_detect(&mut file, path, limits.memory_ceiling_bytes, true)?
         else {
             return Ok(None);
         };
-        if !matches!(
-            format,
-            ImageFormat::Gif
-                | ImageFormat::Png
-                | ImageFormat::WebP
-                | ImageFormat::Jxl
-                | ImageFormat::Avif
-        ) {
+        if !is_animatable_format(format) {
             return Ok(None);
         }
         // Static single-frame `.avif` files have no top-level `moov` box; check
@@ -275,6 +257,9 @@ impl AnimationStream {
             return Ok(None);
         }
         let bytes = read_remaining_bounded(file, header, path, limits)?;
+        if let Some(key) = key {
+            verify(fs::metadata(path), key)?;
+        }
         Self::open_format_memory(format, bytes, limits)
     }
 
