@@ -29,6 +29,9 @@ use crate::units::{u64_from_usize, usize_from_u32};
 
 const APPLE_HDR_GAIN_MAP_URN: &str = "urn:com:apple:photo:2020:aux:hdrgainmap";
 const MAX_METADATA_BLOCKS: usize = 1_024;
+const MAX_CODEC_THREADS: usize = 12;
+const CODEC_DEFAULT_THREADS: u32 = 0;
+const MAX_TILE_THREADS: usize = 8;
 
 /// The process's one `libheif` instance. Dropping the last instance unloads
 /// the codec plugins, and the next one searches the plugin folders again.
@@ -78,7 +81,8 @@ pub(super) fn decode(
     // Decode in `ColorSpace::Undefined` so `libheif` keeps native YCbCr/RGB/Monochrome
     // planes without silently converting PQ/HLG HDR inputs to sRGB.
     // `libheif` applies `irot`/`imir`/`clap` by default (`ignore_transformations == false`).
-    let image = decode_native(lib_heif, &handle)?;
+    let codec_threads = codec_threads(container.as_ref(), id);
+    let image = decode_native(lib_heif, &handle, codec_threads)?;
     let dec_w = image.width();
     let dec_h = image.height();
     let (plane_w, plane_h, channels, max_bpc) = decoded_output_spec(&image)?;
@@ -185,9 +189,28 @@ pub(super) fn decode(
     })
 }
 
-fn decode_native(lib: &LibHeif, handle: &ImageHandle) -> Result<Image, DecodeError> {
+/// `libde265` decodes on one thread unless told otherwise. Only an item that is
+/// one coded image gets more, because the tiles of a grid already decode in
+/// parallel and each of them would start its own threads.
+fn codec_threads(container: Option<&AvifContainer<'_>>, item_id: u32) -> u32 {
+    let is_coded_image = container
+        .and_then(|container| container.item_info(item_id))
+        .is_some_and(|item| item.item_type == *b"hvc1");
+    if is_coded_image {
+        u32::try_from(rayon::current_num_threads().min(MAX_CODEC_THREADS)).unwrap_or(1)
+    } else {
+        CODEC_DEFAULT_THREADS
+    }
+}
+
+fn decode_native(
+    lib: &LibHeif,
+    handle: &ImageHandle,
+    codec_threads: u32,
+) -> Result<Image, DecodeError> {
     let mut options =
         DecodingOptions::new().ok_or_else(|| heif_msg("HEIC options allocation failed"))?;
+    options.set_num_codec_threads(codec_threads);
     options.set_output_image_nclx_profile_passthrough(true);
     lib.decode(handle, ColorSpace::Undefined, Some(options))
         .map_err(heif_err)
@@ -216,7 +239,8 @@ fn decode_iso_gain_map(
     };
     check_size(handle.width(), handle.height(), 6)?;
     check_ispe_budget(handle.ispe_width(), handle.ispe_height(), 6, budget)?;
-    let image = decode_native(lib, &handle).map_err(|_| GainMapSkipReason::Malformed)?;
+    let image = decode_native(lib, &handle, CODEC_DEFAULT_THREADS)
+        .map_err(|_| GainMapSkipReason::Malformed)?;
     let (plane_w, plane_h, channels, max_bpc) =
         decoded_output_spec(&image).map_err(|_| GainMapSkipReason::Malformed)?;
     let bps = if max_bpc > 8 { 2_usize } else { 1_usize };
@@ -703,6 +727,9 @@ fn open_heif_context(
     let mut ctx = HeifContext::new()?;
     let sec = build_security_limits(max_memory_bytes, max_pixels);
     ctx.set_security_limits(&sec)?;
+    // `libheif` decodes 4 tiles of a grid at a time by default.
+    let tile_threads = rayon::current_num_threads().clamp(4, MAX_TILE_THREADS);
+    ctx.set_max_decoding_threads(u32::try_from(tile_threads).unwrap_or(4));
     ctx.read_bytes(bytes)?;
     Ok(ctx)
 }
