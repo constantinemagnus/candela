@@ -76,6 +76,14 @@ impl IsoChannel {
         Ok(channel)
     }
 
+    /// Whether [`Self::multiplier`] gives the same bits for both channels.
+    fn has_gain_of(&self, other: &Self) -> bool {
+        let parameters = |channel: &Self| {
+            [channel.gain_min, channel.gain_max, channel.exponent].map(f32::to_bits)
+        };
+        parameters(self) == parameters(other)
+    }
+
     #[inline]
     fn multiplier(&self, sample: f32, weight: f32) -> f32 {
         let shaped = sample.clamp(0.0, 1.0).powf(self.exponent);
@@ -298,6 +306,8 @@ pub(super) struct PreparedGainMap {
     pixels: GainMapPixels,
     equation: GainMapEquation,
     weight: f32,
+    /// Every channel of a pixel has the same gain, which is slow to compute.
+    shared_gain: bool,
     pub(super) reconstructs_sdr: bool,
     pub(super) space: ApplicationSpace,
 }
@@ -321,9 +331,13 @@ impl PreparedGainMap {
         let sampled = self.sample(sx, sy, base_w, base_h);
         match &self.equation {
             GainMapEquation::Iso21496 { channels, .. } => {
+                let shared_gain = self
+                    .shared_gain
+                    .then(|| channels[0].multiplier(sampled[0], self.weight));
                 for (index, value) in rgb.iter_mut().enumerate() {
                     let channel = &channels[index];
-                    let gain = channel.multiplier(sampled[index], self.weight);
+                    let gain = shared_gain
+                        .unwrap_or_else(|| channel.multiplier(sampled[index], self.weight));
                     let shifted = (*value + channel.base_offset)
                         .clamp(-INTERMEDIATE_LIMIT, INTERMEDIATE_LIMIT);
                     let scaled = (shifted * gain).clamp(-INTERMEDIATE_LIMIT, INTERMEDIATE_LIMIT);
@@ -464,10 +478,17 @@ fn prepare_inner(
         Rendition::Sdr => 1.0,
         Rendition::Hdr => -1.0,
     };
+    let shared_gain = pixels.channels == 1
+        && matches!(
+            &metadata.equation,
+            GainMapEquation::Iso21496 { channels: [red, green, blue], .. }
+                if red.has_gain_of(green) && red.has_gain_of(blue)
+        );
     let prepared = PreparedGainMap {
         pixels,
         equation: metadata.equation,
         weight,
+        shared_gain,
         reconstructs_sdr,
         space,
     };
@@ -735,7 +756,7 @@ fn resample_axis(coord: usize, base_len: usize, map_len: usize) -> (usize, usize
     }
     let pos = (coord as f64 + 0.5) * (map_len as f64 / base_len as f64) - 0.5;
     let clamped = pos.clamp(0.0, (map_len - 1) as f64);
-    let low = clamped.floor() as usize;
+    let low = clamped as usize; // Rounds down.
     let high = (low + 1).min(map_len - 1);
     let frac = (clamped - low as f64) as f32;
     (low, high, frac)
@@ -1403,5 +1424,52 @@ fn ultra_hdr_rejects_invalid_capacity_and_offsets() {
             matches!(parse_hdrgm_xmp(xml.as_bytes()), Err(Reason::Malformed)),
             "{attributes}"
         );
+    }
+}
+
+#[test]
+fn shared_gains_match_separate_ones_bit_for_bit() {
+    let channel = |maximum| IsoChannel::validated(-0.5, maximum, 1.7, 0.01, 0.02).expect("valid");
+    let prepare = |map_channels: u8, maximums: [f64; 3]| {
+        let samples: Vec<u8> = (0..map_channels * 6).map(|code| code * 13).collect();
+        let candidate = GainMapCandidate::Deferred {
+            metadata: GainMapMetadata {
+                use_base_color_space: true,
+                equation: GainMapEquation::Iso21496 {
+                    channels: maximums.map(channel),
+                    base_headroom: 0.0,
+                    alternate_headroom: 2.0,
+                },
+                alternate_color: None,
+            },
+            decode: Box::new(move |_, _| GainMapPixels::from_u8(3, 2, map_channels, &samples)),
+        };
+        let limits = DecodeLimits::from_memory_ceiling_mib(1);
+        let (prepared, _) = prepare(
+            Some(candidate),
+            &ColorSpec::srgb(),
+            SourceDynamicRange::Sdr,
+            false,
+            1_024,
+            limits,
+            &|| Rendition::Hdr,
+        );
+        prepared.expect("gain map applies")
+    };
+    assert!(!prepare(3, [2.0; 3]).shared_gain);
+    assert!(!prepare(1, [2.0, 2.0, 1.0]).shared_gain);
+    let shared = prepare(1, [2.0; 3]);
+    assert!(shared.shared_gain);
+    let separate = PreparedGainMap {
+        shared_gain: false,
+        ..prepare(1, [2.0; 3])
+    };
+    for y in 0..19 {
+        for x in 0..31 {
+            let rgb = [0.0, 0.3, 1.0].map(|value| value * f32::from(u8::try_from(x).expect("x")));
+            let [actual, expected] =
+                [&shared, &separate].map(|map| map.apply_pixel(rgb, x, y, 31, 19));
+            assert_eq!(actual.map(f32::to_bits), expected.map(f32::to_bits));
+        }
     }
 }
