@@ -16,6 +16,7 @@ use crate::color::{
 use crate::decode::decoders::decode_file_for_key;
 use crate::decode::decoders::pipeline::{Primaries, srgb_eotf_f32};
 use crate::decode::decoders::png::{MAX_PROBED_CHUNKS, may_be_animated};
+use crate::decode::decoders::webp;
 use crate::decode::{
     CANONICAL_BYTES_PER_PIXEL, DecodeError, DecodeLimits, ImageKey, Rendition, can_image_animate,
 };
@@ -835,6 +836,51 @@ fn webp_animation_decodes_frames_and_rewinds() {
     let fr0_again = stream.next_frame().unwrap().unwrap();
     assert_eq!(fr0_again.index, 0);
     assert_eq!(fr0_again.pixels, fr0.pixels);
+}
+
+#[test]
+fn static_webp_skips_the_animation_worker_and_animated_webp_does_not() {
+    let dir = TestTempDir::new("xl-view-webp-probe");
+    let limits = DecodeLimits::from_memory_ceiling_mib(64);
+    let red = vec![255, 0, 0, 255];
+    let blue = vec![0, 0, 255, 255];
+
+    let mut plain = b"RIFF\0\0\0\0WEBP".to_vec();
+    plain.extend_from_slice(&encode_vp8l_chunk(1, 1, &red));
+    let riff_size = u32::try_from(plain.len() - 8).unwrap();
+    plain[4..8].copy_from_slice(&riff_size.to_le_bytes());
+
+    // The extended header without the animation flag, then the same image.
+    let mut extended = plain[..12].to_vec();
+    extended.extend_from_slice(b"VP8X\x0a\0\0\0\x10\0\0\0\0\0\0\0\0\0");
+    extended.extend_from_slice(&plain[12..]);
+    extended[4..8].copy_from_slice(&(riff_size + 18).to_le_bytes());
+
+    let one_frame = build_animated_webp(1, 1, 0, &[(50, red.clone())]);
+    let two_frames = build_animated_webp(1, 1, 0, &[(50, red), (50, blue)]);
+    // One frame with the flag set is static, but only the decoder can tell.
+    for (name, bytes, recorded, animated) in [
+        ("plain.webp", &plain, false, false),
+        ("extended.webp", &extended, false, false),
+        ("one-frame.webp", &one_frame, true, false),
+        ("two-frames.webp", &two_frames, true, true),
+    ] {
+        let path = dir.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        let key = ImageKey::from_path(&path).unwrap();
+        decode_file_for_key(&key, limits, None, &|| Rendition::Sdr).unwrap();
+        assert_eq!(can_image_animate(&key), recorded, "{name}");
+        let stream = AnimationStream::open_for_key(&key, limits).unwrap();
+        assert_eq!(stream.is_some(), animated, "{name}");
+    }
+
+    // Too short to hold the chunk name or the flags, or an unknown first chunk.
+    for len in [0, 12, 15, 20] {
+        assert!(webp::may_be_animated(&extended[..len]), "{len} bytes");
+    }
+    let mut unknown = plain;
+    unknown[12..16].copy_from_slice(b"JUNK");
+    assert!(webp::may_be_animated(&unknown));
 }
 
 #[test]

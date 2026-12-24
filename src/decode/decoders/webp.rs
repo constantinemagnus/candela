@@ -79,6 +79,16 @@ pub(super) fn decode(
     })
 }
 
+/// Whether a WebP can be animated, which takes a flag in a leading `VP8X`
+/// chunk. An unexpected start counts as animated, and the decoder decides.
+pub(super) fn may_be_animated(bytes: &[u8]) -> bool {
+    match (bytes.get(12..16), bytes.get(20)) {
+        (Some(b"VP8 " | b"VP8L"), _) => false,
+        (Some(b"VP8X"), Some(flags)) => flags & 0x02 != 0,
+        _ => true,
+    }
+}
+
 /// `image-webp 0.2.5` computes its internal canvas allocation as `width * height * 4`
 /// in `u32`; reject dimensions that overflow `u32` before decoding a poster or frame.
 pub(super) fn checked_webp_canvas_bytes(width: u32, height: u32) -> Result<u32, DecodeError> {

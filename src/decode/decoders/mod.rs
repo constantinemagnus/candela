@@ -348,6 +348,7 @@ pub(super) fn decode_file_for_key(
     let animatable = match format {
         ImageFormat::Avif => isobmff::has_moov_box(&bytes),
         ImageFormat::Png => png::may_be_animated(&mut io::Cursor::new(&bytes)).unwrap_or(true),
+        ImageFormat::WebP => webp::may_be_animated(&bytes),
         _ => is_animatable_format(format),
     };
     record_animatable_format(key, animatable);
