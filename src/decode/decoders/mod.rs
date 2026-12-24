@@ -341,10 +341,10 @@ pub(super) fn decode_file_for_key(
     let mut bytes = read_remaining_bounded(file, header, &key.normalized_path, limits)?;
     let after = fs::metadata(&key.normalized_path).map_err(metadata_error)?;
     verify_source_identity(key, &after)?;
-    let animatable = if format == ImageFormat::Avif {
-        isobmff::has_moov_box(&bytes)
-    } else {
-        is_animatable_format(format)
+    let animatable = match format {
+        ImageFormat::Avif => isobmff::has_moov_box(&bytes),
+        ImageFormat::Png => png::may_be_animated(&mut io::Cursor::new(&bytes)).unwrap_or(true),
+        _ => is_animatable_format(format),
     };
     record_animatable_format(key, animatable);
     let decoded = decode_non_jxl(format, &bytes, limits, maximum_retained_bytes, rendition);

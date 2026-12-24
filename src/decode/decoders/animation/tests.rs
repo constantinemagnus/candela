@@ -1,4 +1,4 @@
-use std::io::Write;
+use std::io::{Cursor, Write};
 use std::time::Duration;
 
 use flate2::Compression;
@@ -15,6 +15,7 @@ use crate::color::{
 };
 use crate::decode::decoders::decode_file_for_key;
 use crate::decode::decoders::pipeline::{Primaries, srgb_eotf_f32};
+use crate::decode::decoders::png::{MAX_PROBED_CHUNKS, may_be_animated};
 use crate::decode::{
     CANONICAL_BYTES_PER_PIXEL, DecodeError, DecodeLimits, ImageKey, Rendition, can_image_animate,
 };
@@ -543,6 +544,108 @@ fn apng_skips_non_animation_idat_fallback_immediately() {
         expected_srgb_to_bt2020_premul([0, 0, 255, 255]),
         0.01,
     );
+}
+
+fn build_static_png(extra_chunks: &[([u8; 4], Vec<u8>)]) -> Vec<u8> {
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    push_png_chunk(&mut out, *b"IHDR", &[0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0]);
+    for (tag, payload) in extra_chunks {
+        push_png_chunk(&mut out, *tag, payload);
+    }
+    let compressed = zlib_compress_scanlines(1, 1, 4, &[255, 0, 0, 255]);
+    push_png_chunk(&mut out, *b"IDAT", &compressed);
+    push_png_chunk(&mut out, *b"IEND", &[]);
+    out
+}
+
+fn build_two_frame_apng(extra_chunks: &[([u8; 4], Vec<u8>)]) -> Vec<u8> {
+    let frame = |raw_pixels| ApngTestFrame {
+        width: 1,
+        height: 1,
+        x_offset: 0,
+        y_offset: 0,
+        delay_num: 5,
+        delay_den: 100,
+        dispose_op: 0,
+        blend_op: 0,
+        raw_pixels,
+    };
+    build_apng(&ApngTestSpec {
+        width: 1,
+        height: 1,
+        bit_depth: 8,
+        color_type: 6,
+        num_plays: 0,
+        extra_chunks,
+        fallback_idat: None,
+        frames: &[frame(vec![255, 0, 0, 255]), frame(vec![0, 0, 255, 255])],
+    })
+}
+
+#[test]
+fn static_png_skips_the_animation_worker_and_apng_does_not() {
+    let dir = TestTempDir::new("xl-view-png-probe");
+    let limits = DecodeLimits::from_memory_ceiling_mib(64);
+    let text = (*b"tEXt", b"Comment\0acTL".to_vec());
+
+    let static_path = dir.path().join("static.png");
+    let static_png = build_static_png(std::slice::from_ref(&text));
+    std::fs::write(&static_path, &static_png).unwrap();
+    let key = ImageKey::from_path(&static_path).unwrap();
+    decode_file_for_key(&key, limits, None, &|| Rendition::Sdr).unwrap();
+    assert!(!can_image_animate(&key));
+    // The whole file does not fit this limit, so `None` means it was not read.
+    let too_small_to_read = DecodeLimits {
+        memory_ceiling_bytes: static_png.len() - 1,
+    };
+    assert!(
+        AnimationStream::open_for_key(&key, too_small_to_read)
+            .unwrap()
+            .is_none()
+    );
+
+    for (name, extra_chunks) in [("first.png", vec![]), ("after-text.png", vec![text])] {
+        let path = dir.path().join(name);
+        std::fs::write(&path, build_two_frame_apng(&extra_chunks)).unwrap();
+        let key = ImageKey::from_path(&path).unwrap();
+        decode_file_for_key(&key, limits, None, &|| Rendition::Sdr).unwrap();
+        assert!(can_image_animate(&key), "{name}");
+        let mut stream = AnimationStream::open_for_key(&key, limits)
+            .unwrap()
+            .expect("APNG must animate");
+        let first = stream.next_frame().unwrap().unwrap();
+        let second = stream.next_frame().unwrap().unwrap();
+        assert_ne!(first.pixels, second.pixels, "{name}");
+    }
+}
+
+#[test]
+fn png_probe_leaves_doubtful_chunk_lists_to_the_decoder() {
+    let probe = |bytes: &[u8]| {
+        let mut input = Cursor::new(bytes);
+        input.set_position(3);
+        let animated = may_be_animated(&mut input).unwrap();
+        assert_eq!(input.position(), 3, "the probe must restore the position");
+        animated
+    };
+    let static_png = build_static_png(&[]);
+    assert!(!probe(&static_png));
+    assert!(probe(&build_two_frame_apng(&[])));
+
+    // Ends before, in and right after the `IHDR` chunk, and in the next header.
+    for len in [0, 8, 12, 20, 33, 40] {
+        assert!(probe(&static_png[..len]), "{len} bytes");
+    }
+    // The first chunk claims more data than the file has.
+    let mut broken = static_png;
+    broken[8..12].copy_from_slice(&u32::MAX.to_be_bytes());
+    assert!(probe(&broken));
+
+    // `IHDR`, the extra chunks and `IDAT` just fit the cap, then exceed it.
+    let mut extra = vec![(*b"tEXt", b"a\0b".to_vec()); MAX_PROBED_CHUNKS - 2];
+    assert!(!probe(&build_static_png(&extra)));
+    extra.push(extra[0].clone());
+    assert!(probe(&build_static_png(&extra)));
 }
 
 #[test]

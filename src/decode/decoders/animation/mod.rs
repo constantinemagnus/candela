@@ -256,6 +256,15 @@ impl AnimationStream {
         if format == ImageFormat::Avif && !super::isobmff::file_has_moov_box(&mut file, path)? {
             return Ok(None);
         }
+        // Large static PNGs take long to read again.
+        if format == ImageFormat::Png
+            && !super::png::may_be_animated(&mut file).map_err(|source| DecodeError::Read {
+                path: path.to_owned(),
+                source,
+            })?
+        {
+            return Ok(None);
+        }
         let bytes = read_remaining_bounded(file, header, path, limits)?;
         if let Some(key) = key {
             verify(fs::metadata(path), key)?;

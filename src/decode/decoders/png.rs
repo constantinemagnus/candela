@@ -2,7 +2,7 @@
 //! iCCP, sRGB, gAMA+cHRM, eXIf, iTXt XMP, 16-bit samples, and APNG first-frame
 //! decoding.
 
-use std::io::{BufRead, Cursor, Seek};
+use std::io::{self, BufRead, Cursor, Read, Seek, SeekFrom};
 
 use png::{BitDepth, ColorType, Decoder, Limits, Reader, Transformations};
 
@@ -123,6 +123,40 @@ pub(super) fn open_reader<R: BufRead + Seek>(
     decoder
         .read_info()
         .map_err(|error| map_png_error(error, limits))
+}
+
+/// Most chunks [`may_be_animated`] looks at before it leaves the answer to the
+/// decoder.
+pub(super) const MAX_PROBED_CHUNKS: usize = 1_024;
+
+/// Whether a PNG can be animated, which takes an `acTL` chunk before `IDAT`.
+/// Reads only chunk headers, so a static file is not read whole to find out.
+/// A broken or very long chunk list counts as animated, and the decoder
+/// decides. Restores the position of `input`.
+pub(super) fn may_be_animated(input: &mut (impl Read + Seek)) -> io::Result<bool> {
+    let saved_position = input.stream_position()?;
+    let mut animated = true;
+    let mut offset = 8_u64; // The signature.
+    for _ in 0..MAX_PROBED_CHUNKS {
+        let mut header = [0_u8; 8];
+        if input.seek(SeekFrom::Start(offset)).is_err() || input.read_exact(&mut header).is_err() {
+            break;
+        }
+        let [l0, l1, l2, l3, chunk_type @ ..] = header;
+        match &chunk_type {
+            b"acTL" => break,
+            b"IDAT" => {
+                animated = false;
+                break;
+            }
+            _ => {}
+        }
+        // The length does not count itself, the type and the checksum. The
+        // chunk cap keeps the sum far below overflow.
+        offset += u64::from(u32::from_be_bytes([l0, l1, l2, l3])) + 12;
+    }
+    input.seek(SeekFrom::Start(saved_position))?;
+    Ok(animated)
 }
 
 /// PNG does not calibrate linear samples, so 1.0 is taken as reference white.
