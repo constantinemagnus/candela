@@ -15,6 +15,5 @@ pkg-config --static --libs dav1d
 
 @(
     "PKG_CONFIG_PATH=$env:PKG_CONFIG_PATH"
-    "DAV1D_STATIC=1"
     "SYSTEM_DEPS_DAV1D_LINK=static"
 ) | Add-Content -LiteralPath $env:GITHUB_ENV
