@@ -11,7 +11,7 @@ use zune_core::options::DecoderOptions;
 use zune_jpeg::JpegDecoder;
 
 use super::gain_map::{
-    AlternateColor, GainMapCandidate, GainMapMetadata, GainMapPixels, parse_hdrgm_xmp,
+    AlternateColor, GainMapCandidate, GainMapMetadata, GainMapPixels, local_name, parse_hdrgm_xmp,
     parse_iso21496_metadata,
 };
 use super::pipeline::{
@@ -594,8 +594,4 @@ fn slice_gcontainer_gain_map(file_bytes: &[u8], info: GContainerGainMap) -> Opti
     let start = end.checked_sub(info.gain_map_length)?;
     let slice = file_bytes.get(start..end)?;
     slice.starts_with(&[0xFF, 0xD8]).then_some(slice)
-}
-
-fn local_name(raw: &str) -> &str {
-    raw.rsplit(':').next().unwrap_or(raw)
 }

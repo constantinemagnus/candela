@@ -9,8 +9,8 @@ use std::io;
 use std::ops::Range;
 
 use super::pipeline::{
-    AlphaMode, ColorSpec, Orientation, PixelData, RawImage, allocate_vec, stored_channels,
-    validate_image_memory,
+    AlphaMode, ColorSpec, Orientation, PixelData, RawImage, allocate_vec, rgba_byte_len,
+    stored_channels, validate_image_memory,
 };
 use crate::color::SourceIntensityTarget;
 use crate::decode::{DecodeError, DecodeLimits};
@@ -1011,13 +1011,6 @@ fn aligned_row_bytes(width: u32, bpp: u16) -> Result<usize, DecodeError> {
         .checked_mul(4)
         .ok_or(DecodeError::SizeOverflow)?;
     usize::try_from(bytes).map_err(|_| DecodeError::SizeOverflow)
-}
-
-fn rgba_byte_len(width: u32, height: u32) -> Result<usize, DecodeError> {
-    usize_from_u32(width)
-        .checked_mul(usize_from_u32(height))
-        .and_then(|pixels| pixels.checked_mul(4))
-        .ok_or(DecodeError::SizeOverflow)
 }
 
 fn read_u16_le(bytes: &[u8], offset: usize) -> Result<u16, DecodeError> {

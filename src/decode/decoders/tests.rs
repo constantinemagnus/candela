@@ -2033,12 +2033,19 @@ fn yuv_malformed_and_truncated_planes_return_error_without_panic() {
     };
     assert!(yuv_to_pixel_data(&bad_stride_10bit).is_err());
 
-    #[cfg(feature = "heic")]
-    {
-        assert!(super::heic::validate_plane_bounds(4, 4, 4, 1, 15).is_err());
-        assert!(super::heic::validate_plane_bounds(4, 4, 3, 1, 64).is_err());
-        assert!(super::heic::validate_plane_bounds(4, 4, 8, 2, 31).is_err());
-        assert!(super::heic::validate_plane_bounds(4, 4, 8, 2, 32).is_ok());
+    for (stride, bytes_per_pixel, data_len, fits) in [
+        (4, 1, 15, false),
+        (3, 1, 64, false),
+        (8, 2, 31, false),
+        (8, 2, 32, true),
+    ] {
+        let result =
+            super::yuv::validate_plane_bounds(4, 4, stride, bytes_per_pixel, data_len, "HEIC");
+        assert_eq!(
+            result.is_ok(),
+            fits,
+            "{stride} {bytes_per_pixel} {data_len}"
+        );
     }
 }
 

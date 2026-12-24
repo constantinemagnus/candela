@@ -15,7 +15,7 @@ use quick_xml::escape::unescape;
 use quick_xml::events::{BytesStart, Event as XmlEvent};
 
 use super::pipeline::{
-    ColorSpec, Orientation, Primaries, srgb_eotf_f32, working_bt2020_linear_profile,
+    ColorSpec, Orientation, Primaries, mat3_mul, srgb_eotf_f32, working_bt2020_linear_profile,
 };
 use crate::color::SourceDynamicRange;
 use crate::decode::{DecodeLimits, GainMapSkipReason, GainMapStatus, MAX_FINITE_F16, Rendition};
@@ -508,7 +508,7 @@ fn resolve_application_space(
                     let base_to_bt = primaries_to_bt2020_f64(*primaries)?;
                     let alt_to_bt = primaries_to_bt2020_f64(*alt_primaries)?;
                     let bt_to_alt = inverse_f64(&alt_to_bt).ok_or(Reason::UnsupportedProfile)?;
-                    let base_to_app_f64 = mat3_mul_f64(bt_to_alt, base_to_bt);
+                    let base_to_app_f64 = mat3_mul(bt_to_alt, base_to_bt);
                     let base_to_app = if is_identity_f64(&base_to_app_f64) {
                         None
                     } else {
@@ -527,9 +527,8 @@ fn resolve_application_space(
                     let bt_to_alt =
                         inverse_f64(&alt_to_bt_f64).ok_or(Reason::UnsupportedProfile)?;
                     let base_to_bt = primaries_to_bt2020_f64(*primaries)?;
-                    let base_to_app = Some(validate_and_narrow_matrix(mat3_mul_f64(
-                        bt_to_alt, base_to_bt,
-                    ))?);
+                    let base_to_app =
+                        Some(validate_and_narrow_matrix(mat3_mul(bt_to_alt, base_to_bt))?);
                     let app_to_bt2020 = Some(validate_and_narrow_matrix(alt_to_bt_f64)?);
                     Ok(ApplicationSpace {
                         base_to_app,
@@ -547,9 +546,8 @@ fn resolve_application_space(
                     let base_to_bt = probe_profile_to_bt2020(&base_linear)?;
                     let alt_to_bt = primaries_to_bt2020_f64(*alt_primaries)?;
                     let bt_to_alt = inverse_f64(&alt_to_bt).ok_or(Reason::UnsupportedProfile)?;
-                    let base_to_app = Some(validate_and_narrow_matrix(mat3_mul_f64(
-                        bt_to_alt, base_to_bt,
-                    ))?);
+                    let base_to_app =
+                        Some(validate_and_narrow_matrix(mat3_mul(bt_to_alt, base_to_bt))?);
                     let app_to_bt2020 = primaries_to_bt2020_checked(*alt_primaries)?;
                     return Ok(ApplicationSpace {
                         base_to_app,
@@ -670,16 +668,6 @@ fn is_identity_f64(matrix: &[[f64; 3]; 3]) -> bool {
         (0..3).all(|col| {
             let expected = if row == col { 1.0 } else { 0.0 };
             (matrix[row][col] - expected).abs() <= 1.0e-5
-        })
-    })
-}
-
-fn mat3_mul_f64(left: [[f64; 3]; 3], right: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
-    std::array::from_fn(|row| {
-        std::array::from_fn(|col| {
-            left[row][0] * right[0][col]
-                + left[row][1] * right[1][col]
-                + left[row][2] * right[2][col]
         })
     })
 }
@@ -903,7 +891,7 @@ pub(super) fn parse_hdrgm_xmp(xmp_bytes: &[u8]) -> Result<Option<GainMapMetadata
                 collect_hdrgm_attributes(&event, &hdrgm_prefixes, &mut acc)?;
                 let name = event.name();
                 let raw_name = name.as_ref();
-                let local = local_name_str(raw_name);
+                let local = local_name(raw_name);
                 if is_hdrgm_element(raw_name, &hdrgm_prefixes) {
                     if let Some(field) = hdrgm_field_name(local) {
                         acc.present = true;
@@ -933,7 +921,7 @@ pub(super) fn parse_hdrgm_xmp(xmp_bytes: &[u8]) -> Result<Option<GainMapMetadata
             }
             Ok(XmlEvent::End(event)) => {
                 let name = event.name();
-                let local = local_name_str(name.as_ref());
+                let local = local_name(name.as_ref());
                 if local == "li" {
                     collecting_li = false;
                 } else if let Some(field) = current_field
@@ -1063,7 +1051,7 @@ fn collect_hdrgm_attributes(
         if !is_hdrgm_element(raw_key, prefixes) {
             continue;
         }
-        let local = local_name_str(raw_key);
+        let local = local_name(raw_key);
         if let Some(field) = hdrgm_field_name(local) {
             let value = unescape(&attr.value).map_err(|_| Reason::Malformed)?;
             acc.present = true;
@@ -1078,7 +1066,7 @@ fn is_hdrgm_element(raw: &str, prefixes: &[String]) -> bool {
         .is_some_and(|(prefix, _)| prefixes.iter().any(|p| p == prefix))
 }
 
-fn local_name_str(raw: &str) -> &str {
+pub(super) fn local_name(raw: &str) -> &str {
     raw.rsplit(':').next().unwrap_or(raw)
 }
 
@@ -1189,7 +1177,7 @@ pub(super) fn parse_apple_xmp_headroom(xmp_bytes: &[u8]) -> Option<f32> {
                 if let Some(value) = find_apple_headroom_attr(&event) {
                     return Some(value);
                 }
-                in_headroom = local_name_str(event.name().as_ref()) == "HDRGainMapHeadroom";
+                in_headroom = local_name(event.name().as_ref()) == "HDRGainMapHeadroom";
             }
             Ok(XmlEvent::Empty(event)) => {
                 if let Some(value) = find_apple_headroom_attr(&event) {
@@ -1213,7 +1201,7 @@ pub(super) fn parse_apple_xmp_headroom(xmp_bytes: &[u8]) -> Option<f32> {
 #[cfg_attr(not(any(feature = "heic", test)), allow(dead_code))]
 fn find_apple_headroom_attr(event: &BytesStart<'_>) -> Option<f32> {
     for attr in event.attributes().flatten() {
-        if local_name_str(attr.key.as_ref()) == "HDRGainMapHeadroom"
+        if local_name(attr.key.as_ref()) == "HDRGainMapHeadroom"
             && let Ok(value) = unescape(&attr.value)
             && let Some(headroom) = parse_positive_headroom(value.trim())
         {

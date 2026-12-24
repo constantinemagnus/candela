@@ -67,29 +67,14 @@ pub(super) struct PlaneRef<'a> {
 
 impl PlaneRef<'_> {
     fn validate(&self, high_bit_depth: bool, label: &str) -> Result<(), DecodeError> {
-        if self.width == 0 || self.height == 0 {
-            return Err(DecodeError::InvalidDimensions {
-                width: self.width,
-                height: self.height,
-            });
-        }
-        let bps = if high_bit_depth { 2_usize } else { 1_usize };
-        let row_bytes = usize_from_u32(self.width)
-            .checked_mul(bps)
-            .ok_or(DecodeError::SizeOverflow)?;
-        if self.stride_bytes < row_bytes {
-            return Err(yuv_err(format!(
-                "{label} plane stride smaller than row width"
-            )));
-        }
-        let required = usize_from_u32(self.height - 1)
-            .checked_mul(self.stride_bytes)
-            .and_then(|offset| offset.checked_add(row_bytes))
-            .ok_or(DecodeError::SizeOverflow)?;
-        if self.bytes.len() < required {
-            return Err(yuv_err(format!("{label} plane buffer truncated")));
-        }
-        Ok(())
+        validate_plane_bounds(
+            self.width,
+            self.height,
+            self.stride_bytes,
+            if high_bit_depth { 2 } else { 1 },
+            self.bytes.len(),
+            label,
+        )
     }
 
     fn samples<const HIGH: bool>(&self, row: usize, left: usize) -> impl Iterator<Item = f32> {
@@ -104,6 +89,37 @@ impl PlaneRef<'_> {
             }
         })
     }
+}
+
+/// Checks that `data_len` bytes hold every row that the dimensions promise.
+/// `label` names the plane in errors.
+pub(super) fn validate_plane_bounds(
+    width: u32,
+    height: u32,
+    stride: usize,
+    bytes_per_pixel: usize,
+    data_len: usize,
+    label: &str,
+) -> Result<(), DecodeError> {
+    if width == 0 || height == 0 {
+        return Err(DecodeError::InvalidDimensions { width, height });
+    }
+    let row_bytes = usize_from_u32(width)
+        .checked_mul(bytes_per_pixel)
+        .ok_or(DecodeError::SizeOverflow)?;
+    if stride < row_bytes {
+        return Err(yuv_err(format!(
+            "{label} plane stride smaller than row width"
+        )));
+    }
+    let required = usize_from_u32(height - 1)
+        .checked_mul(stride)
+        .and_then(|offset| offset.checked_add(row_bytes))
+        .ok_or(DecodeError::SizeOverflow)?;
+    if data_len < required {
+        return Err(yuv_err(format!("{label} plane buffer truncated")));
+    }
+    Ok(())
 }
 
 /// Optional alpha plane attached to a YUV/monochrome frame.

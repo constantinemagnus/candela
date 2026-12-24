@@ -18,7 +18,9 @@ use super::pipeline::{
     AlphaMode, ColorSpec, Orientation, PixelData, RawImage, allocate_vec, stored_channels,
     validate_image_memory,
 };
-use super::yuv::{AlphaPlane, PlaneRef, YuvFrame, YuvLayout, YuvMatrix, yuv_to_pixel_data};
+use super::yuv::{
+    AlphaPlane, PlaneRef, YuvFrame, YuvLayout, YuvMatrix, validate_plane_bounds, yuv_to_pixel_data,
+};
 use crate::color::SourceIntensityTarget;
 use crate::decode::{DecodeError, DecodeLimits, GainMapSkipReason};
 use crate::metadata::{MAX_METADATA_BYTES, parse_exif, parse_xmp};
@@ -326,7 +328,7 @@ fn decode_apple_gain_map_pixels(
     let gh = y_plane.height;
     let bpc = y_plane.bits_per_pixel.max(8);
     let bps = if bpc > 8 { 2_usize } else { 1_usize };
-    validate_plane_bounds(gw, gh, y_plane.stride, bps, y_plane.data.len())
+    validate_plane_bounds(gw, gh, y_plane.stride, bps, y_plane.data.len(), "HEIC")
         .map_err(|_| GainMapSkipReason::Malformed)?;
     let count = usize_from_u32(gw)
         .checked_mul(usize_from_u32(gh))
@@ -488,32 +490,6 @@ fn extract_heif_monochrome(
     Ok((yuv_to_pixel_data(&frame)?, has_alpha))
 }
 
-pub(super) fn validate_plane_bounds(
-    width: u32,
-    height: u32,
-    stride: usize,
-    bytes_per_pixel: usize,
-    data_len: usize,
-) -> Result<(), DecodeError> {
-    if width == 0 || height == 0 {
-        return Err(DecodeError::InvalidDimensions { width, height });
-    }
-    let row_bytes = usize_from_u32(width)
-        .checked_mul(bytes_per_pixel)
-        .ok_or(DecodeError::SizeOverflow)?;
-    if stride < row_bytes {
-        return Err(heif_msg("HEIC plane stride smaller than row width"));
-    }
-    let required = usize_from_u32(height - 1)
-        .checked_mul(stride)
-        .and_then(|offset| offset.checked_add(row_bytes))
-        .ok_or(DecodeError::SizeOverflow)?;
-    if data_len < required {
-        return Err(heif_msg("HEIC plane buffer truncated"));
-    }
-    Ok(())
-}
-
 fn checked_plane_depth(plane: &libheif_rs::Plane<&[u8]>) -> Result<u8, DecodeError> {
     let depth = plane.bits_per_pixel.max(8);
     validate_plane_bounds(
@@ -522,6 +498,7 @@ fn checked_plane_depth(plane: &libheif_rs::Plane<&[u8]>) -> Result<u8, DecodeErr
         plane.stride,
         if depth > 8 { 2 } else { 1 },
         plane.data.len(),
+        "HEIC",
     )?;
     Ok(depth)
 }
@@ -643,6 +620,7 @@ fn extract_heif_interleaved_rgb(
         inter.stride,
         bytes_per_pixel,
         inter.data.len(),
+        "HEIC",
     )?;
     let width = usize_from_u32(inter.width);
     let height = usize_from_u32(inter.height);

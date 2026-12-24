@@ -2322,6 +2322,13 @@ pub(super) fn checked_pixel_count(width: u32, height: u32) -> Result<usize, Deco
         .ok_or(DecodeError::SizeOverflow)
 }
 
+/// Size of an 8-bit RGBA image.
+pub(super) fn rgba_byte_len(width: u32, height: u32) -> Result<usize, DecodeError> {
+    checked_pixel_count(width, height)?
+        .checked_mul(4)
+        .ok_or(DecodeError::SizeOverflow)
+}
+
 fn coarse_downsample(width: u32, height: u32) -> u32 {
     let mut minimum = 1_u32;
     let mut maximum = width.max(height).max(1);
@@ -2466,7 +2473,7 @@ fn mat3_inv(matrix: [[f64; 3]; 3]) -> Option<[[f64; 3]; 3]> {
         .then_some(inv)
 }
 
-fn mat3_mul(left: [[f64; 3]; 3], right: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
+pub(super) fn mat3_mul(left: [[f64; 3]; 3], right: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
     std::array::from_fn(|row| {
         std::array::from_fn(|col| {
             left[row][0] * right[0][col]

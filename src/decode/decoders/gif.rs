@@ -9,7 +9,8 @@ use std::num::NonZeroU64;
 use gif::{ColorOutput, DecodeOptions, Decoder, DecodingError, MemoryLimit};
 
 use super::pipeline::{
-    AlphaMode, ColorSpec, Orientation, PixelData, RawImage, allocate_vec, validate_image_memory,
+    AlphaMode, ColorSpec, Orientation, PixelData, RawImage, allocate_vec, rgba_byte_len,
+    validate_image_memory,
 };
 use crate::color::SourceIntensityTarget;
 use crate::decode::{DecodeError, DecodeLimits};
@@ -143,13 +144,6 @@ fn blit_frame(canvas: &mut [u8], canvas_w: u32, canvas_h: u32, frame: &gif::Fram
         let dst_start = ((top + row) * canvas_w + left) * 4;
         canvas[dst_start..dst_start + copy_row_bytes].copy_from_slice(src_row);
     }
-}
-
-fn rgba_byte_len(width: u32, height: u32) -> Result<usize, DecodeError> {
-    usize_from_u32(width)
-        .checked_mul(usize_from_u32(height))
-        .and_then(|pixels| pixels.checked_mul(4))
-        .ok_or(DecodeError::SizeOverflow)
 }
 
 pub(super) fn map_gif_error(error: DecodingError, limits: DecodeLimits) -> DecodeError {
