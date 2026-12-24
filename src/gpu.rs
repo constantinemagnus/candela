@@ -25,10 +25,14 @@ pub(crate) use surface::{
     DisplayRefresh, GpuInitializationError, GpuOperationError, SurfaceCapabilities,
     gain_map_rendition,
 };
-pub use surface::{GpuFailure, GpuState, MAX_EXPOSURE_STOPS};
+pub use surface::{GpuFailure, GpuState, MAX_EXPOSURE_STOPS, OutputStatus};
 use winit::window::Window;
 
 use crate::cli::{BackgroundMode, OutputMode};
+
+/// How many panels the shader can frost, for the UI's layout tests.
+#[cfg(test)]
+pub(crate) const MAX_BLUR_PANELS: usize = presentation::MAX_BLUR_PANELS;
 
 pub(super) type FailureReporter = Arc<dyn Fn(GpuFailure) + Send + Sync>;
 pub(super) type DisplayChangeNotifier = Arc<dyn Fn() + Send + Sync>;

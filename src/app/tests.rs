@@ -1,5 +1,7 @@
 use super::*;
 
+mod headless;
+
 #[test]
 #[cfg(target_os = "linux")]
 fn wayland_display_is_accepted() {

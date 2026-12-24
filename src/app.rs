@@ -36,7 +36,7 @@ use crate::APPLICATION_NAME;
 use crate::app_icon;
 #[cfg(target_os = "linux")]
 use crate::cli::OutputMode;
-use crate::cli::{Cli, ToolbarMode};
+use crate::cli::{BackgroundMode, Cli, ToolbarMode};
 use crate::diagnostics;
 use crate::error::{AppError, RuntimeError};
 use crate::gpu;
@@ -745,9 +745,34 @@ impl Application {
         let (Some(gpu), Some(window)) = (self.gpu.as_ref(), self.window.as_ref()) else {
             return false;
         };
-        let size = window.surface_size();
+        let (size, scale_factor) = (window.surface_size(), window.scale_factor());
         let status = gpu.output_status();
         let (exposure_stops, background) = (gpu.exposure_stops(), gpu.background());
+        let draw = |app: &mut Self, frame, panels, blur_radius| {
+            app.gpu
+                .as_mut()
+                .is_some_and(|gpu| gpu.render_ui(frame, panels, blur_radius))
+        };
+        self.show_ui(
+            size,
+            scale_factor,
+            &status,
+            (exposure_stops, background),
+            draw,
+        )
+    }
+
+    /// The part of `run_ui_pass` that needs neither the window nor the GPU,
+    /// so tests can run it without them. `draw` gets the frame, the panels to
+    /// frost and their blur radius, and returns whether the drawn UI changed.
+    fn show_ui(
+        &mut self,
+        size: PhysicalSize<u32>,
+        scale_factor: f64,
+        status: &gpu::OutputStatus,
+        (exposure_stops, background): (f32, BackgroundMode),
+        draw: impl FnOnce(&mut Self, Option<gpu::UiFrame>, Vec<gpu::BlurPanel>, f32) -> bool,
+    ) -> bool {
         let position = self.current_folder_position();
         // An HDR image on an SDR output is shown in standard range. That is
         // worth a warning, unlike an SDR image there.
@@ -808,7 +833,6 @@ impl Application {
             None if self.gpu_options.diagnostics => Screen::Blank,
             None => Screen::Welcome,
         };
-        let scale_factor = window.scale_factor();
         let Some(ui) = self.ui.as_mut() else {
             return false;
         };
@@ -818,10 +842,7 @@ impl Application {
             self.gallery.scroll_to_active = false;
         }
         self.sync_visible_thumbnails(pass.visible_thumbnail_range, scale_factor);
-        let changed = self
-            .gpu
-            .as_mut()
-            .is_some_and(|gpu| gpu.render_ui(pass.frame, pass.panels, pass.blur_radius));
+        let changed = draw(self, pass.frame, pass.panels, pass.blur_radius);
         self.ui_cursor = pass.cursor;
         self.update_cursor();
         for action in pass.actions {

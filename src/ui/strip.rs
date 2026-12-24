@@ -198,3 +198,6 @@ fn tile(ui: &Ui, rect: Rect, index: usize, item: &GalleryItem<'_>, active: bool)
     }
     response.clicked()
 }
+
+#[cfg(test)]
+mod tests;
