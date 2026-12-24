@@ -164,6 +164,7 @@ pub(super) enum ItemProperty {
     Rotation(u8),
     Mirror(u8),
     AuxiliaryType(String),
+    Av1Config(Av1Config),
     Unknown,
 }
 
@@ -361,6 +362,17 @@ impl<'a> AvifContainer<'a> {
         self.item_properties(item_id).into_iter().find_map(|prop| {
             if let ItemProperty::MasteringDisplay(mdcv) = *prop {
                 Some(mdcv)
+            } else {
+                None
+            }
+        })
+    }
+
+    /// The `av1C` of `item_id`, if it has a valid one.
+    pub(super) fn item_av1_config(&self, item_id: u32) -> Option<Av1Config> {
+        self.item_properties(item_id).into_iter().find_map(|prop| {
+            if let ItemProperty::Av1Config(config) = *prop {
+                Some(config)
             } else {
                 None
             }
@@ -1024,6 +1036,10 @@ fn parse_ipco(
             }
             b"clap" => ItemProperty::Aperture(parse_clap(child.payload)?),
             b"auxC" => ItemProperty::AuxiliaryType(parse_aux_type_box(child.payload, budget)?),
+            // Only memory checks read it, so a broken one does not fail the file.
+            b"av1C" => {
+                parse_av1c(child.payload).map_or(ItemProperty::Unknown, ItemProperty::Av1Config)
+            }
             _ => ItemProperty::Unknown,
         };
         reserve_vec(properties, 1, budget)?;

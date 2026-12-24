@@ -18,8 +18,8 @@ use super::gain_map::{
     AlternateColor, GainMapCandidate, GainMapMetadata, GainMapPixels, parse_tmap_payload,
 };
 use super::isobmff::{
-    AvifContainer, AvisSequence, CleanAperture, ContentLightLevel, Crop, MasteringDisplay,
-    NclxColor, has_moov_box, strip_isobmff_exif_header,
+    Av1Config, AvifContainer, AvisSequence, CleanAperture, ContentLightLevel, Crop,
+    MasteringDisplay, NclxColor, has_moov_box, strip_isobmff_exif_header,
 };
 use super::pipeline::{
     AlphaMode, CHUNK_PIXELS, ColorSpec, DecodeTarget, Orientation, PixelData, Primaries, RawImage,
@@ -83,7 +83,7 @@ fn decode_still_container<'a>(
         container,
         primary.color_id,
         orientation,
-        alpha_link.is_some(),
+        alpha_link.map(|(id, _)| id),
         limits,
         target,
     )?;
@@ -215,8 +215,21 @@ fn decode_avis_first_frame<'a>(
             .checked_mul(u64::from(color_track.height))
             .and_then(|p| p.checked_mul(est_channels))
             .ok_or(DecodeError::SizeOverflow)?;
+        let grain_exceeds_estimate = grain_exceeds_estimate(color_track.av1_config)
+            || sequence
+                .alpha_track
+                .as_ref()
+                .is_some_and(|track| grain_exceeds_estimate(track.av1_config));
+        let grain_bytes = if grain_exceeds_estimate { extra } else { 0 };
         // Before decoding, an alpha track is assumed to yield alpha planes.
-        target.validate_memory(out_w, out_h, stored_channels(has_alpha), extra, 0, limits)?;
+        target.validate_memory(
+            out_w,
+            out_h,
+            stored_channels(has_alpha),
+            extra,
+            grain_bytes,
+            limits,
+        )?;
     }
 
     let (color_planes, alpha_planes) =
@@ -297,14 +310,39 @@ fn decode_avis_first_frame<'a>(
     })
 }
 
+/// Whether applying film grain can take more than the 6 bytes per pixel that
+/// the checks before decoding assume, because dav1d then holds the picture
+/// twice. It cannot for 8-bit, 4:2:0 (all of profile 0) and monochrome pictures,
+/// which take at most 3 bytes per pixel. Without a valid `av1C` it might.
+fn grain_exceeds_estimate(config: Option<Av1Config>) -> bool {
+    config
+        .is_none_or(|config| config.seq_profile != 0 && config.bit_depth > 8 && !config.monochrome)
+}
+
+/// How many pictures of 6 bytes per pixel decoding `item_id` can hold at once.
+/// Each tile of a grid can be as large as the canvas it is copied into.
+fn pictures_held(container: &AvifContainer<'_>, item_id: u32) -> u64 {
+    let grain_exceeds_estimate = |id| grain_exceeds_estimate(container.item_av1_config(id));
+    if container
+        .item_info(item_id)
+        .is_some_and(|item| item.item_type == *b"grid")
+    {
+        let tiles = container.references_from(*b"dimg", item_id);
+        2 + u64::from(tiles.iter().any(|&tile| grain_exceeds_estimate(tile)))
+    } else {
+        1 + u64::from(grain_exceeds_estimate(item_id))
+    }
+}
+
 fn precheck_declared_memory(
     container: &AvifContainer<'_>,
     color_item_id: u32,
     orientation: Orientation,
-    has_alpha: bool,
+    alpha_item_id: Option<u32>,
     limits: DecodeLimits,
     target: DecodeTarget,
 ) -> Result<(), DecodeError> {
+    let has_alpha = alpha_item_id.is_some();
     if let Some((w, h)) = declared_item_dimensions(container, color_item_id)? {
         // Admit the retained clean aperture, but charge the decoded planes in full.
         let crop = Crop::resolve(w, h, container.item_clap(color_item_id));
@@ -315,16 +353,15 @@ fn precheck_declared_memory(
             .and_then(|p| p.checked_mul(est_channels))
             .ok_or(DecodeError::SizeOverflow)?;
         // The planes come first, and the RGB buffer is checked once their size is
-        // known. A grid's first tile can be as large as its whole canvas.
-        let is_grid = container
-            .item_info(color_item_id)
-            .is_some_and(|item| item.item_type == *b"grid");
+        // known.
+        let pictures = pictures_held(container, color_item_id)
+            .max(alpha_item_id.map_or(1, |id| pictures_held(container, id)));
         target.validate_memory(
             out_w,
             out_h,
             stored_channels(has_alpha),
             extra,
-            if is_grid { extra } else { 0 },
+            extra.saturating_mul(pictures - 1),
             limits,
         )?;
     }

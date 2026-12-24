@@ -3128,6 +3128,40 @@ fn apng_rejects_isolated_pq_glint_without_clipping_pixels() {
     assert!((second.source_peak_nits - PQ_PEAK_NITS).abs() < 0.01);
 }
 
+/// Like `avif_previews_leave_room_for_film_grain`, for the first frame of a
+/// sequence.
+#[test]
+fn avis_previews_leave_room_for_film_grain() {
+    use crate::decode::decoders::pipeline::{DecodeTarget, finalize_preview};
+    use crate::decode::decoders::{ImageFormat, decode_raw};
+
+    let limits = DecodeLimits::from_memory_ceiling_mib(512);
+    let is_too_large = |color_config: &[u8], alpha_config: Option<&[u8]>| {
+        // With alpha, the estimate is 8 bytes per pixel.
+        let height = if alpha_config.is_some() { 4_096 } else { 5_792 };
+        let mut color = AvisTestTrack::color(1, 8_688, height, 1000, vec![(AV1_QUADRANTS_4X2, 30)]);
+        color.av01_extra_boxes = vec![mp4_box(*b"av1C", color_config)];
+        let mut tracks = vec![color];
+        if let Some(config) = alpha_config {
+            let samples = vec![(AV1_ALPHA_4X2_HALF, 30)];
+            let mut alpha = AvisTestTrack::alpha(2, 1, 8_688, height, 1000, samples);
+            alpha.av01_extra_boxes[0] = mp4_box(*b"av1C", config);
+            tracks.push(alpha);
+        }
+        let bytes = build_avis(&tracks, &[]);
+        let target = DecodeTarget::Preview;
+        let result = decode_raw(ImageFormat::Avif, bytes.into(), limits, target, |raw| {
+            finalize_preview(raw, limits)
+        });
+        matches!(result, Err(DecodeError::OutputMemoryLimit { .. }))
+    };
+    let (narrow, wide) = ([0x81, 0, 0x40, 0], [0x81, 1 << 5, 0x40, 0]);
+    assert!(!is_too_large(&narrow, None));
+    assert!(is_too_large(&wide, None));
+    assert!(!is_too_large(&narrow, Some(&narrow)));
+    assert!(is_too_large(&narrow, Some(&wide)));
+}
+
 #[test]
 fn avis_420_odd_clap_aligns_auxl_before_rotation() {
     // Lossless 6x4 AV1. Y and Cr = 128, Cb = [64,128,192; 192,64,128].

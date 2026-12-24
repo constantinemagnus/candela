@@ -1140,6 +1140,15 @@ fn box_imir(axis: u8) -> Vec<u8> {
     mp4_box(*b"imir", &[axis & 1])
 }
 
+/// An `av1C` with a profile and its bit depth flags.
+fn box_av1c(profile: u8, depth_flags: u8) -> Vec<u8> {
+    mp4_box(*b"av1C", &[0x81, profile << 5, depth_flags, 0])
+}
+
+const AV1C_10_BIT: u8 = 0x40;
+const AV1C_12_BIT: u8 = 0x60;
+const AV1C_MONOCHROME: u8 = 0x10;
+
 fn box_auxc(urn: &str) -> Vec<u8> {
     let mut p = urn.as_bytes().to_vec();
     p.push(0);
@@ -6262,11 +6271,17 @@ fn previews_of_decoded_files_match_their_sdr_image() {
 
 const THUMBNAIL_CEILING_MIB: u64 = 512;
 
-/// An AVIF that declares `width` x `height`, but holds a 4x2 picture.
+/// An 8-bit AVIF that declares `width` x `height`, but holds a 4x2 picture.
 fn avif_declaring(item_type: [u8; 4], width: u32, height: u32) -> Vec<u8> {
     let mut avif = TestAvifBuilder::new(1);
     let extent = avif.add_prop(box_ispe(width, height));
-    avif.add_item(1, item_type, AV1_QUADRANTS_4X2.to_vec(), vec![extent]);
+    let config = avif.add_prop(box_av1c(1, 0));
+    avif.add_item(
+        1,
+        item_type,
+        AV1_QUADRANTS_4X2.to_vec(),
+        vec![extent, config],
+    );
     avif.build()
 }
 
@@ -6342,4 +6357,84 @@ fn previews_charge_codec_buffers() {
         preflight(4, DecodeTarget::Preview).expect("8-bit planes, held twice");
         assert!(preflight(8, DecodeTarget::Preview).is_err());
     }
+}
+
+/// dav1d holds a picture twice while it applies film grain. Only 4:2:2 and
+/// 4:4:4 with more than 8 bits then takes more than the estimated 6 bytes per
+/// pixel, and a file without a valid `av1C` may be that.
+#[test]
+fn avif_previews_leave_room_for_film_grain() {
+    let limits = DecodeLimits::from_memory_ceiling_mib(THUMBNAIL_CEILING_MIB);
+    let is_too_large = |avif: TestAvifBuilder| {
+        let result = decode_preview(&avif.build(), limits);
+        matches!(result, Err(DecodeError::OutputMemoryLimit { .. }))
+    };
+    let still = |config: Vec<u8>, alpha_config: Option<Vec<u8>>| {
+        // With alpha, the estimate is 8 bytes per pixel.
+        let height = if alpha_config.is_some() { 4_096 } else { 5_792 };
+        let mut avif = TestAvifBuilder::new(1);
+        let extent = avif.add_prop(box_ispe(8_688, height));
+        let config = avif.add_prop(config);
+        let picture = AV1_QUADRANTS_4X2.to_vec();
+        avif.add_item(1, *b"av01", picture, vec![extent, config]);
+        if let Some(alpha_config) = alpha_config {
+            let config = avif.add_prop(alpha_config);
+            let auxiliary = avif.add_prop(box_auxc(super::isobmff::ALPHA_AUX_URN));
+            let picture = AV1_ALPHA_4X2_HALF.to_vec();
+            avif.add_item(2, *b"av01", picture, vec![extent, config, auxiliary]);
+            avif.add_iref(*b"auxl", 2, vec![1]);
+        }
+        avif
+    };
+    let grid = |tile_config: Vec<u8>| {
+        let mut avif = TestAvifBuilder::new(1);
+        let extent = avif.add_prop(box_ispe(8_688, 3_840));
+        let config = avif.add_prop(tile_config);
+        // One row of two tiles.
+        let mut descriptor = vec![0, 0, 0, 1];
+        descriptor.extend([8_688_u16, 3_840].map(u16::to_be_bytes).concat());
+        avif.add_item(1, *b"grid", descriptor, vec![extent]);
+        for tile in [2, 3] {
+            avif.add_item(tile, *b"av01", AV1_QUADRANTS_4X2.to_vec(), vec![config]);
+        }
+        avif.add_iref(*b"dimg", 1, vec![2, 3]);
+        avif
+    };
+
+    let small = [
+        ("8-bit 4:2:0", box_av1c(0, 0)),
+        ("10-bit 4:2:0", box_av1c(0, AV1C_10_BIT)),
+        ("8-bit 4:4:4", box_av1c(1, 0)),
+        ("8-bit 4:2:2", box_av1c(2, 0)),
+        ("12-bit gray", box_av1c(2, AV1C_12_BIT | AV1C_MONOCHROME)),
+    ];
+    let large = [
+        ("10-bit 4:4:4", box_av1c(1, AV1C_10_BIT)),
+        ("10-bit 4:2:2", box_av1c(2, AV1C_10_BIT)),
+        ("12-bit", box_av1c(2, AV1C_12_BIT)),
+        ("no av1C", mp4_box(*b"free", &[])),
+        ("truncated av1C", mp4_box(*b"av1C", &[0x81])),
+        ("unknown av1C version", mp4_box(*b"av1C", &[0x82, 0, 0, 0])),
+    ];
+    let cases = small
+        .map(|case| (case, false))
+        .into_iter()
+        .chain(large.map(|case| (case, true)));
+    for ((name, config), too_large) in cases {
+        assert_eq!(
+            is_too_large(still(config.clone(), None)),
+            too_large,
+            "{name}"
+        );
+        assert_eq!(is_too_large(grid(config.clone())), too_large, "{name} grid");
+        let with_alpha = still(box_av1c(0, 0), Some(config));
+        assert_eq!(is_too_large(with_alpha), too_large, "{name} alpha");
+    }
+    // Whole images already have room for it in their canonical storage.
+    let whole = |avif: TestAvifBuilder| {
+        let limits = DecodeLimits::from_memory_ceiling_mib(2_048);
+        decode_memory(&avif.build(), limits).expect("whole image")
+    };
+    whole(still(box_av1c(1, AV1C_10_BIT), None));
+    whole(still(mp4_box(*b"av1C", &[0x81]), None));
 }
