@@ -938,7 +938,10 @@ fn validate_retained_bytes(
     Ok(())
 }
 
-pub(super) fn allocate_vec<T: Default>(
+/// Larger buffers are cleared by several threads.
+const SERIAL_CLEAR_BYTES: usize = mib_to_usize_bytes(1);
+
+pub(super) fn allocate_vec<T: Clone + Default + Send>(
     count: usize,
     canonical: bool,
 ) -> Result<Vec<T>, DecodeError> {
@@ -953,7 +956,13 @@ pub(super) fn allocate_vec<T: Default>(
             DecodeError::ScratchAllocation { required, source }
         }
     })?;
-    buffer.resize_with(count, T::default);
+    if required > SERIAL_CLEAR_BYTES {
+        // The first write to each page makes the kernel supply it, which takes
+        // longer than the conversion of a large image when one thread does it.
+        buffer.par_extend(rayon::iter::repeat_n(T::default(), count));
+    } else {
+        buffer.resize_with(count, T::default);
+    }
     Ok(buffer)
 }
 

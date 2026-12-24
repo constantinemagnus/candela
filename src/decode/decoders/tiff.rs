@@ -498,7 +498,7 @@ fn interleave_decoding_result(
     }
 }
 
-fn interleave_planes<T: Copy + Default>(
+fn interleave_planes<T: Copy + Default + Send>(
     src: &[T],
     plane_stride_bytes: usize,
     row_stride_bytes: Option<usize>,
