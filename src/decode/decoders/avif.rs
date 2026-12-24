@@ -1579,7 +1579,17 @@ mod tests {
                 )
                 .expect("finalize")
             };
-            // A vertical flip forces the scalar orientation path for the reference.
+            let PixelData::U16 { samples, channels } = interleaved else {
+                panic!("deep planes should interleave as 16-bit samples");
+            };
+            // Floats are not in a transfer table, so the reference is scalar.
+            let interleaved = PixelData::F32 {
+                samples: samples
+                    .into_iter()
+                    .map(|sample| f32::from(sample) / 65_535.0)
+                    .collect(),
+                channels,
+            };
             let reference = decode(interleaved, Orientation::FlipVertical);
             let actual = decode(
                 PixelData::PlanarRgb16(Box::new(PlanarRgb16(planes))),

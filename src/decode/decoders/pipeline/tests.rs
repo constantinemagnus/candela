@@ -325,14 +325,81 @@ fn bands_match_the_scalar_functions_bit_for_bit() {
     for (name, mut raw) in images() {
         let conversion = prepare(&mut raw);
         assert_eq!(conversion.gain_map.is_some(), name.contains("gain"));
+        let table = integer_transfer_table(
+            &raw,
+            &conversion.processor,
+            conversion.color_channels,
+            conversion.gain_map.as_ref(),
+        )
+        .expect("table");
         for orientation in ORIENTATIONS {
             raw.orientation = orientation;
             for downsample in [1, 3] {
-                let actual = band(&raw, &conversion, downsample, None);
+                let actual = band(&raw, &conversion, downsample, table.as_deref());
                 let expected = scalar_band(&raw, &conversion, downsample);
                 let name = format!("{name}, {orientation:?}, 1/{downsample}");
                 assert_same_band(&actual, &expected, &name);
             }
+        }
+    }
+}
+
+#[test]
+fn integer_transfer_tables_match_the_scalar_transfer_at_every_code() {
+    // Exercise every code in each channel, with distinct values for R, G and B.
+    let codes = |channels: usize| {
+        (0..=u16::MAX).flat_map(move |code| {
+            let channels = [code, !code, code.rotate_left(5), code.rotate_left(9)]
+                .into_iter()
+                .take(channels);
+            channels.collect::<Vec<_>>()
+        })
+    };
+    let u8_samples = |channels| PixelData::U8 {
+        samples: codes(channels).map(|code| code.to_le_bytes()[0]).collect(),
+        channels,
+    };
+    let u16_samples = |channels| PixelData::U16 {
+        samples: codes(channels).collect(),
+        channels,
+    };
+    let (opaque, straight) = (AlphaMode::Opaque, AlphaMode::Straight);
+    for (pixels, alpha, primaries, transfer, full_range) in [
+        (u8_samples(3), opaque, 1, 13, true),
+        (u16_samples(3), opaque, 9, 16, true),
+        (u8_samples(4), straight, 1, 1, false),
+        (u16_samples(1), opaque, 1, 13, true),
+        (u16_samples(4), straight, 9, 18, false),
+    ] {
+        let color = ColorSpec::from_cicp(primaries, transfer, 0, full_range).expect("CICP");
+        let mut raw = raw_image((256, 256), pixels, alpha, color);
+        let conversion = prepare(&mut raw);
+        let table =
+            integer_transfer_table(&raw, &conversion.processor, conversion.color_channels, None)
+                .expect("build transfer table")
+                .expect("images with more samples than codes use a table");
+        assert_same_band(
+            &band(&raw, &conversion, 1, Some(&table)),
+            &band(&raw, &conversion, 1, None),
+            &format!("transfer {transfer}"),
+        );
+    }
+}
+
+#[test]
+fn conversion_buffers_fit_the_memory_estimate() {
+    for codes in [256_usize, 65_536] {
+        for color_channels in [1, 3] {
+            // The smallest image that gets a table of this size.
+            let pixels = codes.div_ceil(color_channels);
+            let buffers = codes * size_of::<f32>()
+                + pixels.min(CHUNK_PIXELS) * (size_of::<[f32; 3]>() + size_of::<f32>());
+            let width = u32::try_from(pixels).expect("width");
+            let estimate = estimated_conversion_scratch_bytes(width, 1).expect("estimate");
+            assert!(
+                u64_from_usize(buffers) <= estimate,
+                "{codes} {color_channels}"
+            );
         }
     }
 }

@@ -1616,42 +1616,56 @@ impl ColorProcessor {
     }
 }
 
-// Evaluate the original transfer at every integer code, without interpolation.
-// On large direct RGB conversions this fits inside the existing conversion
-// scratch allowance (no CMS scratch is used on this path).
+/// The linear value that [`DirectReader::linear_pixel`] computes for each integer
+/// code, without interpolation. `None` when the value also depends on alpha or
+/// on other channels, or when the image has fewer samples than codes.
+///
+/// INVARIANT: the table takes up to 4 bytes per color sample, and together with
+/// the 16 bytes per pixel of `convert_band_direct` it fits into the
+/// `CONVERSION_FLOATS_PER_PIXEL` that the memory checks count for a CMS.
 fn integer_transfer_table(
     raw: &RawImage<'_>,
     processor: &ColorProcessor,
+    color_channels: usize,
+    gain_map: Option<&PreparedGainMap>,
 ) -> Result<Option<Vec<f32>>, DecodeError> {
     let ColorTransformKind::Direct {
         transfer,
-        narrow_range: false,
+        narrow_range,
         naive_cmyk: false,
         ..
     } = processor.kind
     else {
         return Ok(None);
     };
-    if raw.alpha != AlphaMode::Opaque
-        || raw.orientation != Orientation::Identity
-        || checked_pixel_count(raw.width, raw.height)? < CHUNK_PIXELS
-    {
+    if processor.unpremultiplies(gain_map) {
         return Ok(None);
     }
     let max = match &raw.pixels {
         PixelData::PlanarRgb16(planes) => planes.max_code(),
-        PixelData::U8 { channels: 3, .. } => u16::from(u8::MAX),
-        PixelData::U16 { channels: 3, .. } => u16::MAX,
-        _ => return Ok(None),
+        PixelData::U8 { .. } => u16::from(u8::MAX),
+        PixelData::U16 { .. } => u16::MAX,
+        PixelData::F32 { .. } => return Ok(None),
     };
-    let mut table = allocate_vec(usize::from(max) + 1, false)?;
-    for (entry, code) in table.iter_mut().zip(0..=max) {
-        let sample = match &raw.pixels {
-            PixelData::PlanarRgb16(planes) => planes.normalized(code),
-            _ => f32::from(code) / f32::from(max),
-        };
-        *entry = transfer.to_linear(sample);
+    let codes = usize::from(max) + 1;
+    if checked_pixel_count(raw.width, raw.height)?.saturating_mul(color_channels.min(3)) < codes {
+        return Ok(None);
     }
+    let narrow_params = narrow_range.then(|| raw.pixels.narrow_range_params());
+    let mut table = allocate_vec(codes, false)?;
+    table
+        .par_iter_mut()
+        .zip(0..=max)
+        .with_min_len(MIN_CODES_PER_THREAD)
+        .for_each(|(entry, code)| {
+            let sample = match &raw.pixels {
+                PixelData::PlanarRgb16(planes) => planes.normalized(code),
+                _ => f32::from(code) / f32::from(max),
+            };
+            // Alpha only matters for unpremultiplication.
+            *entry =
+                transfer.to_linear(processor.prepare_sample(sample, 1.0, narrow_params, false));
+        });
     Ok(Some(table))
 }
 
@@ -1683,11 +1697,7 @@ fn convert_and_orient(
         .and_then(|pixels| pixels.checked_mul(channels))
         .ok_or(DecodeError::SizeOverflow)?;
 
-    let table = if gain_map.is_none() {
-        integer_transfer_table(raw, processor)?
-    } else {
-        None
-    };
+    let table = integer_transfer_table(raw, processor, color_channels, gain_map)?;
     let stats = samples
         .par_chunks_mut(band_samples)
         .zip(preview.par_chunks_mut(coarse_rows_per_worker * usize_from_u32(coarse_width)))
@@ -1745,11 +1755,12 @@ fn convert_preview(
     let coarse_rows_per_strip = preview_strip_coarse_rows(out_w, downsample);
     let coarse_row = usize_from_u32(coarse_width);
     let row_samples = usize_from_u32(out_w) * raw.alpha.stored_channels();
-    let table = if conversion.gain_map.is_none() {
-        integer_transfer_table(raw, &conversion.processor)?
-    } else {
-        None
-    };
+    let table = integer_transfer_table(
+        raw,
+        &conversion.processor,
+        conversion.color_channels,
+        conversion.gain_map.as_ref(),
+    )?;
 
     let stats = preview
         .par_chunks_mut(coarse_rows_per_worker * coarse_row)
@@ -1799,6 +1810,8 @@ fn preview_strip_coarse_rows(width: u32, downsample: u32) -> usize {
 
 /// Pixels converted together without a CMS, unless the image is rotated by 90°.
 const DIRECT_BATCH_PIXELS: usize = 1024;
+/// Transfer table entries that are worth another thread.
+const MIN_CODES_PER_THREAD: usize = 2_048;
 /// Rows of an image rotated by 90° that are read together, so that each source row
 /// is read several pixels at a time.
 const TRANSPOSED_ROWS: usize = 8;
@@ -2021,6 +2034,16 @@ impl DirectReader<'_> {
                     table[usize::from(code)]
                 });
             }
+            (PixelData::F32 { samples, channels }, _) if self.keeps_samples() => {
+                let sanitize = self.processor.sanitize_non_finite;
+                map_run(samples, *channels, geometry, source, rgb, |value| {
+                    if sanitize {
+                        sanitize_float(value)
+                    } else {
+                        value
+                    }
+                });
+            }
             (pixels, _) => {
                 for ((rgb, alpha), (x, y)) in rgb.iter_mut().zip(alphas).zip(source.coordinates()) {
                     let index = y * width + x;
@@ -2050,6 +2073,16 @@ impl DirectReader<'_> {
                 self.processor.normalize(rgb);
             }
         }
+    }
+
+    /// Whether [`Self::linear_pixel`] changes nothing but non-finite samples, as
+    /// for HDR formats with linear floats.
+    fn keeps_samples(&self) -> bool {
+        matches!(self.transfer, TransferSpec::Linear)
+            && self.narrow_params.is_none()
+            && !self.processor.clamp_to_nominal_range
+            && !self.unpremultiply
+            && !self.naive_cmyk
     }
 
     /// The pixel in linear light, still in the primaries of the source.
@@ -2180,6 +2213,16 @@ fn convert_band_cms(
     let mut chunk_alphas = allocate_vec::<f32>(scratch_pixels, false)?;
     chunk_alphas.fill(1.0);
 
+    // Small enough to make for each band, unlike one for 16 bits.
+    let table = (input_channels == 3 && !unpremultiply).then(|| {
+        let mut table = [0.0; 256];
+        for (value, code) in table.iter_mut().zip(0..=u8::MAX) {
+            let sample = f32::from(code) / 255.0;
+            *value = processor.prepare_sample(sample, 1.0, narrow_params, false);
+        }
+        table
+    });
+
     // INVARIANT: the transform gets slices of `CHUNK_PIXELS` in output order. Its
     // SIMD code could round the last pixels of a slice differently than the rest.
     for (chunk_index, chunk) in samples.chunks_mut(CHUNK_PIXELS * channels).enumerate() {
@@ -2194,6 +2237,13 @@ fn convert_band_cms(
                 read_alphas(raw, geometry, source, alphas);
             }
             let input = &mut input[range.start * input_channels..range.end * input_channels];
+            if let (PixelData::U8 { samples, channels }, Some(table)) = (&raw.pixels, &table) {
+                // This also fills the three channels from a gray sample.
+                let rgb = input.as_chunks_mut::<3>().0;
+                return map_run(samples, *channels, geometry, source, rgb, |code| {
+                    table[usize::from(code)]
+                });
+            }
             for ((pixel, alpha), (x, y)) in input
                 .chunks_exact_mut(input_channels)
                 .zip(alphas)
@@ -4436,66 +4486,6 @@ pub(super) fn canonical_to_rgba16f_bytes(
 
 #[cfg(test)]
 mod tests;
-
-#[test]
-fn integer_transfer_tables_match_scalar_interleaved_rgb() {
-    // Exercise every code in each channel, with distinct values for R, G and B.
-    let codes = (0..=u16::MAX).flat_map(|code| [code, !code, code.rotate_left(5)]);
-    let rgb8 = PixelData::U8 {
-        samples: codes.clone().map(|code| code.to_le_bytes()[0]).collect(),
-        channels: 3,
-    };
-    let rgb16 = PixelData::U16 {
-        samples: codes.collect(),
-        channels: 3,
-    };
-    for (pixels, primaries, transfer) in [(rgb8, 1, 13), (rgb16, 9, 16)] {
-        let raw = RawImage {
-            svg: None,
-            width: 256,
-            height: 256,
-            pixels,
-            alpha: AlphaMode::Opaque,
-            is_cmyk: false,
-            orientation: Orientation::Identity,
-            color: ColorSpec::from_cicp(primaries, transfer, 0, true).expect("sRGB or PQ"),
-            intensity_target: resolve_hdr_intensity_target(transfer, None, None),
-            linear_unit: None,
-            exif: None,
-            xmp: None,
-            sanitize_non_finite: false,
-            clamp_to_nominal_range: true,
-            gain_map: None,
-        };
-        let processor = ColorProcessor::resolve(&raw, 3, false, None)
-            .expect("direct RGB")
-            .processor;
-        let table = integer_transfer_table(&raw, &processor)
-            .expect("build transfer table")
-            .expect("large opaque RGB should use a table");
-        let count = checked_pixel_count(raw.width, raw.height).expect("valid dimensions");
-        let convert = |samples: &mut [u16], preview: &mut [CoarsePixel], table| {
-            convert_band(
-                &raw, samples, preview, 0, raw.width, raw.height, 1, &processor, 3, None, table,
-            )
-            .expect("convert RGB band")
-        };
-        // Opaque images store RGB16F, three samples per pixel.
-        let mut actual = vec![0; count * 3];
-        let mut preview = vec![[0.0; 4]; count];
-        let stats = convert(&mut actual, &mut preview, Some(&table));
-        let mut expected = vec![0; count * 3];
-        let mut reference = vec![[0.0; 4]; count];
-        let scalar = convert(&mut expected, &mut reference, None);
-        assert_eq!(actual, expected);
-        assert_eq!(
-            bytemuck::cast_slice::<_, u32>(&preview),
-            bytemuck::cast_slice::<_, u32>(&reference)
-        );
-        assert_eq!(stats.histogram, scalar.histogram);
-        assert_eq!(stats.peak.to_bits(), scalar.peak.to_bits());
-    }
-}
 
 #[test]
 fn coarse_associated_pixels_are_straight_until_upload() {
