@@ -7,7 +7,7 @@ use super::pipeline::{DecodeTarget, finalize_preview};
 use super::{
     FILE_READ_CHUNK_BYTES, ImageFormat, decode_file, decode_file_preview,
     decode_file_with_rendition, decode_memory, decode_memory_with_rendition, decode_raw,
-    detect_format, open_file, read_exact_or_eof, read_remaining_bounded,
+    detect_format, fit_dimensions, open_file, read_exact_or_eof, read_remaining_bounded,
 };
 use crate::color::{HDR_REFERENCE_WHITE_NITS, PQ_PEAK_NITS, SourceDynamicRange, pq_oetf};
 use crate::decode::{
@@ -6567,6 +6567,39 @@ fn jpeg_previews_with_too_few_pixels_keep_the_full_size() {
         let preview = decode_preview_target(&jpeg, limits(), JPEG_PREVIEW).expect(&name);
         assert_same_preview(&preview, &full, &name);
     }
+}
+
+/// A reduced size is rounded up, which can shift the aspect ratio enough to
+/// round the thumbnail's size differently.
+#[test]
+fn reduced_jpeg_previews_keep_the_thumbnail_size() {
+    let whole = DecodeTarget::Image {
+        maximum_retained_bytes: None,
+    };
+    let sizes = [313, 314, 317, 319]
+        .into_iter()
+        .flat_map(|width| [185, 187, 190, 192].map(|height| (width, height)));
+    let mut reduced = 0;
+    for orientation in 1..=8 {
+        let mut jpeg = colored_jpeg(&[exif_orientation_app1(orientation)]);
+        for (width, height) in sizes.clone() {
+            set_jpeg_size(&mut jpeg, width, height);
+            for bounds in [(20, 14), (9, 13)] {
+                let size = |target| {
+                    let raw = super::jpeg::decode(&jpeg, limits(), target).expect("JPEG");
+                    raw.orientation.oriented_dimensions(raw.width, raw.height)
+                };
+                let (full, preview) = (size(whole), size(DecodeTarget::Preview { bounds }));
+                assert_eq!(
+                    fit_dimensions(preview.0, preview.1, bounds),
+                    fit_dimensions(full.0, full.1, bounds),
+                    "{width}x{height}, orientation {orientation}, bounds {bounds:?}"
+                );
+                reduced += u32::from(preview != full);
+            }
+        }
+    }
+    assert!(reduced > 200, "only {reduced} previews were reduced");
 }
 
 #[test]

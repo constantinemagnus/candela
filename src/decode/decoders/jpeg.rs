@@ -17,7 +17,7 @@ use super::gain_map::{
 };
 use super::pipeline::{
     AlphaMode, ColorSpec, DecodeTarget, PREVIEW_OVERSAMPLING, PixelData, RawImage, allocate_vec,
-    extract_exif_orientation, strip_exif_prefix, validate_image_memory,
+    coarse_dimensions, extract_exif_orientation, strip_exif_prefix, validate_image_memory,
 };
 use crate::color::SourceIntensityTarget;
 use crate::decode::{DecodeError, DecodeLimits, GainMapSkipReason};
@@ -96,10 +96,9 @@ pub(super) fn decode(
 
     let mut options = base_options.jpeg_set_out_colorspace(out_cs);
     if let DecodeTarget::Preview { bounds } = target {
-        let thumbnail = fit_dimensions(out_w, out_h, bounds);
-        // Turning the size a second time undoes the turn.
-        let thumbnail = orientation.oriented_dimensions(thumbnail.0, thumbnail.1);
-        if let Some((scale, size)) = preview_scale(&decoder, thumbnail) {
+        // The bounds are for the turned image. Turning them undoes that.
+        let bounds = orientation.oriented_dimensions(bounds.0, bounds.1);
+        if let Some((scale, size)) = preview_scale(&decoder, (width, height), bounds) {
             options = options.jpeg_set_scale(scale);
             (width, height) = size;
         }
@@ -166,21 +165,30 @@ pub(super) fn decode(
     })
 }
 
-/// The smallest scale that keeps [`PREVIEW_OVERSAMPLING`], and the size it
-/// decodes to. `None` if only the full size does.
+/// The smallest scale that keeps [`PREVIEW_OVERSAMPLING`] and the thumbnail's
+/// size, and the size it decodes to. `None` if only the full size does. The
+/// scaled size is rounded up, which can shift the aspect ratio enough to make
+/// the thumbnail a pixel larger or smaller.
 fn preview_scale(
     decoder: &JpegDecoder<ZCursor<&[u8]>>,
-    (thumbnail_w, thumbnail_h): (u32, u32),
+    (width, height): (u32, u32),
+    bounds: (u32, u32),
 ) -> Option<(JpegScale, (u32, u32))> {
+    let thumbnail = |width, height| {
+        let (width, height) = coarse_dimensions(width, height);
+        fit_dimensions(width, height, bounds)
+    };
+    let full = thumbnail(width, height);
     [JpegScale::Eighth, JpegScale::Quarter, JpegScale::Half]
         .into_iter()
         .find_map(|scale| {
             // Lossless files cannot be scaled.
             let (width, height) = decoder.scaled_dimensions(scale)?;
             let size = (u32::try_from(width).ok()?, u32::try_from(height).ok()?);
-            (size.0 >= thumbnail_w.saturating_mul(PREVIEW_OVERSAMPLING)
-                && size.1 >= thumbnail_h.saturating_mul(PREVIEW_OVERSAMPLING))
-            .then_some((scale, size))
+            (size.0 >= full.0.saturating_mul(PREVIEW_OVERSAMPLING)
+                && size.1 >= full.1.saturating_mul(PREVIEW_OVERSAMPLING)
+                && thumbnail(size.0, size.1) == full)
+                .then_some((scale, size))
         })
 }
 
