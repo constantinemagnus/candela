@@ -750,6 +750,36 @@ pub(super) struct RawImage<'a> {
     pub(super) gain_map: Option<GainMapCandidate<'a>>,
 }
 
+impl RawImage<'_> {
+    /// Detaches the image from the file's bytes, so they can be freed. Returns
+    /// it unchanged if its gain map is still to be decoded from them.
+    #[expect(clippy::result_large_err)] // `Err` holds the image, moved once per decode.
+    pub(super) fn into_owned(self) -> Result<RawImage<'static>, Self> {
+        let gain_map = match self.gain_map {
+            Some(GainMapCandidate::Deferred { .. }) => return Err(self),
+            Some(GainMapCandidate::Skipped(reason)) => Some(GainMapCandidate::Skipped(reason)),
+            None => None,
+        };
+        Ok(RawImage {
+            svg: self.svg,
+            width: self.width,
+            height: self.height,
+            pixels: self.pixels,
+            alpha: self.alpha,
+            is_cmyk: self.is_cmyk,
+            orientation: self.orientation,
+            color: self.color,
+            intensity_target: self.intensity_target,
+            linear_unit: self.linear_unit,
+            exif: self.exif,
+            xmp: self.xmp,
+            sanitize_non_finite: self.sanitize_non_finite,
+            clamp_to_nominal_range: self.clamp_to_nominal_range,
+            gain_map,
+        })
+    }
+}
+
 /// Strips an optional `"Exif\0\0"` prefix so [`crate::metadata::parse_exif`]
 /// always sees the raw TIFF header at offset 0.
 pub(super) fn strip_exif_prefix(bytes: &[u8]) -> &[u8] {

@@ -7,6 +7,7 @@
 
 #![cfg_attr(not(test), warn(clippy::unwrap_used))]
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::fs::{self, File, Metadata};
 use std::io::{self, Read};
@@ -257,7 +258,7 @@ pub fn decode_file(path: &Path, limits: DecodeLimits) -> DecodeResult {
         return super::jxl::decode_file(path, limits);
     }
     let bytes = read_remaining_bounded(file, header, path, limits)?;
-    decode_non_jxl(format, &bytes, limits, None, &|| Rendition::Hdr)
+    decode_non_jxl(format, bytes, limits, None, &|| Rendition::Hdr)
 }
 
 /// Decodes a filesystem source as the requested rendition.
@@ -280,7 +281,7 @@ pub fn decode_file_with_rendition(
         return super::jxl::decode_file_for_key(&key, limits, None, &|| rendition);
     }
     let bytes = read_remaining_bounded(file, header, path, limits)?;
-    decode_non_jxl(format, &bytes, limits, None, &|| rendition)
+    decode_non_jxl(format, bytes, limits, None, &|| rendition)
 }
 
 /// Decodes an in-memory image source within the supplied limits. Gain map
@@ -338,7 +339,7 @@ pub(super) fn decode_file_for_key(
         drop(file);
         return super::jxl::decode_file_for_key(key, limits, maximum_retained_bytes, rendition);
     }
-    let mut bytes = read_remaining_bounded(file, header, &key.normalized_path, limits)?;
+    let bytes = read_remaining_bounded(file, header, &key.normalized_path, limits)?;
     let after = fs::metadata(&key.normalized_path).map_err(metadata_error)?;
     verify_source_identity(key, &after)?;
     let animatable = match format {
@@ -347,18 +348,19 @@ pub(super) fn decode_file_for_key(
         _ => is_animatable_format(format),
     };
     record_animatable_format(key, animatable);
-    let decoded = decode_non_jxl(format, &bytes, limits, maximum_retained_bytes, rendition);
-    bytes.clear();
-    decoded
+    decode_non_jxl(format, bytes, limits, maximum_retained_bytes, rendition)
 }
 
-fn decode_non_jxl(
+/// Owned `bytes` are freed as soon as the decoder no longer needs them.
+fn decode_non_jxl<'a>(
     format: ImageFormat,
-    bytes: &[u8],
+    bytes: impl Into<Cow<'a, [u8]>>,
     limits: DecodeLimits,
     maximum_retained_bytes: Option<u64>,
     rendition: &dyn Fn() -> Rendition,
 ) -> DecodeResult {
+    let file_bytes = bytes.into();
+    let bytes = file_bytes.as_ref();
     if format == ImageFormat::OpenExr {
         return exr::decode_image(bytes, limits, maximum_retained_bytes, rendition);
     }
@@ -384,6 +386,12 @@ fn decode_non_jxl(
         ImageFormat::Svg => svg::decode(bytes, limits, maximum_retained_bytes)?,
         ImageFormat::Pnm => pnm::decode(bytes, limits, maximum_retained_bytes)?,
     };
+    let raw = match raw.into_owned() {
+        Ok(raw) => raw,
+        Err(raw) => return pipeline::finalize(raw, limits, maximum_retained_bytes, rendition),
+    };
+    // Memory use peaks in `finalize`, which allocates the canonical image.
+    drop(file_bytes);
     pipeline::finalize(raw, limits, maximum_retained_bytes, rendition)
 }
 

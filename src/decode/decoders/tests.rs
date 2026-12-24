@@ -1830,6 +1830,65 @@ fn apple_hdr_linear_gain_map_equation_applies_in_linear_space() {
 }
 
 #[test]
+fn detaching_from_the_file_never_drops_a_gain_map() {
+    use super::gain_map::{GainMapCandidate, GainMapEquation, GainMapMetadata, GainMapPixels};
+    use super::pipeline::{AlphaMode, ColorSpec, Orientation, PixelData, RawImage};
+    use crate::decode::GainMapSkipReason;
+
+    let file = vec![128_u8];
+    let raw = |gain_map| RawImage {
+        svg: None,
+        width: 1,
+        height: 1,
+        pixels: PixelData::U8 {
+            samples: vec![255; 3],
+            channels: 3,
+        },
+        alpha: AlphaMode::Opaque,
+        is_cmyk: false,
+        orientation: Orientation::Identity,
+        color: ColorSpec::srgb(),
+        intensity_target: crate::color::SourceIntensityTarget::REFERENCE_WHITE,
+        linear_unit: None,
+        exif: None,
+        xmp: None,
+        sanitize_non_finite: false,
+        clamp_to_nominal_range: true,
+        gain_map,
+    };
+
+    let deferred = raw(Some(GainMapCandidate::Deferred {
+        metadata: GainMapMetadata {
+            use_base_color_space: true,
+            equation: GainMapEquation::AppleLinear { headroom: 4.0 },
+            alternate_color: None,
+        },
+        decode: Box::new(|_, _| GainMapPixels::from_u8(1, 1, 1, &file)),
+    }));
+    let Err(kept) = deferred.into_owned() else {
+        panic!("a deferred gain map still needs the file");
+    };
+    assert!(matches!(
+        kept.gain_map,
+        Some(GainMapCandidate::Deferred { .. })
+    ));
+
+    let reason = GainMapSkipReason::Malformed;
+    let Ok(skipped) = raw(Some(GainMapCandidate::Skipped(reason))).into_owned() else {
+        panic!("a skipped gain map does not need the file");
+    };
+    assert!(matches!(
+        skipped.gain_map,
+        Some(GainMapCandidate::Skipped(GainMapSkipReason::Malformed))
+    ));
+    assert!(
+        raw(None)
+            .into_owned()
+            .is_ok_and(|raw| raw.gain_map.is_none())
+    );
+}
+
+#[test]
 fn exr_cie_xyz_matches_rec709_and_preserves_emissive_associated_alpha() {
     use exr::meta::attribute::Chromaticities;
     use exr::prelude::{
