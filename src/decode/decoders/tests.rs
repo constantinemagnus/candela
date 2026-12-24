@@ -3,7 +3,10 @@ use std::io::Cursor;
 use moxcms::ColorProfile;
 use png::{BitDepth, ColorType as PngColorType, Encoder as PngEncoder};
 
-use super::{ImageFormat, decode_file, decode_memory, decode_memory_with_rendition, detect_format};
+use super::{
+    FILE_READ_CHUNK_BYTES, ImageFormat, decode_file, decode_memory, decode_memory_with_rendition,
+    detect_format, open_file, read_exact_or_eof, read_remaining_bounded,
+};
 use crate::color::{HDR_REFERENCE_WHITE_NITS, PQ_PEAK_NITS, SourceDynamicRange, pq_oetf};
 use crate::decode::{
     DecodeError, DecodeLimits, DecodedImage, GainMapStatus, LinearUnit, MAX_FINITE_F16, Rendition,
@@ -689,6 +692,54 @@ fn qoi_distinguishes_srgb_and_linear() {
         3.0e-3,
         "QOI linear premult canonical R",
     );
+}
+
+#[test]
+fn whole_file_reads_keep_every_byte_and_the_limit() {
+    const HEADER_BYTES: usize = 512;
+    let dir = TestTempDir::new("xl-view-read-bounded");
+    let read = |path: &std::path::Path, limit: usize| {
+        let mut file = open_file(path).unwrap();
+        let header = read_exact_or_eof(&mut file, HEADER_BYTES, path).unwrap();
+        let limits = DecodeLimits {
+            memory_ceiling_bytes: limit,
+        };
+        read_remaining_bounded(file, header, path, limits)
+    };
+
+    let path = dir.path().join("file.bin");
+    let chunk = FILE_READ_CHUNK_BYTES;
+    for len in [
+        1,
+        HEADER_BYTES,
+        HEADER_BYTES + chunk - 1,
+        HEADER_BYTES + chunk,
+        HEADER_BYTES + chunk + 1,
+        3 * chunk + 7,
+    ] {
+        // 251 is prime, so a repeated or skipped chunk shows.
+        let bytes: Vec<u8> = (0..=250).cycle().take(len).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(read(&path, len).unwrap() == bytes, "{len} bytes");
+        assert!(matches!(
+            read(&path, len - 1),
+            Err(DecodeError::DecoderMemoryLimit { limit }) if limit == len - 1
+        ));
+    }
+
+    // Reports a length of 0, like a file that grows after its length was read.
+    #[cfg(target_os = "linux")]
+    {
+        let path = std::path::Path::new("/proc/self/maps");
+        assert_eq!(path.metadata().unwrap().len(), 0);
+        assert!(read(path, 64 << 20).unwrap().len() > HEADER_BYTES);
+        assert!(matches!(
+            read(path, HEADER_BYTES),
+            Err(DecodeError::DecoderMemoryLimit {
+                limit: HEADER_BYTES
+            })
+        ));
+    }
 }
 
 #[test]
