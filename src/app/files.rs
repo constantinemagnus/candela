@@ -1,4 +1,5 @@
 use std::ffi::OsStr;
+use std::fs::DirEntry;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -334,34 +335,58 @@ pub(super) fn folder_listing(current_path: &Path) -> Result<FolderListing, Folde
 }
 
 /// The images that folder navigation visits from `current_path`, in order.
+/// Reading every file's metadata would take most of the scan, so only links
+/// are inspected.
 fn sorted_folder_images(current_path: &Path) -> Result<Vec<PathBuf>, FolderReadError> {
-    let files = sorted_folder_files(current_path)?;
-    Ok(files.into_iter().map(|file| file.path).collect())
+    let mut paths = folder_candidates(current_path)?
+        .filter(|(entry, path)| match entry.file_type() {
+            Ok(file_type) if !file_type.is_symlink() => file_type.is_file(),
+            _ => path.is_file(),
+        })
+        .map(|(_, path)| path)
+        .collect::<Vec<_>>();
+    sort_by_name(&mut paths, PathBuf::as_path);
+    Ok(paths)
 }
 
 fn sorted_folder_files(current_path: &Path) -> Result<Vec<ImageFile>, FolderReadError> {
+    let mut files = folder_candidates(current_path)?
+        .filter_map(|(_, path)| ImageFile::inspect(path))
+        .collect::<Vec<_>>();
+    sort_by_name(&mut files, |file| file.path.as_path());
+    Ok(files)
+}
+
+/// Everything in `current_path`'s folder that is named like a navigable
+/// image. It may still be a folder or a broken link.
+fn folder_candidates(
+    current_path: &Path,
+) -> Result<impl Iterator<Item = (DirEntry, PathBuf)>, FolderReadError> {
     let parent = current_path.parent().unwrap_or_else(|| Path::new("."));
     let current_name = current_path.file_name();
     let entries =
         std::fs::read_dir(parent).map_err(|source| FolderReadError::new(parent, source))?;
     // Once the directory is open, scan it best-effort: one entry may disappear
     // or become unreadable without hiding the other navigable images.
-    let mut files = entries
+    Ok(entries
         .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| {
+        .map(|entry| {
+            let path = entry.path();
+            (entry, path)
+        })
+        .filter(move |(_, path)| {
             is_supported_image_path(path)
                 && (path.file_name() == current_name || !is_hidden_path(path))
-        })
-        .filter_map(ImageFile::inspect)
-        .collect::<Vec<_>>();
+        }))
+}
+
+fn sort_by_name<T>(items: &mut [T], path: impl Fn(&T) -> &Path) {
     // The exact name orders names that differ only in case, which the
     // directory may list in any order.
-    files.sort_by_cached_key(|file| {
-        let name = file_name(&file.path);
+    items.sort_by_cached_key(|item| {
+        let name = file_name(path(item));
         (name.to_lowercase(), name)
     });
-    Ok(files)
 }
 
 fn choose_adjacent_path(
@@ -464,6 +489,35 @@ mod tests {
         };
         assert_eq!(next(&first), Some(place(&second, 2)));
         assert_eq!(next(&hidden), Some(place(&first, 1)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn navigation_follows_links_to_images_and_skips_folders_and_broken_links() {
+        use std::os::unix::fs::symlink;
+
+        let directory = TestTempDir::new("candela-linked-navigation");
+        let path = |name| directory.path().join(name);
+        std::fs::write(path("a.jxl"), []).unwrap();
+        std::fs::create_dir(path("b.jxl")).unwrap();
+        symlink("missing.jxl", path("c.jxl")).unwrap();
+        symlink("b.jxl", path("d.jxl")).unwrap();
+        symlink("a.jxl", path("e.jxl")).unwrap();
+
+        // Both scans agree, although only the listing reads every file's
+        // metadata.
+        let listing = folder_listing(&path("a.jxl")).unwrap();
+        let listed: Vec<_> = listing.files.into_iter().map(|file| file.path).collect();
+        assert_eq!(listed, [path("a.jxl"), path("e.jxl")]);
+        assert_eq!(sorted_folder_images(&path("a.jxl")).unwrap(), listed);
+        assert_eq!(
+            adjacent_image_path(&path("a.jxl"), FolderDirection::Next).unwrap(),
+            Some(FolderPosition {
+                path: path("e.jxl"),
+                index: 2,
+                count: 2,
+            })
+        );
     }
 
     #[cfg(target_os = "windows")]
