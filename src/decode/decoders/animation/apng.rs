@@ -5,20 +5,21 @@
 use std::io::{self, Cursor};
 use std::sync::Arc;
 
-use png::{BitDepth, BlendOp, ColorType, Decoder, DisposeOp, Limits, Reader, Transformations};
+use png::{BitDepth, BlendOp, ColorType, DisposeOp, Reader};
 
 use super::{
     AnimationFrame, AnimationInfo, LoopPolicy, check_memory_budget, clamp_apng_delay, clipped_rect,
     conversion_peak_bytes,
 };
-use crate::color::HDR_REFERENCE_WHITE_NITS;
 use crate::decode::decoders::pipeline::{
-    AlphaMode, ColorSpec, FrameColorConverter, Orientation, PixelSlice, PixelStats, TransferSpec,
-    allocate_vec, canonical_to_rgba16f_bytes, checked_pixel_count, downscale_canonical_rgba16f,
+    AlphaMode, FrameColorConverter, Orientation, PixelSlice, PixelStats, allocate_vec,
+    canonical_to_rgba16f_bytes, checked_pixel_count, downscale_canonical_rgba16f,
     extract_exif_orientation, pack_already_premultiplied, validate_dimensions,
 };
-use crate::decode::decoders::png::{PngHeaderMetadata, extract_header_metadata};
-use crate::decode::{CANONICAL_BYTES_PER_PIXEL, DecodeError, DecodeLimits, LinearUnit};
+use crate::decode::decoders::png::{
+    PngHeaderMetadata, assumed_linear_unit, extract_header_metadata, map_png_error, open_reader,
+};
+use crate::decode::{CANONICAL_BYTES_PER_PIXEL, DecodeError, DecodeLimits};
 use crate::units::usize_from_u32;
 
 #[derive(Clone, Copy)]
@@ -50,7 +51,6 @@ pub(super) struct ApngAnimation {
 }
 
 impl ApngAnimation {
-    #[expect(clippy::too_many_lines)]
     pub(super) fn open(
         bytes: Vec<u8>,
         limits: DecodeLimits,
@@ -120,17 +120,7 @@ impl ApngAnimation {
             .memory_ceiling_bytes
             .saturating_sub(canvas_and_output);
 
-        let linear_unit = matches!(
-            color,
-            ColorSpec::Enumerated {
-                transfer: TransferSpec::Linear,
-                ..
-            } | ColorSpec::XyzLinear { .. }
-        )
-        .then_some(LinearUnit {
-            nits: HDR_REFERENCE_WHITE_NITS,
-            assumed: true,
-        });
+        let linear_unit = assumed_linear_unit(&color);
 
         let converter = FrameColorConverter::new(
             color,
@@ -468,25 +458,7 @@ fn create_png_reader(
     limits: DecodeLimits,
     budget_bytes: usize,
 ) -> Result<Reader<Cursor<Arc<[u8]>>>, DecodeError> {
-    let mut decoder = Decoder::new_with_limits(
-        Cursor::new(bytes),
-        Limits {
-            bytes: budget_bytes.max(1),
-        },
-    );
-    decoder.set_transformations(Transformations::EXPAND);
-    decoder
-        .read_info()
-        .map_err(|error| map_png_error(error, limits))
-}
-
-fn map_png_error(error: png::DecodingError, limits: DecodeLimits) -> DecodeError {
-    match error {
-        png::DecodingError::LimitsExceeded => DecodeError::DecoderMemoryLimit {
-            limit: limits.memory_ceiling_bytes,
-        },
-        other => DecodeError::Decoder(Box::new(other)),
-    }
+    open_reader(Cursor::new(bytes), limits, budget_bytes.max(1))
 }
 
 fn apng_err(message: &'static str) -> DecodeError {

@@ -2,9 +2,9 @@
 //! iCCP, sRGB, gAMA+cHRM, eXIf, iTXt XMP, 16-bit samples, and APNG first-frame
 //! decoding.
 
-use std::io::Cursor;
+use std::io::{BufRead, Cursor, Seek};
 
-use png::{BitDepth, ColorType, Decoder, Limits, Transformations};
+use png::{BitDepth, ColorType, Decoder, Limits, Reader, Transformations};
 
 use super::pipeline::{
     AlphaMode, ColorSpec, PixelData, Primaries, RawImage, TransferSpec, allocate_vec,
@@ -21,18 +21,7 @@ pub(super) fn decode(
     limits: DecodeLimits,
     maximum_retained_bytes: Option<u64>,
 ) -> Result<RawImage<'_>, DecodeError> {
-    let mut decoder = Decoder::new_with_limits(
-        Cursor::new(bytes),
-        Limits {
-            bytes: limits.memory_ceiling_bytes,
-        },
-    );
-    // Expand sub-8-bit grayscale, palettes, and tRNS while keeping 16-bit intact.
-    decoder.set_transformations(Transformations::EXPAND);
-
-    let mut reader = decoder
-        .read_info()
-        .map_err(|error| png_error(error, limits))?;
+    let mut reader = open_reader(Cursor::new(bytes), limits, limits.memory_ceiling_bytes)?;
 
     let PngHeaderMetadata {
         color,
@@ -72,7 +61,7 @@ pub(super) fn decode(
     // On APNG, `next_frame` decodes only the first frame.
     let output_info = reader
         .next_frame(&mut buf)
-        .map_err(|error| png_error(error, limits))?;
+        .map_err(|error| map_png_error(error, limits))?;
     buf.truncate(output_info.buffer_size());
 
     let xmp_raw = xmp_raw.or_else(|| extract_xmp_chunk(reader.info()));
@@ -95,17 +84,7 @@ pub(super) fn decode(
 
     let pixels = decode_pixel_buffer(buf, output_info.bit_depth, channels)?;
 
-    let linear_unit = matches!(
-        color,
-        ColorSpec::Enumerated {
-            transfer: TransferSpec::Linear,
-            ..
-        } | ColorSpec::XyzLinear { .. }
-    )
-    .then_some(LinearUnit {
-        nits: HDR_REFERENCE_WHITE_NITS,
-        assumed: true,
-    });
+    let linear_unit = assumed_linear_unit(&color);
 
     Ok(RawImage {
         svg: None,
@@ -123,6 +102,41 @@ pub(super) fn decode(
         sanitize_non_finite: false,
         clamp_to_nominal_range: true,
         gain_map: None,
+    })
+}
+
+/// Reads the header. `budget_bytes` limits what the `png` crate allocates, and
+/// errors report the limit in `limits`.
+pub(super) fn open_reader<R: BufRead + Seek>(
+    input: R,
+    limits: DecodeLimits,
+    budget_bytes: usize,
+) -> Result<Reader<R>, DecodeError> {
+    let mut decoder = Decoder::new_with_limits(
+        input,
+        Limits {
+            bytes: budget_bytes,
+        },
+    );
+    // Expand sub-8-bit grayscale, palettes, and tRNS while keeping 16-bit intact.
+    decoder.set_transformations(Transformations::EXPAND);
+    decoder
+        .read_info()
+        .map_err(|error| map_png_error(error, limits))
+}
+
+/// PNG does not calibrate linear samples, so 1.0 is taken as reference white.
+pub(super) fn assumed_linear_unit(color: &ColorSpec) -> Option<LinearUnit> {
+    matches!(
+        color,
+        ColorSpec::Enumerated {
+            transfer: TransferSpec::Linear,
+            ..
+        } | ColorSpec::XyzLinear { .. }
+    )
+    .then_some(LinearUnit {
+        nits: HDR_REFERENCE_WHITE_NITS,
+        assumed: true,
     })
 }
 
@@ -294,7 +308,7 @@ fn extract_xmp_chunk(info: &png::Info<'_>) -> Option<Vec<u8>> {
     None
 }
 
-fn png_error(error: png::DecodingError, limits: DecodeLimits) -> DecodeError {
+pub(super) fn map_png_error(error: png::DecodingError, limits: DecodeLimits) -> DecodeError {
     match error {
         png::DecodingError::LimitsExceeded => DecodeError::DecoderMemoryLimit {
             limit: limits.memory_ceiling_bytes,
