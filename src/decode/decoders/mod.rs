@@ -14,7 +14,7 @@ use std::io::{self, Read};
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
-use super::{DecodeError, DecodeLimits, DecodeResult, ImageKey, Rendition};
+use super::{DecodeError, DecodeLimits, DecodeResult, DecodedPreview, ImageKey, Rendition};
 
 pub use animation::{
     AnimationFrame, AnimationInfo, AnimationStream, LEGACY_FALLBACK_DELAY, LoopPolicy,
@@ -285,6 +285,21 @@ pub fn decode_file_with_rendition(
     }
     let bytes = read_remaining_bounded(file, header, path, limits)?;
     decode_non_jxl(format, bytes, limits, None, &|| rendition)
+}
+
+/// Decodes the SDR rendition of a filesystem source for a thumbnail that fits
+/// `bounds`. The preview is not shrunk to them: they only allow decoding fewer
+/// pixels than the image has, which no format does yet.
+///
+/// # Errors
+/// Returns a typed error for I/O, malformed input, unsupported content, or a
+/// configured resource limit.
+pub fn decode_file_preview(
+    path: &Path,
+    limits: DecodeLimits,
+    _bounds: (u32, u32),
+) -> Result<DecodedPreview, DecodeError> {
+    decode_file_with_rendition(path, limits, Rendition::Sdr).map(DecodedPreview::from_image)
 }
 
 /// Decodes an in-memory image source within the supplied limits. Gain map

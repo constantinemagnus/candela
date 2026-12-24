@@ -18,13 +18,16 @@ use std::time::{Duration, Instant};
 
 use clap::{Parser, ValueEnum};
 use xl_view::decode::{
-    AnimationStream, DecodeLimits, DecodedImage, Rendition, decode_file_with_rendition,
+    AnimationStream, DecodeLimits, DecodedImage, Rendition, decode_file_preview,
+    decode_file_with_rendition,
 };
 
 type BenchResult<T> = Result<T, Box<dyn Error>>;
 
 /// Matches `THUMBNAIL_DECODE_LIMIT_MIB` in `src/app/thumbnails.rs`.
 const THUMBNAIL_LIMIT_MIB: u64 = 512;
+/// About the largest tile of the strip in physical pixels.
+const THUMBNAIL_BOUNDS: (u32, u32) = (236, 168);
 const VIEWPORT: (u32, u32) = (3840, 2160);
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -141,21 +144,29 @@ fn run(arguments: &Arguments, file: &Path, hashed: bool) -> BenchResult<Run> {
     let limits = DecodeLimits::from_memory_ceiling_mib(arguments.limit_mib);
     let mut hash = hashed.then(Hash::new);
     let (time, peak_mib, dimensions) = match arguments.mode {
-        Mode::Decode | Mode::Thumbnail => {
-            let (limits, rendition) = if matches!(arguments.mode, Mode::Thumbnail) {
-                let limits = DecodeLimits::from_memory_ceiling_mib(THUMBNAIL_LIMIT_MIB);
-                (limits, Rendition::Sdr)
-            } else {
-                (limits, Rendition::Hdr)
-            };
+        Mode::Decode => {
             let start = Instant::now();
-            let image = decode_file_with_rendition(file, limits, rendition)?;
+            let image = decode_file_with_rendition(file, limits, Rendition::Hdr)?;
             let time = start.elapsed();
             let peak = peak_mib();
             if let Some(hash) = &mut hash {
                 hash.image(&image)?;
             }
             (time, peak, (image.width, image.height))
+        }
+        Mode::Thumbnail => {
+            let limits = DecodeLimits::from_memory_ceiling_mib(THUMBNAIL_LIMIT_MIB);
+            let start = Instant::now();
+            let preview = decode_file_preview(file, limits, THUMBNAIL_BOUNDS)?;
+            let time = start.elapsed();
+            let peak = peak_mib();
+            if let Some(hash) = &mut hash {
+                for value in preview.pixels.as_flattened() {
+                    hash.word(value.to_bits());
+                }
+                hash.text(format_args!("{:?}", preview.source_peak));
+            }
+            (time, peak, (preview.width, preview.height))
         }
         Mode::Probe => {
             let start = Instant::now();

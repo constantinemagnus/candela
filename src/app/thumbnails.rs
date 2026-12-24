@@ -1,8 +1,8 @@
 //! Background thumbnail generation and a bounded LRU texture cache for the
 //! thumbnail strip.
 //!
-//! Thumbnails are averaged in linear BT.2020 from `DecodedImage`'s coarse
-//! preview and then tone- and gamut-mapped through `xl_view::color`'s SDR
+//! Thumbnails are averaged in linear BT.2020 from an image's coarse preview
+//! and then tone- and gamut-mapped through `xl_view::color`'s SDR
 //! `OutputTransform`. Gain map files use their SDR image on every display, so
 //! a thumbnail never depends on where its image was decoded.
 
@@ -12,10 +12,11 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use egui::TextureHandle;
 use xl_view::color::{
-    HDR_REFERENCE_WHITE_NITS, OutputEncoding, OutputPeak, OutputTransform, srgb_oetf,
+    HDR_REFERENCE_WHITE_NITS, OutputEncoding, OutputPeak, OutputTransform, SourceIntensityTarget,
+    srgb_oetf,
 };
 use xl_view::decode::{
-    DecodeLimits, DecodeResult, DecodedImage, Rendition, decode_file_with_rendition,
+    DecodeError, DecodeLimits, DecodedImage, DecodedPreview, decode_file_preview,
 };
 
 use super::files::ImageFile;
@@ -94,6 +95,7 @@ impl WorkerState {
 }
 
 type Shared = (Mutex<WorkerState>, Condvar);
+type PreviewResult = Result<DecodedPreview, DecodeError>;
 
 fn lock(shared: &Shared) -> MutexGuard<'_, WorkerState> {
     shared.0.lock().unwrap_or_else(PoisonError::into_inner)
@@ -111,14 +113,14 @@ impl ThumbnailWorker {
     {
         let limits = DecodeLimits::from_memory_ceiling_mib(THUMBNAIL_DECODE_LIMIT_MIB);
         Self::spawn_with_decode(
-            move |path| decode_file_with_rendition(path, limits, Rendition::Sdr),
+            move |path, bounds| decode_file_preview(path, limits, bounds),
             deliver,
         )
     }
 
     fn spawn_with_decode<D, F>(decode: D, deliver: F) -> Result<Self, std::io::Error>
     where
-        D: Fn(&Path) -> DecodeResult + Send + 'static,
+        D: Fn(&Path, (u32, u32)) -> PreviewResult + Send + 'static,
         F: Fn(ThumbnailReady) + Send + 'static,
     {
         let shared = Arc::new(Shared::default());
@@ -191,7 +193,7 @@ impl Drop for ThumbnailWorker {
 
 fn run_worker(
     shared: &Shared,
-    decode: &dyn Fn(&Path) -> DecodeResult,
+    decode: &dyn Fn(&Path, (u32, u32)) -> PreviewResult,
     deliver: &dyn Fn(ThumbnailReady),
 ) {
     loop {
@@ -207,18 +209,20 @@ fn run_worker(
                 state = shared.1.wait(state).unwrap_or_else(PoisonError::into_inner);
             }
         };
-        let (file, decoded) = match job {
-            Job::Convert(file, image) => (file, Some(image)),
+        let (file, image) = match job {
+            Job::Convert(file, image) => (file, Some(thumbnail_from_decoded(&image, bounds))),
             Job::Decode(file) => {
-                let decoded = decode(&file.path)
+                let preview = decode(&file.path, bounds)
                     .inspect_err(|error| {
                         tracing::debug!(path = %file.path.display(), %error, "failed to decode a thumbnail");
                     })
                     .ok();
-                (file, decoded)
+                (
+                    file,
+                    preview.map(|preview| thumbnail_from_preview(&preview, bounds)),
+                )
             }
         };
-        let image = decoded.map(|decoded| thumbnail_from_decoded(&decoded, bounds));
         let mut state = lock(shared);
         state.active = None;
         if state.shutdown {
@@ -307,17 +311,39 @@ impl ThumbnailCache {
     }
 }
 
+fn thumbnail_from_decoded(decoded: &DecodedImage, bounds: (u32, u32)) -> ThumbnailImage {
+    let store = &decoded.store;
+    shrink(
+        store.coarse_pixels(),
+        store.coarse_dimensions(),
+        decoded.source_peak,
+        bounds,
+    )
+}
+
+fn thumbnail_from_preview(preview: &DecodedPreview, bounds: (u32, u32)) -> ThumbnailImage {
+    shrink(
+        preview.pixels.as_flattened(),
+        (preview.width, preview.height),
+        preview.source_peak,
+        bounds,
+    )
+}
+
 /// Builds a straight-alpha sRGB thumbnail that fits `bounds` by averaging the
 /// coarse preview in linear light and then applying the SDR output transform.
-fn thumbnail_from_decoded(decoded: &DecodedImage, bounds: (u32, u32)) -> ThumbnailImage {
-    let (src_w, src_h) = decoded.store.coarse_dimensions();
-    let src = decoded.store.coarse_pixels();
+fn shrink(
+    src: &[f32],
+    (src_w, src_h): (u32, u32),
+    source_peak: SourceIntensityTarget,
+    bounds: (u32, u32),
+) -> ThumbnailImage {
     let (dst_w, dst_h) = fit_dimensions(src_w, src_h, bounds);
 
     let white = f64::from(HDR_REFERENCE_WHITE_NITS);
     let transform = OutputTransform {
         encoding: OutputEncoding::SdrSrgbHardware,
-        source_peak: decoded.source_peak,
+        source_peak,
         output_peak: OutputPeak::new(white).expect("reference white is positive"),
         presentation_white_nits: white,
         exposure_stops: 0.0,
@@ -388,7 +414,7 @@ mod tests {
     use std::sync::mpsc::{self, Receiver, Sender};
     use std::time::{Duration, Instant};
 
-    use xl_view::decode::{DecodeError, decode_file};
+    use xl_view::decode::{Rendition, decode_file, decode_file_with_rendition};
 
     use super::*;
     use crate::test_utils::fixture_path;
@@ -418,7 +444,7 @@ mod tests {
         let (release, released) = mpsc::channel();
         let (ready_sender, ready) = mpsc::channel();
         let worker = ThumbnailWorker::spawn_with_decode(
-            move |path| {
+            move |path, _| {
                 let _ = started_sender.send(path.to_path_buf());
                 let _ = released.recv();
                 Err(DecodeError::Canceled)

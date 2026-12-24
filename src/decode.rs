@@ -54,7 +54,7 @@ pub use decoders::{
     AnimationFrame, AnimationInfo, AnimationStream, LEGACY_FALLBACK_DELAY, LoopPolicy,
     MIN_FRAME_DELAY, SUPPORTED_EXTENSIONS, SvgSource, SvgViewportRenderError, can_image_animate,
     clamp_apng_delay, clamp_gif_delay_cs, clamp_jxl_delay_ms, clamp_webp_delay_ms, decode_file,
-    decode_file_with_rendition, decode_memory, decode_memory_with_rendition,
+    decode_file_preview, decode_file_with_rendition, decode_memory, decode_memory_with_rendition,
     is_supported_image_file,
 };
 
@@ -548,6 +548,39 @@ pub struct DecodedImage {
     pub gain_map: Option<GainMapStatus>,
     pub metadata: ImageMetadata,
     pub memory_cost_bytes: usize,
+}
+
+/// The coarse preview of an image without its full pixels, for thumbnails.
+#[derive(Debug)]
+pub struct DecodedPreview {
+    pub width: u32,
+    pub height: u32,
+    /// Row-major straight-alpha linear BT.2020, like
+    /// [`DecodedTileStore::coarse_pixels`].
+    pub pixels: Vec<[f32; 4]>,
+    /// See [`DecodedImage::source_peak`].
+    pub source_peak: crate::color::SourceIntensityTarget,
+}
+
+impl DecodedPreview {
+    /// Frees the full pixels and keeps the preview, which is only copied while
+    /// `image` is shared.
+    fn from_image(image: Arc<DecodedImage>) -> Self {
+        let (width, height) = image.store.coarse_dimensions();
+        let source_peak = image.source_peak;
+        let store = Arc::try_unwrap(image)
+            .map_or_else(|image| Arc::clone(&image.store), |image| image.store);
+        let pixels = Arc::try_unwrap(store).map_or_else(
+            |store| store.coarse_pixels.clone(),
+            |store| store.coarse_pixels,
+        );
+        Self {
+            width,
+            height,
+            pixels,
+            source_peak,
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]

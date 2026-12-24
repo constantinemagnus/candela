@@ -4,13 +4,14 @@ use moxcms::ColorProfile;
 use png::{BitDepth, ColorType as PngColorType, Encoder as PngEncoder};
 
 use super::{
-    FILE_READ_CHUNK_BYTES, ImageFormat, decode_file, decode_memory, decode_memory_with_rendition,
-    detect_format, open_file, read_exact_or_eof, read_remaining_bounded,
+    FILE_READ_CHUNK_BYTES, ImageFormat, decode_file, decode_file_preview,
+    decode_file_with_rendition, decode_memory, decode_memory_with_rendition, detect_format,
+    open_file, read_exact_or_eof, read_remaining_bounded,
 };
 use crate::color::{HDR_REFERENCE_WHITE_NITS, PQ_PEAK_NITS, SourceDynamicRange, pq_oetf};
 use crate::decode::{
-    DecodeError, DecodeLimits, DecodedImage, GainMapStatus, LinearUnit, MAX_FINITE_F16, Rendition,
-    SourceColorEncoding, SvgViewportRenderError,
+    DecodeError, DecodeLimits, DecodedImage, DecodedPreview, GainMapStatus, LinearUnit,
+    MAX_FINITE_F16, Rendition, SourceColorEncoding, SvgViewportRenderError,
 };
 use crate::test_utils::{TestTempDir, fixture_path};
 
@@ -6045,4 +6046,37 @@ fn cropped_avif_prefetch_admits_retained_clean_aperture_not_coded_frame() {
         Err(DecodeError::PrefetchTooLarge { required, available })
             if required == cost && available == cost - 1
     ));
+}
+
+fn assert_same_preview(preview: &DecodedPreview, full: &DecodedImage, name: &str) {
+    let bits = |pixels: &[f32]| {
+        pixels
+            .iter()
+            .map(|value| value.to_bits())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        (preview.width, preview.height),
+        full.store.coarse_dimensions(),
+        "{name}"
+    );
+    assert!(
+        bits(preview.pixels.as_flattened()) == bits(full.store.coarse_pixels()),
+        "{name} pixels"
+    );
+    assert_eq!(preview.source_peak, full.source_peak, "{name} peak");
+}
+
+#[test]
+fn previews_of_jxl_files_match_their_sdr_image() {
+    for name in [
+        "test_pattern-gain-map.jxl",
+        "test_pattern-PQ.jxl",
+        "alpha.jxl",
+    ] {
+        let path = fixture_path(name);
+        let full = decode_file_with_rendition(&path, limits(), Rendition::Sdr).expect(name);
+        let preview = decode_file_preview(&path, limits(), (80, 56)).expect(name);
+        assert_same_preview(&preview, &full, name);
+    }
 }
