@@ -8,7 +8,7 @@
 //! always stay RGBA16F.
 
 use std::collections::BTreeMap;
-use std::ops::RangeInclusive;
+use std::ops::{Range, RangeInclusive};
 use std::sync::{Arc, LazyLock, OnceLock};
 
 use exif::{In, Tag};
@@ -1534,6 +1534,23 @@ impl ColorProcessor {
         })
     }
 
+    /// Whether associated color must be divided by alpha before the transfer.
+    ///
+    /// For linear associated alpha without a gain map, the 3x3 gamut matrix and
+    /// linear scale commute with premultiplication. Keeping RGB premultiplied
+    /// preserves additive emissive (`alpha == 0, RGB > 0`) `OpenEXR` pixels and
+    /// prevents small-alpha bright pixels from clipping on unpremultiplication.
+    fn unpremultiplies(&self, gain_map: Option<&PreparedGainMap>) -> bool {
+        let linear = matches!(
+            self.kind,
+            ColorTransformKind::Direct {
+                transfer: TransferSpec::Linear,
+                ..
+            }
+        );
+        self.associated && !(linear && gain_map.is_none())
+    }
+
     #[inline]
     fn prepare_sample(
         &self,
@@ -1780,7 +1797,35 @@ fn preview_strip_coarse_rows(width: u32, downsample: u32) -> usize {
     (CHUNK_PIXELS / coarse_row_pixels).max(1)
 }
 
+/// Pixels converted together without a CMS, unless the image is rotated by 90°.
+const DIRECT_BATCH_PIXELS: usize = 1024;
+/// Rows of an image rotated by 90° that are read together, so that each source row
+/// is read several pixels at a time.
+const TRANSPOSED_ROWS: usize = 8;
+
+/// Pixels that follow each other in the output, by where they come from.
+#[derive(Clone, Copy)]
+struct SourceRun {
+    x: usize,
+    y: usize,
+    step_x: isize,
+    step_y: isize,
+}
+
+impl SourceRun {
+    fn coordinates(self) -> impl Iterator<Item = (usize, usize)> {
+        let (mut x, mut y) = (self.x, self.y);
+        std::iter::repeat_with(move || {
+            let current = (x, y);
+            x = x.wrapping_add_signed(self.step_x);
+            y = y.wrapping_add_signed(self.step_y);
+            current
+        })
+    }
+}
+
 struct BandGeometry {
+    orientation: Orientation,
     start_row: usize,
     out_width: usize,
     out_height: usize,
@@ -1792,7 +1837,66 @@ struct BandGeometry {
     stored_channels: usize,
 }
 
-#[expect(clippy::too_many_arguments, clippy::too_many_lines)] // The integer table fast path shares the band setup with both transforms.
+impl BandGeometry {
+    fn transposed(&self) -> bool {
+        matches!(
+            self.orientation,
+            Orientation::Transpose
+                | Orientation::Rotate90
+                | Orientation::Transverse
+                | Orientation::Rotate270
+        )
+    }
+
+    /// Splits the `count` pixels after `first` in the band into runs, and calls
+    /// `run` with the place of each among them. In images rotated by 90°, short
+    /// runs below each other follow each other, since they are neighbors in the
+    /// source.
+    fn for_each_run(
+        &self,
+        first: usize,
+        count: usize,
+        mut run: impl FnMut(Range<usize>, SourceRun),
+    ) {
+        let width = self.out_width;
+        let length = if self.transposed() {
+            TRANSPOSED_ROWS
+        } else {
+            width
+        };
+        let end = first + count;
+        for left in (0..width).step_by(length) {
+            for row in first / width..end.div_ceil(width) {
+                let start = (row * width + left).max(first);
+                let end = (row * width + (left + length).min(width)).min(end);
+                if start >= end {
+                    continue;
+                }
+                let (x, y) = self.orientation.source_coords(
+                    start - row * width,
+                    self.start_row + row,
+                    width,
+                    self.out_height,
+                );
+                let (step_x, step_y) = match self.orientation {
+                    Orientation::Identity | Orientation::FlipVertical => (1, 0),
+                    Orientation::FlipHorizontal | Orientation::Rotate180 => (-1, 0),
+                    Orientation::Transpose | Orientation::Rotate270 => (0, 1),
+                    Orientation::Rotate90 | Orientation::Transverse => (0, -1),
+                };
+                let source = SourceRun {
+                    x,
+                    y,
+                    step_x,
+                    step_y,
+                };
+                run(start - first..end - first, source);
+            }
+        }
+    }
+}
+
+#[expect(clippy::too_many_arguments)]
 fn convert_band(
     raw: &RawImage<'_>,
     samples: &mut [u16],
@@ -1807,6 +1911,7 @@ fn convert_band(
     table: Option<&[f32]>,
 ) -> Result<PixelStats, DecodeError> {
     let geometry = BandGeometry {
+        orientation: raw.orientation,
         start_row,
         out_width: usize_from_u32(out_w),
         out_height: usize_from_u32(out_h),
@@ -1817,55 +1922,11 @@ fn convert_band(
         stored_channels: raw.alpha.stored_channels(),
     };
     let rows = samples.len() / geometry.stored_channels / geometry.out_width;
-    let mut preview = BandPreview::new(preview, out_w, downsample, geometry.opaque)?;
-    let mut stats = PixelStats::EMPTY;
-
-    if let Some(table) = table {
-        // The table is only built for opaque images, which store RGB16F.
-        let (pixels, _) = samples.as_chunks_mut::<3>();
-        let matrix = match &processor.kind {
-            ColorTransformKind::Direct { matrix, .. } => matrix.as_ref(),
-            ColorTransformKind::MoxCms { .. } => unreachable!("CMS uses its own transfer"),
-        };
-        let mut write = |position: usize, mut rgb: [f32; 3]| {
-            if let Some(matrix) = matrix {
-                rgb = mat3_mul_vec3_f32(matrix, rgb);
-            }
-            processor.normalize(&mut rgb);
-            stats.add(&rgb);
-            preview.add(position, &rgb, 1.0);
-            pixels[position] = pack_opaque(&rgb)?;
-            Ok::<_, DecodeError>(())
-        };
-        let start = start_row * geometry.src_width * 3;
-        let end = start + rows * geometry.src_width * 3;
-        match &raw.pixels {
-            PixelData::PlanarRgb16(planes) => {
-                for row in 0..rows {
-                    let [red, green, blue] = planes.row(start_row + row);
-                    for x in 0..geometry.src_width {
-                        let rgb = [red[x], green[x], blue[x]]
-                            .map(|code| table[usize::from(u16::from_ne_bytes(code))]);
-                        write(row * geometry.src_width + x, rgb)?;
-                    }
-                }
-            }
-            PixelData::U8 { samples, .. } => {
-                for (index, codes) in samples[start..end].as_chunks::<3>().0.iter().enumerate() {
-                    write(index, codes.map(|code| table[usize::from(code)]))?;
-                }
-            }
-            PixelData::U16 { samples, .. } => {
-                for (index, codes) in samples[start..end].as_chunks::<3>().0.iter().enumerate() {
-                    write(index, codes.map(|code| table[usize::from(code)]))?;
-                }
-            }
-            PixelData::F32 { .. } => unreachable!("integer table requires integer samples"),
-        }
-        preview.finish(rows);
-        return Ok(stats);
-    }
-
+    let mut output = BandOutput {
+        preview: BandPreview::new(preview, out_w, downsample, geometry.opaque)?,
+        stats: PixelStats::EMPTY,
+        premultiplied: false,
+    };
     match &processor.kind {
         ColorTransformKind::Direct {
             transfer,
@@ -1873,19 +1934,20 @@ fn convert_band(
             narrow_range,
             naive_cmyk,
         } => {
-            convert_band_direct(
+            let unpremultiply = processor.unpremultiplies(gain_map);
+            output.premultiplied = processor.associated && !unpremultiply;
+            let reader = DirectReader {
                 raw,
-                samples,
-                &geometry,
                 processor,
-                *transfer,
-                matrix.as_ref(),
-                *narrow_range,
-                *naive_cmyk,
+                transfer: *transfer,
+                matrix: matrix.as_ref(),
+                narrow_params: narrow_range.then(|| raw.pixels.narrow_range_params()),
+                naive_cmyk: *naive_cmyk,
+                unpremultiply,
                 gain_map,
-                &mut preview,
-                &mut stats,
-            )?;
+                table,
+            };
+            convert_band_direct(&reader, samples, &geometry, &mut output)?;
         }
         ColorTransformKind::MoxCms {
             transform,
@@ -1903,124 +1965,195 @@ fn convert_band(
                 input_range.as_ref(),
                 *narrow_range,
                 gain_map,
-                &mut preview,
-                &mut stats,
+                &mut output,
             )?;
         }
     }
-
-    preview.finish(rows);
-    Ok(stats)
+    output.preview.finish(rows);
+    Ok(output.stats)
 }
 
-#[expect(clippy::too_many_arguments)]
+/// Reads pixels and converts them to linear BT.2020 without a CMS.
+struct DirectReader<'a> {
+    raw: &'a RawImage<'a>,
+    processor: &'a ColorProcessor,
+    transfer: TransferSpec,
+    matrix: Option<&'a [[f32; 3]; 3]>,
+    narrow_params: Option<(f32, f32)>,
+    naive_cmyk: bool,
+    unpremultiply: bool,
+    gain_map: Option<&'a PreparedGainMap>,
+    /// Linear light of each code, see [`integer_transfer_table`].
+    table: Option<&'a [f32]>,
+}
+
+impl DirectReader<'_> {
+    fn read_run(
+        &self,
+        geometry: &BandGeometry,
+        source: SourceRun,
+        rgb: &mut [[f32; 3]],
+        alphas: &mut [f32],
+    ) {
+        let width = geometry.src_width;
+        if !geometry.opaque {
+            read_alphas(self.raw, geometry, source, alphas);
+        }
+        match (&self.raw.pixels, self.table) {
+            (PixelData::PlanarRgb16(planes), Some(table)) => {
+                let mut rows = (source.y, planes.row(source.y));
+                for (rgb, (x, y)) in rgb.iter_mut().zip(source.coordinates()) {
+                    if y != rows.0 {
+                        rows = (y, planes.row(y));
+                    }
+                    *rgb = rows
+                        .1
+                        .map(|plane| table[usize::from(u16::from_ne_bytes(plane[x]))]);
+                }
+            }
+            (PixelData::U8 { samples, channels }, Some(table)) => {
+                map_run(samples, *channels, geometry, source, rgb, |code| {
+                    table[usize::from(code)]
+                });
+            }
+            (PixelData::U16 { samples, channels }, Some(table)) => {
+                map_run(samples, *channels, geometry, source, rgb, |code| {
+                    table[usize::from(code)]
+                });
+            }
+            (pixels, _) => {
+                for ((rgb, alpha), (x, y)) in rgb.iter_mut().zip(alphas).zip(source.coordinates()) {
+                    let index = y * width + x;
+                    *rgb = self.linear_pixel(geometry.color_channels, *alpha, |channel| {
+                        pixels.sample_f32(index, channel)
+                    });
+                }
+            }
+        }
+
+        if let Some(gain_map) = self.gain_map {
+            for (rgb, (x, y)) in rgb.iter_mut().zip(source.coordinates()) {
+                // Reconstruct in linear gain-map application space first, then
+                // convert to linear BT.2020/D65 inside `apply_pixel`.
+                self.processor
+                    .normalize_with_weights(rgb, self.processor.base_luma_weights);
+                *rgb = gain_map.apply_pixel(*rgb, x, y, width, geometry.src_height);
+            }
+        } else {
+            // Compilers make faster code of two loops than of one.
+            if let Some(matrix) = self.matrix {
+                for rgb in rgb.iter_mut() {
+                    *rgb = mat3_mul_vec3_f32(matrix, *rgb);
+                }
+            }
+            for rgb in rgb {
+                self.processor.normalize(rgb);
+            }
+        }
+    }
+
+    /// The pixel in linear light, still in the primaries of the source.
+    #[inline]
+    fn linear_pixel(
+        &self,
+        color_channels: usize,
+        alpha: f32,
+        encoded: impl Fn(usize) -> f32,
+    ) -> [f32; 3] {
+        let sample = |channel, narrow_params| {
+            self.processor.prepare_sample(
+                encoded(channel),
+                alpha,
+                narrow_params,
+                self.unpremultiply,
+            )
+        };
+        if self.naive_cmyk {
+            let [c, m, y, k] = [0, 1, 2, 3].map(|channel| sample(channel, None).clamp(0.0, 1.0));
+            let inv_k = 1.0 - k;
+            [c, m, y].map(|ink| self.transfer.to_linear((1.0 - ink) * inv_k))
+        } else if color_channels == 1 {
+            [self.transfer.to_linear(sample(0, self.narrow_params)); 3]
+        } else {
+            [0, 1, 2].map(|channel| self.transfer.to_linear(sample(channel, self.narrow_params)))
+        }
+    }
+}
+
+fn read_alphas(raw: &RawImage<'_>, geometry: &BandGeometry, source: SourceRun, alphas: &mut [f32]) {
+    for (alpha, (x, y)) in alphas.iter_mut().zip(source.coordinates()) {
+        let index = y * geometry.src_width + x;
+        *alpha = finite_alpha(raw.pixels.sample_f32(index, geometry.color_channels));
+    }
+}
+
+/// Reads pixels whose channels each depend on one sample. A gray one sets all
+/// three.
+fn map_run<T: Copy>(
+    samples: &[T],
+    channels: usize,
+    geometry: &BandGeometry,
+    source: SourceRun,
+    rgb: &mut [[f32; 3]],
+    value: impl Fn(T) -> f32,
+) {
+    let start = (source.y * geometry.src_width + source.x) * channels;
+    if (source.step_x, source.step_y) == (1, 0) {
+        let pixels = samples[start..start + rgb.len() * channels].chunks_exact(channels);
+        map_pixels(pixels, geometry.color_channels, rgb, value);
+    } else {
+        let pixels = source
+            .coordinates()
+            .map(|(x, y)| &samples[(y * geometry.src_width + x) * channels..][..channels]);
+        map_pixels(pixels, geometry.color_channels, rgb, value);
+    }
+}
+
+fn map_pixels<'a, T: Copy + 'a>(
+    pixels: impl Iterator<Item = &'a [T]>,
+    color_channels: usize,
+    rgb: &mut [[f32; 3]],
+    value: impl Fn(T) -> f32,
+) {
+    if color_channels == 1 {
+        for (rgb, pixel) in rgb.iter_mut().zip(pixels) {
+            *rgb = [value(pixel[0]); 3];
+        }
+    } else {
+        for (rgb, pixel) in rgb.iter_mut().zip(pixels) {
+            *rgb = [pixel[0], pixel[1], pixel[2]].map(&value);
+        }
+    }
+}
+
 fn convert_band_direct(
-    raw: &RawImage<'_>,
+    reader: &DirectReader<'_>,
     samples: &mut [u16],
     geometry: &BandGeometry,
-    processor: &ColorProcessor,
-    transfer: TransferSpec,
-    matrix: Option<&[[f32; 3]; 3]>,
-    narrow_range: bool,
-    naive_cmyk: bool,
-    gain_map: Option<&PreparedGainMap>,
-    preview: &mut BandPreview<'_>,
-    stats: &mut PixelStats,
+    output: &mut BandOutput<'_>,
 ) -> Result<(), DecodeError> {
-    let alpha_channel = geometry.color_channels;
-    let narrow_params = narrow_range.then(|| raw.pixels.narrow_range_params());
-    // For linear associated alpha without a gain map, the 3x3 gamut matrix and
-    // linear scale commute with premultiplication. Keeping RGB premultiplied
-    // preserves additive emissive (`alpha == 0, RGB > 0`) OpenEXR pixels and
-    // prevents small-alpha bright pixels from clipping on unpremultiplication.
-    let preserve_premultiplied =
-        processor.associated && matches!(transfer, TransferSpec::Linear) && gain_map.is_none();
-    let unpremultiply = processor.associated && !preserve_premultiplied;
-
-    for (pos_in_band, dst) in samples
-        .chunks_exact_mut(geometry.stored_channels)
-        .enumerate()
-    {
-        let dx = pos_in_band % geometry.out_width;
-        let dy = geometry.start_row + pos_in_band / geometry.out_width;
-        let (sx, sy) =
-            raw.orientation
-                .source_coords(dx, dy, geometry.out_width, geometry.out_height);
-        let src_index = sy * geometry.src_width + sx;
-        let alpha = if geometry.opaque {
-            1.0
-        } else {
-            finite_alpha(raw.pixels.sample_f32(src_index, alpha_channel))
-        };
-        let mut rgb = if naive_cmyk {
-            let [c, m, y, k] = [0, 1, 2, 3].map(|channel| {
-                let sample = raw.pixels.sample_f32(src_index, channel);
-                processor
-                    .prepare_sample(sample, alpha, None, unpremultiply)
-                    .clamp(0.0, 1.0)
-            });
-            let inv_k = 1.0 - k;
-            [
-                transfer.to_linear((1.0 - c) * inv_k),
-                transfer.to_linear((1.0 - m) * inv_k),
-                transfer.to_linear((1.0 - y) * inv_k),
-            ]
-        } else if geometry.color_channels == 1 {
-            let v = processor.prepare_sample(
-                raw.pixels.sample_f32(src_index, 0),
-                alpha,
-                narrow_params,
-                unpremultiply,
+    let channels = geometry.stored_channels;
+    let batch_pixels = if geometry.transposed() {
+        (geometry.out_width * TRANSPOSED_ROWS).min(CHUNK_PIXELS)
+    } else {
+        DIRECT_BATCH_PIXELS
+    };
+    let scratch_pixels = (samples.len() / channels).min(batch_pixels);
+    let mut rgb = allocate_vec::<[f32; 3]>(scratch_pixels, false)?;
+    let mut alphas = allocate_vec::<f32>(scratch_pixels, false)?;
+    alphas.fill(1.0);
+    for (index, batch) in samples.chunks_mut(batch_pixels * channels).enumerate() {
+        let first = index * batch_pixels;
+        let count = batch.len() / channels;
+        geometry.for_each_run(first, count, |range, source| {
+            reader.read_run(
+                geometry,
+                source,
+                &mut rgb[range.clone()],
+                &mut alphas[range],
             );
-            let lin = transfer.to_linear(v);
-            [lin, lin, lin]
-        } else {
-            let r = processor.prepare_sample(
-                raw.pixels.sample_f32(src_index, 0),
-                alpha,
-                narrow_params,
-                unpremultiply,
-            );
-            let g = processor.prepare_sample(
-                raw.pixels.sample_f32(src_index, 1),
-                alpha,
-                narrow_params,
-                unpremultiply,
-            );
-            let b = processor.prepare_sample(
-                raw.pixels.sample_f32(src_index, 2),
-                alpha,
-                narrow_params,
-                unpremultiply,
-            );
-            [
-                transfer.to_linear(r),
-                transfer.to_linear(g),
-                transfer.to_linear(b),
-            ]
-        };
-        if let Some(gain_map) = gain_map {
-            // Reconstruct in linear gain-map application space first, then
-            // convert to linear BT.2020/D65 inside `apply_pixel`.
-            processor.normalize_with_weights(&mut rgb, processor.base_luma_weights);
-            rgb = gain_map.apply_pixel(rgb, sx, sy, geometry.src_width, geometry.src_height);
-        } else {
-            if let Some(matrix) = matrix {
-                rgb = mat3_mul_vec3_f32(matrix, rgb);
-            }
-            processor.normalize(&mut rgb);
-        }
-        if preserve_premultiplied {
-            add_premultiplied_stats(stats, &rgb, alpha);
-            preview.add_premultiplied(pos_in_band, &rgb, alpha);
-            store_premultiplied(dst, &rgb, alpha)?;
-        } else {
-            if alpha > 0.0 {
-                stats.add(&rgb);
-            }
-            preview.add(pos_in_band, &rgb, alpha);
-            store_premultiplied(dst, &premultiply(&rgb, alpha), alpha)?;
-        }
+        });
+        output.store(first, &rgb[..count], &alphas[..count], batch)?;
     }
     Ok(())
 }
@@ -2036,65 +2169,46 @@ fn convert_band_cms(
     input_range: Option<&RangeInclusive<f32>>,
     narrow_range: bool,
     gain_map: Option<&PreparedGainMap>,
-    preview: &mut BandPreview<'_>,
-    stats: &mut PixelStats,
+    output: &mut BandOutput<'_>,
 ) -> Result<(), DecodeError> {
-    let alpha_channel = geometry.color_channels;
     let narrow_params = narrow_range.then(|| raw.pixels.narrow_range_params());
     let unpremultiply = processor.associated;
     let channels = geometry.stored_channels;
     let scratch_pixels = (samples.len() / channels).min(CHUNK_PIXELS);
     let mut cms_input = allocate_vec::<f32>(scratch_pixels * input_channels, false)?;
-    let mut cms_output = allocate_vec::<f32>(scratch_pixels * 3, false)?;
+    let mut cms_output = allocate_vec::<[f32; 3]>(scratch_pixels, false)?;
     let mut chunk_alphas = allocate_vec::<f32>(scratch_pixels, false)?;
+    chunk_alphas.fill(1.0);
 
+    // INVARIANT: the transform gets slices of `CHUNK_PIXELS` in output order. Its
+    // SIMD code could round the last pixels of a slice differently than the rest.
     for (chunk_index, chunk) in samples.chunks_mut(CHUNK_PIXELS * channels).enumerate() {
-        let band_pixel_base = chunk_index * CHUNK_PIXELS;
-        let chunk_pixels = chunk.len() / channels;
-        let in_slice = &mut cms_input[..chunk_pixels * input_channels];
-        let out_slice = &mut cms_output[..chunk_pixels * 3];
-        let alphas = &mut chunk_alphas[..chunk_pixels];
-        for (offset, (dst_in, dst_alpha)) in in_slice
-            .chunks_exact_mut(input_channels)
-            .zip(alphas.iter_mut())
-            .enumerate()
-        {
-            let pos_in_band = band_pixel_base + offset;
-            let dx = pos_in_band % geometry.out_width;
-            let dy = geometry.start_row + pos_in_band / geometry.out_width;
-            let (sx, sy) =
-                raw.orientation
-                    .source_coords(dx, dy, geometry.out_width, geometry.out_height);
-            let src_index = sy * geometry.src_width + sx;
-            let alpha = if geometry.opaque {
-                1.0
-            } else {
-                finite_alpha(raw.pixels.sample_f32(src_index, alpha_channel))
-            };
-            *dst_alpha = alpha;
-            if input_channels == 3 && geometry.color_channels == 1 {
-                let v = processor.prepare_sample(
-                    raw.pixels.sample_f32(src_index, 0),
-                    alpha,
-                    narrow_params,
-                    unpremultiply,
-                );
-                dst_in[0] = v;
-                dst_in[1] = v;
-                dst_in[2] = v;
-            } else {
-                for (c, sample) in dst_in.iter_mut().enumerate() {
-                    *sample = processor.prepare_sample(
-                        raw.pixels.sample_f32(src_index, c),
-                        alpha,
-                        narrow_params,
-                        unpremultiply,
-                    );
+        let first = chunk_index * CHUNK_PIXELS;
+        let count = chunk.len() / channels;
+        let input = &mut cms_input[..count * input_channels];
+        let rgb = &mut cms_output[..count];
+        let alphas = &mut chunk_alphas[..count];
+        geometry.for_each_run(first, count, |range, source| {
+            let alphas = &mut alphas[range.clone()];
+            if !geometry.opaque {
+                read_alphas(raw, geometry, source, alphas);
+            }
+            let input = &mut input[range.start * input_channels..range.end * input_channels];
+            for ((pixel, alpha), (x, y)) in input
+                .chunks_exact_mut(input_channels)
+                .zip(alphas)
+                .zip(source.coordinates())
+            {
+                let index = y * geometry.src_width + x;
+                for (channel, value) in pixel.iter_mut().enumerate() {
+                    let channel = channel.min(geometry.color_channels - 1);
+                    let sample = raw.pixels.sample_f32(index, channel);
+                    *value = processor.prepare_sample(sample, *alpha, narrow_params, unpremultiply);
                 }
             }
-        }
+        });
         if let Some(range) = input_range
-            && in_slice
+            && input
                 .iter()
                 .any(|value| !value.is_finite() || !range.contains(value))
         {
@@ -2103,34 +2217,97 @@ fn convert_band_cms(
             ));
         }
         transform
-            .transform(in_slice, out_slice)
+            .transform(input, rgb.as_flattened_mut())
             .map_err(profile_error)?;
-        for (offset, ((dst, rgb_slice), &alpha)) in chunk
-            .chunks_exact_mut(channels)
-            .zip(out_slice.as_chunks::<3>().0)
-            .zip(alphas.iter())
+        if let Some(gain_map) = gain_map {
+            // CMS already targeted linear gain-map application space; apply
+            // gain map here, then convert to linear BT.2020/D65.
+            geometry.for_each_run(first, count, |range, source| {
+                for (rgb, (x, y)) in rgb[range].iter_mut().zip(source.coordinates()) {
+                    *rgb =
+                        gain_map.apply_pixel(*rgb, x, y, geometry.src_width, geometry.src_height);
+                }
+            });
+        } else {
+            for rgb in rgb.iter_mut() {
+                processor.normalize(rgb);
+            }
+        }
+        output.store(first, rgb, alphas, chunk)?;
+    }
+    Ok(())
+}
+
+/// Where the converted pixels of a band go, in the order of the output.
+struct BandOutput<'a> {
+    preview: BandPreview<'a>,
+    stats: PixelStats,
+    /// The colors are already multiplied by alpha.
+    premultiplied: bool,
+}
+
+impl BandOutput<'_> {
+    /// Stores the pixels after `first` in the band as f16 `samples`, and adds
+    /// them to the statistics and the preview. `alphas` are 1 for opaque images.
+    fn store(
+        &mut self,
+        first: usize,
+        rgb: &[[f32; 3]],
+        alphas: &[f32],
+        samples: &mut [u16],
+    ) -> Result<(), DecodeError> {
+        if self.preview.opaque {
+            self.stats.add_all(rgb);
+            self.preview.add_opaque(first, rgb);
+            return pack_batch(rgb.as_flattened(), samples);
+        }
+        let mut premultiplied = [[0.0; 4]; HALF_BATCH_PIXELS];
+        for (index, ((rgb, alphas), samples)) in rgb
+            .chunks(HALF_BATCH_PIXELS)
+            .zip(alphas.chunks(HALF_BATCH_PIXELS))
+            .zip(samples.chunks_mut(HALF_BATCH_PIXELS * 4))
             .enumerate()
         {
-            let mut rgb = *rgb_slice;
-            if let Some(gain_map) = gain_map {
-                let pos_in_band = band_pixel_base + offset;
-                let dx = pos_in_band % geometry.out_width;
-                let dy = geometry.start_row + pos_in_band / geometry.out_width;
-                let (sx, sy) =
-                    raw.orientation
-                        .source_coords(dx, dy, geometry.out_width, geometry.out_height);
-                // CMS already targeted linear gain-map application space; apply
-                // gain map here, then convert to linear BT.2020/D65.
-                rgb = gain_map.apply_pixel(rgb, sx, sy, geometry.src_width, geometry.src_height);
+            let first = first + index * HALF_BATCH_PIXELS;
+            let batch = &mut premultiplied[..rgb.len()];
+            if self.premultiplied {
+                for ((pixel, rgb), &alpha) in batch.iter_mut().zip(rgb).zip(alphas) {
+                    add_premultiplied_stats(&mut self.stats, rgb, alpha);
+                    *pixel = [rgb[0], rgb[1], rgb[2], alpha];
+                }
             } else {
-                processor.normalize(&mut rgb);
+                if alphas.iter().all(|&alpha| alpha > 0.0) {
+                    self.stats.add_all(rgb);
+                } else {
+                    for (rgb, _) in rgb.iter().zip(alphas).filter(|(_, alpha)| **alpha > 0.0) {
+                        self.stats.add(rgb);
+                    }
+                }
+                for ((pixel, rgb), &alpha) in batch.iter_mut().zip(rgb).zip(alphas) {
+                    let [r, g, b] = premultiply(rgb, alpha);
+                    *pixel = [r, g, b, alpha];
+                }
             }
-            if alpha > 0.0 {
-                stats.add(&rgb);
+            if self.preview.downsample == 1 && !self.premultiplied {
+                self.preview.set_straight(first, rgb, alphas);
+            } else {
+                self.preview.add_premultiplied(first, batch);
             }
-            preview.add(band_pixel_base + offset, &rgb, alpha);
-            store_premultiplied(dst, &premultiply(&rgb, alpha), alpha)?;
+            pack_batch(batch.as_flattened(), samples)?;
         }
+        Ok(())
+    }
+}
+
+/// Rounds `values` to f16 like [`half::f16::from_f32`].
+fn pack_batch(values: &[f32], samples: &mut [u16]) -> Result<(), DecodeError> {
+    const EXPONENT: u16 = half::f16::INFINITY.to_bits();
+    samples
+        .reinterpret_cast_mut::<half::f16>()
+        .convert_from_f32_slice(values);
+    let largest_exponent = samples.iter().map(|bits| bits & EXPONENT).max();
+    if largest_exponent == Some(EXPONENT) {
+        return Err(DecodeError::NonFiniteOutput);
     }
     Ok(())
 }
@@ -2357,21 +2534,6 @@ fn pack_opaque(rgb: &[f32; 3]) -> Result<[u16; 3], DecodeError> {
     }
 }
 
-/// Writes one pixel into a store of `pixel.len()` channels. An RGB16F store
-/// only holds opaque pixels, so `alpha` is 1 there and is not stored.
-fn store_premultiplied(
-    pixel: &mut [u16],
-    premul_rgb: &[f32; 3],
-    alpha: f32,
-) -> Result<(), DecodeError> {
-    if pixel.len() == 3 {
-        pixel.copy_from_slice(&pack_opaque(premul_rgb)?);
-    } else {
-        pixel.copy_from_slice(&pack_already_premultiplied(premul_rgb, alpha)?);
-    }
-    Ok(())
-}
-
 pub(super) fn measured_source_peak(observed_peak_linear: f32) -> SourceIntensityTarget {
     let peak_linear = if observed_peak_linear <= 1.0 + 1.0 / 2048.0 {
         1.0
@@ -2395,11 +2557,25 @@ impl PixelStats {
     };
 
     pub(super) fn add(&mut self, rgb: &[f32; 3]) {
-        // Negative/NaN channels fold against 0.0 so `value` is always >= 0.0.
-        let value = rgb.iter().copied().fold(0.0_f32, f32::max);
-        let value = if value.is_finite() { value } else { 0.0 };
+        let value = brightness(rgb);
         self.peak = self.peak.max(value);
         self.histogram[histogram_bin(value)] += 1;
+    }
+
+    /// [`Self::add`] for each pixel. Finding the bins apart from counting them
+    /// lets compilers use SIMD.
+    fn add_all(&mut self, pixels: &[[f32; 3]]) {
+        let mut bins = [0; 64];
+        for pixels in pixels.chunks(bins.len()) {
+            for (bin, rgb) in bins.iter_mut().zip(pixels) {
+                let value = brightness(rgb);
+                self.peak = self.peak.max(value);
+                *bin = histogram_bin(value);
+            }
+            for &bin in &bins[..pixels.len()] {
+                self.histogram[bin] += 1;
+            }
+        }
     }
 
     pub(super) fn merge(mut self, other: &Self) -> Self {
@@ -2425,6 +2601,13 @@ impl PixelStats {
         }
         self.peak
     }
+}
+
+/// The largest channel. Negative and NaN ones count as 0, and so does infinity.
+#[inline]
+fn brightness(rgb: &[f32; 3]) -> f32 {
+    let value = rgb.iter().copied().fold(0.0_f32, f32::max);
+    if value.is_finite() { value } else { 0.0 }
 }
 
 fn histogram_bin(value: f32) -> usize {
@@ -2482,52 +2665,73 @@ impl<'a> BandPreview<'a> {
         })
     }
 
-    fn add(&mut self, position: usize, rgb: &[f32; 3], alpha: f32) {
+    fn add_opaque(&mut self, first: usize, pixels: &[[f32; 3]]) {
         if self.downsample == 1 {
-            self.preview[position] = if alpha > 0.0 {
-                [rgb[0], rgb[1], rgb[2], alpha]
-            } else {
-                [0.0; 4]
-            };
-            return;
+            for (coarse, &[r, g, b]) in self.preview[first..].iter_mut().zip(pixels) {
+                *coarse = [r, g, b, 1.0];
+            }
+        } else {
+            self.accumulate(first, pixels, |rgb| (*rgb, 1.0));
         }
-        if position / self.width / self.downsample != self.coarse_y {
-            self.finish_row(self.downsample);
-        }
-        let sum = &mut self.sums[position % self.width / self.downsample];
-        for (total, value) in sum[..3].iter_mut().zip(premultiply(rgb, alpha)) {
-            *total += f64::from(value);
-        }
-        sum[3] += f64::from(alpha);
     }
 
-    /// Accumulates an already-premultiplied linear pixel into the straight-alpha
-    /// coarse preview without unpremultiplying before downsampling.
-    // The uploader multiplies straight f32 by alpha before rounding to f16.
-    // Clamping the quotient to f16 here would lose energy at very small alpha.
-    fn add_premultiplied(&mut self, position: usize, premul_rgb: &[f32; 3], alpha: f32) {
-        if self.downsample == 1 {
-            self.preview[position] = if alpha > 0.0 {
-                [
-                    sanitize_float(premul_rgb[0] / alpha),
-                    sanitize_float(premul_rgb[1] / alpha),
-                    sanitize_float(premul_rgb[2] / alpha),
-                    alpha,
-                ]
+    /// Sets the pixels of a preview in the full size.
+    fn set_straight(&mut self, first: usize, pixels: &[[f32; 3]], alphas: &[f32]) {
+        for ((coarse, &[r, g, b]), &alpha) in
+            self.preview[first..].iter_mut().zip(pixels).zip(alphas)
+        {
+            *coarse = if alpha > 0.0 {
+                [r, g, b, alpha]
             } else {
                 [0.0; 4]
             };
-            return;
         }
-        if position / self.width / self.downsample != self.coarse_y {
-            self.finish_row(self.downsample);
-        }
-        let sum = &mut self.sums[position % self.width / self.downsample];
-        if alpha > 0.0 {
-            for (total, &value) in sum[..3].iter_mut().zip(premul_rgb) {
-                *total += f64::from(value);
+    }
+
+    /// Adds already-premultiplied linear pixels to the straight-alpha coarse
+    /// preview without unpremultiplying before downsampling.
+    // The uploader multiplies straight f32 by alpha before rounding to f16.
+    // Clamping the quotient to f16 here would lose energy at very small alpha.
+    fn add_premultiplied(&mut self, first: usize, pixels: &[[f32; 4]]) {
+        if self.downsample == 1 {
+            for (coarse, &[r, g, b, alpha]) in self.preview[first..].iter_mut().zip(pixels) {
+                *coarse = coarse_pixel_unit(&[r, g, b], alpha, false);
             }
-            sum[3] += f64::from(alpha);
+        } else {
+            self.accumulate(first, pixels, |&[r, g, b, alpha]| ([r, g, b], alpha));
+        }
+    }
+
+    /// INVARIANT: adds the pixels in the order of the output, because sums of
+    /// floats depend on it.
+    fn accumulate<P>(
+        &mut self,
+        first: usize,
+        mut pixels: &[P],
+        premultiplied: impl Fn(&P) -> ([f32; 3], f32),
+    ) {
+        let (mut row, mut x) = (first / self.width, first % self.width);
+        while !pixels.is_empty() {
+            if row / self.downsample != self.coarse_y {
+                self.finish_row(self.downsample);
+            }
+            let (mut rest, below) = pixels.split_at((self.width - x).min(pixels.len()));
+            let mut length = self.downsample - x % self.downsample;
+            for sum in &mut self.sums[x / self.downsample..] {
+                let (cell, right) = rest.split_at(length.min(rest.len()));
+                for pixel in cell {
+                    let (rgb, alpha) = premultiplied(pixel);
+                    accumulate_coarse_pixel(sum, &rgb, alpha, self.opaque);
+                }
+                rest = right;
+                if rest.is_empty() {
+                    break;
+                }
+                length = self.downsample;
+            }
+            pixels = below;
+            row += 1;
+            x = 0;
         }
     }
 
@@ -2779,9 +2983,9 @@ fn mat3_mul_vec3_f64(matrix: [[f64; 3]; 3], vec: [f64; 3]) -> [f64; 3] {
     matrix.map(|row| row[0] * vec[0] + row[1] * vec[1] + row[2] * vec[2])
 }
 
-/// Adds one pixel of a premultiplied linear source kept premultiplied
-/// (`convert_band_direct`'s `preserve_premultiplied`): the straight color
-/// when visible, emissive color when transparent.
+/// Adds one pixel of a premultiplied linear source kept premultiplied (see
+/// [`ColorProcessor::unpremultiplies`]): the straight color when visible,
+/// emissive color when transparent.
 #[inline]
 fn add_premultiplied_stats(stats: &mut PixelStats, rgb: &[f32; 3], alpha: f32) {
     if alpha > 0.0 {
@@ -4230,6 +4434,9 @@ pub(super) fn canonical_to_rgba16f_bytes(
     Ok(bytes)
 }
 
+#[cfg(test)]
+mod tests;
+
 #[test]
 fn integer_transfer_tables_match_scalar_interleaved_rgb() {
     // Exercise every code in each channel, with distinct values for R, G and B.
@@ -4295,7 +4502,7 @@ fn coarse_associated_pixels_are_straight_until_upload() {
     for (alpha, energy) in [(0.5, 0.25), (0.00001, 2.0)] {
         let mut pixel = [[0.0; 4]];
         let mut band = BandPreview::new(&mut pixel, 1, 1, false).expect("preview");
-        band.add_premultiplied(0, &[energy; 3], alpha);
+        band.add_premultiplied(0, &[[energy, energy, energy, alpha]]);
         assert_eq!(
             pixel[0],
             [energy / alpha, energy / alpha, energy / alpha, alpha]
@@ -4311,8 +4518,7 @@ fn coarse_associated_pixels_are_straight_until_upload() {
 fn downsampled_associated_preview_applies_alpha_once() {
     let mut pixel = [[0.0; 4]];
     let mut band = BandPreview::new(&mut pixel, 2, 2, false).expect("preview");
-    band.add_premultiplied(0, &[0.5, 0.0, 0.0], 0.5);
-    band.add_premultiplied(1, &[0.0, 0.25, 0.0], 0.25);
+    band.add_premultiplied(0, &[[0.5, 0.0, 0.0, 0.5], [0.0, 0.25, 0.0, 0.25]]);
     band.finish(1);
     assert_eq!(pixel[0], [2.0 / 3.0, 1.0 / 3.0, 0.0, 0.375]);
     assert_eq!(pixel[0][0] * pixel[0][3], 0.25);
