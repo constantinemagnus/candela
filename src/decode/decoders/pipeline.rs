@@ -829,11 +829,23 @@ pub(super) fn validate_dimensions(width: u32, height: u32) -> Result<(), DecodeE
 pub(super) enum DecodeTarget {
     /// The whole image. A prefetched one must fit `maximum_retained_bytes`.
     Image { maximum_retained_bytes: Option<u64> },
-    /// Only the coarse preview, which [`finalize_preview`] makes.
-    Preview,
+    /// Only the coarse preview, which [`finalize_preview`] makes, for a
+    /// thumbnail that fits `bounds`.
+    Preview { bounds: (u32, u32) },
 }
 
 impl DecodeTarget {
+    /// What a decode may retain. Formats that check it themselves check a preview
+    /// as a whole image, which needs more memory, and it retains nothing.
+    pub(super) const fn maximum_retained_bytes(self) -> Option<u64> {
+        match self {
+            Self::Image {
+                maximum_retained_bytes,
+            } => maximum_retained_bytes,
+            Self::Preview { .. } => None,
+        }
+    }
+
     /// Checks the memory for an oriented image before its decoder allocates it.
     /// `decoded_bytes` is the size of the pixels in [`RawImage`], and
     /// `codec_bytes` of what is only needed to decode them.
@@ -862,7 +874,7 @@ impl DecodeTarget {
                 limits,
                 maximum_retained_bytes,
             ),
-            Self::Preview => {
+            Self::Preview { .. } => {
                 validate_dimensions(width, height)?;
                 let conversion = estimated_preview_bytes(width, height, stored_channels)?;
                 let required = decoded_bytes

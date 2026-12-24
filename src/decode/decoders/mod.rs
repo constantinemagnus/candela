@@ -289,9 +289,11 @@ pub fn decode_file_with_rendition(
 }
 
 /// Decodes the SDR rendition of a filesystem source for a thumbnail that fits
-/// `bounds`. The preview is not shrunk to them: they only allow decoding fewer
-/// pixels than the image has, which no format does yet. The canonical image is
-/// never made, except for JPEG XL and `OpenEXR`.
+/// `bounds`. The preview is not shrunk to them, but a large JPEG is decoded at a
+/// reduced size that still has several pixels per thumbnail pixel. Its fine
+/// detail then differs slightly from the full decode. Every other preview is
+/// exactly that of the full decode. The canonical image is never made, except
+/// for JPEG XL and `OpenEXR`.
 ///
 /// # Errors
 /// Returns a typed error for I/O, malformed input, unsupported content, or a
@@ -299,7 +301,7 @@ pub fn decode_file_with_rendition(
 pub fn decode_file_preview(
     path: &Path,
     limits: DecodeLimits,
-    _bounds: (u32, u32),
+    bounds: (u32, u32),
 ) -> Result<DecodedPreview, DecodeError> {
     let mut file = open_file(path)?;
     let (header, format) =
@@ -311,9 +313,24 @@ pub fn decode_file_preview(
             .map(DecodedPreview::from_image);
     }
     let bytes = read_remaining_bounded(file, header, path, limits)?;
-    decode_raw(format, bytes.into(), limits, DecodeTarget::Preview, |raw| {
-        pipeline::finalize_preview(raw, limits)
-    })
+    decode_raw(
+        format,
+        bytes.into(),
+        limits,
+        DecodeTarget::Preview { bounds },
+        |raw| pipeline::finalize_preview(raw, limits),
+    )
+}
+
+/// Size of an image shrunk to fit `bounds`. It is never enlarged.
+#[must_use]
+#[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // At most the source size.
+pub fn fit_dimensions(width: u32, height: u32, (max_w, max_h): (u32, u32)) -> (u32, u32) {
+    let scale = (f64::from(max_w) / f64::from(width))
+        .min(f64::from(max_h) / f64::from(height))
+        .min(1.0);
+    let fit = |length: u32| (f64::from(length) * scale).round().max(1.0) as u32;
+    (fit(width), fit(height))
 }
 
 /// Decodes an in-memory image source within the supplied limits. Gain map
@@ -413,20 +430,12 @@ fn decode_raw<T>(
     finalize: impl FnOnce(RawImage<'_>) -> Result<T, DecodeError>,
 ) -> Result<T, DecodeError> {
     let bytes = file_bytes.as_ref();
-    // Formats that do not take a `target` are checked as whole images, which
-    // need more memory than a preview. An SVG would also be drawn larger if it
-    // had more memory.
-    let maximum_retained_bytes = match target {
-        DecodeTarget::Image {
-            maximum_retained_bytes,
-        } => maximum_retained_bytes,
-        DecodeTarget::Preview => None,
-    };
+    let maximum_retained_bytes = target.maximum_retained_bytes();
     let raw = match format {
         ImageFormat::Jxl | ImageFormat::OpenExr => {
             unreachable!("JXL and OpenEXR are handled before generic raw decoding")
         }
-        ImageFormat::Jpeg => jpeg::decode(bytes, limits, maximum_retained_bytes)?,
+        ImageFormat::Jpeg => jpeg::decode(bytes, limits, target)?,
         ImageFormat::Png => png::decode(bytes, limits, target)?,
         ImageFormat::WebP => webp::decode(bytes, limits, target)?,
         ImageFormat::Tiff => tiff::decode(bytes, limits, maximum_retained_bytes)?,

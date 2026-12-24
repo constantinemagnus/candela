@@ -55,7 +55,7 @@ pub use decoders::{
     MIN_FRAME_DELAY, SUPPORTED_EXTENSIONS, SvgSource, SvgViewportRenderError, can_image_animate,
     clamp_apng_delay, clamp_gif_delay_cs, clamp_jxl_delay_ms, clamp_webp_delay_ms, decode_file,
     decode_file_preview, decode_file_with_rendition, decode_memory, decode_memory_with_rendition,
-    is_supported_image_file,
+    fit_dimensions, is_supported_image_file,
 };
 
 pub const TILE_SIZE: u32 = 512;

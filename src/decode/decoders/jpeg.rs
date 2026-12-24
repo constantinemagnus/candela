@@ -7,16 +7,17 @@ use quick_xml::escape::unescape;
 use quick_xml::events::{BytesStart, Event as XmlEvent};
 use zune_core::bytestream::ZCursor;
 use zune_core::colorspace::ColorSpace;
-use zune_core::options::DecoderOptions;
+use zune_core::options::{DecoderOptions, JpegScale};
 use zune_jpeg::JpegDecoder;
 
+use super::fit_dimensions;
 use super::gain_map::{
     AlternateColor, GainMapCandidate, GainMapMetadata, GainMapPixels, local_name, parse_hdrgm_xmp,
     parse_iso21496_metadata,
 };
 use super::pipeline::{
-    AlphaMode, ColorSpec, PixelData, RawImage, allocate_vec, extract_exif_orientation,
-    strip_exif_prefix, validate_image_memory,
+    AlphaMode, ColorSpec, DecodeTarget, PixelData, RawImage, allocate_vec,
+    extract_exif_orientation, strip_exif_prefix, validate_image_memory,
 };
 use crate::color::SourceIntensityTarget;
 use crate::decode::{DecodeError, DecodeLimits, GainMapSkipReason};
@@ -24,12 +25,17 @@ use crate::metadata::{parse_exif, parse_xmp};
 use crate::units::{u64_from_usize, usize_from_u32};
 
 const MAX_MPF_SECONDARY_ENTRIES: usize = 32;
+/// Pixels that a preview keeps per thumbnail pixel in each direction. The codec
+/// averages encoded values, while the thumbnail averages light in boxes of
+/// whole pixels, so fine detail comes out darker and less even the smaller the
+/// preview is. With 2, small text looked visibly uneven.
+const PREVIEW_OVERSAMPLING: u32 = 4;
 
 #[expect(clippy::too_many_lines)] // Top-level orchestration of primary decode, metadata, and MPF gain map.
 pub(super) fn decode(
     bytes: &[u8],
     limits: DecodeLimits,
-    maximum_retained_bytes: Option<u64>,
+    target: DecodeTarget,
 ) -> Result<RawImage<'_>, DecodeError> {
     let base_options = DecoderOptions::default()
         .set_max_width(1 << 24)
@@ -44,8 +50,8 @@ pub(super) fn decode(
             "JPEG header did not yield image dimensions",
         )))
     })?;
-    let width = u32::from(info.width);
-    let height = u32::from(info.height);
+    let mut width = u32::from(info.width);
+    let mut height = u32::from(info.height);
     let primary_mpf = info.multi_picture_information.clone();
     let primary_mpf_offset = info.multi_picture_information_offset;
     let primary_gain_map_app2 = info.gain_map_info.first().map(|gm| gm.data.clone());
@@ -67,8 +73,6 @@ pub(super) fn decode(
         _ => (ColorSpace::RGB, 3, false, icc.is_some()),
     };
 
-    decoder.set_options(base_options.jpeg_set_out_colorspace(out_cs));
-
     let exif_raw = decoder.exif().cloned();
     let orientation = exif_raw
         .as_deref()
@@ -84,14 +88,30 @@ pub(super) fn decode(
         .checked_mul(usize_from_u32(height))
         .and_then(|pixels| pixels.checked_mul(channels))
         .ok_or(DecodeError::SizeOverflow)?;
+    // A preview is charged like the whole image, even if fewer pixels are made:
+    // progressive files still hold the coefficients of every pixel.
     validate_image_memory(
         out_w,
         out_h,
         AlphaMode::Opaque.stored_channels(),
         u64_from_usize(decode_samples),
         limits,
-        maximum_retained_bytes,
+        target.maximum_retained_bytes(),
     )?;
+
+    let mut options = base_options.jpeg_set_out_colorspace(out_cs);
+    if let DecodeTarget::Preview { bounds } = target {
+        let thumbnail = fit_dimensions(out_w, out_h, bounds);
+        // Turning the size a second time undoes the turn.
+        let thumbnail = orientation.oriented_dimensions(thumbnail.0, thumbnail.1);
+        if let Some((scale, size)) = preview_scale(&decoder, thumbnail) {
+            options = options.jpeg_set_scale(scale);
+            (width, height) = size;
+        }
+    }
+    decoder.set_options(options);
+    // At most the size that was checked above.
+    let decode_samples = usize_from_u32(width) * usize_from_u32(height) * channels;
 
     let mut samples = allocate_vec::<u8>(decode_samples, false)?;
     decoder
@@ -149,6 +169,24 @@ pub(super) fn decode(
         clamp_to_nominal_range: true,
         gain_map,
     })
+}
+
+/// The smallest scale that keeps [`PREVIEW_OVERSAMPLING`], and the size it
+/// decodes to. `None` if only the full size does.
+fn preview_scale(
+    decoder: &JpegDecoder<ZCursor<&[u8]>>,
+    (thumbnail_w, thumbnail_h): (u32, u32),
+) -> Option<(JpegScale, (u32, u32))> {
+    [JpegScale::Eighth, JpegScale::Quarter, JpegScale::Half]
+        .into_iter()
+        .find_map(|scale| {
+            // Lossless files cannot be scaled.
+            let (width, height) = decoder.scaled_dimensions(scale)?;
+            let size = (u32::try_from(width).ok()?, u32::try_from(height).ok()?);
+            (size.0 >= thumbnail_w.saturating_mul(PREVIEW_OVERSAMPLING)
+                && size.1 >= thumbnail_h.saturating_mul(PREVIEW_OVERSAMPLING))
+            .then_some((scale, size))
+        })
 }
 
 fn extract_jpeg_gain_map<'a>(

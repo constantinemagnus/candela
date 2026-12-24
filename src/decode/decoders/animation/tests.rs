@@ -3149,7 +3149,7 @@ fn avis_previews_leave_room_for_film_grain() {
             tracks.push(alpha);
         }
         let bytes = build_avis(&tracks, &[]);
-        let target = DecodeTarget::Preview;
+        let target = DecodeTarget::Preview { bounds: (80, 56) };
         let result = decode_raw(ImageFormat::Avif, bytes.into(), limits, target, |raw| {
             finalize_preview(raw, limits)
         });

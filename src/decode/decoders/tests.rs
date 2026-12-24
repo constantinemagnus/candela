@@ -129,8 +129,14 @@ fn zlib_stored(data: &[u8]) -> Vec<u8> {
     out
 }
 
-fn write_jpeg_headers(out: &mut Vec<u8>, width: u16, height: u16, app_segments: &[(u8, Vec<u8>)]) {
-    // SOI + Adobe APP14 (transform = 0 -> RGB so components decode without YCbCr rounding).
+fn write_jpeg_headers(
+    out: &mut Vec<u8>,
+    components: u8,
+    (width, height): (u16, u16),
+    app_segments: &[(u8, Vec<u8>)],
+) {
+    // SOI + Adobe APP14 (transform = 0 -> RGB or CMYK so components decode without
+    // YCbCr rounding).
     out.extend_from_slice(&[0xFF, 0xD8, 0xFF, 0xEE, 0x00, 0x0E]);
     out.extend_from_slice(b"Adobe");
     out.extend_from_slice(&[0x00, 0x64, 0x00, 0x00, 0x00, 0x00, 0x00]);
@@ -140,13 +146,14 @@ fn write_jpeg_headers(out: &mut Vec<u8>, width: u16, height: u16, app_segments: 
         out.extend_from_slice(&len.to_be_bytes());
         out.extend_from_slice(payload);
     }
-    // DQT (table 0, all ones) + SOF0 (8-bit, 3 components, 1x1 sampling).
+    // DQT (table 0, all ones) + SOF0 (8-bit, 1x1 sampling).
     out.extend_from_slice(&[0xFF, 0xDB, 0x00, 0x43, 0x00]);
     out.extend_from_slice(&[1_u8; 64]);
-    out.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x11, 0x08]);
+    out.extend_from_slice(&[0xFF, 0xC0, 0x00, 8 + 3 * components, 0x08]);
     out.extend_from_slice(&height.to_be_bytes());
     out.extend_from_slice(&width.to_be_bytes());
-    out.extend_from_slice(&[3, 1, 0x11, 0x00, 2, 0x11, 0x00, 3, 0x11, 0x00]);
+    out.push(components);
+    out.extend((1..=components).flat_map(|id| [id, 0x11, 0x00]));
     // DHT DC table 0 (Annex K luminance DC) + AC table 0 (EOB-only).
     let dc_bits: [u8; 16] = [0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0];
     let dc_vals: [u8; 12] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
@@ -158,26 +165,28 @@ fn write_jpeg_headers(out: &mut Vec<u8>, width: u16, height: u16, app_segments: 
     out.extend_from_slice(&[0xFF, 0xC4, 0x00, 0x14, 0x10]);
     out.extend_from_slice(&ac_bits);
     out.push(0x00);
-    // SOS: 3 components using DC 0 / AC 0.
-    out.extend_from_slice(&[
-        0xFF, 0xDA, 0x00, 0x0C, 0x03, 0x01, 0x00, 0x02, 0x00, 0x03, 0x00, 0x00, 0x3F, 0x00,
-    ]);
+    // SOS: all components using DC 0 / AC 0.
+    out.extend_from_slice(&[0xFF, 0xDA, 0x00, 6 + 2 * components, components]);
+    out.extend((1..=components).flat_map(|id| [id, 0x00]));
+    out.extend_from_slice(&[0x00, 0x3F, 0x00]);
 }
 
-/// Builds a valid baseline 4:4:4 RGB JPEG composed of `blocks_x` x `blocks_y`
-/// solid-color 8x8 MCUs and optional APP segments.
-fn encode_solid_blocks_jpeg(
+/// Builds a valid baseline 4:4:4 RGB or CMYK JPEG composed of `blocks_x` x
+/// `blocks_y` solid-color 8x8 MCUs and optional APP segments.
+fn encode_solid_blocks_jpeg<const COMPONENTS: usize>(
     blocks_x: u16,
     blocks_y: u16,
-    block_rgb: &[[u8; 3]],
+    block_colors: &[[u8; COMPONENTS]],
     app_segments: &[(u8, Vec<u8>)],
 ) -> Vec<u8> {
     assert_eq!(
-        block_rgb.len(),
+        block_colors.len(),
         usize::from(blocks_x) * usize::from(blocks_y)
     );
     let mut out = Vec::new();
-    write_jpeg_headers(&mut out, blocks_x * 8, blocks_y * 8, app_segments);
+    let components = u8::try_from(COMPONENTS).expect("component count fits u8");
+    let size = (blocks_x * 8, blocks_y * 8);
+    write_jpeg_headers(&mut out, components, size, app_segments);
 
     let dc_codes: [(u16, u8); 12] = [
         (0b00, 2),
@@ -208,9 +217,9 @@ fn encode_solid_blocks_jpeg(
                 }
             }
         };
-    let mut prev_dc = [0_i32; 3];
-    for rgb in block_rgb {
-        for (c, &sample) in rgb.iter().enumerate() {
+    let mut prev_dc = [0_i32; COMPONENTS];
+    for color in block_colors {
+        for (c, &sample) in color.iter().enumerate() {
             let dc = (i32::from(sample) - 128) * 8;
             let diff = dc - prev_dc[c];
             prev_dc[c] = dc;
@@ -6094,9 +6103,19 @@ fn previews_of_jxl_files_match_their_sdr_image() {
     }
 }
 
+const PREVIEW: DecodeTarget = DecodeTarget::Preview { bounds: (80, 56) };
+
 fn decode_preview(bytes: &[u8], limits: DecodeLimits) -> Result<DecodedPreview, DecodeError> {
+    decode_preview_target(bytes, limits, PREVIEW)
+}
+
+fn decode_preview_target(
+    bytes: &[u8],
+    limits: DecodeLimits,
+    target: DecodeTarget,
+) -> Result<DecodedPreview, DecodeError> {
     let format = detect_format(bytes, None).expect("known format");
-    decode_raw(format, bytes.into(), limits, DecodeTarget::Preview, |raw| {
+    decode_raw(format, bytes.into(), limits, target, |raw| {
         finalize_preview(raw, limits)
     })
 }
@@ -6310,9 +6329,8 @@ fn a_50_megapixel_avif_fits_the_thumbnail_limit_only_as_a_preview() {
 #[test]
 fn previews_charge_codec_buffers() {
     let limits = DecodeLimits::from_memory_ceiling_mib(THUMBNAIL_CEILING_MIB);
-    let validate = |decoded, codec| {
-        DecodeTarget::Preview.validate_memory(8_688, 5_792, 3, decoded, codec, limits)
-    };
+    let validate =
+        |decoded, codec| PREVIEW.validate_memory(8_688, 5_792, 3, decoded, codec, limits);
     let half = crate::units::u64_from_usize(limits.memory_ceiling_bytes) / 2;
     validate(half, 0).expect("the conversion fits beside the pixels");
     validate(half, half).expect("the conversion starts after the codec is done");
@@ -6354,8 +6372,8 @@ fn previews_charge_codec_buffers() {
                 target,
             )
         };
-        preflight(4, DecodeTarget::Preview).expect("8-bit planes, held twice");
-        assert!(preflight(8, DecodeTarget::Preview).is_err());
+        preflight(4, PREVIEW).expect("8-bit planes, held twice");
+        assert!(preflight(8, PREVIEW).is_err());
     }
 }
 
@@ -6437,4 +6455,177 @@ fn avif_previews_leave_room_for_film_grain() {
     };
     whole(still(box_av1c(1, AV1C_10_BIT), None));
     whole(still(mp4_box(*b"av1C", &[0x81]), None));
+}
+
+const JPEG_BLOCKS: (u16, u16) = (40, 24);
+/// Shrinks [`JPEG_BLOCKS`] to 15x9 pixels, or 5x9 when turned.
+const JPEG_PREVIEW: DecodeTarget = DecodeTarget::Preview { bounds: (16, 9) };
+
+/// Neighboring blocks differ in every component.
+fn jpeg_block_colors<const COMPONENTS: usize>(seed: usize) -> Vec<[u8; COMPONENTS]> {
+    let count = usize::from(JPEG_BLOCKS.0) * usize::from(JPEG_BLOCKS.1);
+    (0..count)
+        .map(|block| {
+            std::array::from_fn(|component| {
+                u8::try_from((block * 37 + component * 91 + seed) % 256).expect("byte")
+            })
+        })
+        .collect()
+}
+
+fn exif_orientation_app1(orientation: u16) -> (u8, Vec<u8>) {
+    let mut payload = b"Exif\0\0".to_vec();
+    payload.extend(build_exif_tiff(orientation, "Test"));
+    (0xE1, payload)
+}
+
+fn colored_jpeg(app_segments: &[(u8, Vec<u8>)]) -> Vec<u8> {
+    let colors = jpeg_block_colors::<3>(0);
+    encode_solid_blocks_jpeg(JPEG_BLOCKS.0, JPEG_BLOCKS.1, &colors, app_segments)
+}
+
+/// Declares another size, whose blocks may then be cut off or missing.
+fn set_jpeg_size(jpeg: &mut [u8], width: u16, height: u16) {
+    let frame = jpeg
+        .windows(2)
+        .position(|marker| marker == [0xFF, 0xC0])
+        .expect("SOF0");
+    jpeg[frame + 5..frame + 7].copy_from_slice(&height.to_be_bytes());
+    jpeg[frame + 7..frame + 9].copy_from_slice(&width.to_be_bytes());
+}
+
+/// Every pixel of `preview` must be the one in the middle of the `scale` pixels
+/// it stands for, which all lie in one solid block.
+fn assert_scaled_preview(jpeg: &[u8], scale: u32, name: &str) {
+    let full = decode_memory_with_rendition(jpeg, limits(), Rendition::Sdr).expect(name);
+    let preview = decode_preview_target(jpeg, limits(), JPEG_PREVIEW).expect(name);
+    assert_eq!(
+        (preview.width, preview.height),
+        (full.width.div_ceil(scale), full.height.div_ceil(scale)),
+        "{name}"
+    );
+    assert_eq!(preview.source_peak, full.source_peak, "{name}");
+    for (index, pixel) in (0..).zip(&preview.pixels) {
+        let (x, y) = (index % preview.width, index / preview.width);
+        let expected = coarse_pixel(
+            &full,
+            (x * scale + scale / 2).min(full.width - 1),
+            (y * scale + scale / 2).min(full.height - 1),
+        );
+        for (actual, expected) in pixel.iter().zip(expected) {
+            assert_near(*actual, expected, 0.02, &format!("{name} at {x}, {y}"));
+        }
+    }
+}
+
+#[test]
+fn jpeg_previews_are_decoded_at_a_reduced_size() {
+    for orientation in 1..=8 {
+        let jpeg = colored_jpeg(&[exif_orientation_app1(orientation)]);
+        // The bounds are wide, so a turned image has a smaller thumbnail.
+        let scale = if orientation < 5 { 4 } else { 8 };
+        assert_scaled_preview(&jpeg, scale, &format!("orientation {orientation}"));
+    }
+    let mut icc = b"ICC_PROFILE\0\x01\x01".to_vec();
+    icc.extend(ColorProfile::new_display_p3().encode().expect("P3 ICC"));
+    assert_scaled_preview(&colored_jpeg(&[(0xE2, icc)]), 4, "ICC");
+    let iso_meta = encode_iso21496_v0(
+        true,
+        (0, 1),
+        (2, 1),
+        &[TestIsoChannel {
+            gain_min: (0, 1),
+            gain_max: (2, 1),
+            gamma: (1, 1),
+            base_offset: (0, 1),
+            alt_offset: (0, 1),
+        }],
+    );
+    let ultra_hdr = build_ultrahdr_iso_jpeg(
+        JPEG_BLOCKS.0,
+        JPEG_BLOCKS.1,
+        &jpeg_block_colors(0),
+        &jpeg_block_colors(5),
+        &iso_meta,
+        &[],
+    );
+    assert_scaled_preview(&ultra_hdr, 4, "SDR base of a gain map file");
+    for (width, height) in [(319, 191), (314, 185)] {
+        let mut jpeg = colored_jpeg(&[]);
+        set_jpeg_size(&mut jpeg, width, height);
+        assert_scaled_preview(&jpeg, 4, "cut blocks");
+    }
+}
+
+#[test]
+fn jpeg_previews_with_too_few_pixels_keep_the_full_size() {
+    for (width, height) in [(1, 1), (1, 192), (320, 1), (7, 9), (17, 9), (320, 3)] {
+        let mut jpeg = colored_jpeg(&[]);
+        set_jpeg_size(&mut jpeg, width, height);
+        let name = format!("{width}x{height}");
+        let full = decode_memory(&jpeg, limits()).expect(&name);
+        let preview = decode_preview_target(&jpeg, limits(), JPEG_PREVIEW).expect(&name);
+        assert_same_preview(&preview, &full, &name);
+    }
+}
+
+#[test]
+fn damaged_jpeg_previews_fail_only_where_the_image_does() {
+    let jpeg = colored_jpeg(&[exif_orientation_app1(6)]);
+    for length in (3..jpeg.len()).step_by(97) {
+        let full = decode_memory(&jpeg[..length], limits());
+        let preview = decode_preview_target(&jpeg[..length], limits(), JPEG_PREVIEW);
+        assert_eq!(preview.is_ok(), full.is_ok(), "{length} bytes");
+    }
+    // The coefficients of a progressive file take full-size memory, so the
+    // reduced size does not admit larger files.
+    let mut jpeg = colored_jpeg(&[]);
+    set_jpeg_size(&mut jpeg, 12_000, 8_000);
+    let limits = DecodeLimits::from_memory_ceiling_mib(THUMBNAIL_CEILING_MIB);
+    let result = decode_preview_target(&jpeg, limits, JPEG_PREVIEW);
+    assert!(matches!(result, Err(DecodeError::OutputMemoryLimit { .. })));
+}
+
+#[test]
+fn cmyk_jpeg_previews_invert_the_same_channels() {
+    use super::pipeline::PixelData;
+
+    // Only the header is read before the color conversion.
+    let mut profile = ColorProfile::new_display_p3().encode().expect("ICC");
+    profile[16..20].copy_from_slice(b"CMYK");
+    let mut icc = b"ICC_PROFILE\0\x01\x01".to_vec();
+    icc.extend(profile);
+    let colors = jpeg_block_colors::<4>(0);
+    let cmyk = encode_solid_blocks_jpeg(JPEG_BLOCKS.0, JPEG_BLOCKS.1, &colors, &[(0xE2, icc)]);
+    let mut ycck = cmyk.clone();
+    let adobe_transform = ycck
+        .windows(5)
+        .position(|bytes| bytes == b"Adobe")
+        .expect("APP14")
+        + 11;
+    ycck[adobe_transform] = 2;
+    for (name, jpeg) in [("CMYK", cmyk), ("YCCK", ycck)] {
+        let decode = |target| {
+            let raw = super::jpeg::decode(&jpeg, limits(), target).expect(name);
+            assert!(raw.is_cmyk, "{name}");
+            let PixelData::U8 { samples, .. } = raw.pixels else {
+                panic!("{name} has 8-bit samples");
+            };
+            (raw.width as usize, samples)
+        };
+        let whole = DecodeTarget::Image {
+            maximum_retained_bytes: None,
+        };
+        let (full_width, full) = decode(whole);
+        let (width, reduced) = decode(JPEG_PREVIEW);
+        assert_eq!((full_width, width), (320, 80), "{name}");
+        for (index, pixel) in reduced.as_chunks::<4>().0.iter().enumerate() {
+            let (x, y) = (index % width * 4 + 2, index / width * 4 + 2);
+            let expected = &full.as_chunks::<4>().0[y * full_width + x];
+            assert!(
+                pixel.iter().zip(expected).all(|(a, b)| a.abs_diff(*b) <= 1),
+                "{name} at {x}, {y}: {pixel:?} instead of {expected:?}"
+            );
+        }
+    }
 }

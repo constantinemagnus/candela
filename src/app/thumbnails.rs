@@ -16,7 +16,7 @@ use xl_view::color::{
     srgb_oetf,
 };
 use xl_view::decode::{
-    DecodeError, DecodeLimits, DecodedImage, DecodedPreview, decode_file_preview,
+    DecodeError, DecodeLimits, DecodedImage, DecodedPreview, decode_file_preview, fit_dimensions,
 };
 
 use super::files::ImageFile;
@@ -394,15 +394,6 @@ fn shrink(
     }
 }
 
-#[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // At most the source size.
-fn fit_dimensions(src_w: u32, src_h: u32, (max_w, max_h): (u32, u32)) -> (u32, u32) {
-    let scale = (f64::from(max_w) / f64::from(src_w))
-        .min(f64::from(max_h) / f64::from(src_h))
-        .min(1.0);
-    let fit = |length: u32| (f64::from(length) * scale).round().max(1.0) as u32;
-    (fit(src_w), fit(src_h))
-}
-
 #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // Clamped to 0..=255.
 fn to_u8(value: f64) -> u8 {
     (value.clamp(0.0, 1.0) * 255.0).round() as u8
@@ -620,6 +611,43 @@ mod tests {
         let decode = |rendition| decode_file_with_rendition(&path, limits(), rendition).unwrap();
         assert!(!decode(Rendition::Sdr).hdr_source);
         assert!(decode(Rendition::Hdr).hdr_source);
+    }
+
+    /// The largest and the mean difference between the channels of the thumbnails
+    /// made from the file and from the whole image, in codes of 255.
+    fn preview_error(path: &Path, bounds: (u32, u32)) -> (u8, f64) {
+        let full = decode_file_with_rendition(path, limits(), Rendition::Sdr).unwrap();
+        let expected = thumbnail_from_decoded(&full, bounds);
+        let preview = decode_file_preview(path, limits(), bounds).unwrap();
+        let (full_width, _) = full.store.coarse_dimensions();
+        assert!(preview.width < full_width, "the preview is reduced");
+        let actual = thumbnail_from_preview(&preview, bounds);
+        assert_eq!(
+            (actual.width, actual.height),
+            (expected.width, expected.height)
+        );
+        let differences: Vec<u8> = actual
+            .rgba
+            .iter()
+            .zip(&expected.rgba)
+            .map(|(actual, expected)| actual.abs_diff(*expected))
+            .collect();
+        let sum: u32 = differences.iter().map(|&value| u32::from(value)).sum();
+        let count = u32::try_from(differences.len()).unwrap();
+        (
+            differences.into_iter().max().unwrap(),
+            f64::from(sum) / f64::from(count),
+        )
+    }
+
+    /// The codec averages encoded values and the thumbnail averages light.
+    /// They differ the most for black and white lines of one pixel, 128 against
+    /// 188, and the fixture's lines get almost that thin.
+    #[test]
+    fn a_jpeg_thumbnail_from_a_reduced_decode_stays_close() {
+        let (largest, mean) = preview_error(&fixture_path("zone-plate.jpg"), (20, 14));
+        assert!(largest <= 50, "largest difference {largest}");
+        assert!(mean <= 13.0, "mean difference {mean}");
     }
 
     #[test]
