@@ -1322,12 +1322,6 @@ fn wait_for_stream_slot(
     }
 }
 
-enum SeekOutcome {
-    Canceled,
-    Delivered(u32),
-    SupersededOrEof,
-}
-
 fn stream_animation_loop(
     shared: &Shared,
     generation: u64,
@@ -1338,7 +1332,8 @@ fn stream_animation_loop(
     notify_ready: &ReadyCallback,
 ) {
     let mut completed_plays: u32 = 0;
-    let mut frames_in_pass: u32 = 0;
+    // The frame `stream` decodes next, or `None` if it must be rewound first.
+    let mut position = Some(0_u32);
 
     loop {
         let work_seq = match wait_for_stream_slot(shared, generation, ring_cap, frame_bytes) {
@@ -1347,17 +1342,16 @@ fn stream_animation_loop(
                 if req.reset_loop_counter {
                     completed_plays = 0;
                 }
-                match perform_cancellable_seek(
+                if !perform_cancellable_seek(
                     shared,
                     generation,
                     req.seq,
                     stream,
+                    &mut position,
                     req.target_frame,
                     notify_ready,
                 ) {
-                    SeekOutcome::Canceled => return,
-                    SeekOutcome::Delivered(index) => frames_in_pass = index.saturating_add(1),
-                    SeekOutcome::SupersededOrEof => frames_in_pass = 0,
+                    return;
                 }
                 continue;
             }
@@ -1366,7 +1360,7 @@ fn stream_animation_loop(
 
         match stream.next_frame() {
             Ok(Some(frame)) => {
-                frames_in_pass = frames_in_pass.saturating_add(1);
+                position = position.map(|index| index.saturating_add(1));
                 if !publish_decoded_frame(
                     shared,
                     generation,
@@ -1380,6 +1374,7 @@ fn stream_animation_loop(
             }
             Ok(None) => {
                 let discovered = stream.discovered_frame_count();
+                let frames_in_pass = position.take().unwrap_or(0);
                 if frames_in_pass == 0 || discovered.is_some_and(|count| count <= 1) {
                     end_stream(
                         shared,
@@ -1397,37 +1392,33 @@ fn stream_animation_loop(
                     LoopPolicy::TotalPlays(max_plays) => completed_plays < max_plays.max(1),
                 };
                 if should_loop {
-                    frames_in_pass = 0;
-                    if let Err(error) = stream.rewind() {
-                        tracing::warn!(%error, "failed to rewind animation stream");
-                        end_stream(
-                            shared,
-                            generation,
-                            work_seq,
-                            StreamEnd::Eof,
-                            discovered,
-                            notify_ready,
-                        );
-                    } else {
-                        let (mutex, _) = shared;
-                        let mut state = lock_unpoisoned(mutex);
-                        if !state.shutdown && state.generation == generation {
-                            state.note_frame_count(discovered);
+                    match stream.rewind() {
+                        Ok(()) => {
+                            position = Some(0);
+                            let (mutex, _) = shared;
+                            let mut state = lock_unpoisoned(mutex);
+                            if !state.shutdown && state.generation == generation {
+                                state.note_frame_count(discovered);
+                            }
+                            continue;
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, "failed to rewind animation stream");
                         }
                     }
-                } else {
-                    end_stream(
-                        shared,
-                        generation,
-                        work_seq,
-                        StreamEnd::Eof,
-                        discovered,
-                        notify_ready,
-                    );
                 }
+                end_stream(
+                    shared,
+                    generation,
+                    work_seq,
+                    StreamEnd::Eof,
+                    discovered,
+                    notify_ready,
+                );
             }
             Err(error) => {
                 tracing::warn!(%error, "animation frame decode failed; pausing animation");
+                position = None;
                 end_stream(
                     shared,
                     generation,
@@ -1500,46 +1491,52 @@ fn publish_decoded_frame(
     !single_frame
 }
 
-/// Rewinds `stream` and advances to `target_frame`, checking for cancellation or
-/// a superseding seek sequence between every frame so large animations never
-/// block navigation or rapid stepping.
+/// Advances `stream` to `target_frame`, rewinding it only if it is already past
+/// that frame, and checks for cancellation or a superseding seek sequence
+/// between every frame so large animations never block navigation or rapid
+/// stepping. Returns `false` when the generation was canceled.
 fn perform_cancellable_seek(
     shared: &Shared,
     generation: u64,
     req_seq: u64,
     stream: &mut WorkerStream,
+    position: &mut Option<u32>,
     target_frame: u32,
     notify_ready: &ReadyCallback,
-) -> SeekOutcome {
-    if let Err(error) = stream.rewind() {
-        tracing::warn!(%error, "failed to rewind animation for seek");
-    } else {
-        let mut current = 0_u32;
-        loop {
+) -> bool {
+    let start = match position.take() {
+        Some(index) if index <= target_frame => Ok(index),
+        _ => stream.rewind().map(|()| 0),
+    };
+    match start {
+        Ok(mut current) => loop {
             {
                 let (mutex, _) = shared;
                 let state = lock_unpoisoned(mutex);
                 if state.shutdown || state.generation != generation {
-                    return SeekOutcome::Canceled;
+                    return false;
                 }
                 if state.seek_seq != req_seq || state.seek_request.is_some() {
-                    return SeekOutcome::SupersededOrEof;
+                    // The newer seek continues from here if it can.
+                    *position = Some(current);
+                    return true;
                 }
             }
             match stream.next_frame() {
                 Ok(Some(frame)) => {
-                    if current == target_frame {
+                    let index = current;
+                    current = current.saturating_add(1);
+                    if index == target_frame {
+                        *position = Some(current);
                         return deliver_seek_frame(
                             shared,
                             generation,
                             req_seq,
                             frame,
-                            current,
                             stream.discovered_frame_count(),
                             notify_ready,
                         );
                     }
-                    current = current.saturating_add(1);
                 }
                 Ok(None) => break,
                 Err(error) => {
@@ -1547,7 +1544,8 @@ fn perform_cancellable_seek(
                     break;
                 }
             }
-        }
+        },
+        Err(error) => tracing::warn!(%error, "failed to rewind animation for seek"),
     }
     end_stream(
         shared,
@@ -1557,18 +1555,18 @@ fn perform_cancellable_seek(
         stream.discovered_frame_count(),
         notify_ready,
     );
-    SeekOutcome::SupersededOrEof
+    true
 }
 
+/// Returns `false` when the generation was canceled.
 fn deliver_seek_frame(
     shared: &Shared,
     generation: u64,
     req_seq: u64,
     frame: AnimationFrame,
-    frame_index: u32,
     discovered: Option<u32>,
     notify_ready: &ReadyCallback,
-) -> SeekOutcome {
+) -> bool {
     let frame = Arc::new(frame);
     let bytes = frame.memory_bytes();
     if bytes > RING_MAX_BYTES {
@@ -1585,14 +1583,14 @@ fn deliver_seek_frame(
             discovered,
             notify_ready,
         );
-        return SeekOutcome::SupersededOrEof;
+        return true;
     }
     let (mutex, wake) = shared;
     let delivered = {
         let mut state = lock_unpoisoned(mutex);
         loop {
             if state.shutdown || state.generation != generation {
-                return SeekOutcome::Canceled;
+                return false;
             }
             if state.seek_seq != req_seq || state.seek_request.is_some() {
                 break false;
@@ -1612,10 +1610,8 @@ fn deliver_seek_frame(
     };
     if delivered {
         notify_ready(generation);
-        SeekOutcome::Delivered(frame_index)
-    } else {
-        SeekOutcome::SupersededOrEof
     }
+    true
 }
 
 /// Marks the end of the stream and wakes the UI thread, unless the work was
@@ -2419,6 +2415,136 @@ mod tests {
         });
         assert_eq!(delivered.upload_frame.as_ref().unwrap().index, 7);
         assert_eq!(controller.current_frame().unwrap().index, 7);
+    }
+
+    /// A paused 8-frame animation showing frame 7 without history. The worker
+    /// reports every index it decodes, and waits for a `()` after reporting
+    /// `gated`, once `armed` is set.
+    struct GatedSeek {
+        controller: AnimationController,
+        rx: mpsc::Receiver<u64>,
+        decoded: mpsc::Receiver<usize>,
+        release: mpsc::Sender<()>,
+        armed: Arc<std::sync::atomic::AtomicBool>,
+        now: Instant,
+    }
+
+    impl GatedSeek {
+        fn new(gated: usize, frame_bytes: usize) -> Self {
+            let (tx, rx) = mpsc::channel();
+            let limits = DecodeLimits::from_memory_ceiling_mib(64);
+            let mut controller = AnimationController::spawn(limits, move |generation| {
+                let _ = tx.send(generation);
+            })
+            .unwrap();
+            let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let armed_worker = Arc::clone(&armed);
+            let (decoded_tx, decoded) = mpsc::channel();
+            let (release, release_rx) = mpsc::channel();
+            controller.start_for_custom(move || {
+                let frames = (0..8_u32)
+                    .map(|index| AnimationFrame {
+                        index,
+                        width: 2,
+                        height: 2,
+                        delay: Duration::from_millis(20),
+                        source_peak_nits: 203.0,
+                        pixels: vec![u8::try_from(index).unwrap(); frame_bytes],
+                    })
+                    .collect();
+                let mut stream = TestCustomStream::new(frames);
+                stream.on_next_frame = Some(Box::new(move |index| {
+                    let _ = decoded_tx.send(index);
+                    if index == gated
+                        && armed_worker.swap(false, std::sync::atomic::Ordering::SeqCst)
+                    {
+                        let _ = release_rx.recv();
+                    }
+                }));
+                Some((
+                    AnimationInfo {
+                        source_width: 2,
+                        source_height: 2,
+                        frame_count: Some(8),
+                        loop_policy: LoopPolicy::TotalPlays(1),
+                        first_frame_differs_from_static: false,
+                    },
+                    stream,
+                ))
+            });
+            let now = Instant::now();
+            let _ = wait_for_probe_and_confirm(&mut controller, &rx, now);
+            wait_until_condition(&mut controller, &rx, now, |ctrl, _| {
+                ctrl.current_frame().is_some_and(|frame| frame.index == 0)
+            });
+            for expected in 1..=7_u32 {
+                let _ = controller.step_forward();
+                wait_until_condition(&mut controller, &rx, now, |ctrl, _| {
+                    ctrl.current_frame()
+                        .is_some_and(|frame| frame.index == expected)
+                });
+            }
+            controller.history.clear();
+            controller.sync_local_retained_bytes();
+            Self {
+                controller,
+                rx,
+                decoded,
+                release,
+                armed,
+                now,
+            }
+        }
+
+        /// Arms the gate, steps backward and waits until the worker is held.
+        fn step_backward_to_gate(&mut self, gated: usize) {
+            // The worker decodes nothing on its own after the end of the stream.
+            while self.decoded.recv_timeout(Duration::from_secs(3)).unwrap() < 8 {}
+            self.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+            assert!(self.controller.step_backward().upload_frame.is_none());
+            while self.decoded.recv_timeout(Duration::from_secs(3)).unwrap() != gated {}
+        }
+
+        fn wait_for_upload(&mut self) -> UploadFrameLease {
+            wait_until_condition(&mut self.controller, &self.rx, self.now, |_, tick| {
+                tick.upload_frame.is_some()
+            })
+            .upload_frame
+            .unwrap()
+        }
+
+        fn release(&self) {
+            self.release.send(()).unwrap();
+        }
+    }
+
+    #[test]
+    fn newer_seek_continues_from_the_position_of_the_one_it_supersedes() {
+        // Held while decoding frame 2 on the way to frame 6.
+        let mut seek = GatedSeek::new(2, 32);
+        seek.step_backward_to_gate(2);
+        let _ = seek.controller.step_backward();
+        let _ = seek.controller.step_backward();
+        seek.release();
+        let lease = seek.wait_for_upload();
+        assert_eq!((lease.index, lease.pixels[0]), (4, 4));
+        let decoded: Vec<usize> = seek.decoded.try_iter().take(2).collect();
+        assert_eq!(decoded, [3, 4], "the stream must not be rewound again");
+    }
+
+    #[test]
+    fn newer_seek_rewinds_a_stream_that_is_already_past_its_target() {
+        // Held while decoding frame 5 on the way to frame 6.
+        let mut seek = GatedSeek::new(5, 32);
+        seek.step_backward_to_gate(5);
+        let _ = seek.controller.step_backward();
+        let _ = seek.controller.step_backward();
+        let _ = seek.controller.step_backward();
+        seek.release();
+        let lease = seek.wait_for_upload();
+        assert_eq!((lease.index, lease.pixels[0]), (3, 3));
+        let decoded: Vec<usize> = seek.decoded.try_iter().take(4).collect();
+        assert_eq!(decoded, [0, 1, 2, 3]);
     }
 
     #[test]
