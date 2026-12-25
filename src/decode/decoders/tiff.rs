@@ -7,12 +7,14 @@ use std::io::Cursor;
 use std::num::NonZeroUsize;
 
 use moxcms::{ColorProfile, DataColorSpace};
-use tiff::decoder::{BufferLayoutPreference, Decoder, DecodingResult, Limits};
-use tiff::tags::{SampleFormat, Tag, Type};
+use rayon::prelude::*;
+use tiff::decoder::{BufferLayoutPreference, ChunkType, Decoder, DecodingResult, Limits};
+use tiff::tags::{CompressionMethod, SampleFormat, Tag, Type};
 use tiff::{ColorType, TiffError};
 
 use super::pipeline::{
-    AlphaMode, ColorSpec, Orientation, PixelData, RawImage, allocate_vec, validate_image_memory,
+    AlphaMode, ColorSpec, Orientation, PixelData, RawImage, SERIAL_CLEAR_BYTES, allocate_vec,
+    validate_image_memory,
 };
 use crate::color::{HDR_REFERENCE_WHITE_NITS, SourceIntensityTarget};
 use crate::decode::{DecodeError, DecodeLimits, LinearUnit};
@@ -23,6 +25,12 @@ const TAG_XMP: u16 = 700;
 const TAG_ICC_PROFILE: u16 = 34_675;
 // Conservative in-memory size of one parsed `tiff` IFD directory entry.
 const IFD_ENTRY_MEM_BYTES: u64 = 32;
+/// More than the codec of a strip allocates: 32 KiB of input, and the 32 KiB
+/// window and tables of Deflate or the 4,096-entry dictionary of LZW.
+const STRIP_CODEC_BYTES: u64 = 256 * 1024;
+/// More than `tiff` holds per strip while it opens a file: the two tables as
+/// 8-byte numbers, and one of them as 32-byte values that can grow to twice that.
+const STRIP_ENTRY_BYTES: u64 = 16 + 64;
 
 #[expect(clippy::too_many_lines)]
 pub(super) fn decode(
@@ -32,7 +40,7 @@ pub(super) fn decode(
 ) -> Result<RawImage<'_>, DecodeError> {
     // `tiff 0.11.3` has no limits-first constructor: `Decoder::new` eagerly
     // parses IFD 0 under default limits before `.with_limits()` runs.
-    precheck_ifd0(bytes, limits)?;
+    let directory_bytes = precheck_ifd0(bytes, limits)?;
     let mut decoder = Decoder::new(Cursor::new(bytes))
         .map_err(|error| tiff_error(error, limits))?
         .with_limits(tiff_limits(limits));
@@ -139,14 +147,21 @@ pub(super) fn decode(
     let estimated_decode_bytes = raw_decode_bytes
         .checked_add(interleave_extra.max(convert_extra))
         .ok_or(DecodeError::SizeOverflow)?;
-    validate_image_memory(
-        out_w,
-        out_h,
-        alpha.stored_channels(),
-        u64_from_usize(estimated_decode_bytes),
-        limits,
-        maximum_retained_bytes,
-    )?;
+    let check_memory = |extra_bytes: u64| {
+        let decode_bytes = u64_from_usize(estimated_decode_bytes)
+            .checked_add(extra_bytes)
+            .ok_or(DecodeError::SizeOverflow)?;
+        let channels = alpha.stored_channels();
+        validate_image_memory(
+            out_w,
+            out_h,
+            channels,
+            decode_bytes,
+            limits,
+            maximum_retained_bytes,
+        )
+    };
+    check_memory(0)?;
 
     let palette = if is_palette {
         Some(
@@ -158,10 +173,18 @@ pub(super) fn decode(
         None
     };
 
-    let mut result = DecodingResult::U8(Vec::new());
-    let actual_layout = decoder
-        .read_image_to_buffer(&mut result)
-        .map_err(|error| tiff_error(error, limits))?;
+    let strips = StripLayout::new(&mut decoder, &layout, depth_bits)
+        .filter(|strips| strips.fits(directory_bytes, check_memory));
+    let (mut result, actual_layout) =
+        if let Some(result) = strips.and_then(|strips| strips.decode(bytes, limits)) {
+            (result, layout)
+        } else {
+            let mut result = DecodingResult::U8(Vec::new());
+            let actual_layout = decoder
+                .read_image_to_buffer(&mut result)
+                .map_err(|error| tiff_error(error, limits))?;
+            (result, actual_layout)
+        };
     if result.as_buffer(0).as_bytes().len() < actual_layout.complete_len {
         return Err(DecodeError::DecoderMemoryLimit {
             limit: limits.memory_ceiling_bytes,
@@ -215,6 +238,147 @@ pub(super) fn decode(
     })
 }
 
+/// An image in strips that several threads can decode, each with its own decoder.
+struct StripLayout {
+    count: usize,
+    row_bytes: usize,
+    bytes_per_strip: usize,
+    samples: usize,
+    sample_format: SampleFormat,
+    depth_bits: u8,
+}
+
+impl StripLayout {
+    /// `None` for images that `tiff` has to read as a whole: tiles, planes,
+    /// unusual samples, small images, and codecs that hold a whole strip.
+    ///
+    /// INVARIANT: only images whose decoders allocate no more than
+    /// [`Self::decoders_bytes`] pass, because every thread has one
+    /// (`strips_with_uncounted_allocations_are_read_as_a_whole`).
+    fn new(
+        decoder: &mut Decoder<Cursor<&[u8]>>,
+        layout: &BufferLayoutPreference,
+        depth_bits: u8,
+    ) -> Option<Self> {
+        let sample_bytes = match (layout.sample_format, depth_bits) {
+            (SampleFormat::Uint, 8) => 1,
+            (SampleFormat::Uint | SampleFormat::IEEEFP, 16) => 2,
+            (SampleFormat::IEEEFP, 32) => 4,
+            _ => return None,
+        };
+        if decoder.get_chunk_type() != ChunkType::Strip
+            || layout.planes != 1
+            || layout.complete_len <= SERIAL_CLEAR_BYTES
+        {
+            return None;
+        }
+        let compression = decoder
+            .find_tag_unsigned::<u16>(Tag::Compression)
+            .ok()?
+            .map_or(
+                CompressionMethod::None,
+                CompressionMethod::from_u16_exhaustive,
+            );
+        if !matches!(
+            compression,
+            CompressionMethod::None
+                | CompressionMethod::LZW
+                | CompressionMethod::Deflate
+                | CompressionMethod::OldDeflate
+                | CompressionMethod::PackBits
+        ) {
+            return None;
+        }
+        let (width, height) = decoder.dimensions().ok()?;
+        let (width, height) = (usize_from_u32(width), usize_from_u32(height));
+        let row_bytes = layout.row_stride?.get();
+        // `tiff` reads a row with samples that it drops into a buffer of its own.
+        let stored_samples = decoder
+            .find_tag_unsigned::<u16>(Tag::SamplesPerPixel)
+            .ok()?
+            .map_or(1, usize::from);
+        let stored_row_bytes = width
+            .checked_mul(stored_samples)?
+            .checked_mul(sample_bytes)?;
+        // It also accepts a list of sample formats of any length.
+        let formats = decoder
+            .image_ifd()
+            .find_entry(Tag::SampleFormat)
+            .map_or(0, |entry| entry.count());
+        if stored_row_bytes != row_bytes || formats > u64_from_usize(stored_samples) {
+            return None;
+        }
+        let rows_per_strip = usize_from_u32(decoder.chunk_dimensions().1);
+        // INVARIANT: `tiff` panics when a strip's buffer is too small, so the
+        // strips must divide the rows exactly as it does.
+        if rows_per_strip == 0
+            || rows_per_strip >= height
+            || row_bytes.checked_mul(height) != Some(layout.complete_len)
+        {
+            return None;
+        }
+        Some(Self {
+            count: height.div_ceil(rows_per_strip),
+            row_bytes,
+            bytes_per_strip: row_bytes * rows_per_strip,
+            samples: layout.complete_len / sample_bytes,
+            sample_format: layout.sample_format,
+            depth_bits,
+        })
+    }
+
+    fn fits(
+        &self,
+        directory_bytes: u64,
+        check_memory: impl Fn(u64) -> Result<(), DecodeError>,
+    ) -> bool {
+        self.decoders_bytes(directory_bytes)
+            .is_some_and(|bytes| check_memory(bytes).is_ok())
+    }
+
+    /// Memory of one decoder per thread. Each one reads the directory again, and
+    /// the floating point predictor copies a row.
+    fn decoders_bytes(&self, directory_bytes: u64) -> Option<u64> {
+        let strip_tables = u64_from_usize(self.count).checked_mul(STRIP_ENTRY_BYTES)?;
+        let decoder = STRIP_CODEC_BYTES
+            .checked_add(directory_bytes)?
+            .checked_add(strip_tables)?
+            .checked_add(u64_from_usize(self.row_bytes))?;
+        decoder.checked_mul(u64_from_usize(rayon::current_num_threads()))
+    }
+
+    /// `None` on any problem. Then the caller reads the image as a whole, which
+    /// also gives a broken file the same error every time.
+    fn decode(&self, bytes: &[u8], limits: DecodeLimits) -> Option<DecodingResult> {
+        let samples = self.samples;
+        let mut result = match (self.sample_format, self.depth_bits) {
+            (SampleFormat::Uint, 8) => DecodingResult::U8(allocate_vec(samples, false).ok()?),
+            (SampleFormat::Uint, 16) => DecodingResult::U16(allocate_vec(samples, false).ok()?),
+            (SampleFormat::IEEEFP, 16) => DecodingResult::F16(allocate_vec(samples, false).ok()?),
+            (SampleFormat::IEEEFP, 32) => DecodingResult::F32(allocate_vec(samples, false).ok()?),
+            _ => return None,
+        };
+        // Several groups per thread, since some strips take longer than others.
+        let strips_per_group = self.count.div_ceil(rayon::current_num_threads() * 4);
+        result
+            .as_buffer(0)
+            .as_bytes_mut()
+            .par_chunks_mut(self.bytes_per_strip * strips_per_group)
+            .enumerate()
+            .try_for_each(|(group, output)| {
+                let mut decoder =
+                    Decoder::new(Cursor::new(bytes))?.with_limits(tiff_limits(limits));
+                for (strip, output) in output.chunks_mut(self.bytes_per_strip).enumerate() {
+                    let index = u32::try_from(group * strips_per_group + strip)?;
+                    decoder.read_chunk_bytes(index, output)?;
+                }
+                Ok::<_, TiffError>(())
+            })
+            .ok()?;
+        Some(result)
+    }
+}
+
 // The TIFF decoder reports two-sample gray as Multiband even with explicit alpha.
 fn grayscale_alpha_layout(
     color: ColorType,
@@ -261,51 +425,53 @@ fn resolve_tiff_color(icc: Option<Vec<u8>>, is_cmyk: bool, is_float: bool) -> Co
     }
 }
 
-fn precheck_ifd0(bytes: &[u8], limits: DecodeLimits) -> Result<(), DecodeError> {
+/// Checks what `tiff` allocates to parse the first directory, and returns it. Files
+/// that `tiff` rejects anyway count as 0.
+fn precheck_ifd0(bytes: &[u8], limits: DecodeLimits) -> Result<u64, DecodeError> {
     let le = match bytes.get(0..2) {
         Some(b"II") => true,
         Some(b"MM") => false,
         // Let `Decoder::new` produce its standard format error.
-        _ => return Ok(()),
+        _ => return Ok(0),
     };
     let Some(magic) = read_u16(bytes, 2, le) else {
-        return Ok(());
+        return Ok(0);
     };
     let (bigtiff, ifd_offset) = match magic {
         42 => {
             let Some(off) = read_u32(bytes, 4, le) else {
-                return Ok(());
+                return Ok(0);
             };
             (false, u64::from(off))
         }
         43 => {
             if read_u16(bytes, 4, le) != Some(8) || read_u16(bytes, 6, le) != Some(0) {
-                return Ok(());
+                return Ok(0);
             }
             let Some(off) = read_u64(bytes, 8, le) else {
-                return Ok(());
+                return Ok(0);
             };
             (true, off)
         }
-        _ => return Ok(()),
+        _ => return Ok(0),
     };
     let Ok(offset) = usize::try_from(ifd_offset) else {
-        return Ok(());
+        return Ok(0);
     };
     let (entry_count, entries_start, raw_entry_bytes) = if bigtiff {
         let Some(count) = read_u64(bytes, offset, le) else {
-            return Ok(());
+            return Ok(0);
         };
         let Some(start) = offset.checked_add(8) else {
-            return Ok(());
+            return Ok(0);
         };
         (count, start, 20_usize)
     } else {
         let Some(count) = read_u16(bytes, offset, le) else {
-            return Ok(());
+            return Ok(0);
         };
         let Some(start) = offset.checked_add(2) else {
-            return Ok(());
+            return Ok(0);
         };
         (u64::from(count), start, 12_usize)
     };
@@ -325,13 +491,13 @@ fn precheck_ifd0(bytes: &[u8], limits: DecodeLimits) -> Result<(), DecodeError> 
         return Err(over_limit());
     };
     let Some(table_bytes) = count_usize.checked_mul(raw_entry_bytes) else {
-        return Ok(());
+        return Ok(0);
     };
     let Some(table) = entries_start
         .checked_add(table_bytes)
         .and_then(|end| bytes.get(entries_start..end))
     else {
-        return Ok(());
+        return Ok(0);
     };
 
     for entry in table.chunks_exact(raw_entry_bytes) {
@@ -358,7 +524,7 @@ fn precheck_ifd0(bytes: &[u8], limits: DecodeLimits) -> Result<(), DecodeError> 
             }
         }
     }
-    Ok(())
+    Ok(total_mem)
 }
 
 fn read_u16(bytes: &[u8], offset: usize, le: bool) -> Option<u16> {
@@ -745,4 +911,329 @@ fn invalid_tiff(message: &'static str) -> DecodeError {
         std::io::ErrorKind::InvalidData,
         message,
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use tiff::encoder::colortype::{ColorType as Encoded, Gray16, RGB8, RGB32Float};
+    use tiff::encoder::{Compression, DeflateLevel, Predictor, TiffEncoder, TiffValue};
+
+    use super::*;
+
+    const WIDTH: u32 = 700;
+    const HEIGHT: u32 = 901;
+
+    fn limits() -> DecodeLimits {
+        DecodeLimits::from_memory_ceiling_mib(256)
+    }
+
+    /// A tag's value field in a little-endian file with one directory.
+    fn value_at(file: &[u8], tag: Tag) -> usize {
+        let directory = usize::try_from(read_u32(file, 4, true).expect("offset")).expect("usize");
+        let count = usize::from(read_u16(file, directory, true).expect("count"));
+        (0..count)
+            .map(|index| directory + 2 + index * 12)
+            .find(|&entry| read_u16(file, entry, true) == Some(tag.to_u16()))
+            .expect("tag")
+            + 8
+    }
+
+    fn encode<C: Encoded>(
+        compression: Compression,
+        predictor: Predictor,
+        rows_per_strip: u32,
+        sample: impl Fn(u32) -> C::Inner,
+    ) -> Vec<u8>
+    where
+        [C::Inner]: TiffValue,
+    {
+        let channels = u32::try_from(C::BITS_PER_SAMPLE.len()).expect("channels");
+        let samples: Vec<C::Inner> = (0..WIDTH * HEIGHT * channels).map(sample).collect();
+        let mut file = Cursor::new(Vec::new());
+        let mut encoder = TiffEncoder::new(&mut file)
+            .expect("encoder")
+            .with_compression(compression)
+            .with_predictor(predictor);
+        let mut image = encoder.new_image::<C>(WIDTH, HEIGHT).expect("image");
+        image.rows_per_strip(rows_per_strip).expect("strips");
+        image.write_data(&samples).expect("write");
+        file.into_inner()
+    }
+
+    fn rgb8(compression: Compression, rows_per_strip: u32) -> Vec<u8> {
+        encode::<RGB8>(compression, Predictor::None, rows_per_strip, |index| {
+            // Runs and noise, so that every codec has something to do.
+            ((index / 97) ^ (index.wrapping_mul(0x9E37_79B1) >> 30)).to_le_bytes()[0]
+        })
+    }
+
+    fn open(file: &[u8]) -> Decoder<Cursor<&[u8]>> {
+        let decoder = Decoder::new(Cursor::new(file)).expect("open");
+        decoder.with_limits(tiff_limits(limits()))
+    }
+
+    fn strips(file: &[u8], depth_bits: u8) -> Option<StripLayout> {
+        let mut decoder = open(file);
+        let layout = decoder.image_buffer_layout().expect("layout");
+        StripLayout::new(&mut decoder, &layout, depth_bits)
+    }
+
+    fn pixels(file: &[u8]) -> Result<PixelData, DecodeError> {
+        decode(file, limits(), None).map(|raw| raw.pixels)
+    }
+
+    #[test]
+    fn strips_decode_like_the_whole_image() {
+        let none = Predictor::None;
+        let deflate = Compression::Deflate(DeflateLevel::Fast);
+        let gray16 = |index: u32| u16::try_from(index % 65_521).expect("16-bit code");
+        #[expect(clippy::cast_precision_loss)] // Any float will do.
+        let float = |index: u32| index as f32 * 0.37;
+        // The last strip is shorter than the others, or holds a single row.
+        for (name, depth_bits, file) in [
+            ("raw", 8, rgb8(Compression::Uncompressed, 16)),
+            ("LZW", 8, rgb8(Compression::Lzw, 1)),
+            ("PackBits", 8, rgb8(Compression::Packbits, 100)),
+            ("Deflate", 8, rgb8(deflate, 900)),
+            (
+                "16-bit",
+                16,
+                encode::<Gray16>(Compression::Lzw, Predictor::Horizontal, 32, gray16),
+            ),
+            ("float", 32, encode::<RGB32Float>(deflate, none, 7, float)),
+        ] {
+            let mut actual = strips(&file, depth_bits)
+                .expect(name)
+                .decode(&file, limits())
+                .expect(name);
+            let expected = open(&file).read_image();
+            let mut expected = expected.expect(name);
+            // Not `assert_eq!`, which would print every pixel.
+            assert!(
+                actual.as_buffer(0).as_bytes() == expected.as_buffer(0).as_bytes(),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn broken_strips_give_the_error_of_the_whole_image() {
+        let good = rgb8(Compression::Lzw, 16);
+        assert!(pixels(&good).is_ok());
+        let offsets = read_u32(&good, value_at(&good, Tag::StripOffsets), true).expect("table");
+        let offsets = usize::try_from(offsets).expect("usize");
+        let patched = |at: usize, value: u32| {
+            let mut file = good.clone();
+            file[at..at + 4].copy_from_slice(&value.to_le_bytes());
+            file
+        };
+        let third = offsets + 8;
+        for (name, file) in [
+            ("past the end", patched(third, u32::MAX)),
+            ("into the header", patched(third, 0)),
+        ] {
+            let layout = strips(&file, 8).expect(name);
+            assert!(layout.decode(&file, limits()).is_none(), "{name}");
+            let expected = open(&file).read_image().expect_err(name).to_string();
+            for _ in 0..3 {
+                let error = pixels(&file).err().expect(name).to_string();
+                assert!(error.contains(&expected), "{name}: {error}, not {expected}");
+            }
+        }
+        // `tiff` checks the number of strips before any of them is read.
+        for rows in [0_u32, 1, 17, u32::MAX] {
+            let mut file = good.clone();
+            let at = value_at(&file, Tag::RowsPerStrip);
+            file[at..at + 4].copy_from_slice(&rows.to_le_bytes());
+            assert!(pixels(&file).is_err(), "{rows} rows per strip");
+        }
+    }
+
+    #[test]
+    fn strip_decoders_never_make_an_image_exceed_the_limit() {
+        let file = rgb8(Compression::Lzw, 1);
+        let with_limit = |bytes: u64| {
+            let limits = DecodeLimits {
+                memory_ceiling_bytes: usize::try_from(bytes).expect("usize"),
+            };
+            decode(&file, limits, None).map(|raw| raw.pixels)
+        };
+        let Err(DecodeError::OutputMemoryLimit { required, .. }) = with_limit(1 << 20) else {
+            panic!("1 MiB is too little");
+        };
+        assert!(with_limit(required - 1).is_err());
+        let PixelData::U8 { samples, .. } = with_limit(required).expect("one decoder fits") else {
+            panic!("8-bit samples");
+        };
+        let PixelData::U8 {
+            samples: expected, ..
+        } = pixels(&file).expect("decode")
+        else {
+            panic!("8-bit samples");
+        };
+        assert!(samples == expected);
+
+        // A decoder per thread holds the strip tables of the whole file.
+        let directory_bytes = precheck_ifd0(&file, limits()).expect("directory");
+        let layout = strips(&file, 8).expect("strips");
+        assert_eq!(layout.count, usize_from_u32(HEIGHT));
+        let threads = u64_from_usize(rayon::current_num_threads());
+        assert!(directory_bytes >= u64::from(HEIGHT) * 16);
+        assert_eq!(
+            layout.decoders_bytes(directory_bytes),
+            Some(
+                threads
+                    * (STRIP_CODEC_BYTES
+                        + directory_bytes
+                        + u64::from(HEIGHT) * 80
+                        + u64::from(WIDTH) * 3)
+            )
+        );
+        assert_eq!(layout.decoders_bytes(u64::MAX), None);
+
+        // The strips are used only while all of that fits.
+        let needed = layout.decoders_bytes(directory_bytes).expect("bytes");
+        let check = |limit: u64| {
+            move |bytes: u64| {
+                if bytes <= limit {
+                    Ok(())
+                } else {
+                    Err(DecodeError::SizeOverflow)
+                }
+            }
+        };
+        assert!(layout.fits(directory_bytes, check(needed)));
+        assert!(!layout.fits(directory_bytes, check(needed - 1)));
+        assert!(!layout.fits(u64::MAX, check(u64::MAX)));
+    }
+
+    /// Replaces a directory entry whose value fits into it.
+    fn replace_entry(file: &mut [u8], old: Tag, new: Tag, field_type: Type, value: u16) {
+        let entry = value_at(file, old) - 8;
+        file[entry..entry + 2].copy_from_slice(&new.to_u16().to_le_bytes());
+        file[entry + 2..entry + 4].copy_from_slice(&field_type.to_u16().to_le_bytes());
+        file[entry + 4..entry + 8].copy_from_slice(&1_u32.to_le_bytes());
+        file[entry + 8..entry + 12].copy_from_slice(&u32::from(value).to_le_bytes());
+    }
+
+    #[test]
+    fn strips_with_uncounted_allocations_are_read_as_a_whole() {
+        let raw = rgb8(Compression::Uncompressed, 16);
+        assert!(strips(&raw, 8).is_some());
+
+        // Each decoder would hold the list of formats at 40 times its size.
+        let mut formats = raw.clone();
+        let list = u32::try_from(formats.len()).expect("offset");
+        let count = 100_000_u32;
+        formats.resize(formats.len() + usize_from_u32(count), 1);
+        let entry = value_at(&formats, Tag::SampleFormat) - 8;
+        formats[entry + 2..entry + 4].copy_from_slice(&Type::BYTE.to_u16().to_le_bytes());
+        formats[entry + 4..entry + 8].copy_from_slice(&count.to_le_bytes());
+        formats[entry + 8..entry + 12].copy_from_slice(&list.to_le_bytes());
+        assert!(strips(&formats, 8).is_none(), "long list of formats");
+        assert!(pixels(&formats).is_ok());
+
+        // The same rows as three fourths of the pixels, with a dropped sample.
+        let mut dropped = raw;
+        let width = u16::try_from(WIDTH * 3 / 4).expect("width");
+        let short = Type::SHORT;
+        replace_entry(&mut dropped, Tag::ImageWidth, Tag::ImageWidth, short, width);
+        replace_entry(
+            &mut dropped,
+            Tag::SamplesPerPixel,
+            Tag::SamplesPerPixel,
+            short,
+            4,
+        );
+        replace_entry(
+            &mut dropped,
+            Tag::BitsPerSample,
+            Tag::BitsPerSample,
+            short,
+            8,
+        );
+        replace_entry(
+            &mut dropped,
+            Tag::ResolutionUnit,
+            Tag::ExtraSamples,
+            short,
+            0,
+        );
+        assert!(strips(&dropped, 8).is_none(), "dropped sample");
+        assert!(pixels(&dropped).is_ok());
+    }
+
+    #[test]
+    fn other_layouts_are_read_as_a_whole() {
+        let raw = Compression::Uncompressed;
+        assert!(strips(&rgb8(raw, 16), 8).is_some());
+        assert!(strips(&rgb8(raw, HEIGHT), 8).is_none(), "a single strip");
+        for depth_bits in [1, 2, 4] {
+            assert!(strips(&rgb8(raw, 16), depth_bits).is_none(), "packed");
+        }
+
+        // These codecs hold a whole strip, or belong to no codec at all.
+        let short = Type::SHORT;
+        for codec in [4, 7, 50_000, 50_001, 12_345] {
+            let mut file = rgb8(raw, 16);
+            replace_entry(&mut file, Tag::Compression, Tag::Compression, short, codec);
+            assert!(strips(&file, 8).is_none(), "codec {codec}");
+        }
+
+        // Nine strips of RGB are also three strips for each of three planes.
+        let mut planar = rgb8(raw, 101);
+        replace_entry(
+            &mut planar,
+            Tag::ResolutionUnit,
+            Tag::PlanarConfiguration,
+            short,
+            2,
+        );
+        replace_entry(
+            &mut planar,
+            Tag::RowsPerStrip,
+            Tag::RowsPerStrip,
+            short,
+            301,
+        );
+        // The last strip of a plane is longer than it was before.
+        planar.resize(planar.len() + 50_000, 0);
+        assert!(strips(&planar, 8).is_none(), "planes");
+        assert!(pixels(&planar).is_ok());
+
+        // Strips are also tiles of the image's width.
+        let mut tiled = rgb8(raw, 16);
+        let width = u16::try_from(WIDTH).expect("width");
+        replace_entry(
+            &mut tiled,
+            Tag::ResolutionUnit,
+            Tag::TileWidth,
+            short,
+            width,
+        );
+        replace_entry(&mut tiled, Tag::RowsPerStrip, Tag::TileLength, short, 16);
+        for (strip, tile) in [
+            (Tag::StripOffsets, Tag::TileOffsets),
+            (Tag::StripByteCounts, Tag::TileByteCounts),
+        ] {
+            let entry = value_at(&tiled, strip) - 8;
+            tiled[entry..entry + 2].copy_from_slice(&tile.to_u16().to_le_bytes());
+        }
+        // The last tile is as high as the others.
+        tiled.resize(tiled.len() + 50_000, 0);
+        assert!(strips(&tiled, 8).is_none(), "tiles");
+        assert!(pixels(&tiled).is_ok());
+
+        // A bilevel scan of more than 1 MiB, made from the bytes of 16-bit gray.
+        let mut scan = encode::<Gray16>(raw, Predictor::None, 100, |_| 0xA5A5);
+        let at = value_at(&scan, Tag::BitsPerSample);
+        scan[at] = 1;
+        let at = value_at(&scan, Tag::ImageWidth);
+        scan[at..at + 4].copy_from_slice(&(WIDTH * 16).to_le_bytes());
+        let PixelData::U8 { samples, .. } = pixels(&scan).expect("bilevel") else {
+            panic!("8-bit samples");
+        };
+        assert_eq!(samples.len(), usize_from_u32(WIDTH * 16 * HEIGHT));
+        assert_eq!(samples[..8], [255, 0, 255, 0, 0, 255, 0, 255]);
+    }
 }

@@ -6,6 +6,7 @@ What must stay true across changes, and what checks it. The upstream boundary is
 
 - Every file is hostile. Malformed input gives a `DecodeError`, never a panic, a hang or an unbounded allocation.
 - `DecodeLimits` bounds file reads, decoded storage and scratch. Sizes from a file use checked arithmetic and `try_reserve`. ISOBMFF tables are also charged to one `MetaBudget` per container.
+- What several threads allocate at the same time counts once per thread. A decoder that has no such bound reads the file with one thread (`strips_with_uncounted_allocations_are_read_as_a_whole`).
 - The limits bound what Candela allocates, not a codec's own memory or the whole process.
 - Magic bytes choose the decoder. The extension is only a fallback.
 - SVGs load nothing from outside: no file, URL or `data:` image.
