@@ -35,12 +35,7 @@ fn raw_image(
 }
 
 /// The samples, preview and statistics of `raw` as one band.
-fn band(
-    raw: &RawImage<'_>,
-    conversion: &Conversion,
-    downsample: u32,
-    table: Option<&[f32]>,
-) -> Band {
+fn band(raw: &RawImage<'_>, conversion: &Conversion, downsample: u32, tables: &CodeTables) -> Band {
     let (width, height) = raw.orientation.oriented_dimensions(raw.width, raw.height);
     let count = checked_pixel_count(width, height).expect("size");
     let mut samples = vec![0; count * raw.alpha.stored_channels()];
@@ -57,11 +52,37 @@ fn band(
         &conversion.processor,
         conversion.color_channels,
         conversion.gain_map.as_ref(),
-        table,
+        tables,
     )
     .expect("convert band");
     (samples, bytemuck::cast_vec(preview), stats)
 }
+
+fn code_tables(raw: &RawImage<'_>, conversion: &Conversion) -> CodeTables {
+    CodeTables::new(
+        raw,
+        &conversion.processor,
+        conversion.color_channels,
+        conversion.gain_map.as_ref(),
+    )
+    .expect("tables")
+}
+
+const NO_TABLES: CodeTables = CodeTables {
+    transfer: None,
+    channels: None,
+};
+
+const ORIENTATIONS: [Orientation; 8] = [
+    Orientation::Identity,
+    Orientation::FlipHorizontal,
+    Orientation::Rotate180,
+    Orientation::FlipVertical,
+    Orientation::Transpose,
+    Orientation::Rotate90,
+    Orientation::Transverse,
+    Orientation::Rotate270,
+];
 
 /// The linear pixels of an image, before the gamut matrix, in the order of
 /// `sources`.
@@ -312,30 +333,14 @@ fn images() -> Vec<(&'static str, RawImage<'static>)> {
 /// Rows, batches, preview cells and rotated runs all end at different pixels.
 #[test]
 fn bands_match_the_scalar_functions_bit_for_bit() {
-    const ORIENTATIONS: [Orientation; 8] = [
-        Orientation::Identity,
-        Orientation::FlipHorizontal,
-        Orientation::Rotate180,
-        Orientation::FlipVertical,
-        Orientation::Transpose,
-        Orientation::Rotate90,
-        Orientation::Transverse,
-        Orientation::Rotate270,
-    ];
     for (name, mut raw) in images() {
         let conversion = prepare(&mut raw);
         assert_eq!(conversion.gain_map.is_some(), name.contains("gain"));
-        let table = integer_transfer_table(
-            &raw,
-            &conversion.processor,
-            conversion.color_channels,
-            conversion.gain_map.as_ref(),
-        )
-        .expect("table");
+        let tables = code_tables(&raw, &conversion);
         for orientation in ORIENTATIONS {
             raw.orientation = orientation;
             for downsample in [1, 3] {
-                let actual = band(&raw, &conversion, downsample, table.as_deref());
+                let actual = band(&raw, &conversion, downsample, &tables);
                 let expected = scalar_band(&raw, &conversion, downsample);
                 let name = format!("{name}, {orientation:?}, 1/{downsample}");
                 assert_same_band(&actual, &expected, &name);
@@ -374,16 +379,124 @@ fn integer_transfer_tables_match_the_scalar_transfer_at_every_code() {
         let color = ColorSpec::from_cicp(primaries, transfer, 0, full_range).expect("CICP");
         let mut raw = raw_image((256, 256), pixels, alpha, color);
         let conversion = prepare(&mut raw);
-        let table =
-            integer_transfer_table(&raw, &conversion.processor, conversion.color_channels, None)
-                .expect("build transfer table")
-                .expect("images with more samples than codes use a table");
+        let tables = code_tables(&raw, &conversion);
+        assert!(
+            tables.transfer.is_some(),
+            "images with more samples than codes use a table"
+        );
         assert_same_band(
-            &band(&raw, &conversion, 1, Some(&table)),
-            &band(&raw, &conversion, 1, None),
+            &band(&raw, &conversion, 1, &tables),
+            &band(&raw, &conversion, 1, &NO_TABLES),
             &format!("transfer {transfer}"),
         );
     }
+}
+
+/// An 8-bit image of [`CHUNK_PIXELS`] pixels with an ICC profile.
+fn icc_image(profile: &ColorProfile, alpha: AlphaMode) -> RawImage<'static> {
+    let channels = alpha.stored_channels();
+    let samples = (0_u32..)
+        .map(|index| index.wrapping_mul(0x9E37_79B1).to_be_bytes()[0])
+        .take(CHUNK_PIXELS * channels)
+        .collect();
+    let icc = ColorSpec::Icc(profile.encode().expect("encode ICC"));
+    raw_image((256, 256), PixelData::U8 { samples, channels }, alpha, icc)
+}
+
+fn with_curves([red, green, blue]: [ToneReprCurve; 3]) -> ColorProfile {
+    let mut profile = ColorProfile::new_display_p3();
+    profile.cicp = None;
+    profile.red_trc = Some(red);
+    profile.green_trc = Some(green);
+    profile.blue_trc = Some(blue);
+    profile
+}
+
+#[test]
+fn channel_tables_match_the_cms_bit_for_bit() {
+    let gamma = |value| ToneReprCurve::Lut(vec![value]);
+    let (opaque, straight) = (AlphaMode::Opaque, AlphaMode::Straight);
+    let gamma_22 = with_curves([563; 3].map(gamma));
+    let gammas = with_curves([461, 512, 563].map(gamma));
+    let cases = [
+        ("sRGB", icc_image(&ColorProfile::new_srgb(), opaque)),
+        ("P3", icc_image(&ColorProfile::new_display_p3(), straight)),
+        ("Adobe", icc_image(&ColorProfile::new_adobe_rgb(), opaque)),
+        (
+            "ProPhoto",
+            icc_image(&ColorProfile::new_pro_photo_rgb(), opaque),
+        ),
+        ("gamma", icc_image(&gamma_22, opaque)),
+        ("different gammas", icc_image(&gammas, opaque)),
+        (
+            "gain map",
+            with_gain_map(icc_image(&gamma_22, opaque), [1.0, 2.0, 3.0]),
+        ),
+    ];
+    for (name, mut raw) in cases {
+        let conversion = prepare(&mut raw);
+        let tables = code_tables(&raw, &conversion);
+        assert_eq!(
+            tables.channels.is_some(),
+            !ChannelTables::CMS_FUSES,
+            "{name}"
+        );
+        for orientation in ORIENTATIONS {
+            raw.orientation = orientation;
+            assert_same_band(
+                &band(&raw, &conversion, 3, &tables),
+                &scalar_band(&raw, &conversion, 3),
+                &format!("{name}, {orientation:?}"),
+            );
+        }
+    }
+}
+
+#[test]
+fn channel_tables_leave_other_transforms_to_the_cms() {
+    type Step = fn(f32) -> f32;
+    /// Adds up like a matrix profile, and then changes the sum.
+    struct Changed(Step);
+    impl moxcms::TransformExecutor<f32> for Changed {
+        fn transform(&self, source: &[f32], output: &mut [f32]) -> Result<(), moxcms::CmsError> {
+            let pixels = source.as_chunks::<3>().0;
+            for (output, [red, green, blue]) in output.as_chunks_mut::<3>().0.iter_mut().zip(pixels)
+            {
+                *output = [self.0(red * 0.5 + green * 0.25 + blue * 0.125); 3];
+            }
+            Ok(())
+        }
+    }
+    let built = |raw: &RawImage<'_>, conversion: &Conversion| {
+        code_tables(raw, conversion).channels.is_some()
+    };
+    let steps: [(Step, bool); 4] = [
+        (|sum| sum, true),
+        (|sum| sum + 0.01, false),
+        (|sum| sum.min(0.8), false),
+        (f32::next_up, false),
+    ];
+    let mut raw = icc_image(&ColorProfile::new_srgb(), AlphaMode::Opaque);
+    let mut conversion = prepare(&mut raw);
+    for (index, (step, additive)) in steps.into_iter().enumerate() {
+        let ColorTransformKind::MoxCms { transform, .. } = &mut conversion.processor.kind else {
+            panic!("ICC profiles use the CMS");
+        };
+        *transform = Arc::new(Changed(step));
+        let expected = additive && !ChannelTables::CMS_FUSES;
+        assert_eq!(built(&raw, &conversion), expected, "step {index}");
+    }
+
+    let curve = ToneReprCurve::Lut((0..=u16::MAX).step_by(257).collect());
+    let stored_curves = with_curves([curve.clone(), curve.clone(), curve]);
+    let mut raw = icc_image(&stored_curves, AlphaMode::Opaque);
+    let conversion = prepare(&mut raw);
+    assert!(!built(&raw, &conversion), "the CMS looks these curves up");
+
+    let mut raw = icc_image(&ColorProfile::new_srgb(), AlphaMode::Opaque);
+    raw.height -= 1;
+    let conversion = prepare(&mut raw);
+    assert!(!built(&raw, &conversion), "too few pixels");
 }
 
 #[test]
@@ -402,6 +515,11 @@ fn conversion_buffers_fit_the_memory_estimate() {
             );
         }
     }
+    let buffers =
+        size_of::<ChannelTables>() + CHUNK_PIXELS * (size_of::<[f32; 3]>() + size_of::<f32>());
+    let width = u32::try_from(CHUNK_PIXELS).expect("width");
+    let estimate = estimated_conversion_scratch_bytes(width, 1).expect("estimate");
+    assert!(u64_from_usize(buffers) <= estimate, "channel tables");
 }
 
 #[test]
@@ -705,16 +823,6 @@ impl FrameCase {
 #[test]
 #[expect(clippy::too_many_lines)]
 fn frame_color_converter_matches_scalar_bit_for_bit() {
-    const ORIENTATIONS: [Orientation; 8] = [
-        Orientation::Identity,
-        Orientation::FlipHorizontal,
-        Orientation::Rotate180,
-        Orientation::FlipVertical,
-        Orientation::Transpose,
-        Orientation::Rotate90,
-        Orientation::Transverse,
-        Orientation::Rotate270,
-    ];
     let (w, h) = (37_u32, 29_u32);
     let make_u8 = |channels: usize| -> Vec<u8> {
         (0..usize_from_u32(w * h) * channels)

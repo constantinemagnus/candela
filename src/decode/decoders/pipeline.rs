@@ -15,7 +15,7 @@ use exif::{In, Tag};
 use half::prelude::{HalfBitsSliceExt, HalfFloatSliceExt};
 use moxcms::{
     CicpColorPrimaries, CicpProfile, ColorProfile, DataColorSpace, Layout, MatrixCoefficients,
-    ProfileText, TransferCharacteristics, TransformF32Executor, TransformOptions,
+    ProfileText, ToneReprCurve, TransferCharacteristics, TransformF32Executor, TransformOptions,
 };
 use rayon::prelude::*;
 
@@ -1237,6 +1237,9 @@ enum ColorTransformKind {
         input_channels: usize,
         input_range: Option<RangeInclusive<f32>>,
         narrow_range: bool,
+        /// A matrix profile whose curves the transform computes for each pixel,
+        /// which makes [`ChannelTables`] worth trying.
+        computes_curves: bool,
     },
 }
 
@@ -1444,6 +1447,12 @@ impl ColorProcessor {
                 },
             )
             .map_err(profile_error)?;
+        // The transform already looks up curves that the profile stores as tables.
+        let computes_curves = !lut
+            && source.color_space == DataColorSpace::Rgb
+            && ![&source.red_trc, &source.green_trc, &source.blue_trc]
+                .into_iter()
+                .any(|curve| matches!(curve, Some(ToneReprCurve::Lut(table)) if table.len() > 1));
         let mut bounded_below = lut || source.color_space == DataColorSpace::Cmyk;
         let mut bounded_above = lut || source.color_space == DataColorSpace::Cmyk;
         if !bounded_below || !bounded_above {
@@ -1463,6 +1472,7 @@ impl ColorProcessor {
                     input_channels,
                     input_range: input_range(bounded_below, bounded_above),
                     narrow_range: false,
+                    computes_curves,
                 },
                 scale: 1.0,
                 hlg_gamma: None,
@@ -1521,6 +1531,7 @@ impl ColorProcessor {
                     input_channels: 3,
                     input_range: input_range(!support.below_zero, !support.above_one),
                     narrow_range,
+                    computes_curves: true,
                 },
                 scale: 1.0,
                 hlg_gamma: None,
@@ -1669,6 +1680,157 @@ fn integer_transfer_table(
     Ok(Some(table))
 }
 
+/// What each 8-bit code of each channel adds to the linear color. Their sum is
+/// what a matrix profile's transform returns: `moxcms` 0.9 computes
+/// `r * m[0] + g * m[1] + b * m[2]` one pixel at a time after the curves.
+///
+/// INVARIANT: the sums have the transform's exact bits
+/// (`channel_tables_match_the_cms_bit_for_bit`).
+struct ChannelTables([[[f32; 3]; 256]; 3]);
+
+impl ChannelTables {
+    /// Where `moxcms` fuses its multiplications and additions, it rounds once
+    /// where the sums round twice. The difference can be too rare for the sample
+    /// of colors in [`Self::new`], so the tables are never used there.
+    const CMS_FUSES: bool = cfg!(any(target_feature = "fma", target_arch = "aarch64"));
+
+    /// `None` when the image or the profile gains nothing from the tables, or
+    /// when their sums differ from the transform. They do for a curve that does
+    /// not start at 0, which a sample of colors shows.
+    fn new(
+        raw: &RawImage<'_>,
+        processor: &ColorProcessor,
+        color_channels: usize,
+    ) -> Result<Option<Box<Self>>, DecodeError> {
+        let ColorTransformKind::MoxCms {
+            transform,
+            input_channels: 3,
+            input_range,
+            narrow_range,
+            computes_curves: true,
+        } = &processor.kind
+        else {
+            return Ok(None);
+        };
+        if Self::CMS_FUSES
+            || !matches!(raw.pixels, PixelData::U8 { .. })
+            || color_channels != 3
+            || processor.associated
+            || checked_pixel_count(raw.width, raw.height)? < CHUNK_PIXELS
+        {
+            return Ok(None);
+        }
+        let narrow_params = narrow_range.then(|| raw.pixels.narrow_range_params());
+        let samples = cms_input_samples(processor, narrow_params);
+        if let Some(range) = input_range
+            && !samples.iter().all(|sample| range.contains(sample))
+        {
+            return Ok(None);
+        }
+        let mut tables = Box::new(Self([[[0.0; 3]; 256]; 3]));
+        for (channel, table) in tables.0.iter_mut().enumerate() {
+            let mut input = [[samples[0]; 3]; 256];
+            for (pixel, sample) in input.iter_mut().zip(samples) {
+                pixel[channel] = sample;
+            }
+            transform
+                .transform(input.as_flattened(), table.as_flattened_mut())
+                .map_err(profile_error)?;
+        }
+
+        // Every code alone, every gray, and colors spread over the whole cube.
+        let codes = (0..=u8::MAX).flat_map(|code| {
+            let [_, a, b, c] = u32::from(code).wrapping_mul(0x9E37_79B1).to_be_bytes();
+            [
+                [code, 0, 0],
+                [0, code, 0],
+                [0, 0, code],
+                [code; 3],
+                [code, a, b],
+                [a, code, c],
+                [c, b, code],
+                [a, b, c],
+            ]
+        });
+        let input: Vec<[f32; 3]> = codes
+            .clone()
+            .map(|codes| codes.map(|code| samples[usize::from(code)]))
+            .collect();
+        let mut expected = vec![[0.0_f32; 3]; input.len()];
+        transform
+            .transform(input.as_flattened(), expected.as_flattened_mut())
+            .map_err(profile_error)?;
+        let same = codes.zip(&expected).all(|(codes, expected)| {
+            tables.sum(codes).map(f32::to_bits) == expected.map(f32::to_bits)
+        });
+        Ok(same.then_some(tables))
+    }
+
+    fn convert_run(
+        &self,
+        samples: &[u8],
+        channels: usize,
+        geometry: &BandGeometry,
+        source: SourceRun,
+        rgb: &mut [[f32; 3]],
+    ) {
+        let start = (source.y * geometry.src_width + source.x) * channels;
+        if (source.step_x, source.step_y) == (1, 0) {
+            let pixels = samples[start..start + rgb.len() * channels].chunks_exact(channels);
+            for (rgb, pixel) in rgb.iter_mut().zip(pixels) {
+                *rgb = self.sum([pixel[0], pixel[1], pixel[2]]);
+            }
+        } else {
+            for (rgb, (x, y)) in rgb.iter_mut().zip(source.coordinates()) {
+                let pixel = &samples[(y * geometry.src_width + x) * channels..][..3];
+                *rgb = self.sum([pixel[0], pixel[1], pixel[2]]);
+            }
+        }
+    }
+
+    #[inline]
+    fn sum(&self, codes: [u8; 3]) -> [f32; 3] {
+        let [red, green, blue] = &self.0;
+        let red = red[usize::from(codes[0])];
+        let green = green[usize::from(codes[1])];
+        let blue = blue[usize::from(codes[2])];
+        [
+            red[0] + green[0] + blue[0],
+            red[1] + green[1] + blue[1],
+            red[2] + green[2] + blue[2],
+        ]
+    }
+}
+
+/// The CMS input for each 8-bit code. Alpha only matters for unpremultiplication.
+fn cms_input_samples(processor: &ColorProcessor, narrow_params: Option<(f32, f32)>) -> [f32; 256] {
+    let mut samples = [0.0; 256];
+    for (value, code) in samples.iter_mut().zip(0..=u8::MAX) {
+        *value = processor.prepare_sample(f32::from(code) / 255.0, 1.0, narrow_params, false);
+    }
+    samples
+}
+
+/// Results for each code that all bands of an image share.
+struct CodeTables {
+    transfer: Option<Vec<f32>>,
+    channels: Option<Box<ChannelTables>>,
+}
+
+impl CodeTables {
+    fn new(
+        raw: &RawImage<'_>,
+        processor: &ColorProcessor,
+        color_channels: usize,
+        gain_map: Option<&PreparedGainMap>,
+    ) -> Result<Self, DecodeError> {
+        Ok(Self {
+            transfer: integer_transfer_table(raw, processor, color_channels, gain_map)?,
+            channels: ChannelTables::new(raw, processor, color_channels)?,
+        })
+    }
+}
+
 fn convert_and_orient(
     raw: &RawImage<'_>,
     out_w: u32,
@@ -1697,7 +1859,7 @@ fn convert_and_orient(
         .and_then(|pixels| pixels.checked_mul(channels))
         .ok_or(DecodeError::SizeOverflow)?;
 
-    let table = integer_transfer_table(raw, processor, color_channels, gain_map)?;
+    let tables = CodeTables::new(raw, processor, color_channels, gain_map)?;
     let stats = samples
         .par_chunks_mut(band_samples)
         .zip(preview.par_chunks_mut(coarse_rows_per_worker * usize_from_u32(coarse_width)))
@@ -1715,7 +1877,7 @@ fn convert_and_orient(
                 processor,
                 color_channels,
                 gain_map,
-                table.as_deref(),
+                &tables,
             )
         })
         .try_reduce(|| PixelStats::EMPTY, |left, right| Ok(left.merge(&right)))?;
@@ -1755,7 +1917,7 @@ fn convert_preview(
     let coarse_rows_per_strip = preview_strip_coarse_rows(out_w, downsample);
     let coarse_row = usize_from_u32(coarse_width);
     let row_samples = usize_from_u32(out_w) * raw.alpha.stored_channels();
-    let table = integer_transfer_table(
+    let tables = CodeTables::new(
         raw,
         &conversion.processor,
         conversion.color_channels,
@@ -1791,7 +1953,7 @@ fn convert_preview(
                     &conversion.processor,
                     conversion.color_channels,
                     conversion.gain_map.as_ref(),
-                    table.as_deref(),
+                    &tables,
                 )?;
                 stats = stats.merge(&strip_stats);
             }
@@ -1925,7 +2087,7 @@ fn convert_band(
     processor: &ColorProcessor,
     color_channels: usize,
     gain_map: Option<&PreparedGainMap>,
-    table: Option<&[f32]>,
+    tables: &CodeTables,
 ) -> Result<PixelStats, DecodeError> {
     let geometry = BandGeometry {
         orientation: raw.orientation,
@@ -1962,7 +2124,7 @@ fn convert_band(
                 naive_cmyk: *naive_cmyk,
                 unpremultiply,
                 gain_map,
-                table,
+                table: tables.transfer.as_deref(),
             };
             convert_band_direct(&reader, samples, &geometry, &mut output)?;
         }
@@ -1971,6 +2133,7 @@ fn convert_band(
             input_channels,
             input_range,
             narrow_range,
+            ..
         } => {
             convert_band_cms(
                 raw,
@@ -1982,6 +2145,7 @@ fn convert_band(
                 input_range.as_ref(),
                 *narrow_range,
                 gain_map,
+                tables.channels.as_deref(),
                 &mut output,
             )?;
         }
@@ -2206,73 +2370,83 @@ fn convert_band_cms(
     input_range: Option<&RangeInclusive<f32>>,
     narrow_range: bool,
     gain_map: Option<&PreparedGainMap>,
+    channel_tables: Option<&ChannelTables>,
     output: &mut BandOutput<'_>,
 ) -> Result<(), DecodeError> {
     let narrow_params = narrow_range.then(|| raw.pixels.narrow_range_params());
     let unpremultiply = processor.associated;
     let channels = geometry.stored_channels;
     let scratch_pixels = (samples.len() / channels).min(CHUNK_PIXELS);
-    let mut cms_input = allocate_vec::<f32>(scratch_pixels * input_channels, false)?;
+    let input_pixels = if channel_tables.is_some() {
+        0
+    } else {
+        scratch_pixels
+    };
+    let mut cms_input = allocate_vec::<f32>(input_pixels * input_channels, false)?;
     let mut cms_output = allocate_vec::<[f32; 3]>(scratch_pixels, false)?;
     let mut chunk_alphas = allocate_vec::<f32>(scratch_pixels, false)?;
     chunk_alphas.fill(1.0);
 
     // Small enough to make for each band, unlike one for 16 bits.
-    let table = (input_channels == 3 && !unpremultiply).then(|| {
-        let mut table = [0.0; 256];
-        for (value, code) in table.iter_mut().zip(0..=u8::MAX) {
-            let sample = f32::from(code) / 255.0;
-            *value = processor.prepare_sample(sample, 1.0, narrow_params, false);
-        }
-        table
-    });
+    let table = (input_channels == 3 && !unpremultiply)
+        .then(|| cms_input_samples(processor, narrow_params));
 
     // INVARIANT: the transform gets slices of `CHUNK_PIXELS` in output order. Its
     // SIMD code could round the last pixels of a slice differently than the rest.
     for (chunk_index, chunk) in samples.chunks_mut(CHUNK_PIXELS * channels).enumerate() {
         let first = chunk_index * CHUNK_PIXELS;
         let count = chunk.len() / channels;
-        let input = &mut cms_input[..count * input_channels];
         let rgb = &mut cms_output[..count];
         let alphas = &mut chunk_alphas[..count];
-        geometry.for_each_run(first, count, |range, source| {
-            let alphas = &mut alphas[range.clone()];
-            if !geometry.opaque {
-                read_alphas(raw, geometry, source, alphas);
-            }
-            let input = &mut input[range.start * input_channels..range.end * input_channels];
-            if let (PixelData::U8 { samples, channels }, Some(table)) = (&raw.pixels, &table) {
-                // This also fills the three channels from a gray sample.
-                let rgb = input.as_chunks_mut::<3>().0;
-                return map_run(samples, *channels, geometry, source, rgb, |code| {
-                    table[usize::from(code)]
-                });
-            }
-            for ((pixel, alpha), (x, y)) in input
-                .chunks_exact_mut(input_channels)
-                .zip(alphas)
-                .zip(source.coordinates())
-            {
-                let index = y * geometry.src_width + x;
-                for (channel, value) in pixel.iter_mut().enumerate() {
-                    let channel = channel.min(geometry.color_channels - 1);
-                    let sample = raw.pixels.sample_f32(index, channel);
-                    *value = processor.prepare_sample(sample, *alpha, narrow_params, unpremultiply);
+        if let (Some(tables), PixelData::U8 { samples, channels }) = (channel_tables, &raw.pixels) {
+            geometry.for_each_run(first, count, |range, source| {
+                if !geometry.opaque {
+                    read_alphas(raw, geometry, source, &mut alphas[range.clone()]);
                 }
+                tables.convert_run(samples, *channels, geometry, source, &mut rgb[range]);
+            });
+        } else {
+            let input = &mut cms_input[..count * input_channels];
+            geometry.for_each_run(first, count, |range, source| {
+                let alphas = &mut alphas[range.clone()];
+                if !geometry.opaque {
+                    read_alphas(raw, geometry, source, alphas);
+                }
+                let input = &mut input[range.start * input_channels..range.end * input_channels];
+                if let (PixelData::U8 { samples, channels }, Some(table)) = (&raw.pixels, &table) {
+                    // This also fills the three channels from a gray sample.
+                    let rgb = input.as_chunks_mut::<3>().0;
+                    return map_run(samples, *channels, geometry, source, rgb, |code| {
+                        table[usize::from(code)]
+                    });
+                }
+                for ((pixel, alpha), (x, y)) in input
+                    .chunks_exact_mut(input_channels)
+                    .zip(alphas)
+                    .zip(source.coordinates())
+                {
+                    let index = y * geometry.src_width + x;
+                    for (channel, value) in pixel.iter_mut().enumerate() {
+                        let channel = channel.min(geometry.color_channels - 1);
+                        let sample = raw.pixels.sample_f32(index, channel);
+                        *value =
+                            processor.prepare_sample(sample, *alpha, narrow_params, unpremultiply);
+                    }
+                }
+            });
+            if let Some(range) = input_range
+                && input
+                    .iter()
+                    .any(|value| !value.is_finite() || !range.contains(value))
+            {
+                return Err(profile_error(
+                    "extended-range samples with a range-limited ICC profile are not supported",
+                ));
             }
-        });
-        if let Some(range) = input_range
-            && input
-                .iter()
-                .any(|value| !value.is_finite() || !range.contains(value))
-        {
-            return Err(profile_error(
-                "extended-range samples with a range-limited ICC profile are not supported",
-            ));
+            transform
+                .transform(input, rgb.as_flattened_mut())
+                .map_err(profile_error)?;
         }
-        transform
-            .transform(input, rgb.as_flattened_mut())
-            .map_err(profile_error)?;
         if let Some(gain_map) = gain_map {
             // CMS already targeted linear gain-map application space; apply
             // gain map here, then convert to linear BT.2020/D65.
@@ -4589,6 +4763,7 @@ impl FrameColorConverter {
                 input_channels,
                 input_range,
                 narrow_range,
+                ..
             } => {
                 self.convert_band_pixels_cms_with_scratch(
                     pixels,
@@ -4663,6 +4838,7 @@ impl FrameColorConverter {
                 input_channels,
                 input_range,
                 narrow_range,
+                ..
             } => self.convert_band_pixels_cms(
                 pixels,
                 sink,
