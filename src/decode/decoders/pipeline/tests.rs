@@ -456,3 +456,65 @@ fn packed_batches_match_single_f16_conversions() {
         }
     }
 }
+
+#[test]
+fn wide_transposed_batches_do_not_tile_single_rows() {
+    let out_width = 100_000_000;
+    let out_height = 2;
+    let count = CHUNK_PIXELS;
+    for orientation in [
+        Orientation::Transpose,
+        Orientation::Rotate90,
+        Orientation::Transverse,
+        Orientation::Rotate270,
+    ] {
+        let geometry = BandGeometry {
+            orientation,
+            start_row: 0,
+            out_width,
+            out_height,
+            src_width: out_height,
+            src_height: out_width,
+            opaque: true,
+            color_channels: 1,
+            stored_channels: 3,
+        };
+        for first in [0, out_width / 2, out_width - 17] {
+            let mut runs = Vec::new();
+            geometry.for_each_run(first, count, |range, source| runs.push((range, source)));
+            let expected_runs = usize::from(first % out_width + count > out_width) + 1;
+            assert_eq!(runs.len(), expected_runs, "{orientation:?} at {first}");
+            let mut covered = 0;
+            for (range, source) in runs {
+                assert_eq!(range.start, covered);
+                let len = range.len();
+                let first_pixel = first + range.start;
+                let last_pixel = first + range.end - 1;
+                let expected_first = orientation.source_coords(
+                    first_pixel % out_width,
+                    first_pixel / out_width,
+                    out_width,
+                    out_height,
+                );
+                let expected_last = orientation.source_coords(
+                    last_pixel % out_width,
+                    last_pixel / out_width,
+                    out_width,
+                    out_height,
+                );
+                assert_eq!((source.x, source.y), expected_first);
+                let actual_last = (
+                    source.x.wrapping_add_signed(
+                        source.step_x * isize::try_from(len - 1).expect("run length"),
+                    ),
+                    source.y.wrapping_add_signed(
+                        source.step_y * isize::try_from(len - 1).expect("run length"),
+                    ),
+                );
+                assert_eq!(actual_last, expected_last);
+                covered = range.end;
+            }
+            assert_eq!(covered, count);
+        }
+    }
+}

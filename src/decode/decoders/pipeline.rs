@@ -1872,7 +1872,11 @@ impl BandGeometry {
         mut run: impl FnMut(Range<usize>, SourceRun),
     ) {
         let width = self.out_width;
-        let length = if self.transposed() {
+        // INVARIANT: when `count <= width`, no column repeats on two rows in
+        // this batch, so vertical tiling cannot reuse cache lines and must be
+        // skipped to avoid O(out_width^2) empty iterations on wide transposed
+        // images (`wide_transposed_batches_do_not_tile_single_rows`).
+        let length = if self.transposed() && count > width {
             TRANSPOSED_ROWS
         } else {
             width
