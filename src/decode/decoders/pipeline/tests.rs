@@ -499,6 +499,42 @@ fn channel_tables_leave_other_transforms_to_the_cms() {
     assert!(!built(&raw, &conversion), "too few pixels");
 }
 
+/// Each curve is 32,767 for all but the last two codes. The matrix cancels that
+/// out, and the tables lose what the last two codes add.
+#[test]
+fn channel_tables_leave_curves_with_an_offset_to_the_cms() {
+    let curve = [
+        2.0,
+        1.0,
+        -65_278.0 / 65_536.0,
+        0.0,
+        65_152.0 / 65_536.0,
+        0.0,
+        32_767.0,
+    ];
+    let mut profile = with_curves([(); 3].map(|()| ToneReprCurve::Parametric(curve.to_vec())));
+    for (colorant, x) in [
+        (&mut profile.red_colorant, 16_000.0),
+        (&mut profile.green_colorant, -8_000.0),
+        (&mut profile.blue_colorant, -8_000.0),
+    ] {
+        *colorant = moxcms::Xyzd::new(x, 0.0, 0.0);
+    }
+    let mut raw = icc_image(&profile, AlphaMode::Opaque);
+    let PixelData::U8 { samples, .. } = &mut raw.pixels else {
+        panic!("the image has 8-bit samples");
+    };
+    for pixel in samples.as_chunks_mut::<3>().0 {
+        *pixel = [255, 254, 254];
+    }
+    let conversion = prepare(&mut raw);
+    assert_same_band(
+        &band(&raw, &conversion, 1, &code_tables(&raw, &conversion)),
+        &scalar_band(&raw, &conversion, 1),
+        "curves with an offset",
+    );
+}
+
 #[test]
 fn conversion_buffers_fit_the_memory_estimate() {
     for codes in [256_usize, 65_536] {

@@ -15,7 +15,8 @@ use exif::{In, Tag};
 use half::prelude::{HalfBitsSliceExt, HalfFloatSliceExt};
 use moxcms::{
     CicpColorPrimaries, CicpProfile, ColorProfile, DataColorSpace, Layout, MatrixCoefficients,
-    ProfileText, ToneReprCurve, TransferCharacteristics, TransformF32Executor, TransformOptions,
+    ProfileText, ToneCurveEvaluator, ToneReprCurve, TransferCharacteristics, TransformF32Executor,
+    TransformOptions,
 };
 use rayon::prelude::*;
 
@@ -1161,7 +1162,8 @@ pub(super) fn finalize_preview(
         .saturating_add(u64_from_usize(raw.pixels.byte_len()))
         .saturating_add(u64_from_usize(tree_bytes));
     // The whole image keeps its pixels out of this sum, so either can be smaller.
-    // A gain map that fits one must fit the other, or the colors would differ.
+    // Where the whole image fits, it decides how large a gain map may be, or the
+    // colors would differ.
     let whole_image = estimated_memory_cost_bytes(out_w, out_h, raw.alpha.stored_channels())?
         .saturating_add(estimated_conversion_scratch_bytes(out_w, out_h)?)
         .saturating_add(u64_from_usize(tree_bytes));
@@ -1472,12 +1474,8 @@ impl ColorProcessor {
                 },
             )
             .map_err(profile_error)?;
-        // The transform already looks up curves that the profile stores as tables.
-        let computes_curves = !lut
-            && source.color_space == DataColorSpace::Rgb
-            && ![&source.red_trc, &source.green_trc, &source.blue_trc]
-                .into_iter()
-                .any(|curve| matches!(curve, Some(ToneReprCurve::Lut(table)) if table.len() > 1));
+        let computes_curves =
+            !lut && source.color_space == DataColorSpace::Rgb && computes_curves_from_zero(&source);
         let mut bounded_below = lut || source.color_space == DataColorSpace::Cmyk;
         let mut bounded_above = lut || source.color_space == DataColorSpace::Cmyk;
         if !bounded_below || !bounded_above {
@@ -1705,6 +1703,28 @@ fn integer_transfer_table(
     Ok(Some(table))
 }
 
+/// Whether the transform of a matrix profile computes its curves, and all of them
+/// start at 0. It already looks up curves that the profile stores as tables.
+///
+/// INVARIANT: [`ChannelTables`] add what each channel gives while the others are
+/// 0. A matrix can cancel the offsets of curves that start elsewhere, but large
+/// ones take the precision, and a sample of colors can miss that
+/// (`channel_tables_leave_curves_with_an_offset_to_the_cms`).
+fn computes_curves_from_zero(source: &ColorProfile) -> bool {
+    let starts_at_zero =
+        |curve: Box<dyn ToneCurveEvaluator + Send + Sync>| curve.evaluate_value(0.0).to_bits() == 0;
+    let curves = [&source.red_trc, &source.green_trc, &source.blue_trc];
+    // The transform prefers the curve of a CICP tag, if there is one.
+    let cicp_curve = source.cicp.as_ref().and_then(|cicp| {
+        ToneReprCurve::make_cicp_linear_evaluator(cicp.transfer_characteristics).ok()
+    });
+    cicp_curve.is_none_or(starts_at_zero)
+        && curves.into_iter().flatten().all(|curve| {
+            !matches!(curve, ToneReprCurve::Lut(table) if table.len() > 1)
+                && curve.make_linear_evaluator().is_ok_and(starts_at_zero)
+        })
+}
+
 /// What each 8-bit code of each channel adds to the linear color. Their sum is
 /// what a matrix profile's transform returns: `moxcms` 0.9 computes
 /// `r * m[0] + g * m[1] + b * m[2]` one pixel at a time after the curves.
@@ -1720,8 +1740,8 @@ impl ChannelTables {
     const CMS_FUSES: bool = cfg!(any(target_feature = "fma", target_arch = "aarch64"));
 
     /// `None` when the image or the profile gains nothing from the tables, or
-    /// when their sums differ from the transform. They do for a curve that does
-    /// not start at 0, which a sample of colors shows.
+    /// when their sums differ from the transform for a sample of colors. The
+    /// curves of a profile must also start at 0, see [`computes_curves_from_zero`].
     fn new(
         raw: &RawImage<'_>,
         processor: &ColorProcessor,
