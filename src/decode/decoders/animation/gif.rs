@@ -197,6 +197,16 @@ impl GifAnimation {
         let transparent = frame.transparent;
         let indexed_buf = frame.buffer.as_ref();
 
+        let index = self.next_index;
+        let next_disposal = PendingDisposal {
+            method: dispose,
+            left: rect.left,
+            top: rect.top,
+            width: rect.width,
+            height: rect.height,
+        };
+        // Both advance with the canvas, before the output can fail. Otherwise the
+        // next frame would keep pixels that this one disposes of.
         let pixels = match &mut self.canvas {
             GifCanvas::Canonical { canvas, backup } => {
                 if let Some(disposal) = self.pending_disposal.take()
@@ -234,6 +244,8 @@ impl GifAnimation {
                     &palette_canonical,
                     all_indices_opaque,
                 );
+                self.pending_disposal = Some(next_disposal);
+                self.next_index = index.saturating_add(1);
 
                 let live_retained = canonical_bytes
                     .checked_add(
@@ -307,6 +319,8 @@ impl GifAnimation {
                     &palette_rgba,
                     all_indices_opaque,
                 );
+                self.pending_disposal = Some(next_disposal);
+                self.next_index = index.saturating_add(1);
 
                 let live_retained = canvas
                     .len()
@@ -340,16 +354,6 @@ impl GifAnimation {
             }
         };
 
-        self.pending_disposal = Some(PendingDisposal {
-            method: dispose,
-            left: rect.left,
-            top: rect.top,
-            width: rect.width,
-            height: rect.height,
-        });
-
-        let index = self.next_index;
-        self.next_index = self.next_index.saturating_add(1);
         Ok(Some(AnimationFrame {
             index,
             width: target_w,
@@ -440,9 +444,13 @@ fn save_rect_canonical(
         .width
         .checked_mul(rect.height)
         .ok_or(DecodeError::SizeOverflow)?;
+    // The memory check counts exactly this much, and never both buffers.
+    if backup.capacity() < needed {
+        *backup = Vec::new();
+    }
     backup.clear();
     backup
-        .try_reserve(needed)
+        .try_reserve_exact(needed)
         .map_err(|source| DecodeError::ScratchAllocation {
             required: needed.saturating_mul(CANONICAL_BYTES_PER_PIXEL),
             source,

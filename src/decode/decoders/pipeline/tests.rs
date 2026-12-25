@@ -522,6 +522,154 @@ fn conversion_buffers_fit_the_memory_estimate() {
     assert!(u64_from_usize(buffers) <= estimate, "channel tables");
 }
 
+/// A gain map that is dropped for lack of memory changes the thumbnail's colors.
+#[test]
+fn previews_give_gain_maps_the_memory_that_the_image_gives() {
+    let budget = |preview: bool, mib: u64| {
+        let budget = Arc::new(std::sync::Mutex::new(0));
+        let seen = Arc::clone(&budget);
+        let channel = IsoChannel::validated(0.0, 1.0, 1.0, 0.0, 0.0).expect("channel");
+        let count = 1_024 * 1_024 * 3;
+        let pixels = PixelData::U16 {
+            samples: vec![30_000; count],
+            channels: 3,
+        };
+        let pq = ColorSpec::from_cicp(9, 16, 0, true).expect("PQ");
+        let raw = RawImage {
+            gain_map: Some(GainMapCandidate::Deferred {
+                metadata: GainMapMetadata {
+                    use_base_color_space: true,
+                    equation: GainMapEquation::Iso21496 {
+                        channels: [channel; 3],
+                        base_headroom: 2.0,
+                        alternate_headroom: 0.0,
+                    },
+                    alternate_color: None,
+                },
+                decode: Box::new(move |bytes, _| {
+                    *seen.lock().expect("budget") = bytes;
+                    GainMapPixels::from_u8(1, 1, 1, &[128])
+                }),
+            }),
+            ..raw_image((1_024, 1_024), pixels, AlphaMode::Opaque, pq)
+        };
+        let limits = DecodeLimits::from_memory_ceiling_mib(mib);
+        if preview {
+            finalize_preview(raw, limits).map(drop).expect("preview");
+        } else {
+            finalize(raw, limits, None, &|| Rendition::Sdr)
+                .map(drop)
+                .expect("image");
+        }
+        *budget.lock().expect("budget")
+    };
+    for mib in [96, 128, 256] {
+        let whole = budget(false, mib);
+        assert!(whole > 0);
+        assert!(budget(true, mib) >= whole, "{mib} MiB");
+    }
+}
+
+#[test]
+fn frame_workers_fit_the_remaining_memory() {
+    let size = (4_096, 4_096);
+    let most = conversion_workers(size.0, size.1);
+    let workers = |limit| frame_workers(size, 1_000, 100, limit);
+    assert_eq!(workers(1_000 + 100 * most).expect("room for all"), most);
+    for count in 1..most {
+        let limit = 1_000 + 100 * count;
+        assert_eq!(workers(limit).expect("room for some"), count);
+        assert_eq!(workers(limit + 99).expect("room for some"), count);
+    }
+    assert!(workers(1_099).is_err());
+    // One thread's memory counts as at most a second frame, which was counted before.
+    assert_eq!(frame_workers(size, 1_000, 5_000, 2_000).expect("one"), 1);
+    assert!(frame_workers(size, 1_000, 5_000, 1_999).is_err());
+    assert_eq!(
+        frame_workers(size, 1_000, 0, 1_000).expect("no scratch"),
+        most
+    );
+}
+
+/// Every orientation, with and without a CMS, in as little memory as is allowed.
+#[test]
+fn frames_convert_the_same_in_little_memory() {
+    let (width, height) = (1_024_u32, 300_u32);
+    let samples: Vec<u8> = (0..width * height * 4)
+        .map(|index| index.wrapping_mul(0x9E37_79B1).to_be_bytes()[0])
+        .collect();
+    let pixels = PixelSlice::U8 {
+        samples: &samples,
+        channels: 4,
+    };
+    let frame_bytes = usize_from_u32(width * height) * CANONICAL_BYTES_PER_PIXEL;
+    let icc = || ColorSpec::Icc(ColorProfile::new_display_p3().encode().expect("ICC"));
+    let colors: [fn() -> ColorSpec; 1] = [ColorSpec::srgb];
+    for color in colors.into_iter().map(|color| color()).chain([icc()]) {
+        for orientation in ORIENTATIONS {
+            let converter = FrameColorConverter::new(
+                color.clone(),
+                AlphaMode::Straight,
+                orientation,
+                SourceIntensityTarget::REFERENCE_WHITE,
+                None,
+                3,
+                true,
+            )
+            .expect("converter");
+            let (out_w, out_h) = converter.oriented_dimensions(width, height);
+            let convert = |memory_ceiling_bytes| {
+                let limits = DecodeLimits {
+                    memory_ceiling_bytes,
+                };
+                converter.convert_frame(pixels, width, height, out_w, out_h, limits)
+            };
+            let count = usize_from_u32(width * height);
+            let worker_bytes = converter.worker_bytes(usize_from_u32(out_w), count);
+            assert!(worker_bytes > 0);
+            let least = frame_bytes + worker_bytes.min(frame_bytes);
+            let (few, few_peak) = convert(least).expect("one thread");
+            let (many, many_peak) = convert(1 << 30).expect("all threads");
+            assert!(few == many, "{orientation:?}");
+            assert_eq!(few_peak.to_bits(), many_peak.to_bits(), "{orientation:?}");
+            assert!(convert(least - 1).is_err(), "{orientation:?}");
+        }
+    }
+}
+
+/// `docs/INVARIANTS.md` allows previews other slices for the CMS than the whole
+/// image has, because it converts each pixel on its own.
+#[test]
+fn cms_results_do_not_depend_on_the_slices() {
+    let samples: Vec<f32> = (0_u32..3 * 5_000)
+        .map(|index| {
+            let [high, low, ..] = index.wrapping_mul(0x9E37_79B1).to_be_bytes();
+            f32::from(u16::from_be_bytes([high, low])) / 65_535.0
+        })
+        .collect();
+    let table = ToneReprCurve::Lut((0..=u16::MAX).step_by(257).collect());
+    let stored_curves = with_curves([table.clone(), table.clone(), table]);
+    for profile in [ColorProfile::new_srgb(), stored_curves] {
+        let raw = icc_image(&profile, AlphaMode::Opaque);
+        let ResolvedColor { processor, .. } =
+            ColorProcessor::resolve(&raw, 3, false, None).expect("profile");
+        let ColorTransformKind::MoxCms { transform, .. } = &processor.kind else {
+            panic!("ICC profiles use the CMS");
+        };
+        let convert = |slice: usize| {
+            let mut output = vec![0.0_f32; samples.len()];
+            for (input, output) in samples.chunks(slice * 3).zip(output.chunks_mut(slice * 3)) {
+                transform.transform(input, output).expect("transform");
+            }
+            output.into_iter().map(f32::to_bits).collect::<Vec<_>>()
+        };
+        let whole = convert(5_000);
+        for slice in [1, 3, 7, 8, 17, 4_999] {
+            assert!(convert(slice) == whole, "slices of {slice}");
+        }
+    }
+}
+
 #[test]
 fn preview_sums_follow_the_output_order() {
     let values = [1.0e-11_f32, 65_504.0, -65_504.0];

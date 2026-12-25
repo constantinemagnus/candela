@@ -698,6 +698,7 @@ impl JxlAnimationStream {
             width,
             height,
             converter.input_channels(),
+            extra_count > 0,
         )?;
         check_memory_budget(required, limits.memory_ceiling_bytes)?;
 
@@ -748,6 +749,7 @@ impl JxlAnimationStream {
             target_w,
             target_h,
             self.converter.input_channels(),
+            self.extra_count > 0,
         )?;
         check_memory_budget(required, self.limits.memory_ceiling_bytes)?;
 
@@ -891,7 +893,15 @@ fn validate_jxl_header(
     let source = JxlSourceCalibration::from_header(info, embedded_profile)?;
     let pixel_count = checked_pixel_count(width, height)?;
     let channels = embedded_profile.channels().clamp(1, 3);
-    let required = jxl_frame_budget(pixel_count, width, height, width, height, channels)?;
+    let required = jxl_frame_budget(
+        pixel_count,
+        width,
+        height,
+        width,
+        height,
+        channels,
+        alpha_mode != AlphaMode::Opaque,
+    )?;
     check_memory_budget(required, limits.memory_ceiling_bytes)?;
     Ok((width, height, alpha_mode, source, info.extra_channels.len()))
 }
@@ -899,6 +909,7 @@ fn validate_jxl_header(
 fn jxl_conversion_scratch_bytes(
     pixel_count: usize,
     input_channels: usize,
+    has_alpha: bool,
 ) -> Result<usize, DecodeError> {
     if pixel_count == 0 {
         return Ok(0);
@@ -910,7 +921,7 @@ fn jxl_conversion_scratch_bytes(
         .max(1);
     // Converter input, RGB output and alpha.
     let floats_per_pixel = input_channels
-        .checked_add(4)
+        .checked_add(3 + usize::from(has_alpha))
         .ok_or(DecodeError::SizeOverflow)?;
     workers
         .checked_mul(chunk_pixels)
@@ -928,11 +939,12 @@ pub(super) fn jxl_frame_budget(
     target_w: u32,
     target_h: u32,
     input_channels: usize,
+    has_alpha: bool,
 ) -> Result<usize, DecodeError> {
     let frame_bytes = pixel_count
         .checked_mul(CANONICAL_BYTES_PER_PIXEL)
         .ok_or(DecodeError::SizeOverflow)?;
-    let scratch_bytes = jxl_conversion_scratch_bytes(pixel_count, input_channels)?;
+    let scratch_bytes = jxl_conversion_scratch_bytes(pixel_count, input_channels, has_alpha)?;
     let convert_peak = frame_bytes
         .checked_add(scratch_bytes)
         .ok_or(DecodeError::SizeOverflow)?;

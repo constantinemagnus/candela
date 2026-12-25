@@ -134,6 +134,13 @@ impl Orientation {
         }
     }
 
+    const fn swaps_axes(self) -> bool {
+        matches!(
+            self,
+            Self::Transpose | Self::Rotate90 | Self::Transverse | Self::Rotate270
+        )
+    }
+
     /// Maps an oriented destination pixel `(dx, dy)` back to the unoriented
     /// source pixel `(sx, sy)`.
     #[inline]
@@ -2032,13 +2039,7 @@ struct BandGeometry {
 
 impl BandGeometry {
     fn transposed(&self) -> bool {
-        matches!(
-            self.orientation,
-            Orientation::Transpose
-                | Orientation::Rotate90
-                | Orientation::Transverse
-                | Orientation::Rotate270
-        )
+        self.orientation.swaps_axes()
     }
 
     /// Splits the `count` pixels after `first` in the band into runs, and calls
@@ -3104,6 +3105,55 @@ fn conversion_workers(width: u32, height: u32) -> usize {
             height.div_ceil(coarse_downsample(width, height)),
         ))
         .max(1)
+}
+
+/// Checks the memory for a converted frame, and for its copy at the size of
+/// `target` if that differs. Returns the bytes of the frame.
+fn check_frame_output(
+    output: (u32, u32),
+    target: (u32, u32),
+    limits: DecodeLimits,
+) -> Result<usize, DecodeError> {
+    let bytes = |(width, height)| {
+        validate_dimensions(width, height)?;
+        checked_pixel_count(width, height)?
+            .checked_mul(CANONICAL_BYTES_PER_PIXEL)
+            .ok_or(DecodeError::SizeOverflow)
+    };
+    let out_bytes = bytes(output)?;
+    let target_bytes = if target == output { 0 } else { bytes(target)? };
+    let required = out_bytes
+        .checked_add(target_bytes)
+        .ok_or(DecodeError::SizeOverflow)?;
+    validate_ceiling(u64_from_usize(required), limits)?;
+    Ok(out_bytes)
+}
+
+/// How many threads convert a frame, and the memory check for it. Every thread
+/// allocates `worker_bytes`, so fewer run when memory is short.
+///
+/// INVARIANT: the threads' memory fits beside the `out_bytes` of the frame
+/// (`frame_workers_fit_the_remaining_memory`). Only one thread may exceed it, by
+/// less than `WORKER_SCRATCH_BYTES`, and only with room for the frame twice.
+fn frame_workers(
+    (out_w, out_h): (u32, u32),
+    out_bytes: usize,
+    worker_bytes: usize,
+    limit: usize,
+) -> Result<usize, DecodeError> {
+    let required = out_bytes
+        .checked_add(worker_bytes.min(out_bytes))
+        .ok_or(DecodeError::SizeOverflow)?;
+    validate_ceiling(
+        u64_from_usize(required),
+        DecodeLimits {
+            memory_ceiling_bytes: limit,
+        },
+    )?;
+    let affordable = (limit - out_bytes)
+        .checked_div(worker_bytes)
+        .unwrap_or(usize::MAX);
+    Ok(conversion_workers(out_w, out_h).min(affordable).max(1))
 }
 
 pub(super) fn estimated_memory_cost_bytes(
@@ -4582,6 +4632,21 @@ impl FrameColorConverter {
         Ok(self.direct_u16_table.get().map(Vec::as_slice))
     }
 
+    /// What each thread of [`Self::convert_frame`] allocates.
+    fn worker_bytes(&self, out_width: usize, out_count: usize) -> usize {
+        let alpha = usize::from(self.alpha != AlphaMode::Opaque);
+        let (batch_pixels, floats) = match &self.processor.kind {
+            ColorTransformKind::Direct { .. } => (
+                oriented_batch_pixels(self.orientation, out_width),
+                3 + alpha,
+            ),
+            ColorTransformKind::MoxCms { input_channels, .. } => {
+                (CHUNK_PIXELS, input_channels + 3 + alpha)
+            }
+        };
+        out_count.min(batch_pixels) * floats * size_of::<f32>()
+    }
+
     /// Converts one full composited frame into tightly packed little-endian
     /// premultiplied linear BT.2020 RGBA16F bytes at `(target_w, target_h)`,
     /// returning `(bytes, source_peak_nits)`.
@@ -4597,27 +4662,8 @@ impl FrameColorConverter {
         let (out_w, out_h) = self.oriented_dimensions(src_w, src_h);
         validate_dimensions(out_w, out_h)?;
         let out_count = checked_pixel_count(out_w, out_h)?;
-        let out_bytes = out_count
-            .checked_mul(CANONICAL_BYTES_PER_PIXEL)
-            .ok_or(DecodeError::SizeOverflow)?;
-        let scaling = target_w != out_w || target_h != out_h;
-        let required_bytes = if scaling {
-            validate_dimensions(target_w, target_h)?;
-            let target_bytes = checked_pixel_count(target_w, target_h)?
-                .checked_mul(CANONICAL_BYTES_PER_PIXEL)
-                .ok_or(DecodeError::SizeOverflow)?;
-            out_bytes
-                .checked_add(target_bytes)
-                .ok_or(DecodeError::SizeOverflow)?
-        } else {
-            out_bytes
-        };
-        if required_bytes > limits.memory_ceiling_bytes {
-            return Err(DecodeError::OutputMemoryLimit {
-                required: u64_from_usize(required_bytes),
-                limit: u64_from_usize(limits.memory_ceiling_bytes),
-            });
-        }
+        let scaling = (target_w, target_h) != (out_w, out_h);
+        let out_bytes = check_frame_output((out_w, out_h), (target_w, target_h), limits)?;
 
         let out_width = usize_from_u32(out_w);
         let out_height = usize_from_u32(out_h);
@@ -4625,7 +4671,13 @@ impl FrameColorConverter {
         let src_height = usize_from_u32(src_h);
         let opaque = self.alpha == AlphaMode::Opaque;
         let track_stats = self.tracks_peak();
-        let rows_per_band = out_height.div_ceil(conversion_workers(out_w, out_h)).max(1);
+        let workers = frame_workers(
+            (out_w, out_h),
+            out_bytes,
+            self.worker_bytes(out_width, out_count),
+            limits.memory_ceiling_bytes,
+        )?;
+        let rows_per_band = out_height.div_ceil(workers).max(1);
         let band_pixels = rows_per_band
             .checked_mul(out_width)
             .ok_or(DecodeError::SizeOverflow)?;
@@ -4941,11 +4993,7 @@ impl FrameColorConverter {
         if total == 0 {
             return Ok(PixelStats::EMPTY);
         }
-        let batch_pixels = if geometry.transposed() {
-            (geometry.out_width * TRANSPOSED_ROWS).min(CHUNK_PIXELS)
-        } else {
-            DIRECT_BATCH_PIXELS
-        };
+        let batch_pixels = oriented_batch_pixels(geometry.orientation, geometry.out_width);
         let scratch_pixels = total.min(batch_pixels);
         let mut rgb = allocate_vec::<[f32; 3]>(scratch_pixels, false)?;
         let mut alphas = if geometry.opaque {
@@ -5298,6 +5346,16 @@ fn pack_canvas_slice_to_canonical(
     Ok(())
 }
 
+/// Pixels that are converted together, which are whole blocks of
+/// [`TRANSPOSED_ROWS`] in images rotated by 90°.
+fn oriented_batch_pixels(orientation: Orientation, out_width: usize) -> usize {
+    if orientation.swaps_axes() {
+        (out_width * TRANSPOSED_ROWS).min(CHUNK_PIXELS)
+    } else {
+        DIRECT_BATCH_PIXELS
+    }
+}
+
 #[expect(clippy::too_many_arguments)]
 fn pack_canvas_band<T>(
     canvas: &[[f32; 4]],
@@ -5332,11 +5390,7 @@ fn pack_canvas_band<T>(
         color_channels: 3,
         stored_channels: 4,
     };
-    let batch_pixels = if geometry.transposed() {
-        (out_width * TRANSPOSED_ROWS).min(CHUNK_PIXELS)
-    } else {
-        DIRECT_BATCH_PIXELS
-    };
+    let batch_pixels = oriented_batch_pixels(orientation, out_width);
     let mut scratch = allocate_vec::<[f32; 4]>(dst.len().min(batch_pixels), false)?;
     for first in (0..dst.len()).step_by(batch_pixels) {
         let count = (dst.len() - first).min(batch_pixels);
@@ -5370,34 +5424,26 @@ pub(super) fn pack_premultiplied_canvas_rgba16f(
     let (out_w, out_h) = orientation.oriented_dimensions(src_w, src_h);
     validate_dimensions(out_w, out_h)?;
     let out_count = checked_pixel_count(out_w, out_h)?;
-    let out_bytes = out_count
-        .checked_mul(CANONICAL_BYTES_PER_PIXEL)
-        .ok_or(DecodeError::SizeOverflow)?;
     let scaling = (out_w, out_h) != (target_w, target_h);
-    let required_bytes = if scaling {
-        validate_dimensions(target_w, target_h)?;
-        let target_bytes = checked_pixel_count(target_w, target_h)?
-            .checked_mul(CANONICAL_BYTES_PER_PIXEL)
-            .ok_or(DecodeError::SizeOverflow)?;
-        out_bytes
-            .checked_add(target_bytes)
-            .ok_or(DecodeError::SizeOverflow)?
-    } else {
-        out_bytes
-    };
-    if required_bytes > limits.memory_ceiling_bytes {
-        return Err(DecodeError::OutputMemoryLimit {
-            required: u64_from_usize(required_bytes),
-            limit: u64_from_usize(limits.memory_ceiling_bytes),
-        });
-    }
+    let out_bytes = check_frame_output((out_w, out_h), (target_w, target_h), limits)?;
 
     let out_width = usize_from_u32(out_w);
     let out_height = usize_from_u32(out_h);
     let src_width = usize_from_u32(src_w);
     let src_height = usize_from_u32(src_h);
     let track_stats = converter.tracks_peak();
-    let rows_per_band = out_height.div_ceil(conversion_workers(out_w, out_h)).max(1);
+    let worker_bytes = if orientation == Orientation::Identity {
+        0
+    } else {
+        out_count.min(oriented_batch_pixels(orientation, out_width)) * size_of::<[f32; 4]>()
+    };
+    let workers = frame_workers(
+        (out_w, out_h),
+        out_bytes,
+        worker_bytes,
+        limits.memory_ceiling_bytes,
+    )?;
+    let rows_per_band = out_height.div_ceil(workers).max(1);
     let band_pixels = rows_per_band
         .checked_mul(out_width)
         .ok_or(DecodeError::SizeOverflow)?;

@@ -3392,6 +3392,78 @@ fn gif_and_apng_memory_budget_accounts_for_all_live_buffers() {
 }
 
 #[test]
+fn a_gif_keeps_its_place_when_the_output_does_not_fit() {
+    let (red, blue) = ([255, 0, 0, 255], [0, 0, 255, 255]);
+    let frame = |size: u16, dispose, color| GifTestFrame {
+        left: 0,
+        top: 0,
+        width: size,
+        height: size,
+        delay: 10,
+        dispose,
+        pixels: vec![color; usize::from(size) * usize::from(size)],
+    };
+    let bytes = build_test_gif(
+        32,
+        32,
+        Repeat::Infinite,
+        &[
+            frame(32, DisposalMethod::Background, red),
+            frame(1, DisposalMethod::Keep, blue),
+        ],
+    );
+    let limits = DecodeLimits::from_memory_ceiling_mib(1);
+    let mut stream = AnimationStream::open_memory(bytes, limits)
+        .expect("GIF")
+        .expect("animation");
+    stream.set_target_dimensions(512, 512);
+    assert!(matches!(
+        stream.next_frame(),
+        Err(DecodeError::OutputMemoryLimit { .. })
+    ));
+    stream.set_target_dimensions(32, 32);
+    let frame = stream.next_frame().expect("frame").expect("second frame");
+    assert_eq!(frame.index, 1);
+    assert_ne!(frame.pixels[..8], [0; 8]);
+    assert!(
+        frame.pixels[8..].iter().all(|&byte| byte == 0),
+        "the first frame was disposed of"
+    );
+}
+
+/// A backup that grows by a little must not take twice the memory.
+#[test]
+fn growing_gif_backups_fit_the_memory_that_was_checked() {
+    let frame = |width: u16, dispose| GifTestFrame {
+        left: 0,
+        top: 0,
+        width,
+        height: 128,
+        delay: 10,
+        dispose,
+        pixels: vec![[255, 0, 0, 255]; usize::from(width) * 128],
+    };
+    let bytes = build_test_gif(
+        256,
+        128,
+        Repeat::Infinite,
+        &[
+            frame(256, DisposalMethod::Keep),
+            frame(250, DisposalMethod::Previous),
+            frame(256, DisposalMethod::Previous),
+        ],
+    );
+    let limits = DecodeLimits::from_memory_ceiling_mib(1);
+    let mut stream = AnimationStream::open_memory(bytes, limits)
+        .expect("GIF")
+        .expect("animation");
+    for index in 0..3 {
+        let frame = stream.next_frame().expect("frame").expect("three frames");
+        assert_eq!(frame.index, index);
+    }
+}
+
+#[test]
 fn webp_initial_decode_checks_canvas_before_allocating() {
     let mut bytes = build_animated_webp(1, 1, 0, &[(40, vec![0; 4]), (40, vec![0; 4])]);
     // Only change the VP8X canvas. Each actual frame is still a single pixel.
@@ -3461,11 +3533,16 @@ fn webp_canvas_u32_overflow_is_rejected() {
 #[test]
 fn jxl_frame_budget_includes_scratch_and_downscale_buffers() {
     // One 65_536-pixel chunk (512 KiB frame) needs 65_536 * 7 * 4 = 1792 KiB f32 scratch -> 2304 KiB total.
-    let single_chunk = super::jxl::jxl_frame_budget(65_536, 256, 256, 256, 256, 3).unwrap();
+    let single_chunk = super::jxl::jxl_frame_budget(65_536, 256, 256, 256, 256, 3, true).unwrap();
     assert!(single_chunk >= 2304 * 1024, "got {single_chunk}");
 
+    // Only frames with alpha need it unpacked.
+    let opaque = super::jxl::jxl_frame_budget(65_536, 256, 256, 256, 256, 3, false).unwrap();
+    assert_eq!(opaque, 65_536 * (8 + 6 * 4));
+    assert_eq!(single_chunk, 65_536 * (8 + 7 * 4));
+
     // Downscaling holds source pixel_buf + scaled + serialized simultaneously.
-    let scaled = super::jxl::jxl_frame_budget(1_000_000, 1_000, 1_000, 900, 900, 1).unwrap();
+    let scaled = super::jxl::jxl_frame_budget(1_000_000, 1_000, 1_000, 900, 900, 1, false).unwrap();
     let expected_output_peak = 1_000_000 * 8 + 2 * (900 * 900 * 8);
     assert!(
         scaled >= expected_output_peak,
