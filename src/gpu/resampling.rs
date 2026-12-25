@@ -11,13 +11,17 @@ use xl_view::units::{bytes_to_mib, milliseconds, u64_from_usize};
 
 mod convolution;
 
-use self::convolution::{ResampleError, ResamplingScratch, allocate_zeroed, resample_lanczos2};
+use self::convolution::{ResampleError, ResamplingScratch, prepare_buffer, resample_lanczos2};
 use super::mip::rgba16f_texture_budget_bytes;
 use super::upload::TextureUploadLayout;
 use super::{WorkReadyNotifier, WorkerContext, lock_unpoisoned};
 use crate::diagnostics::panic_payload_message;
 
 const RESAMPLING_DEBOUNCE: Duration = Duration::from_millis(50);
+// Keep job scratch warm across back-to-back pan/zoom gestures, then release it
+// back to the allocator once the worker has been idle. Switching images drops
+// scratch immediately without waiting for this timeout.
+const SCRATCH_IDLE_RELEASE: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Debug)]
 pub(super) enum ResamplingSource {
@@ -34,8 +38,9 @@ impl ResamplingSource {
     ) -> Result<usize, ResampleError> {
         match self {
             Self::Raster(store) => resample_lanczos2(store, view, scratch, is_canceled),
-            Self::Svg(svg) => svg
-                .render_viewport_rgba16f(
+            Self::Svg(svg) => {
+                scratch.release_raster_buffers();
+                svg.render_viewport_rgba16f(
                     (view.target.width, view.target.height),
                     (view.center_x, view.center_y),
                     view.scale,
@@ -51,7 +56,8 @@ impl ResamplingSource {
                         ResampleError::SoftFallback(reason.to_owned())
                     }
                     SvgViewportRenderError::Failed(error) => ResampleError::Failed(error),
-                }),
+                })
+            }
         }
     }
 }
@@ -138,6 +144,9 @@ struct ResamplingWorkerState {
     // Counts timed debounce waits so tests can prove immediate jobs skip them.
     #[cfg(test)]
     debounce_waits: usize,
+    // Counts idle/image-release scratch drops so tests can synchronize without sleeps.
+    #[cfg(test)]
+    scratch_releases: usize,
 }
 
 /// Shared coordination between the UI thread and the resampling worker.
@@ -698,17 +707,17 @@ fn run_resampling_worker<T>(
         &Arc<ResamplingControl>,
     ) -> Result<T, ResampleError>,
 ) {
-    while let Some(job) = next_job(state) {
+    // Reuse scratch across back-to-back pan/zoom jobs to avoid re-faulting ~80 MiB
+    // on every view step. `next_job` releases it immediately when the image is
+    // released or after `SCRATCH_IDLE_RELEASE` once the worker goes idle.
+    let mut scratch = ResamplingScratch::default();
+    while let Some(job) = next_job(state, &mut scratch) {
         // A replacement can retire the job before its source is read.
         let Some(source) = current_source(state, job.generation) else {
             continue;
         };
-        // Scratch and source are intentionally job-scoped so a large buffer
-        // or an outgoing image is released before the worker goes idle.
-        let mut scratch = ResamplingScratch::default();
         let outcome = process(&source, job, &mut scratch, state);
         record_scratch_peak(state, scratch.allocated_bytes());
-        drop(scratch);
         drop(source);
         let result = match outcome {
             Ok(ready) => ResamplingWorkResult::Ready(job, ready),
@@ -787,22 +796,70 @@ fn record_scratch_peak(shared: &Arc<ResamplingControl>, bytes: usize) {
 /// Waits for a request and returns it once it is due, or `None` on shutdown.
 /// An immediate request (no deadline) is due at once; a debounced one is due
 /// when its deadline passes without a newer request.
+///
+/// INVARIANT: retained scratch is released outside the mutex lock immediately
+/// when no image owns the worker (or on shutdown), and after
+/// `SCRATCH_IDLE_RELEASE` once the worker is idle, so idle memory returns to 0
+/// (`worker_reuses_scratch_across_jobs_and_releases_when_idle`).
 #[inline(never)] // Keep blocking mutex/condvar state out of the worker's processing frame.
-fn next_job(shared: &Arc<ResamplingControl>) -> Option<ResamplingJob> {
+fn next_job(
+    shared: &Arc<ResamplingControl>,
+    scratch: &mut ResamplingScratch,
+) -> Option<ResamplingJob> {
     let mut state = lock_unpoisoned(&shared.state);
     let mut waiting: Option<ResamplingJob> = None;
+    let mut scratch_deadline: Option<Instant> = None;
     loop {
         if state.shutdown {
+            drop(state);
+            *scratch = ResamplingScratch::default();
             return None;
         }
         // Every replacement carries a new generation. A newer request takes
         // over the wait, and a cleared one ends it.
         if let Some(job) = state.pending.take() {
             waiting = Some(job);
+            scratch_deadline = None;
         } else if waiting.is_some_and(|job| job.generation != state.generation) {
             waiting = None;
         }
+        if state.source.is_none() && scratch.allocated_bytes() > 0 {
+            let old = std::mem::take(scratch);
+            scratch_deadline = None;
+            #[cfg(test)]
+            {
+                state.scratch_releases = state.scratch_releases.saturating_add(1);
+                shared.wake.notify_all();
+            }
+            drop(state);
+            drop(old);
+            state = lock_unpoisoned(&shared.state);
+            continue;
+        }
         let Some(job) = waiting else {
+            if scratch.allocated_bytes() > 0 {
+                let now = Instant::now();
+                let deadline = *scratch_deadline.get_or_insert(now + SCRATCH_IDLE_RELEASE);
+                if now >= deadline {
+                    let old = std::mem::take(scratch);
+                    scratch_deadline = None;
+                    #[cfg(test)]
+                    {
+                        state.scratch_releases = state.scratch_releases.saturating_add(1);
+                        shared.wake.notify_all();
+                    }
+                    drop(state);
+                    drop(old);
+                    state = lock_unpoisoned(&shared.state);
+                    continue;
+                }
+                state = shared
+                    .wake
+                    .wait_timeout(state, deadline.saturating_duration_since(now))
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .0;
+                continue;
+            }
             state = shared
                 .wake
                 .wait(state)
@@ -867,7 +924,11 @@ fn upload_resampled_texture(
         "resampling upload",
     )?;
     upload_layout.validate_source_len(pixels.len())?;
-    *staging = allocate_zeroed(upload_layout.staging_bytes(), "resampling upload staging")?;
+    prepare_buffer(
+        staging,
+        upload_layout.staging_bytes(),
+        "resampling upload staging",
+    )?;
     for stripe in upload_layout.stripes() {
         if !resampling_job_is_current(state, job.generation) {
             return Err(ResampleError::Canceled);
@@ -991,7 +1052,7 @@ mod tests {
         let away = ViewportRequest { scale: 2.0, ..view };
         let request = |lifecycle: &mut ResamplerLifecycle, view| {
             lifecycle.replace_request(Some(view), ResamplingTiming::Immediate);
-            next_job(&state).expect("queued test job")
+            next_job(&state, &mut ResamplingScratch::default()).expect("queued test job")
         };
 
         let old = request(&mut lifecycle, view);
@@ -1126,7 +1187,7 @@ mod tests {
         let shared = Arc::clone(&worker.state);
         let (sender, received) = mpsc::channel();
         let consumer = std::thread::spawn(move || {
-            let _ = sender.send(next_job(&shared));
+            let _ = sender.send(next_job(&shared, &mut ResamplingScratch::default()));
         });
         let (guard, _) = worker
             .state
@@ -1299,7 +1360,9 @@ mod tests {
         let latest = centered_view((100, 100), (30, 20), 0.75);
         worker.replace(Some(first), ResamplingTiming::Debounced);
         let consumer_state = Arc::clone(&state);
-        let consumer = std::thread::spawn(move || next_job(&consumer_state));
+        let consumer = std::thread::spawn(move || {
+            next_job(&consumer_state, &mut ResamplingScratch::default())
+        });
         worker.replace(Some(latest), ResamplingTiming::Debounced);
 
         let job = consumer
@@ -1316,7 +1379,9 @@ mod tests {
     fn waiting_resampling_worker_stops_on_shutdown() {
         let state = Arc::new(ResamplingControl::default());
         let consumer_state = Arc::clone(&state);
-        let consumer = std::thread::spawn(move || next_job(&consumer_state));
+        let consumer = std::thread::spawn(move || {
+            next_job(&consumer_state, &mut ResamplingScratch::default())
+        });
         state.shutdown();
 
         assert!(consumer.join().unwrap().is_none());
@@ -1563,6 +1628,98 @@ mod tests {
         assert_eq!(
             resampling_target((20_000, 10), 0.5, u64::MAX, 16_384, false),
             None
+        );
+    }
+
+    #[test]
+    fn worker_reuses_scratch_across_jobs_and_releases_when_idle() {
+        let wait = Duration::from_secs(5);
+        let thread = ResamplingThread::<usize>::spawn_with(Arc::new(|| {}), |_, _, scratch, _| {
+            let entry_bytes = scratch.allocated_bytes();
+            prepare_buffer(&mut scratch.output, 64 * 1024, "test scratch")?;
+            Ok(entry_bytes)
+        })
+        .expect("spawn resampling thread");
+        let worker = thread.attach(test_source());
+        let view = centered_view((100, 100), (40, 30), 0.5);
+        let run_job = |scale| {
+            let generation = worker.replace(
+                Some(ViewportRequest { scale, ..view }),
+                ResamplingTiming::Immediate,
+            );
+            let entry_bytes = match lock_unpoisoned(&thread.results)
+                .recv_timeout(wait)
+                .expect("worker result")
+            {
+                ResamplingWorkResult::Ready(_, entry_bytes) => entry_bytes,
+                ResamplingWorkResult::SoftFallback(..) | ResamplingWorkResult::Failed(..) => {
+                    panic!("test renders always succeed")
+                }
+            };
+            (generation, entry_bytes)
+        };
+        let wait_for_release = |expected_releases: usize| {
+            let guard = lock_unpoisoned(&thread.state.state);
+            let (guard, _) = thread
+                .state
+                .wake
+                .wait_timeout_while(guard, wait, |state| {
+                    state.scratch_releases < expected_releases
+                })
+                .expect("worker lock");
+            assert!(
+                guard.scratch_releases >= expected_releases,
+                "expected at least {expected_releases} scratch releases, got {}",
+                guard.scratch_releases
+            );
+        };
+
+        // First job starts empty; immediate follow-up reuses the 64 KiB buffer.
+        assert_eq!(run_job(0.5).1, 0);
+        let (gen2, reused_bytes) = run_job(0.75);
+        assert!(reused_bytes >= 64 * 1024, "scratch should be reused");
+
+        // Releasing the image drops retained scratch immediately.
+        worker.release(gen2);
+        wait_for_release(1);
+        assert_eq!(run_job(1.25).1, 0, "release() must drop scratch");
+
+        // Going idle drops retained scratch after SCRATCH_IDLE_RELEASE.
+        wait_for_release(2);
+        assert_eq!(run_job(1.5).1, 0, "idle timeout must drop scratch");
+    }
+
+    #[test]
+    fn switching_reused_scratch_from_raster_to_svg_drops_raster_buffers() {
+        use xl_view::decode::{DecodeLimits, decode_memory};
+
+        let raster = test_source();
+        let svg_bytes = br#"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32">
+            <rect width="32" height="32" fill="white"/>
+        </svg>"#;
+        let svg_image =
+            decode_memory(svg_bytes, DecodeLimits::from_memory_ceiling_mib(4)).expect("SVG");
+        let svg = ResamplingSource::Svg(Arc::clone(svg_image.svg.as_ref().expect("SVG source")));
+
+        let mut scratch = ResamplingScratch::default();
+        raster
+            .render(centered_view((1, 1), (32, 32), 2.0), &mut scratch, || false)
+            .expect("raster render");
+        let raster_bytes = scratch.allocated_bytes();
+        let output_bytes = scratch.output.capacity();
+        assert!(
+            raster_bytes > output_bytes,
+            "raster allocates extra buffers"
+        );
+
+        svg.render(centered_view((32, 32), (32, 32), 1.0), &mut scratch, || {
+            false
+        })
+        .expect("svg render");
+        assert_eq!(
+            scratch.allocated_bytes(),
+            scratch.output.capacity(),
+            "SVG render must drop stale raster-only buffers while keeping output"
         );
     }
 }

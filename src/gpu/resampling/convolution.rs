@@ -260,6 +260,18 @@ impl ResamplingScratch {
         }
     }
 
+    /// Drops raster-only buffers while retaining `output` and `upload_staging`,
+    /// so switching a reused scratch from raster to SVG does not carry stale
+    /// convolution allocations.
+    pub(super) fn release_raster_buffers(&mut self) {
+        self.source_rows = Vec::new();
+        self.horizontal_rows = Vec::new();
+        self.active_rows = VecDeque::new();
+        self.free_row_buffers = Vec::new();
+        self.horizontal = AxisContributions::default();
+        self.vertical = AxisContributions::default();
+    }
+
     pub(super) fn allocated_bytes(&self) -> usize {
         let direct_buffers = allocation_bytes::<RgbaF32>(self.source_rows.capacity())
             .saturating_add(allocation_bytes::<RgbaF32>(self.horizontal_rows.capacity()))
