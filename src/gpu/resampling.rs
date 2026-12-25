@@ -1,4 +1,5 @@
 use std::io;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -29,7 +30,7 @@ impl ResamplingSource {
         &self,
         view: ViewportRequest,
         scratch: &mut ResamplingScratch,
-        is_canceled: impl FnMut() -> bool,
+        is_canceled: impl Fn() -> bool + Sync,
     ) -> Result<usize, ResampleError> {
         match self {
             Self::Raster(store) => resample_lanczos2(store, view, scratch, is_canceled),
@@ -139,10 +140,37 @@ struct ResamplingWorkerState {
     debounce_waits: usize,
 }
 
+/// Shared coordination between the UI thread and the resampling worker.
+///
+/// INVARIANT: `generation` and `shutdown` mirror the matching fields in `state`
+/// and are updated under `state`'s lock with `Ordering::Release` so
+/// `resampling_job_is_current` can check cancellation lock-free across rayon
+/// worker threads.
+#[derive(Debug, Default)]
+struct ResamplingControl {
+    state: Mutex<ResamplingWorkerState>,
+    wake: Condvar,
+    generation: AtomicU64,
+    shutdown: AtomicBool,
+}
+
+impl ResamplingControl {
+    fn shutdown(&self) {
+        let mut state = lock_unpoisoned(&self.state);
+        state.shutdown = true;
+        state.pending = None;
+        state.source = None;
+        state.generation = state.generation.wrapping_add(1);
+        self.shutdown.store(true, Ordering::Release);
+        self.generation.store(state.generation, Ordering::Release);
+        self.wake.notify_one();
+    }
+}
+
 /// The surface's one viewport resampling thread. Switching images only
 /// retargets it, so the UI never joins a slow `resvg::render`.
 pub(super) struct ResamplingThread<T = ResampledViewport> {
-    state: Arc<(Mutex<ResamplingWorkerState>, Condvar)>,
+    state: Arc<ResamplingControl>,
     results: Arc<Mutex<Receiver<ResamplingWorkResult<T>>>>,
     thread: Option<JoinHandle<()>>,
 }
@@ -171,12 +199,12 @@ impl<T: Send + 'static> ResamplingThread<T> {
             &ResamplingSource,
             ResamplingJob,
             &mut ResamplingScratch,
-            &Arc<(Mutex<ResamplingWorkerState>, Condvar)>,
+            &Arc<ResamplingControl>,
         ) -> Result<T, ResampleError>
         + Send
         + 'static,
     ) -> Result<Self, io::Error> {
-        let state = Arc::new((Mutex::new(ResamplingWorkerState::default()), Condvar::new()));
+        let state = Arc::new(ResamplingControl::default());
         let worker_state = Arc::clone(&state);
         let (result_sender, results) = mpsc::channel();
         let thread = std::thread::Builder::new()
@@ -208,15 +236,7 @@ impl<T: Send + 'static> ResamplingThread<T> {
 
 impl<T> Drop for ResamplingThread<T> {
     fn drop(&mut self) {
-        let (state, wake) = self.state.as_ref();
-        {
-            let mut state = lock_unpoisoned(state);
-            state.shutdown = true;
-            state.pending = None;
-            state.source = None;
-            state.generation = state.generation.wrapping_add(1);
-            wake.notify_one();
-        }
+        self.state.shutdown();
         if let Some(thread) = self.thread.take()
             && let Err(payload) = thread.join()
         {
@@ -230,15 +250,14 @@ impl<T> Drop for ResamplingThread<T> {
 
 /// One image's link to the shared `ResamplingThread`.
 struct ResamplingWorker<T = ResampledViewport> {
-    state: Arc<(Mutex<ResamplingWorkerState>, Condvar)>,
+    state: Arc<ResamplingControl>,
     results: Arc<Mutex<Receiver<ResamplingWorkResult<T>>>>,
     source: ResamplingSource,
 }
 
 impl<T> ResamplingWorker<T> {
     fn scratch_peak_bytes(&self) -> usize {
-        let (state, _) = self.state.as_ref();
-        lock_unpoisoned(state).scratch_peak_bytes
+        lock_unpoisoned(&self.state.state).scratch_peak_bytes
     }
 
     /// Returns the request's generation. The shared thread numbers requests
@@ -246,10 +265,10 @@ impl<T> ResamplingWorker<T> {
     /// The one pending slot keeps only the latest request, and the new
     /// generation cancels an in-flight render at its next check.
     fn replace(&self, view: Option<ViewportRequest>, timing: ResamplingTiming) -> u64 {
-        let (state, wake) = self.state.as_ref();
-        let mut state = lock_unpoisoned(state);
+        let mut state = lock_unpoisoned(&self.state.state);
         state.generation = state.generation.wrapping_add(1);
         let generation = state.generation;
+        self.state.generation.store(generation, Ordering::Release);
         state.pending = view.map(|view| ResamplingJob {
             generation,
             view,
@@ -259,7 +278,7 @@ impl<T> ResamplingWorker<T> {
             },
         });
         state.source = view.map(|_| self.source.clone());
-        wake.notify_one();
+        self.state.wake.notify_one();
         generation
     }
 
@@ -267,17 +286,19 @@ impl<T> ResamplingWorker<T> {
     /// in-flight render stops at its next cancellation check, and a result it
     /// still sends fails the generation test.
     fn release(&self, generation: u64) {
-        let (state, wake) = self.state.as_ref();
-        let mut state = lock_unpoisoned(state);
+        let mut state = lock_unpoisoned(&self.state.state);
         // A newer image may already own the thread.
         if state.generation != generation {
             return;
         }
         state.generation = state.generation.wrapping_add(1);
+        self.state
+            .generation
+            .store(state.generation, Ordering::Release);
         state.pending = None;
         state.source = None;
         state.scratch_peak_bytes = 0;
-        wake.notify_one();
+        self.state.wake.notify_one();
     }
 }
 
@@ -667,14 +688,14 @@ pub(super) fn required_resampling_gpu_bytes(
 }
 
 fn run_resampling_worker<T>(
-    state: &Arc<(Mutex<ResamplingWorkerState>, Condvar)>,
+    state: &Arc<ResamplingControl>,
     results: &mpsc::Sender<ResamplingWorkResult<T>>,
     notify_ready: &WorkReadyNotifier,
     mut process: impl FnMut(
         &ResamplingSource,
         ResamplingJob,
         &mut ResamplingScratch,
-        &Arc<(Mutex<ResamplingWorkerState>, Condvar)>,
+        &Arc<ResamplingControl>,
     ) -> Result<T, ResampleError>,
 ) {
     while let Some(job) = next_job(state) {
@@ -706,12 +727,8 @@ fn run_resampling_worker<T>(
     }
 }
 
-fn current_source(
-    shared: &Arc<(Mutex<ResamplingWorkerState>, Condvar)>,
-    generation: u64,
-) -> Option<ResamplingSource> {
-    let (state, _) = shared.as_ref();
-    let state = lock_unpoisoned(state);
+fn current_source(shared: &Arc<ResamplingControl>, generation: u64) -> Option<ResamplingSource> {
+    let state = lock_unpoisoned(&shared.state);
     if state.shutdown || state.generation != generation {
         return None;
     }
@@ -724,7 +741,7 @@ fn resample_job(
     queue: &wgpu::Queue,
     job: ResamplingJob,
     scratch: &mut ResamplingScratch,
-    state: &Arc<(Mutex<ResamplingWorkerState>, Condvar)>,
+    state: &Arc<ResamplingControl>,
     submission_lock: &Mutex<()>,
 ) -> Result<ResampledViewport, ResampleError> {
     let started = Instant::now();
@@ -762,9 +779,8 @@ fn resample_job(
     })
 }
 
-fn record_scratch_peak(shared: &Arc<(Mutex<ResamplingWorkerState>, Condvar)>, bytes: usize) {
-    let (state, _) = shared.as_ref();
-    let mut state = lock_unpoisoned(state);
+fn record_scratch_peak(shared: &Arc<ResamplingControl>, bytes: usize) {
+    let mut state = lock_unpoisoned(&shared.state);
     state.scratch_peak_bytes = state.scratch_peak_bytes.max(bytes);
 }
 
@@ -772,9 +788,8 @@ fn record_scratch_peak(shared: &Arc<(Mutex<ResamplingWorkerState>, Condvar)>, by
 /// An immediate request (no deadline) is due at once; a debounced one is due
 /// when its deadline passes without a newer request.
 #[inline(never)] // Keep blocking mutex/condvar state out of the worker's processing frame.
-fn next_job(shared: &Arc<(Mutex<ResamplingWorkerState>, Condvar)>) -> Option<ResamplingJob> {
-    let (state, wake) = shared.as_ref();
-    let mut state = lock_unpoisoned(state);
+fn next_job(shared: &Arc<ResamplingControl>) -> Option<ResamplingJob> {
+    let mut state = lock_unpoisoned(&shared.state);
     let mut waiting: Option<ResamplingJob> = None;
     loop {
         if state.shutdown {
@@ -788,7 +803,8 @@ fn next_job(shared: &Arc<(Mutex<ResamplingWorkerState>, Condvar)>) -> Option<Res
             waiting = None;
         }
         let Some(job) = waiting else {
-            state = wake
+            state = shared
+                .wake
                 .wait(state)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             continue;
@@ -804,22 +820,19 @@ fn next_job(shared: &Arc<(Mutex<ResamplingWorkerState>, Condvar)>) -> Option<Res
         #[cfg(test)]
         {
             state.debounce_waits = state.debounce_waits.saturating_add(1);
-            wake.notify_all();
+            shared.wake.notify_all();
         }
-        state = wake
+        state = shared
+            .wake
             .wait_timeout(state, deadline.saturating_duration_since(now))
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .0;
     }
 }
 
-fn resampling_job_is_current(
-    shared: &Arc<(Mutex<ResamplingWorkerState>, Condvar)>,
-    generation: u64,
-) -> bool {
-    let (state, _) = shared.as_ref();
-    let state = lock_unpoisoned(state);
-    !state.shutdown && state.generation == generation
+fn resampling_job_is_current(shared: &Arc<ResamplingControl>, generation: u64) -> bool {
+    !shared.shutdown.load(Ordering::Acquire)
+        && shared.generation.load(Ordering::Acquire) == generation
 }
 
 fn create_resampled_texture(device: &wgpu::Device, target: ViewportTarget) -> wgpu::Texture {
@@ -845,7 +858,7 @@ fn upload_resampled_texture(
     job: ResamplingJob,
     pixels: &[u8],
     staging: &mut Vec<u8>,
-    state: &Arc<(Mutex<ResamplingWorkerState>, Condvar)>,
+    state: &Arc<ResamplingControl>,
     submission_lock: &Mutex<()>,
 ) -> Result<(), ResampleError> {
     let upload_layout = TextureUploadLayout::rgba16f(
@@ -899,7 +912,7 @@ mod tests {
     }
 
     fn test_worker(
-        state: Arc<(Mutex<ResamplingWorkerState>, Condvar)>,
+        state: Arc<ResamplingControl>,
         results: Receiver<ResamplingWorkResult>,
     ) -> ResamplingWorker {
         ResamplingWorker {
@@ -910,7 +923,7 @@ mod tests {
     }
 
     fn available_test_lifecycle(results: Receiver<ResamplingWorkResult>) -> ResamplerLifecycle {
-        let state = Arc::new((Mutex::new(ResamplingWorkerState::default()), Condvar::new()));
+        let state = Arc::new(ResamplingControl::default());
         ResamplerLifecycle::Available(AvailableResampler {
             worker: test_worker(state, results),
             generation: 0,
@@ -1023,17 +1036,10 @@ mod tests {
 
     #[test]
     fn scratch_peak_preserves_the_largest_observation() {
-        let state = Arc::new((Mutex::new(ResamplingWorkerState::default()), Condvar::new()));
+        let state = Arc::new(ResamplingControl::default());
         record_scratch_peak(&state, 1_024);
         record_scratch_peak(&state, 512);
-        let (state, _) = state.as_ref();
-        assert_eq!(
-            state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .scratch_peak_bytes,
-            1_024
-        );
+        assert_eq!(lock_unpoisoned(&state.state).scratch_peak_bytes, 1_024);
     }
 
     #[test]
@@ -1045,7 +1051,7 @@ mod tests {
         let worker = &available.worker;
         let request = centered_view((10, 10), (10, 10), 1.0);
         let queued = || {
-            lock_unpoisoned(&worker.state.0)
+            lock_unpoisoned(&worker.state.state)
                 .pending
                 .expect("queued job")
         };
@@ -1075,10 +1081,9 @@ mod tests {
         let mut scratch = ResamplingScratch::default();
         let view = centered_view((64, 64), (64, 64), 1.0);
         for cancel_at in [1, 2, 3, 5] {
-            let mut checks = 0;
+            let checks = std::sync::atomic::AtomicUsize::new(0);
             let result = source.render(view, &mut scratch, || {
-                checks += 1;
-                checks == cancel_at
+                checks.fetch_add(1, Ordering::Relaxed) + 1 == cancel_at
             });
             assert!(matches!(result, Err(ResampleError::Canceled)));
         }
@@ -1113,8 +1118,7 @@ mod tests {
         let first = centered_view((100, 100), (20, 20), 0.5);
         let latest = centered_view((100, 100), (30, 20), 1.0);
         assert_eq!(worker.replace(Some(first), ResamplingTiming::Debounced), 1);
-        let (state, wake) = worker.state.as_ref();
-        let mut guard = lock_unpoisoned(state);
+        let mut guard = lock_unpoisoned(&worker.state.state);
         // Stretch only the old deadline so the test doesn't depend on a
         // scheduler reliably running both threads within 50 ms.
         guard.pending.as_mut().expect("debounced job").deadline =
@@ -1124,7 +1128,9 @@ mod tests {
         let consumer = std::thread::spawn(move || {
             let _ = sender.send(next_job(&shared));
         });
-        let (guard, _) = wake
+        let (guard, _) = worker
+            .state
+            .wake
             .wait_timeout_while(guard, Duration::from_secs(2), |state| {
                 state.pending.is_some()
             })
@@ -1201,7 +1207,7 @@ mod tests {
         }
         assert_eq!(latest, first.wrapping_add(4));
         {
-            let state = lock_unpoisoned(&thread.state.0);
+            let state = lock_unpoisoned(&thread.state.state);
             assert_eq!(
                 state.pending.map(|job| (job.generation, job.view)),
                 Some((latest, views[4])),
@@ -1260,7 +1266,7 @@ mod tests {
                 panic!("test renders always succeed")
             }
         };
-        let debounce_waits = || lock_unpoisoned(&thread.state.0).debounce_waits;
+        let debounce_waits = || lock_unpoisoned(&thread.state.state).debounce_waits;
 
         // Sequential mid-gesture views each complete without a debounce wait.
         for scale in [0.5, 0.75, 1.25, 1.5] {
@@ -1286,7 +1292,7 @@ mod tests {
 
     #[test]
     fn debounced_worker_uses_only_the_latest_request() {
-        let state = Arc::new((Mutex::new(ResamplingWorkerState::default()), Condvar::new()));
+        let state = Arc::new(ResamplingControl::default());
         let (_result_sender, results) = mpsc::channel();
         let worker = test_worker(Arc::clone(&state), results);
         let first = centered_view((100, 100), (20, 20), 0.5);
@@ -1308,17 +1314,10 @@ mod tests {
 
     #[test]
     fn waiting_resampling_worker_stops_on_shutdown() {
-        let state = Arc::new((Mutex::new(ResamplingWorkerState::default()), Condvar::new()));
+        let state = Arc::new(ResamplingControl::default());
         let consumer_state = Arc::clone(&state);
         let consumer = std::thread::spawn(move || next_job(&consumer_state));
-        let (locked, wake) = state.as_ref();
-        {
-            let mut locked = locked
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            locked.shutdown = true;
-            wake.notify_one();
-        }
+        state.shutdown();
 
         assert!(consumer.join().unwrap().is_none());
         assert!(!resampling_job_is_current(&state, 0));
@@ -1362,7 +1361,7 @@ mod tests {
         // Dropping the outgoing resampler alone retires its job and source.
         drop(outgoing);
         assert!(!resampling_job_is_current(&thread.state, stale_generation));
-        assert!(lock_unpoisoned(&thread.state.0).source.is_none());
+        assert!(lock_unpoisoned(&thread.state.state).source.is_none());
         let mut incoming = ResamplerLifecycle::attach(Some(&thread), test_source());
         incoming.replace_request(Some(view), ResamplingTiming::Immediate);
         assert!(
