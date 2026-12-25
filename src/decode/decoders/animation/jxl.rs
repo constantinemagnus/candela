@@ -585,15 +585,14 @@ impl JxlAnimationStream {
 
         let source_peak_nits = self.converter.convert_in_place(&mut self.pixel_buf)?;
         let pixels = if target_w != self.width || target_h != self.height {
-            let scaled = downscale_canonical_rgba16f(
+            downscale_canonical_rgba16f(
                 &self.pixel_buf,
                 self.width,
                 self.height,
                 target_w,
                 target_h,
                 self.limits,
-            )?;
-            canonical_to_rgba16f_bytes(&scaled, self.limits)?
+            )?
         } else {
             canonical_to_rgba16f_bytes(&self.pixel_buf, self.limits)?
         };

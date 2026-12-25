@@ -278,7 +278,7 @@ impl GifAnimation {
                 self.canvas_h,
                 remaining_limits,
             )?;
-            let final_pixels = if scaling {
+            if scaling {
                 downscale_canonical_rgba16f(
                     &canonical,
                     self.canvas_w,
@@ -288,9 +288,8 @@ impl GifAnimation {
                     remaining_limits,
                 )?
             } else {
-                canonical
-            };
-            canonical_to_rgba16f_bytes(&final_pixels, remaining_limits)?
+                canonical_to_rgba16f_bytes(&canonical, remaining_limits)?
+            }
         };
         Ok(Some(AnimationFrame {
             index,

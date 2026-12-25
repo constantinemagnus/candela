@@ -370,17 +370,18 @@ impl ApngAnimation {
             *pixel = pack_already_premultiplied(&[red, green, blue], alpha)?;
         }
         let source_peak_nits = self.converter.frame_peak(&stats);
-        if scaling {
-            canonical = downscale_canonical_rgba16f(
+        let pixels = if scaling {
+            downscale_canonical_rgba16f(
                 &canonical,
                 out_w,
                 out_h,
                 target_w,
                 target_h,
                 remaining_limits,
-            )?;
-        }
-        let pixels = canonical_to_rgba16f_bytes(&canonical, remaining_limits)?;
+            )?
+        } else {
+            canonical_to_rgba16f_bytes(&canonical, remaining_limits)?
+        };
 
         Ok((pixels, source_peak_nits))
     }

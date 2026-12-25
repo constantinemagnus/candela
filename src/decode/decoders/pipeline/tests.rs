@@ -552,3 +552,321 @@ fn srgb_u8_rgba_row_conversion_matches_scalar_bit_for_bit() {
     convert_straight_srgb_u8_rgba_row_to_canonical_rgba16f(&src, &mut actual).unwrap();
     assert_eq!(actual, expected);
 }
+
+#[expect(clippy::too_many_lines)]
+fn scalar_frame_convert(
+    converter: &FrameColorConverter,
+    pixels: PixelSlice<'_>,
+    src_w: u32,
+    src_h: u32,
+) -> (Vec<u8>, f32) {
+    let (out_w, out_h) = converter.oriented_dimensions(src_w, src_h);
+    let [width, height, src_width] = [out_w, out_h, src_w].map(usize_from_u32);
+    let opaque = converter.alpha == AlphaMode::Opaque;
+    let unpremultiply = converter.processor.associated;
+    let alpha_channel = converter.color_channels;
+    let mut canonical = vec![[0_u16; 4]; width * height];
+    let mut stats = PixelStats::EMPTY;
+    match &converter.processor.kind {
+        ColorTransformKind::Direct {
+            transfer,
+            matrix,
+            narrow_range,
+            ..
+        } => {
+            let narrow_params = narrow_range.then(|| pixels.narrow_range_params());
+            for (pos, dst) in canonical.iter_mut().enumerate() {
+                let (sx, sy) =
+                    converter
+                        .orientation
+                        .source_coords(pos % width, pos / width, width, height);
+                let src_index = sy * src_width + sx;
+                let alpha = if opaque {
+                    1.0
+                } else {
+                    finite_alpha(pixels.sample_f32(src_index, alpha_channel))
+                };
+                let mut rgb = if converter.color_channels == 1 {
+                    let v = converter.processor.prepare_sample(
+                        pixels.sample_f32(src_index, 0),
+                        alpha,
+                        narrow_params,
+                        unpremultiply,
+                    );
+                    [transfer.to_linear(v); 3]
+                } else {
+                    [0, 1, 2].map(|c| {
+                        let v = converter.processor.prepare_sample(
+                            pixels.sample_f32(src_index, c),
+                            alpha,
+                            narrow_params,
+                            unpremultiply,
+                        );
+                        transfer.to_linear(v)
+                    })
+                };
+                if let Some(matrix) = matrix {
+                    rgb = mat3_mul_vec3_f32(matrix, rgb);
+                }
+                converter.processor.normalize(&mut rgb);
+                if alpha > 0.0 {
+                    stats.add(&rgb);
+                }
+                *dst = pack_premultiplied(&rgb, alpha).expect("finite");
+            }
+        }
+        ColorTransformKind::MoxCms {
+            transform,
+            input_channels,
+            narrow_range,
+            ..
+        } => {
+            let narrow_params = narrow_range.then(|| pixels.narrow_range_params());
+            assert!(canonical.len() <= CHUNK_PIXELS);
+            let mut input = vec![0.0_f32; canonical.len() * *input_channels];
+            let mut output = vec![0.0_f32; canonical.len() * 3];
+            let mut alphas = vec![1.0_f32; canonical.len()];
+            for (pos, (dst_in, dst_alpha)) in input
+                .chunks_exact_mut(*input_channels)
+                .zip(alphas.iter_mut())
+                .enumerate()
+            {
+                let (sx, sy) =
+                    converter
+                        .orientation
+                        .source_coords(pos % width, pos / width, width, height);
+                let src_index = sy * src_width + sx;
+                let alpha = if opaque {
+                    1.0
+                } else {
+                    finite_alpha(pixels.sample_f32(src_index, alpha_channel))
+                };
+                *dst_alpha = alpha;
+                for (c, sample) in dst_in.iter_mut().enumerate() {
+                    let src_c = c.min(converter.color_channels - 1);
+                    *sample = converter.processor.prepare_sample(
+                        pixels.sample_f32(src_index, src_c),
+                        alpha,
+                        narrow_params,
+                        unpremultiply,
+                    );
+                }
+            }
+            transform.transform(&input, &mut output).expect("cms");
+            for ((dst, rgb_slice), &alpha) in canonical
+                .iter_mut()
+                .zip(output.as_chunks::<3>().0)
+                .zip(alphas.iter())
+            {
+                let mut rgb = *rgb_slice;
+                converter.processor.normalize(&mut rgb);
+                if alpha > 0.0 {
+                    stats.add(&rgb);
+                }
+                *dst = pack_premultiplied(&rgb, alpha).expect("finite");
+            }
+        }
+    }
+    let mut bytes = Vec::with_capacity(canonical.len() * CANONICAL_BYTES_PER_PIXEL);
+    for px in canonical {
+        for bits in px {
+            bytes.extend_from_slice(&bits.to_le_bytes());
+        }
+    }
+    (bytes, converter.frame_peak(&stats))
+}
+
+struct FrameCase {
+    name: &'static str,
+    color: ColorSpec,
+    alpha: AlphaMode,
+    color_channels: usize,
+    u8_buf: Vec<u8>,
+    u16_buf: Vec<u16>,
+}
+
+impl FrameCase {
+    fn slice(&self) -> PixelSlice<'_> {
+        let channels = self.color_channels + usize::from(self.alpha != AlphaMode::Opaque);
+        if self.u16_buf.is_empty() {
+            PixelSlice::U8 {
+                samples: &self.u8_buf,
+                channels,
+            }
+        } else {
+            PixelSlice::U16 {
+                samples: &self.u16_buf,
+                channels,
+            }
+        }
+    }
+}
+
+#[test]
+#[expect(clippy::too_many_lines)]
+fn frame_color_converter_matches_scalar_bit_for_bit() {
+    const ORIENTATIONS: [Orientation; 8] = [
+        Orientation::Identity,
+        Orientation::FlipHorizontal,
+        Orientation::Rotate180,
+        Orientation::FlipVertical,
+        Orientation::Transpose,
+        Orientation::Rotate90,
+        Orientation::Transverse,
+        Orientation::Rotate270,
+    ];
+    let (w, h) = (37_u32, 29_u32);
+    let make_u8 = |channels: usize| -> Vec<u8> {
+        (0..usize_from_u32(w * h) * channels)
+            .map(|i| u8::try_from((i * 73 + 19) % 256).expect("u8"))
+            .collect()
+    };
+    let make_u16 = |channels: usize, count: usize| -> Vec<u16> {
+        (0..count * channels)
+            .map(|i| u16::try_from((i * 7_919 + 31) % 65_536).expect("u16"))
+            .collect()
+    };
+    let p3_icc = ColorProfile::new_display_p3().encode().expect("p3 icc");
+    let gray_icc = ColorProfile::new_gray_with_gamma(2.2)
+        .encode()
+        .expect("gray icc");
+    let cicp = |p, t, full| ColorSpec::from_cicp(p, t, 0, full).expect("cicp");
+    let limits = DecodeLimits::from_memory_ceiling_mib(64);
+    let u8_case = |name, color, alpha, color_channels| FrameCase {
+        name,
+        color,
+        alpha,
+        color_channels,
+        u8_buf: make_u8(color_channels + usize::from(alpha != AlphaMode::Opaque)),
+        u16_buf: Vec::new(),
+    };
+    let u16_case = |name, color, alpha, color_channels| FrameCase {
+        name,
+        color,
+        alpha,
+        color_channels,
+        u8_buf: Vec::new(),
+        u16_buf: make_u16(
+            color_channels + usize::from(alpha != AlphaMode::Opaque),
+            usize_from_u32(w * h),
+        ),
+    };
+
+    let cases = [
+        u8_case("srgb u8 opaque", ColorSpec::srgb(), AlphaMode::Opaque, 3),
+        u8_case(
+            "srgb u8 straight",
+            ColorSpec::srgb(),
+            AlphaMode::Straight,
+            3,
+        ),
+        u8_case(
+            "srgb u8 associated",
+            ColorSpec::srgb(),
+            AlphaMode::Associated,
+            3,
+        ),
+        u8_case("gray u8 narrow", cicp(1, 1, false), AlphaMode::Straight, 1),
+        u16_case("pq u16 opaque", cicp(9, 16, true), AlphaMode::Opaque, 3),
+        u16_case(
+            "hlg u16 narrow straight",
+            cicp(9, 18, false),
+            AlphaMode::Straight,
+            3,
+        ),
+        u8_case(
+            "p3 icc u8 straight",
+            ColorSpec::Icc(p3_icc.clone()),
+            AlphaMode::Straight,
+            3,
+        ),
+        u8_case(
+            "p3 icc u8 gray",
+            ColorSpec::Icc(p3_icc.clone()),
+            AlphaMode::Opaque,
+            1,
+        ),
+        u16_case(
+            "p3 icc u16 straight",
+            ColorSpec::Icc(p3_icc),
+            AlphaMode::Straight,
+            3,
+        ),
+        u8_case(
+            "gray icc u8 opaque",
+            ColorSpec::Icc(gray_icc.clone()),
+            AlphaMode::Opaque,
+            1,
+        ),
+        u8_case(
+            "gray icc u8 straight",
+            ColorSpec::Icc(gray_icc),
+            AlphaMode::Straight,
+            1,
+        ),
+    ];
+
+    for case in &cases {
+        let pixels = case.slice();
+        for orientation in ORIENTATIONS {
+            let converter = FrameColorConverter::new(
+                case.color.clone(),
+                case.alpha,
+                orientation,
+                SourceIntensityTarget::FALLBACK,
+                None,
+                case.color_channels,
+                true,
+            )
+            .expect("converter");
+            let (out_w, out_h) = converter.oriented_dimensions(w, h);
+            let actual = converter
+                .convert_frame(pixels, w, h, out_w, out_h, limits)
+                .expect("convert_frame");
+            let expected = scalar_frame_convert(&converter, pixels, w, h);
+            assert!(
+                actual.0 == expected.0,
+                "{} {orientation:?}: pixel mismatch",
+                case.name
+            );
+            assert_eq!(
+                actual.1.to_bits(),
+                expected.1.to_bits(),
+                "{} {orientation:?}: peak mismatch",
+                case.name
+            );
+        }
+    }
+
+    // Exercise the cached 65_536-entry U16 transfer table path (>= 65_536 samples)
+    // across two frames to verify both table construction and reuse.
+    let (lw, lh) = (256_u32, 128_u32);
+    let large_u16 = make_u16(3, usize_from_u32(lw * lh));
+    let converter = FrameColorConverter::new(
+        cicp(9, 16, true),
+        AlphaMode::Opaque,
+        Orientation::Rotate90,
+        SourceIntensityTarget::FALLBACK,
+        None,
+        3,
+        true,
+    )
+    .expect("large u16 converter");
+    let pixels = PixelSlice::U16 {
+        samples: &large_u16,
+        channels: 3,
+    };
+    let (out_w, out_h) = converter.oriented_dimensions(lw, lh);
+    let expected = scalar_frame_convert(&converter, pixels, lw, lh);
+    for frame in 0..2 {
+        let actual = converter
+            .convert_frame(pixels, lw, lh, out_w, out_h, limits)
+            .expect("large u16 frame");
+        assert!(actual.0 == expected.0, "large u16 frame {frame}: pixels");
+        assert_eq!(
+            actual.1.to_bits(),
+            expected.1.to_bits(),
+            "large u16 frame {frame}: peak"
+        );
+    }
+}

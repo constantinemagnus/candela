@@ -42,14 +42,12 @@ pub(super) fn conversion_peak_bytes(
     dst_bytes: usize,
     scaling: bool,
 ) -> Result<usize, DecodeError> {
-    let serialized_peak = dst_bytes.checked_mul(2).ok_or(DecodeError::SizeOverflow)?;
     if scaling {
-        let downscale_peak = src_bytes
+        src_bytes
             .checked_add(dst_bytes)
-            .ok_or(DecodeError::SizeOverflow)?;
-        Ok(downscale_peak.max(serialized_peak))
+            .ok_or(DecodeError::SizeOverflow)
     } else {
-        Ok(src_bytes.checked_mul(2).ok_or(DecodeError::SizeOverflow)?)
+        src_bytes.checked_mul(2).ok_or(DecodeError::SizeOverflow)
     }
 }
 

@@ -2354,7 +2354,7 @@ impl BandOutput<'_> {
 }
 
 /// Rounds `values` to f16 like [`half::f16::from_f32`].
-fn pack_batch(values: &[f32], samples: &mut [u16]) -> Result<(), DecodeError> {
+pub(super) fn pack_batch(values: &[f32], samples: &mut [u16]) -> Result<(), DecodeError> {
     const EXPONENT: u16 = half::f16::INFINITY.to_bits();
     samples
         .reinterpret_cast_mut::<half::f16>()
@@ -2645,7 +2645,7 @@ impl PixelStats {
 
     /// [`Self::add`] for each pixel. Finding the bins apart from counting them
     /// lets compilers use SIMD.
-    fn add_all(&mut self, pixels: &[[f32; 3]]) {
+    pub(super) fn add_all(&mut self, pixels: &[[f32; 3]]) {
         let mut bins = [0; 64];
         for pixels in pixels.chunks(bins.len()) {
             for (bin, rgb) in bins.iter_mut().zip(pixels) {
@@ -4021,6 +4021,210 @@ impl PixelSlice<'_> {
     }
 }
 
+/// Writes packed native-endian RGBA16F `u16` samples into little-endian pixel bytes.
+#[inline]
+pub(super) fn write_rgba16f_le_bytes(
+    packed_u16: &[u16],
+    dst: &mut [[u8; CANONICAL_BYTES_PER_PIXEL]],
+) {
+    if cfg!(target_endian = "little") {
+        dst.as_flattened_mut()
+            .copy_from_slice(bytemuck::cast_slice(packed_u16));
+    } else {
+        for (dst_pixel, bits) in dst.iter_mut().zip(packed_u16.as_chunks::<4>().0) {
+            *dst_pixel = bytemuck::cast(bits.map(u16::to_le));
+        }
+    }
+}
+
+/// Destination sink for [`FrameColorConverter`] band conversion.
+trait FramePixelSink {
+    fn len(&self) -> usize;
+
+    fn store_batch(
+        &mut self,
+        offset: usize,
+        rgb: &[[f32; 3]],
+        alphas: &[f32],
+        opaque: bool,
+        stats: Option<&mut PixelStats>,
+    ) -> Result<(), DecodeError>;
+}
+
+fn accumulate_frame_stats(stats: &mut PixelStats, rgb: &[[f32; 3]], alphas: &[f32], opaque: bool) {
+    if opaque || alphas.iter().all(|&alpha| alpha > 0.0) {
+        stats.add_all(rgb);
+    } else {
+        for (pixel, &alpha) in rgb.iter().zip(alphas) {
+            if alpha > 0.0 {
+                stats.add(pixel);
+            }
+        }
+    }
+}
+
+#[inline]
+fn premultiply_rgba_batch(rgb: &[[f32; 3]], alphas: &[f32], opaque: bool, out: &mut [[f32; 4]]) {
+    if opaque {
+        for (dst, pixel) in out.iter_mut().zip(rgb) {
+            *dst = [pixel[0], pixel[1], pixel[2], 1.0];
+        }
+    } else {
+        for ((dst, pixel), &alpha) in out.iter_mut().zip(rgb).zip(alphas) {
+            let [r, g, b] = premultiply(pixel, alpha);
+            *dst = [r, g, b, alpha];
+        }
+    }
+}
+
+impl FramePixelSink for &mut [[u8; CANONICAL_BYTES_PER_PIXEL]] {
+    #[inline]
+    fn len(&self) -> usize {
+        (**self).len()
+    }
+
+    fn store_batch(
+        &mut self,
+        offset: usize,
+        rgb: &[[f32; 3]],
+        alphas: &[f32],
+        opaque: bool,
+        mut stats: Option<&mut PixelStats>,
+    ) -> Result<(), DecodeError> {
+        let mut premultiplied = [[0.0_f32; 4]; HALF_BATCH_PIXELS];
+        let mut packed = [0_u16; HALF_BATCH_PIXELS * 4];
+        let dst = &mut self[offset..offset + rgb.len()];
+        for (chunk_idx, (rgb_chunk, dst_chunk)) in rgb
+            .chunks(HALF_BATCH_PIXELS)
+            .zip(dst.chunks_mut(HALF_BATCH_PIXELS))
+            .enumerate()
+        {
+            let count = rgb_chunk.len();
+            let alpha_chunk = if opaque {
+                &[][..]
+            } else {
+                let start = chunk_idx * HALF_BATCH_PIXELS;
+                &alphas[start..start + count]
+            };
+            if let Some(stats) = stats.as_deref_mut() {
+                accumulate_frame_stats(stats, rgb_chunk, alpha_chunk, opaque);
+            }
+            let batch = &mut premultiplied[..count];
+            premultiply_rgba_batch(rgb_chunk, alpha_chunk, opaque, batch);
+            let packed_slice = &mut packed[..count * 4];
+            pack_batch(batch.as_flattened(), packed_slice)?;
+            write_rgba16f_le_bytes(packed_slice, dst_chunk);
+        }
+        Ok(())
+    }
+}
+
+impl FramePixelSink for &mut [CanonicalPixel] {
+    #[inline]
+    fn len(&self) -> usize {
+        (**self).len()
+    }
+
+    fn store_batch(
+        &mut self,
+        offset: usize,
+        rgb: &[[f32; 3]],
+        alphas: &[f32],
+        opaque: bool,
+        mut stats: Option<&mut PixelStats>,
+    ) -> Result<(), DecodeError> {
+        let mut premultiplied = [[0.0_f32; 4]; HALF_BATCH_PIXELS];
+        let dst = &mut self[offset..offset + rgb.len()];
+        for (chunk_idx, (rgb_chunk, dst_chunk)) in rgb
+            .chunks(HALF_BATCH_PIXELS)
+            .zip(dst.chunks_mut(HALF_BATCH_PIXELS))
+            .enumerate()
+        {
+            let count = rgb_chunk.len();
+            let alpha_chunk = if opaque {
+                &[][..]
+            } else {
+                let start = chunk_idx * HALF_BATCH_PIXELS;
+                &alphas[start..start + count]
+            };
+            if let Some(stats) = stats.as_deref_mut() {
+                accumulate_frame_stats(stats, rgb_chunk, alpha_chunk, opaque);
+            }
+            let batch = &mut premultiplied[..count];
+            premultiply_rgba_batch(rgb_chunk, alpha_chunk, opaque, batch);
+            pack_batch(batch.as_flattened(), dst_chunk.as_flattened_mut())?;
+        }
+        Ok(())
+    }
+}
+
+impl FramePixelSink for &mut [[f32; 4]] {
+    #[inline]
+    fn len(&self) -> usize {
+        (**self).len()
+    }
+
+    fn store_batch(
+        &mut self,
+        offset: usize,
+        rgb: &[[f32; 3]],
+        alphas: &[f32],
+        opaque: bool,
+        stats: Option<&mut PixelStats>,
+    ) -> Result<(), DecodeError> {
+        if let Some(stats) = stats {
+            accumulate_frame_stats(stats, rgb, alphas, opaque);
+        }
+        premultiply_rgba_batch(rgb, alphas, opaque, &mut self[offset..offset + rgb.len()]);
+        Ok(())
+    }
+}
+
+fn read_pixel_slice_alphas(
+    pixels: PixelSlice<'_>,
+    geometry: &BandGeometry,
+    source: SourceRun,
+    alphas: &mut [f32],
+) {
+    let alpha_channel = geometry.color_channels;
+    match pixels {
+        PixelSlice::U8 { samples, channels } => {
+            if (source.step_x, source.step_y) == (1, 0) {
+                let start = (source.y * geometry.src_width + source.x) * channels;
+                let end = start + alphas.len() * channels;
+                for (dst, pixel) in alphas
+                    .iter_mut()
+                    .zip(samples[start..end].chunks_exact(channels))
+                {
+                    *dst = f32::from(pixel[alpha_channel]) / 255.0;
+                }
+            } else {
+                for (dst, (x, y)) in alphas.iter_mut().zip(source.coordinates()) {
+                    let index = (y * geometry.src_width + x) * channels + alpha_channel;
+                    *dst = f32::from(samples[index]) / 255.0;
+                }
+            }
+        }
+        PixelSlice::U16 { samples, channels } => {
+            if (source.step_x, source.step_y) == (1, 0) {
+                let start = (source.y * geometry.src_width + source.x) * channels;
+                let end = start + alphas.len() * channels;
+                for (dst, pixel) in alphas
+                    .iter_mut()
+                    .zip(samples[start..end].chunks_exact(channels))
+                {
+                    *dst = f32::from(pixel[alpha_channel]) / 65_535.0;
+                }
+            } else {
+                for (dst, (x, y)) in alphas.iter_mut().zip(source.coordinates()) {
+                    let index = (y * geometry.src_width + x) * channels + alpha_channel;
+                    *dst = f32::from(samples[index]) / 65_535.0;
+                }
+            }
+        }
+    }
+}
+
 /// Reusable per-stream color-management and orientation converter for
 /// multi-frame animation decoders (APNG, WebP, etc.).
 pub(super) struct FrameColorConverter {
@@ -4029,6 +4233,9 @@ pub(super) struct FrameColorConverter {
     alpha: AlphaMode,
     source_dynamic_range: SourceDynamicRange,
     color_channels: usize,
+    direct_u8_table: Option<[f32; 256]>,
+    direct_u16_table: OnceLock<Vec<f32>>,
+    cms_u8_table: Option<[f32; 256]>,
 }
 
 impl FrameColorConverter {
@@ -4071,17 +4278,106 @@ impl FrameColorConverter {
         {
             return Err(DecodeError::UnsupportedAssociatedAlphaEncoding);
         }
+        let processor = resolved.processor;
+        let direct_u8_table = match &processor.kind {
+            ColorTransformKind::Direct {
+                transfer,
+                narrow_range,
+                naive_cmyk: false,
+                ..
+            } if !processor.associated => {
+                let narrow_params = narrow_range.then_some((16.0 / 255.0, 255.0 / 219.0));
+                let mut table = [0.0_f32; 256];
+                for (entry, code) in table.iter_mut().zip(0..=u8::MAX) {
+                    let sample = f32::from(code) / 255.0;
+                    *entry = transfer.to_linear(processor.prepare_sample(
+                        sample,
+                        1.0,
+                        narrow_params,
+                        false,
+                    ));
+                }
+                Some(table)
+            }
+            _ => None,
+        };
+        let cms_u8_table = match &processor.kind {
+            ColorTransformKind::MoxCms { narrow_range, .. } if !processor.associated => {
+                let narrow_params = narrow_range.then_some((16.0 / 255.0, 255.0 / 219.0));
+                let mut table = [0.0_f32; 256];
+                for (entry, code) in table.iter_mut().zip(0..=u8::MAX) {
+                    let sample = f32::from(code) / 255.0;
+                    *entry = processor.prepare_sample(sample, 1.0, narrow_params, false);
+                }
+                Some(table)
+            }
+            _ => None,
+        };
         Ok(Self {
-            processor: resolved.processor,
+            processor,
             orientation,
             alpha,
             source_dynamic_range: resolved.source_dynamic_range,
             color_channels,
+            direct_u8_table,
+            direct_u16_table: OnceLock::new(),
+            cms_u8_table,
         })
     }
 
     pub(super) const fn oriented_dimensions(&self, src_w: u32, src_h: u32) -> (u32, u32) {
         self.orientation.oriented_dimensions(src_w, src_h)
+    }
+
+    #[inline]
+    pub(super) const fn tracks_peak(&self) -> bool {
+        !matches!(self.source_dynamic_range, SourceDynamicRange::Sdr)
+    }
+
+    #[inline]
+    fn needs_normalize(&self) -> bool {
+        self.processor.hlg_gamma.is_some()
+            || self.processor.scale.to_bits() != 1.0_f32.to_bits()
+            || self.processor.sanitize_non_finite
+    }
+
+    fn direct_u16_table(&self, pixel_count: usize) -> Result<Option<&[f32]>, DecodeError> {
+        let ColorTransformKind::Direct {
+            transfer,
+            narrow_range,
+            naive_cmyk: false,
+            ..
+        } = self.processor.kind
+        else {
+            return Ok(None);
+        };
+        if self.processor.associated {
+            return Ok(None);
+        }
+        let codes = usize::from(u16::MAX) + 1;
+        if pixel_count.saturating_mul(self.color_channels.min(3)) < codes {
+            return Ok(None);
+        }
+        if let Some(table) = self.direct_u16_table.get() {
+            return Ok(Some(table.as_slice()));
+        }
+        let narrow_params = narrow_range.then_some((4_096.0 / 65_535.0, 65_535.0 / 56_064.0));
+        let mut table = allocate_vec::<f32>(codes, false)?;
+        table
+            .par_iter_mut()
+            .zip(0..=u16::MAX)
+            .with_min_len(MIN_CODES_PER_THREAD)
+            .for_each(|(entry, code)| {
+                let sample = f32::from(code) / 65_535.0;
+                *entry = transfer.to_linear(self.processor.prepare_sample(
+                    sample,
+                    1.0,
+                    narrow_params,
+                    false,
+                ));
+            });
+        let _ = self.direct_u16_table.set(table);
+        Ok(self.direct_u16_table.get().map(Vec::as_slice))
     }
 
     /// Converts one full composited frame into tightly packed little-endian
@@ -4102,75 +4398,126 @@ impl FrameColorConverter {
         let out_bytes = out_count
             .checked_mul(CANONICAL_BYTES_PER_PIXEL)
             .ok_or(DecodeError::SizeOverflow)?;
-        if out_bytes > limits.memory_ceiling_bytes {
+        let scaling = target_w != out_w || target_h != out_h;
+        let required_bytes = if scaling {
+            validate_dimensions(target_w, target_h)?;
+            let target_bytes = checked_pixel_count(target_w, target_h)?
+                .checked_mul(CANONICAL_BYTES_PER_PIXEL)
+                .ok_or(DecodeError::SizeOverflow)?;
+            out_bytes
+                .checked_add(target_bytes)
+                .ok_or(DecodeError::SizeOverflow)?
+        } else {
+            out_bytes
+        };
+        if required_bytes > limits.memory_ceiling_bytes {
             return Err(DecodeError::OutputMemoryLimit {
-                required: u64_from_usize(out_bytes),
+                required: u64_from_usize(required_bytes),
                 limit: u64_from_usize(limits.memory_ceiling_bytes),
             });
         }
 
-        let mut canonical = allocate_vec::<CanonicalPixel>(out_count, true)?;
         let out_width = usize_from_u32(out_w);
         let out_height = usize_from_u32(out_h);
         let src_width = usize_from_u32(src_w);
+        let src_height = usize_from_u32(src_h);
         let opaque = self.alpha == AlphaMode::Opaque;
-        let alpha_channel = self.color_channels;
+        let track_stats = self.tracks_peak();
         let rows_per_band = out_height.div_ceil(conversion_workers(out_w, out_h)).max(1);
         let band_pixels = rows_per_band
             .checked_mul(out_width)
             .ok_or(DecodeError::SizeOverflow)?;
+        let u16_table = match pixels {
+            PixelSlice::U16 { .. } => self.direct_u16_table(out_count)?,
+            PixelSlice::U8 { .. } => None,
+        };
 
+        if !scaling {
+            let mut output = allocate_vec::<u8>(out_bytes, true)?;
+            let band_bytes = band_pixels
+                .checked_mul(CANONICAL_BYTES_PER_PIXEL)
+                .ok_or(DecodeError::SizeOverflow)?;
+            let stats = output
+                .par_chunks_mut(band_bytes)
+                .enumerate()
+                .map(|(band, dst_band)| -> Result<PixelStats, DecodeError> {
+                    let start_row = band * rows_per_band;
+                    let mut sink = dst_band.as_chunks_mut::<CANONICAL_BYTES_PER_PIXEL>().0;
+                    self.convert_band_pixels(
+                        pixels,
+                        &mut sink,
+                        start_row,
+                        out_width,
+                        out_height,
+                        src_width,
+                        src_height,
+                        opaque,
+                        track_stats,
+                        u16_table,
+                    )
+                })
+                .try_reduce(|| PixelStats::EMPTY, |left, right| Ok(left.merge(&right)))?;
+            return Ok((output, self.frame_peak(&stats)));
+        }
+
+        let mut canonical = allocate_vec::<CanonicalPixel>(out_count, true)?;
         let stats = canonical
             .par_chunks_mut(band_pixels)
             .enumerate()
-            .map(|(band, dst_band)| -> Result<PixelStats, DecodeError> {
+            .map(|(band, mut dst_band)| -> Result<PixelStats, DecodeError> {
                 let start_row = band * rows_per_band;
                 self.convert_band_pixels(
                     pixels,
-                    dst_band,
-                    pack_premultiplied,
+                    &mut dst_band,
                     start_row,
                     out_width,
                     out_height,
                     src_width,
+                    src_height,
                     opaque,
-                    alpha_channel,
+                    track_stats,
+                    u16_table,
                 )
             })
             .try_reduce(|| PixelStats::EMPTY, |left, right| Ok(left.merge(&right)))?;
 
         let source_peak_nits = self.frame_peak(&stats);
-        let final_pixels = if target_w != out_w || target_h != out_h {
-            downscale_canonical_rgba16f(&canonical, out_w, out_h, target_w, target_h, limits)?
-        } else {
-            canonical
+        let remaining_limits = DecodeLimits {
+            memory_ceiling_bytes: limits.memory_ceiling_bytes.saturating_sub(out_bytes),
         };
-        Ok((
-            canonical_to_rgba16f_bytes(&final_pixels, limits)?,
-            source_peak_nits,
-        ))
+        let bytes = downscale_canonical_rgba16f(
+            &canonical,
+            out_w,
+            out_h,
+            target_w,
+            target_h,
+            remaining_limits,
+        )?;
+        Ok((bytes, source_peak_nits))
     }
 
     // APNG composites in source order and applies orientation only to the finished canvas.
     pub(super) fn linear_row(
         &self,
         pixels: PixelSlice<'_>,
-        row: &mut [[f32; 4]],
+        mut row: &mut [[f32; 4]],
     ) -> Result<(), DecodeError> {
         let width = row.len();
+        let u16_table = match pixels {
+            PixelSlice::U16 { .. } => self.direct_u16_table(width)?,
+            PixelSlice::U8 { .. } => None,
+        };
         self.convert_band_pixels(
             pixels,
-            row,
-            |rgb, alpha| {
-                let [r, g, b] = premultiply(rgb, alpha);
-                Ok([r, g, b, alpha])
-            },
+            &mut row,
             0,
             width,
             1,
             width,
+            1,
             self.alpha == AlphaMode::Opaque,
-            self.color_channels,
+            false,
+            u16_table,
         )?;
         Ok(())
     }
@@ -4185,18 +4532,30 @@ impl FrameColorConverter {
     }
 
     #[expect(clippy::too_many_arguments)]
-    fn convert_band_pixels<T>(
+    fn convert_band_pixels<S: FramePixelSink>(
         &self,
         pixels: PixelSlice<'_>,
-        dst_band: &mut [T],
-        pack: fn(&[f32; 3], f32) -> Result<T, DecodeError>,
+        sink: &mut S,
         start_row: usize,
         out_width: usize,
         out_height: usize,
         src_width: usize,
+        src_height: usize,
         opaque: bool,
-        alpha_channel: usize,
+        track_stats: bool,
+        u16_table: Option<&[f32]>,
     ) -> Result<PixelStats, DecodeError> {
+        let geometry = BandGeometry {
+            orientation: self.orientation,
+            start_row,
+            out_width,
+            out_height,
+            src_width,
+            src_height,
+            opaque,
+            color_channels: self.color_channels,
+            stored_channels: 4,
+        };
         match &self.processor.kind {
             ColorTransformKind::Direct {
                 transfer,
@@ -4205,17 +4564,13 @@ impl FrameColorConverter {
                 naive_cmyk: _,
             } => self.convert_band_pixels_direct(
                 pixels,
-                dst_band,
-                pack,
-                start_row,
-                out_width,
-                out_height,
-                src_width,
-                opaque,
-                alpha_channel,
+                sink,
+                &geometry,
                 *transfer,
                 matrix.as_ref(),
                 *narrow_range,
+                track_stats,
+                u16_table,
             ),
             ColorTransformKind::MoxCms {
                 transform,
@@ -4224,168 +4579,280 @@ impl FrameColorConverter {
                 narrow_range,
             } => self.convert_band_pixels_cms(
                 pixels,
-                dst_band,
-                pack,
-                start_row,
-                out_width,
-                out_height,
-                src_width,
-                opaque,
-                alpha_channel,
+                sink,
+                &geometry,
                 transform.as_ref(),
                 *input_channels,
                 input_range.as_ref(),
                 *narrow_range,
+                track_stats,
             ),
         }
     }
 
     #[expect(clippy::too_many_arguments)]
-    fn convert_band_pixels_direct<T>(
+    fn read_direct_run(
         &self,
         pixels: PixelSlice<'_>,
-        dst_band: &mut [T],
-        pack: fn(&[f32; 3], f32) -> Result<T, DecodeError>,
-        start_row: usize,
-        out_width: usize,
-        out_height: usize,
-        src_width: usize,
-        opaque: bool,
-        alpha_channel: usize,
+        geometry: &BandGeometry,
+        source: SourceRun,
+        run_rgb: &mut [[f32; 3]],
+        run_alphas: &[f32],
+        transfer: TransferSpec,
+        narrow_params: Option<(f32, f32)>,
+        table: Option<&[f32]>,
+    ) {
+        match (pixels, table) {
+            (PixelSlice::U8 { samples, channels }, Some(table)) => {
+                map_run(samples, channels, geometry, source, run_rgb, |code| {
+                    table[usize::from(code)]
+                });
+            }
+            (PixelSlice::U16 { samples, channels }, Some(table)) => {
+                map_run(samples, channels, geometry, source, run_rgb, |code| {
+                    table[usize::from(code)]
+                });
+            }
+            _ => {
+                let opaque = geometry.opaque;
+                let unpremultiply = self.processor.associated;
+                for (i, (dst_rgb, (x, y))) in
+                    run_rgb.iter_mut().zip(source.coordinates()).enumerate()
+                {
+                    let src_index = y * geometry.src_width + x;
+                    let alpha = if opaque { 1.0 } else { run_alphas[i] };
+                    *dst_rgb = if self.color_channels == 1 {
+                        let v = self.processor.prepare_sample(
+                            pixels.sample_f32(src_index, 0),
+                            alpha,
+                            narrow_params,
+                            unpremultiply,
+                        );
+                        [transfer.to_linear(v); 3]
+                    } else {
+                        [0, 1, 2].map(|c| {
+                            let v = self.processor.prepare_sample(
+                                pixels.sample_f32(src_index, c),
+                                alpha,
+                                narrow_params,
+                                unpremultiply,
+                            );
+                            transfer.to_linear(v)
+                        })
+                    };
+                }
+            }
+        }
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn convert_band_pixels_direct<S: FramePixelSink>(
+        &self,
+        pixels: PixelSlice<'_>,
+        sink: &mut S,
+        geometry: &BandGeometry,
         transfer: TransferSpec,
         matrix: Option<&[[f32; 3]; 3]>,
         narrow_range: bool,
+        track_stats: bool,
+        u16_table: Option<&[f32]>,
     ) -> Result<PixelStats, DecodeError> {
+        let total = sink.len();
+        if total == 0 {
+            return Ok(PixelStats::EMPTY);
+        }
         let mut stats = PixelStats::EMPTY;
         let narrow_params = narrow_range.then(|| pixels.narrow_range_params());
-        let unpremultiply = self.processor.associated;
-        for (pos_in_band, dst) in dst_band.iter_mut().enumerate() {
-            let dx = pos_in_band % out_width;
-            let dy = start_row + pos_in_band / out_width;
-            let (sx, sy) = self
-                .orientation
-                .source_coords(dx, dy, out_width, out_height);
-            let src_index = sy * src_width + sx;
-            let alpha = if opaque {
-                1.0
+        let opaque = geometry.opaque;
+        let needs_normalize = self.needs_normalize();
+        let batch_pixels = if geometry.transposed() {
+            (geometry.out_width * TRANSPOSED_ROWS).min(CHUNK_PIXELS)
+        } else {
+            DIRECT_BATCH_PIXELS
+        };
+        let scratch_pixels = total.min(batch_pixels);
+        let mut rgb = allocate_vec::<[f32; 3]>(scratch_pixels, false)?;
+        let mut alphas = if opaque {
+            Vec::new()
+        } else {
+            allocate_vec::<f32>(scratch_pixels, false)?
+        };
+        let table = match pixels {
+            PixelSlice::U8 { .. } => self.direct_u8_table.as_ref().map(<[f32; 256]>::as_slice),
+            PixelSlice::U16 { .. } => u16_table,
+        };
+
+        for first in (0..total).step_by(batch_pixels) {
+            let count = (total - first).min(batch_pixels);
+            let rgb_batch = &mut rgb[..count];
+            let alpha_batch = if opaque {
+                &mut [][..]
             } else {
-                finite_alpha(pixels.sample_f32(src_index, alpha_channel))
+                &mut alphas[..count]
             };
-            let mut rgb = if self.color_channels == 1 {
-                let v = self.processor.prepare_sample(
-                    pixels.sample_f32(src_index, 0),
-                    alpha,
+            geometry.for_each_run(first, count, |range, source| {
+                if !opaque {
+                    read_pixel_slice_alphas(
+                        pixels,
+                        geometry,
+                        source,
+                        &mut alpha_batch[range.clone()],
+                    );
+                }
+                let run_alphas = if opaque {
+                    &[][..]
+                } else {
+                    &alpha_batch[range.clone()]
+                };
+                self.read_direct_run(
+                    pixels,
+                    geometry,
+                    source,
+                    &mut rgb_batch[range],
+                    run_alphas,
+                    transfer,
                     narrow_params,
-                    unpremultiply,
+                    table,
                 );
-                let lin = transfer.to_linear(v);
-                [lin, lin, lin]
-            } else {
-                let r = self.processor.prepare_sample(
-                    pixels.sample_f32(src_index, 0),
-                    alpha,
-                    narrow_params,
-                    unpremultiply,
-                );
-                let g = self.processor.prepare_sample(
-                    pixels.sample_f32(src_index, 1),
-                    alpha,
-                    narrow_params,
-                    unpremultiply,
-                );
-                let b = self.processor.prepare_sample(
-                    pixels.sample_f32(src_index, 2),
-                    alpha,
-                    narrow_params,
-                    unpremultiply,
-                );
-                [
-                    transfer.to_linear(r),
-                    transfer.to_linear(g),
-                    transfer.to_linear(b),
-                ]
-            };
+            });
             if let Some(matrix) = matrix {
-                rgb = mat3_mul_vec3_f32(matrix, rgb);
+                for pixel in rgb_batch.iter_mut() {
+                    *pixel = mat3_mul_vec3_f32(matrix, *pixel);
+                }
             }
-            self.processor.normalize(&mut rgb);
-            if alpha > 0.0 {
-                stats.add(&rgb);
+            if needs_normalize {
+                for pixel in rgb_batch.iter_mut() {
+                    self.processor.normalize(pixel);
+                }
             }
-            *dst = pack(&rgb, alpha)?;
+            sink.store_batch(
+                first,
+                rgb_batch,
+                alpha_batch,
+                opaque,
+                track_stats.then_some(&mut stats),
+            )?;
         }
         Ok(stats)
     }
 
     #[expect(clippy::too_many_arguments)]
-    fn convert_band_pixels_cms<T>(
+    fn read_cms_run(
         &self,
         pixels: PixelSlice<'_>,
-        dst_band: &mut [T],
-        pack: fn(&[f32; 3], f32) -> Result<T, DecodeError>,
-        start_row: usize,
-        out_width: usize,
-        out_height: usize,
-        src_width: usize,
-        opaque: bool,
-        alpha_channel: usize,
+        geometry: &BandGeometry,
+        source: SourceRun,
+        run_in: &mut [f32],
+        run_alphas: &[f32],
+        input_channels: usize,
+        narrow_params: Option<(f32, f32)>,
+    ) {
+        if let (PixelSlice::U8 { samples, channels }, Some(table)) = (pixels, &self.cms_u8_table) {
+            if input_channels == 3 {
+                let rgb_in = run_in.as_chunks_mut::<3>().0;
+                map_run(samples, channels, geometry, source, rgb_in, |code| {
+                    table[usize::from(code)]
+                });
+                return;
+            }
+            if input_channels == 1 {
+                if (source.step_x, source.step_y) == (1, 0) {
+                    let start = (source.y * geometry.src_width + source.x) * channels;
+                    let end = start + run_in.len() * channels;
+                    for (dst, pixel) in run_in
+                        .iter_mut()
+                        .zip(samples[start..end].chunks_exact(channels))
+                    {
+                        *dst = table[usize::from(pixel[0])];
+                    }
+                } else {
+                    for (dst, (x, y)) in run_in.iter_mut().zip(source.coordinates()) {
+                        *dst = table[usize::from(samples[(y * geometry.src_width + x) * channels])];
+                    }
+                }
+                return;
+            }
+        }
+        let opaque = geometry.opaque;
+        let unpremultiply = self.processor.associated;
+        for (i, (dst_in, (x, y))) in run_in
+            .chunks_exact_mut(input_channels)
+            .zip(source.coordinates())
+            .enumerate()
+        {
+            let src_index = y * geometry.src_width + x;
+            let alpha = if opaque { 1.0 } else { run_alphas[i] };
+            for (c, sample) in dst_in.iter_mut().enumerate() {
+                let src_c = c.min(self.color_channels - 1);
+                *sample = self.processor.prepare_sample(
+                    pixels.sample_f32(src_index, src_c),
+                    alpha,
+                    narrow_params,
+                    unpremultiply,
+                );
+            }
+        }
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn convert_band_pixels_cms<S: FramePixelSink>(
+        &self,
+        pixels: PixelSlice<'_>,
+        sink: &mut S,
+        geometry: &BandGeometry,
         transform: &TransformF32Executor,
         input_channels: usize,
         input_range: Option<&RangeInclusive<f32>>,
         narrow_range: bool,
+        track_stats: bool,
     ) -> Result<PixelStats, DecodeError> {
+        let total = sink.len();
+        if total == 0 {
+            return Ok(PixelStats::EMPTY);
+        }
         let mut stats = PixelStats::EMPTY;
         let narrow_params = narrow_range.then(|| pixels.narrow_range_params());
-        let unpremultiply = self.processor.associated;
-        let scratch_pixels = dst_band.len().min(CHUNK_PIXELS);
+        let opaque = geometry.opaque;
+        let needs_normalize = self.needs_normalize();
+        let scratch_pixels = total.min(CHUNK_PIXELS);
         let mut cms_input = allocate_vec::<f32>(scratch_pixels * input_channels, false)?;
-        let mut cms_output = allocate_vec::<f32>(scratch_pixels * 3, false)?;
-        let mut chunk_alphas = allocate_vec::<f32>(scratch_pixels, false)?;
+        let mut cms_output = allocate_vec::<[f32; 3]>(scratch_pixels, false)?;
+        let mut chunk_alphas = if opaque {
+            Vec::new()
+        } else {
+            allocate_vec::<f32>(scratch_pixels, false)?
+        };
 
-        for (chunk_index, chunk) in dst_band.chunks_mut(CHUNK_PIXELS).enumerate() {
-            let base = chunk_index * CHUNK_PIXELS;
-            let in_slice = &mut cms_input[..chunk.len() * input_channels];
-            let out_slice = &mut cms_output[..chunk.len() * 3];
-            let alphas = &mut chunk_alphas[..chunk.len()];
-            for (offset, (dst_in, dst_alpha)) in in_slice
-                .chunks_exact_mut(input_channels)
-                .zip(alphas.iter_mut())
-                .enumerate()
-            {
-                let pos_in_band = base + offset;
-                let dx = pos_in_band % out_width;
-                let dy = start_row + pos_in_band / out_width;
-                let (sx, sy) = self
-                    .orientation
-                    .source_coords(dx, dy, out_width, out_height);
-                let src_index = sy * src_width + sx;
-                let alpha = if opaque {
-                    1.0
-                } else {
-                    finite_alpha(pixels.sample_f32(src_index, alpha_channel))
-                };
-                *dst_alpha = alpha;
-                if input_channels == 3 && self.color_channels == 1 {
-                    let v = self.processor.prepare_sample(
-                        pixels.sample_f32(src_index, 0),
-                        alpha,
-                        narrow_params,
-                        unpremultiply,
-                    );
-                    dst_in[0] = v;
-                    dst_in[1] = v;
-                    dst_in[2] = v;
-                } else {
-                    for (c, sample) in dst_in.iter_mut().enumerate() {
-                        *sample = self.processor.prepare_sample(
-                            pixels.sample_f32(src_index, c),
-                            alpha,
-                            narrow_params,
-                            unpremultiply,
-                        );
-                    }
+        // INVARIANT: the transform gets slices of `CHUNK_PIXELS` in output order. Its
+        // SIMD code could round the last pixels of a slice differently than the rest.
+        for first in (0..total).step_by(CHUNK_PIXELS) {
+            let count = (total - first).min(CHUNK_PIXELS);
+            let in_slice = &mut cms_input[..count * input_channels];
+            let rgb = &mut cms_output[..count];
+            let alphas = if opaque {
+                &mut [][..]
+            } else {
+                &mut chunk_alphas[..count]
+            };
+            geometry.for_each_run(first, count, |range, source| {
+                if !opaque {
+                    read_pixel_slice_alphas(pixels, geometry, source, &mut alphas[range.clone()]);
                 }
-            }
+                let run_alphas = if opaque {
+                    &[][..]
+                } else {
+                    &alphas[range.clone()]
+                };
+                self.read_cms_run(
+                    pixels,
+                    geometry,
+                    source,
+                    &mut in_slice[range.start * input_channels..range.end * input_channels],
+                    run_alphas,
+                    input_channels,
+                    narrow_params,
+                );
+            });
             if let Some(range) = input_range
                 && in_slice
                     .iter()
@@ -4396,20 +4863,20 @@ impl FrameColorConverter {
                 ));
             }
             transform
-                .transform(in_slice, out_slice)
+                .transform(in_slice, rgb.as_flattened_mut())
                 .map_err(profile_error)?;
-            for ((dst, rgb_slice), &alpha) in chunk
-                .iter_mut()
-                .zip(out_slice.as_chunks::<3>().0)
-                .zip(alphas.iter())
-            {
-                let mut rgb = *rgb_slice;
-                self.processor.normalize(&mut rgb);
-                if alpha > 0.0 {
-                    stats.add(&rgb);
+            if needs_normalize {
+                for pixel in rgb.iter_mut() {
+                    self.processor.normalize(pixel);
                 }
-                *dst = pack(&rgb, alpha)?;
             }
+            sink.store_batch(
+                first,
+                rgb,
+                alphas,
+                opaque,
+                track_stats.then_some(&mut stats),
+            )?;
         }
         Ok(stats)
     }
@@ -4425,7 +4892,7 @@ pub(super) fn downscale_canonical_rgba16f(
     dst_w: u32,
     dst_h: u32,
     limits: DecodeLimits,
-) -> Result<Vec<CanonicalPixel>, DecodeError> {
+) -> Result<Vec<u8>, DecodeError> {
     validate_dimensions(dst_w, dst_h)?;
     let dst_count = checked_pixel_count(dst_w, dst_h)?;
     let dst_bytes = dst_count
@@ -4437,53 +4904,69 @@ pub(super) fn downscale_canonical_rgba16f(
             limit: u64_from_usize(limits.memory_ceiling_bytes),
         });
     }
-    let mut output = allocate_vec::<CanonicalPixel>(dst_count, true)?;
+    let mut output = allocate_vec::<u8>(dst_bytes, true)?;
     let src_width = usize_from_u32(src_w);
     let src_height = usize_from_u32(src_h);
     let dst_width = usize_from_u32(dst_w);
     let dst_height = usize_from_u32(dst_h);
+    let dst_row_bytes = dst_width
+        .checked_mul(CANONICAL_BYTES_PER_PIXEL)
+        .ok_or(DecodeError::SizeOverflow)?;
 
-    output.par_chunks_mut(dst_width).enumerate().try_for_each(
-        |(dy, dst_row)| -> Result<(), DecodeError> {
+    output
+        .par_chunks_mut(dst_row_bytes)
+        .enumerate()
+        .try_for_each(|(dy, dst_row_bytes)| -> Result<(), DecodeError> {
             let y0 = (dy * src_height) / dst_height;
             let y1 = (((dy + 1) * src_height).div_ceil(dst_height))
                 .max(y0 + 1)
                 .min(src_height);
-            for (dx, dst_pixel) in dst_row.iter_mut().enumerate() {
-                let x0 = (dx * src_width) / dst_width;
-                let x1 = (((dx + 1) * src_width).div_ceil(dst_width))
-                    .max(x0 + 1)
-                    .min(src_width);
-                let mut accum = [0.0_f64; 4];
-                let mut samples = 0_u64;
-                for sy in y0..y1 {
-                    let row_offset = sy * src_width;
-                    for sx in x0..x1 {
-                        let px = source[row_offset + sx];
-                        for c in 0..4 {
-                            accum[c] += f64::from(half::f16::from_bits(px[c]).to_f32());
+            let dst_row = dst_row_bytes.as_chunks_mut::<CANONICAL_BYTES_PER_PIXEL>().0;
+            let mut floats = [[0.0_f32; 4]; HALF_BATCH_PIXELS];
+            let mut packed = [0_u16; HALF_BATCH_PIXELS * 4];
+            for (chunk_idx, dst_chunk) in dst_row.chunks_mut(HALF_BATCH_PIXELS).enumerate() {
+                let base_x = chunk_idx * HALF_BATCH_PIXELS;
+                let count = dst_chunk.len();
+                let batch_floats = &mut floats[..count];
+                for (i, dst_rgba) in batch_floats.iter_mut().enumerate() {
+                    let dx = base_x + i;
+                    let x0 = (dx * src_width) / dst_width;
+                    let x1 = (((dx + 1) * src_width).div_ceil(dst_width))
+                        .max(x0 + 1)
+                        .min(src_width);
+                    let mut accum = [0.0_f64; 4];
+                    let mut samples = 0_u64;
+                    for sy in y0..y1 {
+                        let row_offset = sy * src_width;
+                        for sx in x0..x1 {
+                            let px = source[row_offset + sx];
+                            for c in 0..4 {
+                                accum[c] += f64::from(half::f16::from_bits(px[c]).to_f32());
+                            }
+                            samples += 1;
                         }
-                        samples += 1;
+                    }
+                    let inv = if samples > 0 {
+                        1.0 / (samples as f64)
+                    } else {
+                        0.0
+                    };
+                    #[expect(clippy::cast_possible_truncation)]
+                    {
+                        *dst_rgba = [
+                            (accum[0] * inv) as f32,
+                            (accum[1] * inv) as f32,
+                            (accum[2] * inv) as f32,
+                            finite_alpha((accum[3] * inv) as f32),
+                        ];
                     }
                 }
-                let inv = if samples > 0 {
-                    1.0 / (samples as f64)
-                } else {
-                    0.0
-                };
-                #[expect(clippy::cast_possible_truncation)]
-                let premul = [
-                    (accum[0] * inv) as f32,
-                    (accum[1] * inv) as f32,
-                    (accum[2] * inv) as f32,
-                ];
-                #[expect(clippy::cast_possible_truncation)]
-                let alpha = finite_alpha((accum[3] * inv) as f32);
-                *dst_pixel = pack_already_premultiplied(&premul, alpha)?;
+                let packed_slice = &mut packed[..count * 4];
+                pack_batch(batch_floats.as_flattened(), packed_slice)?;
+                write_rgba16f_le_bytes(packed_slice, dst_chunk);
             }
             Ok(())
-        },
-    )?;
+        })?;
     Ok(output)
 }
 
@@ -4503,13 +4986,27 @@ pub(super) fn canonical_to_rgba16f_bytes(
             limit: u64_from_usize(limits.memory_ceiling_bytes),
         });
     }
-    let mut bytes = allocate_vec::<u8>(byte_len, true)?;
-    for (src, dst) in pixels
-        .iter()
-        .zip(bytes.as_chunks_mut::<CANONICAL_BYTES_PER_PIXEL>().0)
-    {
-        for (channel, bits) in src.iter().enumerate() {
-            dst[channel * 2..channel * 2 + 2].copy_from_slice(&bits.to_le_bytes());
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(byte_len)
+        .map_err(|source| DecodeError::OutputAllocation {
+            required: byte_len,
+            source,
+        })?;
+    if cfg!(target_endian = "little") {
+        let src: &[u8] = bytemuck::cast_slice(pixels);
+        if byte_len > SERIAL_CLEAR_BYTES {
+            bytes.par_extend(src.par_iter().copied());
+        } else {
+            bytes.extend_from_slice(src);
+        }
+    } else {
+        bytes.resize(byte_len, 0);
+        for (src, dst) in pixels
+            .iter()
+            .zip(bytes.as_chunks_mut::<CANONICAL_BYTES_PER_PIXEL>().0)
+        {
+            *dst = bytemuck::cast(src.map(u16::to_le));
         }
     }
     Ok(bytes)

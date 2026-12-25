@@ -10,14 +10,13 @@ use std::io::Cursor;
 use image_webp::{DecodingError, LoopCount, WebPDecoder};
 
 use super::super::webp::{checked_webp_canvas_bytes, read_metadata, webp_error};
-use super::{AnimationFrame, AnimationInfo, LoopPolicy, clamp_webp_delay_ms};
+use super::{AnimationFrame, AnimationInfo, LoopPolicy, check_memory_budget, clamp_webp_delay_ms};
 use crate::color::SourceIntensityTarget;
 use crate::decode::decoders::pipeline::{
     AlphaMode, ColorSpec, FrameColorConverter, PixelSlice, allocate_vec, checked_pixel_count,
     extract_exif_orientation, validate_dimensions,
 };
 use crate::decode::{CANONICAL_BYTES_PER_PIXEL, DecodeError, DecodeLimits};
-use crate::units::u64_from_usize;
 
 pub(super) struct WebpAnimation {
     decoder: WebPDecoder<Cursor<Vec<u8>>>,
@@ -90,14 +89,9 @@ impl WebpAnimation {
             .ok_or(DecodeError::SizeOverflow)?;
         let required = out_bytes
             .checked_add(webp_internal_bytes)
-            .and_then(|bytes| bytes.checked_add(canonical_bytes.saturating_mul(2)))
+            .and_then(|bytes| bytes.checked_add(canonical_bytes.checked_mul(2)?))
             .ok_or(DecodeError::SizeOverflow)?;
-        if required > limits.memory_ceiling_bytes {
-            return Err(DecodeError::OutputMemoryLimit {
-                required: u64_from_usize(required),
-                limit: u64_from_usize(limits.memory_ceiling_bytes),
-            });
-        }
+        check_memory_budget(required, limits.memory_ceiling_bytes)?;
         let frame_buf = allocate_vec::<u8>(out_bytes, false)?;
 
         let info = AnimationInfo {
