@@ -939,7 +939,18 @@ impl AnimationController {
         self.current_frame = Some(CurrentFrameMeta::from_frame(frame));
         if can_retain_current_pixels(frame.memory_bytes()) {
             if let Some(previous) = self.current_pixels.replace(Arc::clone(frame)) {
-                let budget = self.history_redo_budget(previous.memory_bytes());
+                let bytes = previous.memory_bytes();
+                let mut budget = self.history_redo_budget(bytes);
+                // Uneven decode times make playback stutter with a single frame
+                // decoded ahead, so leave room for a second one if that still
+                // allows a history. Frames to redo must not make way for it,
+                // because playback would skip them.
+                if self.playback == PlaybackState::Playing
+                    && self.redo.is_empty()
+                    && budget / 2 >= bytes
+                {
+                    budget -= bytes;
+                }
                 retain_frame(&mut self.history, &mut self.redo, previous, budget);
             }
         } else {
@@ -1108,7 +1119,7 @@ fn retain_frame(
 
 /// How many frames right before the target of a seek fit into `RING_MAX_BYTES`
 /// besides the target and one frame decoded ahead. [`retain_frame`] keeps as
-/// many while playing.
+/// many while stepping.
 fn seek_history_frames(frame_bytes: usize) -> u32 {
     let fitting = (RING_MAX_BYTES / frame_bytes.max(1)).saturating_sub(2);
     u32::try_from(fitting.min(MAX_HISTORY_FRAMES)).unwrap_or(0)
@@ -2628,6 +2639,71 @@ mod tests {
                 6
             );
         }
+    }
+
+    #[test]
+    fn playback_decodes_two_large_frames_ahead_without_skipping_frames_to_redo() {
+        let (tx, rx) = mpsc::channel();
+        let limits = DecodeLimits::from_memory_ceiling_mib(256);
+        let mut controller = AnimationController::spawn(limits, move |generation| {
+            let _ = tx.send(generation);
+        })
+        .unwrap();
+        let frame_bytes = mib_to_usize_bytes(16);
+        controller.start_for_custom(move || {
+            let frames = (0..12_u32)
+                .map(|index| AnimationFrame {
+                    index,
+                    width: 2048,
+                    height: 1024,
+                    delay: Duration::from_millis(20),
+                    source_peak_nits: 203.0,
+                    pixels: vec![0; frame_bytes],
+                })
+                .collect();
+            Some((
+                AnimationInfo {
+                    source_width: 2048,
+                    source_height: 1024,
+                    frame_count: Some(12),
+                    loop_policy: LoopPolicy::Infinite,
+                    first_frame_differs_from_static: false,
+                },
+                TestCustomStream::new(frames),
+            ))
+        });
+        let mut now = Instant::now();
+        let _ = wait_for_probe_and_confirm(&mut controller, &rx, now);
+        let mut play_to = |controller: &mut AnimationController, first: u32, last: u32| {
+            for expected in first..=last {
+                now += Duration::from_millis(25);
+                let tick = wait_until_condition(controller, &rx, now, |_, tick| {
+                    tick.upload_frame.is_some()
+                });
+                assert_eq!(tick.upload_frame.unwrap().index, expected);
+            }
+            // Keeps the time, so that no other frame gets due.
+            wait_until_condition(controller, &rx, now, |ctrl, _| {
+                ctrl.ring_bytes() == 2 * frame_bytes
+            });
+            assert_eq!(controller.history.len(), 1);
+            assert_eq!(controller.total_retained_bytes(), RING_MAX_BYTES);
+        };
+        play_to(&mut controller, 0, 4);
+
+        // Show two more frames step by step, and go back over them.
+        for expected in [5, 6] {
+            let tick = controller.step_forward();
+            assert_eq!(tick.upload_frame.unwrap().index, expected);
+        }
+        for expected in [5, 4] {
+            let tick = controller.step_backward();
+            assert_eq!(tick.upload_frame.unwrap().index, expected);
+        }
+        assert_eq!(controller.redo.len(), 2);
+        let _ = controller.toggle_playback(Instant::now());
+        controller.next_frame_at = None;
+        play_to(&mut controller, 5, 9);
     }
 
     #[test]
