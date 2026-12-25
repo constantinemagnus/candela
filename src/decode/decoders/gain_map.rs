@@ -86,7 +86,11 @@ impl IsoChannel {
 
     #[inline]
     fn multiplier(&self, sample: f32, weight: f32) -> f32 {
-        let shaped = sample.clamp(0.0, 1.0).powf(self.exponent);
+        let mut shaped = sample.clamp(0.0, 1.0);
+        // Most files have a gamma of 1, and `powf` is slow and exact for it.
+        if self.exponent.to_bits() != 1.0_f32.to_bits() {
+            shaped = shaped.powf(self.exponent);
+        }
         let log_gain = (self.gain_min + shaped * (self.gain_max - self.gain_min))
             .clamp(self.gain_min, self.gain_max);
         (log_gain * weight).exp2()
@@ -1424,6 +1428,18 @@ fn ultra_hdr_rejects_invalid_capacity_and_offsets() {
             matches!(parse_hdrgm_xmp(xml.as_bytes()), Err(Reason::Malformed)),
             "{attributes}"
         );
+    }
+}
+
+#[test]
+fn a_gamma_of_one_skips_an_exact_power() {
+    let channel = IsoChannel::validated(-0.5, 2.0, 1.0, 0.0, 0.0).expect("channel");
+    assert_eq!(channel.exponent.to_bits(), 1.0_f32.to_bits());
+    // An odd step over all floats from 0 to 1 varies every bit.
+    for bits in (0..=1.0_f32.to_bits()).step_by(9_973) {
+        let sample = f32::from_bits(bits);
+        let power = sample.powf(std::hint::black_box(1.0));
+        assert_eq!(power.to_bits(), bits, "{sample:e}");
     }
 }
 
