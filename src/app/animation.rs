@@ -643,6 +643,13 @@ impl AnimationController {
             return AnimationTick::EMPTY;
         };
 
+        // A step forward that still waits for its frame is only taken back. The
+        // step may have replaced the upload of the current frame, so repeat it.
+        if self.step_wait == StepWait::ForwardStep {
+            self.step_wait = StepWait::None;
+            return self.show_retained_current();
+        }
+
         // Fast path: previous frame is already in the bounded recent-history window.
         if let Some(previous) = self.history.pop_back() {
             if let Some(current_px) = self.current_pixels.take() {
@@ -2579,6 +2586,48 @@ mod tests {
         assert_eq!((lease.index, lease.pixels[0]), (3, 3));
         let decoded: Vec<usize> = seek.decoded.try_iter().take(4).collect();
         assert_eq!(decoded, [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn stepping_back_takes_back_a_step_forward_that_still_waits() {
+        for hidden in [false, true] {
+            // Held while decoding frame 7, right after frame 6 was delivered.
+            let mut seek = GatedSeek::new(7, 32);
+            seek.step_backward_to_gate(7);
+            assert_eq!(seek.wait_for_upload().index, 6);
+            if hidden {
+                // Frame 6 becomes current again while the window still shows 5.
+                assert_eq!(
+                    seek.controller.step_backward().upload_frame.unwrap().index,
+                    5
+                );
+                seek.controller.set_occluded(true, seek.now);
+                assert!(seek.controller.step_forward().upload_frame.is_none());
+            }
+            assert!(seek.controller.step_forward().upload_frame.is_none());
+            assert!(seek.controller.is_waiting_for_step());
+
+            let tick = seek.controller.step_backward();
+            assert!(!seek.controller.is_waiting_for_step());
+            assert_eq!(seek.controller.current_frame().unwrap().index, 6);
+            if hidden {
+                assert!(tick.upload_frame.is_none());
+                seek.controller.set_occluded(false, seek.now);
+                assert_eq!(seek.wait_for_upload().index, 6);
+            } else {
+                assert_eq!(tick.upload_frame.unwrap().index, 6);
+            }
+
+            // The frame that was waited for still comes next.
+            seek.release();
+            let tick = seek.controller.step_forward();
+            let next = tick.upload_frame.unwrap_or_else(|| seek.wait_for_upload());
+            assert_eq!(next.index, 7);
+            assert_eq!(
+                seek.controller.step_backward().upload_frame.unwrap().index,
+                6
+            );
+        }
     }
 
     #[test]
