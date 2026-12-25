@@ -32,6 +32,9 @@ const MAX_METADATA_BLOCKS: usize = 1_024;
 const MAX_CODEC_THREADS: usize = 12;
 const CODEC_DEFAULT_THREADS: u32 = 0;
 const MAX_TILE_THREADS: usize = 8;
+/// What `libheif` uses on its own. Gain maps keep it, since they get what memory
+/// the image leaves, and more tiles at once might not fit.
+const DEFAULT_TILE_THREADS: usize = 4;
 
 /// The process's one `libheif` instance. Dropping the last instance unloads
 /// the codec plugins, and the next one searches the plugin folders again.
@@ -48,8 +51,13 @@ pub(super) fn decode(
 ) -> Result<RawImage<'_>, DecodeError> {
     let lib_heif = lib_heif();
     let max_pixels = u64_from_usize(limits.memory_ceiling_bytes) / 4;
-    let ctx = open_heif_context(bytes, limits.memory_ceiling_bytes, Some(max_pixels))
-        .map_err(heif_err)?;
+    let ctx = open_heif_context(
+        bytes,
+        limits.memory_ceiling_bytes,
+        Some(max_pixels),
+        rayon::current_num_threads().clamp(DEFAULT_TILE_THREADS, MAX_TILE_THREADS),
+    )
+    .map_err(heif_err)?;
     let container = AvifContainer::parse(bytes, limits).ok();
     let primary = container
         .as_ref()
@@ -192,11 +200,18 @@ pub(super) fn decode(
 
 /// `libde265` decodes on one thread unless told otherwise. Only an item that is
 /// one coded image gets more, because the tiles of a grid already decode in
-/// parallel and each of them would start its own threads.
-fn codec_threads(container: Option<&AvifContainer<'_>>, item_id: u32) -> u32 {
-    let is_coded_image = container
-        .and_then(|container| container.item_info(item_id))
-        .is_some_and(|item| item.item_type == *b"hvc1");
+/// parallel and each of them would start its own threads. The same goes for its
+/// alpha, which `libheif` decodes with the same options.
+pub(super) fn codec_threads(container: Option<&AvifContainer<'_>>, item_id: u32) -> u32 {
+    let is_coded_image = container.is_some_and(|container| {
+        let is_coded = |id| {
+            container
+                .item_info(id)
+                .is_some_and(|item| item.item_type == *b"hvc1")
+        };
+        let alpha = container.find_alpha_item(item_id);
+        is_coded(item_id) && alpha.is_none_or(|(id, _)| is_coded(id))
+    });
     if is_coded_image {
         u32::try_from(rayon::current_num_threads().min(MAX_CODEC_THREADS)).unwrap_or(1)
     } else {
@@ -224,7 +239,7 @@ fn decode_iso_gain_map(
 ) -> Result<GainMapPixels, GainMapSkipReason> {
     let lib = lib_heif();
     let max_pixels = u64_from_usize(budget);
-    let ctx = open_heif_context(bytes, budget, Some(max_pixels))
+    let ctx = open_heif_context(bytes, budget, Some(max_pixels), DEFAULT_TILE_THREADS)
         .map_err(|_| GainMapSkipReason::Malformed)?;
     let handle = ctx
         .image_handle(id)
@@ -321,7 +336,7 @@ fn decode_apple_gain_map_pixels(
 ) -> Result<GainMapPixels, GainMapSkipReason> {
     let lib_heif = lib_heif();
     let max_pixels = u64_from_usize(budget);
-    let ctx = open_heif_context(file_bytes, budget, Some(max_pixels))
+    let ctx = open_heif_context(file_bytes, budget, Some(max_pixels), DEFAULT_TILE_THREADS)
         .map_err(|_| GainMapSkipReason::Malformed)?;
     let primary = ctx
         .primary_image_handle()
@@ -724,13 +739,12 @@ fn open_heif_context(
     bytes: &[u8],
     max_memory_bytes: usize,
     max_pixels: Option<u64>,
+    tile_threads: usize,
 ) -> libheif_rs::Result<HeifContext<'_>> {
     let mut ctx = HeifContext::new()?;
     let sec = build_security_limits(max_memory_bytes, max_pixels);
     ctx.set_security_limits(&sec)?;
-    // `libheif` decodes 4 tiles of a grid at a time by default.
-    let tile_threads = rayon::current_num_threads().clamp(4, MAX_TILE_THREADS);
-    ctx.set_max_decoding_threads(u32::try_from(tile_threads).unwrap_or(4));
+    ctx.set_max_decoding_threads(u32::try_from(tile_threads).unwrap_or(1));
     ctx.read_bytes(bytes)?;
     Ok(ctx)
 }

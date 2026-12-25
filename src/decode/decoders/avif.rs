@@ -18,7 +18,7 @@ use super::gain_map::{
     AlternateColor, GainMapCandidate, GainMapMetadata, GainMapPixels, parse_tmap_payload,
 };
 use super::isobmff::{
-    Av1Config, AvifContainer, AvisSequence, CleanAperture, ContentLightLevel, Crop,
+    Av1Config, AvifContainer, AvisSequence, AvisTrack, CleanAperture, ContentLightLevel, Crop,
     MasteringDisplay, NclxColor, has_moov_box, strip_isobmff_exif_header,
 };
 use super::pipeline::{
@@ -215,12 +215,12 @@ fn decode_avis_first_frame<'a>(
             .checked_mul(u64::from(color_track.height))
             .and_then(|p| p.checked_mul(est_channels))
             .ok_or(DecodeError::SizeOverflow)?;
-        let grain_exceeds_estimate = grain_exceeds_estimate(color_track.av1_config)
-            || sequence
-                .alpha_track
-                .as_ref()
-                .is_some_and(|track| grain_exceeds_estimate(track.av1_config));
-        let grain_bytes = if grain_exceeds_estimate { extra } else { 0 };
+        let is_preview = matches!(target, DecodeTarget::Preview { .. });
+        let grain_bytes = if is_preview && track_grain_exceeds_estimate(bytes, sequence) {
+            extra
+        } else {
+            0
+        };
         // Before decoding, an alpha track is assumed to yield alpha planes.
         target.validate_memory(
             out_w,
@@ -312,17 +312,79 @@ fn decode_avis_first_frame<'a>(
 
 /// Whether applying film grain can take more than the 6 bytes per pixel that
 /// the checks before decoding assume, because dav1d then holds the picture
-/// twice. It cannot for 8-bit, 4:2:0 (all of profile 0) and monochrome pictures,
-/// which take at most 3 bytes per pixel. Without a valid `av1C` it might.
-fn grain_exceeds_estimate(config: Option<Av1Config>) -> bool {
-    config
-        .is_none_or(|config| config.seq_profile != 0 && config.bit_depth > 8 && !config.monochrome)
+/// twice. It cannot in profile 0, whose 4:2:0 and monochrome pictures take at
+/// most 3 bytes per pixel.
+///
+/// INVARIANT: dav1d follows the sequence headers in `obus` and not the `av1C`
+/// box, so a wrong box must not lower the estimate
+/// (`avif_previews_do_not_trust_a_wrong_av1c`).
+fn grain_exceeds_estimate<'a>(
+    config: Option<Av1Config>,
+    obus: impl IntoIterator<Item = Option<&'a [u8]>>,
+) -> bool {
+    if config.is_none_or(|config| config.seq_profile != 0) {
+        return true;
+    }
+    let mut found = false;
+    for obus in obus {
+        match obus.and_then(finds_only_profile_0) {
+            Some(has_header) => found |= has_header,
+            None => return true,
+        }
+    }
+    !found
+}
+
+fn track_grain_exceeds_estimate(bytes: &[u8], sequence: &AvisSequence) -> bool {
+    let exceeds_estimate = |track: &AvisTrack| {
+        let samples = track.samples.iter();
+        let obus = samples.map(|sample| bytes.get(sample.offset..)?.get(..sample.size));
+        grain_exceeds_estimate(track.av1_config, obus)
+    };
+    exceeds_estimate(&sequence.color_track)
+        || sequence.alpha_track.as_ref().is_some_and(exceeds_estimate)
+}
+
+/// Whether the units hold a sequence header. `None` if one has another profile
+/// than 0, or if the units are broken.
+fn finds_only_profile_0(mut obus: &[u8]) -> Option<bool> {
+    const SEQUENCE_HEADER: u8 = 1;
+    let mut found = false;
+    while let Some((&header, rest)) = obus.split_first() {
+        // An extension byte follows some headers.
+        let mut rest = rest.get(usize::from(header >> 2 & 1)..)?;
+        let mut size = rest.len();
+        if header & 2 != 0 {
+            size = 0;
+            for shift in (0..56).step_by(7) {
+                let (&byte, after) = rest.split_first()?;
+                rest = after;
+                size |= usize::from(byte & 0x7F).checked_shl(shift)?;
+                if byte & 0x80 == 0 {
+                    break;
+                }
+            }
+        }
+        let (unit, next) = rest.split_at_checked(size)?;
+        if header >> 3 & 0xF == SEQUENCE_HEADER {
+            // The profile is the first three bits.
+            if unit.first()? >> 5 != 0 {
+                return None;
+            }
+            found = true;
+        }
+        obus = next;
+    }
+    Some(found)
 }
 
 /// How many pictures of 6 bytes per pixel decoding `item_id` can hold at once.
 /// Each tile of a grid can be as large as the canvas it is copied into.
 fn pictures_held(container: &AvifContainer<'_>, item_id: u32) -> u64 {
-    let grain_exceeds_estimate = |id| grain_exceeds_estimate(container.item_av1_config(id));
+    let grain_exceeds_estimate = |id| {
+        let obus = container.read_item_bytes(id, usize::MAX).ok();
+        grain_exceeds_estimate(container.item_av1_config(id), [obus.as_deref()])
+    };
     if container
         .item_info(item_id)
         .is_some_and(|item| item.item_type == *b"grid")
@@ -354,8 +416,11 @@ fn precheck_declared_memory(
             .ok_or(DecodeError::SizeOverflow)?;
         // The planes come first, and the RGB buffer is checked once their size is
         // known.
-        let pictures = pictures_held(container, color_item_id)
-            .max(alpha_item_id.map_or(1, |id| pictures_held(container, id)));
+        let pictures = match target {
+            DecodeTarget::Image { .. } => 1,
+            DecodeTarget::Preview { .. } => pictures_held(container, color_item_id)
+                .max(alpha_item_id.map_or(1, |id| pictures_held(container, id))),
+        };
         target.validate_memory(
             out_w,
             out_h,

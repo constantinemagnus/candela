@@ -6329,11 +6329,11 @@ const THUMBNAIL_CEILING_MIB: u64 = 512;
 fn avif_declaring(item_type: [u8; 4], width: u32, height: u32) -> Vec<u8> {
     let mut avif = TestAvifBuilder::new(1);
     let extent = avif.add_prop(box_ispe(width, height));
-    let config = avif.add_prop(box_av1c(1, 0));
+    let config = avif.add_prop(box_av1c(0, 0));
     avif.add_item(
         1,
         item_type,
-        AV1_QUADRANTS_4X2.to_vec(),
+        AV1_ALPHA_4X2_HALF.to_vec(),
         vec![extent, config],
     );
     avif.build()
@@ -6439,9 +6439,9 @@ fn previews_are_allowed_wherever_the_image_is() {
     assert!(!check(PREVIEW, pixels * 12, 400));
 }
 
-/// dav1d holds a picture twice while it applies film grain. Only 4:2:2 and
-/// 4:4:4 with more than 8 bits then takes more than the estimated 6 bytes per
-/// pixel, and a file without a valid `av1C` may be that.
+/// dav1d holds a picture twice while it applies film grain. Outside profile 0
+/// that can take more than the estimated 6 bytes per pixel, and a file without a
+/// valid `av1C` may be that.
 #[test]
 fn avif_previews_leave_room_for_film_grain() {
     let limits = DecodeLimits::from_memory_ceiling_mib(THUMBNAIL_CEILING_MIB);
@@ -6455,7 +6455,7 @@ fn avif_previews_leave_room_for_film_grain() {
         let mut avif = TestAvifBuilder::new(1);
         let extent = avif.add_prop(box_ispe(8_688, height));
         let config = avif.add_prop(config);
-        let picture = AV1_QUADRANTS_4X2.to_vec();
+        let picture = AV1_ALPHA_4X2_HALF.to_vec();
         avif.add_item(1, *b"av01", picture, vec![extent, config]);
         if let Some(alpha_config) = alpha_config {
             let config = avif.add_prop(alpha_config);
@@ -6475,7 +6475,7 @@ fn avif_previews_leave_room_for_film_grain() {
         descriptor.extend([8_688_u16, 4_800].map(u16::to_be_bytes).concat());
         avif.add_item(1, *b"grid", descriptor, vec![extent]);
         for tile in [2, 3] {
-            avif.add_item(tile, *b"av01", AV1_QUADRANTS_4X2.to_vec(), vec![config]);
+            avif.add_item(tile, *b"av01", AV1_ALPHA_4X2_HALF.to_vec(), vec![config]);
         }
         avif.add_iref(*b"dimg", 1, vec![2, 3]);
         avif
@@ -6484,9 +6484,7 @@ fn avif_previews_leave_room_for_film_grain() {
     let small = [
         ("8-bit 4:2:0", box_av1c(0, 0)),
         ("10-bit 4:2:0", box_av1c(0, AV1C_10_BIT)),
-        ("8-bit 4:4:4", box_av1c(1, 0)),
-        ("8-bit 4:2:2", box_av1c(2, 0)),
-        ("12-bit gray", box_av1c(2, AV1C_12_BIT | AV1C_MONOCHROME)),
+        ("10-bit gray", box_av1c(0, AV1C_10_BIT | AV1C_MONOCHROME)),
     ];
     let large = [
         ("10-bit 4:4:4", box_av1c(1, AV1C_10_BIT)),
@@ -6517,6 +6515,78 @@ fn avif_previews_leave_room_for_film_grain() {
     };
     whole(still(box_av1c(1, AV1C_10_BIT), None));
     whole(still(mp4_box(*b"av1C", &[0x81]), None));
+}
+
+#[test]
+fn avif_previews_do_not_trust_a_wrong_av1c() {
+    let limits = DecodeLimits::from_memory_ceiling_mib(THUMBNAIL_CEILING_MIB);
+    let fits = |picture: Vec<u8>| {
+        let mut avif = TestAvifBuilder::new(1);
+        let extent = avif.add_prop(box_ispe(8_688, 5_792));
+        let config = avif.add_prop(box_av1c(0, 0));
+        avif.add_item(1, *b"av01", picture, vec![extent, config]);
+        !matches!(
+            decode_preview(&avif.build(), limits),
+            Err(DecodeError::OutputMemoryLimit { .. })
+        )
+    };
+    let picture = AV1_ALPHA_4X2_HALF;
+    assert!(fits(picture.to_vec()));
+    // The sequence header is the second unit. Its first bits are the profile.
+    assert_eq!(picture[2..4], [1 << 3 | 2, 5]);
+    for profile in [1, 2] {
+        let mut wrong = picture.to_vec();
+        wrong[4] |= profile << 5;
+        assert!(!fits(wrong.clone()), "profile {profile}");
+        assert!(!fits([picture, &wrong].concat()), "a later header");
+    }
+    assert!(!fits(picture[..2].to_vec()), "no sequence header");
+    assert!(!fits(picture[..5].to_vec()), "truncated");
+}
+
+/// A few kilobytes can hold one row of hundreds of megabytes, and `png` keeps
+/// several of them.
+#[test]
+fn png_previews_charge_the_rows_of_the_codec() {
+    let result = |width: u32, height: u32| {
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut header = [width, height].map(u32::to_be_bytes).concat();
+        header.extend([8, 6, 0, 0, 0]);
+        write_png_chunk(&mut png, *b"IHDR", &header);
+        write_png_chunk(&mut png, *b"eXIf", &build_exif_tiff(6, "")[..]);
+        write_png_chunk(&mut png, *b"IDAT", &[]);
+        decode_preview(&png, DecodeLimits::from_memory_ceiling_mib(160))
+    };
+    // One row of 64 MB, and an ordinary image of 36 MB.
+    assert!(matches!(
+        result(16_000_000, 1),
+        Err(DecodeError::OutputMemoryLimit { required, .. }) if required >= 4 * 64_000_000
+    ));
+    assert!(matches!(result(3_000, 3_000), Err(DecodeError::Decoder(_))));
+}
+
+#[cfg(feature = "heic")]
+#[test]
+fn heic_codec_threads_do_not_multiply_with_tiles() {
+    let threads = |color: [u8; 4], alpha: Option<[u8; 4]>| {
+        let mut heic = TestAvifBuilder::new(1);
+        let extent = heic.add_prop(box_ispe(4, 2));
+        heic.add_item(1, color, vec![0], vec![extent]);
+        if let Some(alpha) = alpha {
+            let auxiliary = heic.add_prop(box_auxc(super::isobmff::ALPHA_AUX_URN));
+            heic.add_item(2, alpha, vec![0], vec![extent, auxiliary]);
+            heic.add_iref(*b"auxl", 2, vec![1]);
+        }
+        let file = heic.build();
+        let container = super::isobmff::AvifContainer::parse(&file, limits()).expect("container");
+        super::heic::codec_threads(Some(&container), 1)
+    };
+    let most = threads(*b"hvc1", None);
+    assert_eq!(threads(*b"hvc1", Some(*b"hvc1")), most);
+    let default = super::heic::codec_threads(None, 1);
+    assert_eq!(threads(*b"hvc1", Some(*b"grid")), default);
+    assert_eq!(threads(*b"grid", None), default);
+    assert_ne!(most, default);
 }
 
 const JPEG_BLOCKS: (u16, u16) = (40, 24);

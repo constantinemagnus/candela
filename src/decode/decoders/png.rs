@@ -46,6 +46,10 @@ pub(super) fn decode(
     // EXPAND turns tRNS into an alpha channel, which the output color type includes.
     let (color_type, bit_depth) = reader.output_color_type();
     let has_alpha = matches!(color_type, ColorType::GrayscaleAlpha | ColorType::Rgba);
+    // `png` keeps up to five encoded rows in a buffer that grows to twice that,
+    // and two more rows. Only extremely wide images have rows that matter.
+    let row_bytes = u64_from_usize(reader.info().raw_row_length());
+    let codec_bytes = row_bytes.saturating_mul(u64::from(header_h.min(5)) * 2 + 2);
     // `decode_pixel_buffer` copies 16-bit samples to change their byte order.
     let copied_bytes = if bit_depth == BitDepth::Sixteen {
         frame_bytes
@@ -57,7 +61,7 @@ pub(super) fn decode(
         out_h,
         stored_channels(has_alpha),
         u64_from_usize(frame_bytes),
-        u64_from_usize(copied_bytes),
+        u64_from_usize(copied_bytes).max(codec_bytes),
         limits,
     )?;
 
@@ -69,6 +73,8 @@ pub(super) fn decode(
     buf.truncate(output_info.buffer_size());
 
     let xmp_raw = xmp_raw.or_else(|| extract_xmp_chunk(reader.info()));
+    // Its rows must not stay beside the copy of 16-bit samples.
+    drop(reader);
     let exif = exif_raw
         .as_deref()
         .map(|raw| parse_exif(strip_exif_prefix(raw), 0));

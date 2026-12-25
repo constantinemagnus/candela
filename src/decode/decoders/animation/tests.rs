@@ -3191,7 +3191,8 @@ fn avis_previews_leave_room_for_film_grain() {
     let is_too_large = |color_config: &[u8], alpha_config: Option<&[u8]>| {
         // With alpha, the estimate is 8 bytes per pixel.
         let height = if alpha_config.is_some() { 4_096 } else { 5_792 };
-        let mut color = AvisTestTrack::color(1, 8_688, height, 1000, vec![(AV1_QUADRANTS_4X2, 30)]);
+        let mut color =
+            AvisTestTrack::color(1, 8_688, height, 1000, vec![(AV1_ALPHA_4X2_HALF, 30)]);
         color.av01_extra_boxes = vec![mp4_box(*b"av1C", color_config)];
         let mut tracks = vec![color];
         if let Some(config) = alpha_config {
