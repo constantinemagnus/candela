@@ -201,6 +201,9 @@ struct SharedState {
     seek_request: Option<SeekRequest>,
     ring: VecDeque<Arc<AnimationFrame>>,
     ring_bytes: usize,
+    /// The frames right before the target of a seek (most recent at back). They
+    /// become the history once the target, at the front of `ring`, is shown.
+    seek_history: VecDeque<Arc<AnimationFrame>>,
     /// Bytes retained on the UI thread (`current_pixels + history + redo`) so
     /// the worker enforces one shared [`RING_MAX_BYTES`] budget.
     local_retained_bytes: usize,
@@ -220,14 +223,16 @@ impl SharedState {
         self.seek_request = None;
         self.ring.clear();
         self.ring_bytes = 0;
+        self.seek_history.clear();
         self.local_retained_bytes = 0;
         self.in_flight_bytes = 0;
         self.end = StreamEnd::Active;
         self.discovered_frame_count = None;
     }
 
-    const fn total_retained_bytes(&self) -> usize {
+    fn total_retained_bytes(&self) -> usize {
         self.ring_bytes
+            .saturating_add(frames_bytes(&self.seek_history))
             .saturating_add(self.local_retained_bytes)
             .saturating_add(self.in_flight_bytes)
     }
@@ -827,6 +832,7 @@ impl AnimationController {
         self.seek_seq = seq;
         state.ring.clear();
         state.ring_bytes = 0;
+        state.seek_history.clear();
         state.local_retained_bytes = 0;
         state.end = StreamEnd::Active;
         state.seek_request = Some(SeekRequest {
@@ -873,7 +879,12 @@ impl AnimationController {
         // from admitting an over-budget decode in the handoff window.
         state.ring_bytes = state.ring_bytes.saturating_sub(bytes);
         let in_flight = if can_retain_current_pixels(bytes) {
-            state.local_retained_bytes = state.local_retained_bytes.saturating_add(bytes);
+            state.local_retained_bytes = state
+                .local_retained_bytes
+                .saturating_add(bytes)
+                .saturating_add(frames_bytes(&state.seek_history));
+            // Requesting the seek cleared the history.
+            self.history.extend(state.seek_history.drain(..));
             None
         } else {
             state.in_flight_bytes = state.in_flight_bytes.saturating_add(bytes);
@@ -1086,6 +1097,14 @@ fn retain_frame(
         }
     }
     kept.push_back(frame);
+}
+
+/// How many frames right before the target of a seek fit into `RING_MAX_BYTES`
+/// besides the target and one frame decoded ahead. [`retain_frame`] keeps as
+/// many while playing.
+fn seek_history_frames(frame_bytes: usize) -> u32 {
+    let fitting = (RING_MAX_BYTES / frame_bytes.max(1)).saturating_sub(2);
+    u32::try_from(fitting.min(MAX_HISTORY_FRAMES)).unwrap_or(0)
 }
 
 /// Computes the bounded ahead-of-playback frame capacity for `frame_bytes`
@@ -1494,7 +1513,9 @@ fn publish_decoded_frame(
 /// Advances `stream` to `target_frame`, rewinding it only if it is already past
 /// that frame, and checks for cancellation or a superseding seek sequence
 /// between every frame so large animations never block navigation or rapid
-/// stepping. Returns `false` when the generation was canceled.
+/// stepping. Keeps the last frames before the target, so that stepping further
+/// back does not seek for every frame. Returns `false` when the generation was
+/// canceled.
 fn perform_cancellable_seek(
     shared: &Shared,
     generation: u64,
@@ -1508,11 +1529,12 @@ fn perform_cancellable_seek(
         Some(index) if index <= target_frame => Ok(index),
         _ => stream.rewind().map(|()| 0),
     };
+    let mut passed = None;
     match start {
         Ok(mut current) => loop {
             {
                 let (mutex, _) = shared;
-                let state = lock_unpoisoned(mutex);
+                let mut state = lock_unpoisoned(mutex);
                 if state.shutdown || state.generation != generation {
                     return false;
                 }
@@ -1521,6 +1543,7 @@ fn perform_cancellable_seek(
                     *position = Some(current);
                     return true;
                 }
+                state.seek_history.extend(passed.take());
             }
             match stream.next_frame() {
                 Ok(Some(frame)) => {
@@ -1536,6 +1559,9 @@ fn perform_cancellable_seek(
                             stream.discovered_frame_count(),
                             notify_ready,
                         );
+                    }
+                    if target_frame - index <= seek_history_frames(frame.memory_bytes()) {
+                        passed = Some(Arc::new(frame));
                     }
                 }
                 Ok(None) => break,
@@ -1605,6 +1631,10 @@ fn deliver_seek_frame(
                 state.end = StreamEnd::Active;
                 break true;
             }
+            // Frames of one size always fit. Never wait for memory held here.
+            if state.seek_history.pop_front().is_some() {
+                continue;
+            }
             state = wait_unpoisoned(wake, state);
         }
     };
@@ -1633,6 +1663,10 @@ fn end_stream(
     {
         state.note_frame_count(discovered);
         state.end = end;
+        if state.ring.is_empty() {
+            // A seek that failed has no target its history could lead to.
+            state.seek_history.clear();
+        }
         drop(state);
         notify_ready(generation);
     }
@@ -2545,6 +2579,68 @@ mod tests {
         assert_eq!((lease.index, lease.pixels[0]), (3, 3));
         let decoded: Vec<usize> = seek.decoded.try_iter().take(4).collect();
         assert_eq!(decoded, [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn seek_keeps_the_frames_before_its_target_for_stepping_back() {
+        // (frame size, frames kept): the limits of the history while playing.
+        for (frame_bytes, kept) in [(32, 4), (mib_to_usize_bytes(16), 2)] {
+            let mut seek = GatedSeek::new(0, frame_bytes);
+            seek.step_backward_to_gate(0);
+            seek.release();
+            assert_eq!(seek.wait_for_upload().index, 6);
+            assert_eq!(seek.controller.history.len(), kept);
+            assert!(seek.controller.total_retained_bytes() <= RING_MAX_BYTES);
+            for step in 1..=kept {
+                let lease = seek.controller.step_backward().upload_frame.unwrap();
+                let expected = u8::try_from(6 - step).unwrap();
+                assert_eq!(
+                    (lease.index, lease.pixels[0]),
+                    (u32::from(expected), expected)
+                );
+            }
+            assert!(seek.controller.step_backward().upload_frame.is_none());
+            let expected = u32::try_from(5 - kept).unwrap();
+            assert_eq!(seek.wait_for_upload().index, expected);
+        }
+    }
+
+    #[test]
+    fn superseded_and_canceled_seeks_release_their_history_at_once() {
+        // Held while decoding frame 5, with frames 2 to 4 kept for the history.
+        let mut seek = GatedSeek::new(5, 32);
+        seek.step_backward_to_gate(5);
+        assert_eq!(seek.controller.total_retained_bytes(), 3 * 32);
+        let _ = seek.controller.step_backward();
+        assert_eq!(seek.controller.total_retained_bytes(), 0);
+        seek.release();
+        assert_eq!(seek.wait_for_upload().index, 5);
+        let history: Vec<u32> = seek
+            .controller
+            .history
+            .iter()
+            .map(|frame| frame.index)
+            .collect();
+        assert_eq!(history, [1, 2, 3, 4], "only frames of the newer seek");
+
+        let mut seek = GatedSeek::new(5, 32);
+        seek.step_backward_to_gate(5);
+        seek.controller.stop();
+        assert_eq!(seek.controller.total_retained_bytes(), 0);
+        seek.release();
+        wait_for_worker_sleep(&seek.controller);
+        assert_eq!(seek.controller.total_retained_bytes(), 0);
+    }
+
+    #[test]
+    fn seek_past_the_end_releases_its_history() {
+        let mut seek = GatedSeek::new(0, 32);
+        // As after a header that promised more frames than the file holds.
+        seek.controller.request_async_seek(9, false);
+        wait_until_condition(&mut seek.controller, &seek.rx, seek.now, |ctrl, _| {
+            !ctrl.is_waiting_for_step()
+        });
+        assert_eq!(seek.controller.total_retained_bytes(), 0);
     }
 
     #[test]
