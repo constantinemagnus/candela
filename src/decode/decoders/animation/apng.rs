@@ -245,14 +245,7 @@ impl ApngAnimation {
             let canvas_w = usize_from_u32(self.canvas_w);
             let canvas_rect_rows =
                 &mut self.canvas[rect.top * canvas_w..(rect.top + rect.height) * canvas_w];
-            let workers = if rect_pixels >= CHUNK_PIXELS && rect.height > 1 {
-                rayon::current_num_threads()
-                    .min(rect_pixels.div_ceil(CHUNK_PIXELS))
-                    .min(rect.height)
-                    .max(1)
-            } else {
-                1
-            };
+            let workers = composite_workers(rect_pixels, rect.height, rayon::current_num_threads());
             if workers <= 1 {
                 let backup_rows = (effective_dispose == DisposeOp::Previous)
                     .then(|| &mut self.backup[..rect.height * rect.width]);
@@ -491,6 +484,22 @@ impl ApngAnimation {
     }
 }
 
+/// Rows that each worker of [`composite_workers`] has at least.
+const MIN_ROWS_PER_WORKER: usize = 8;
+
+/// How many threads composite a frame of `pixels` pixels in `rows` rows.
+///
+/// INVARIANT: each worker holds row buffers of up to 56 bytes per column, which
+/// the memory checks don't count. With at least 8 rows per worker they fit into
+/// the 8 bytes per pixel that the checks count for the output, which doesn't
+/// exist yet (`row_buffers_fit_the_output_that_is_not_allocated_yet`).
+fn composite_workers(pixels: usize, rows: usize, threads: usize) -> usize {
+    threads
+        .min(pixels.div_ceil(CHUNK_PIXELS))
+        .min(rows / MIN_ROWS_PER_WORKER)
+        .max(1)
+}
+
 #[expect(clippy::too_many_arguments)]
 fn composite_apng_band(
     converter: &FrameColorConverter,
@@ -574,4 +583,32 @@ fn apng_err(message: &'static str) -> DecodeError {
         io::ErrorKind::InvalidData,
         message,
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CANONICAL_BYTES_PER_PIXEL, composite_workers};
+
+    #[test]
+    fn row_buffers_fit_the_output_that_is_not_allocated_yet() {
+        // 16-bit RGBA samples, CMS input, RGB, alpha and linear RGBA.
+        let row_buffers = 4 * size_of::<u16>()
+            + 4 * size_of::<f32>()
+            + size_of::<[f32; 3]>()
+            + size_of::<f32>()
+            + size_of::<[f32; 4]>();
+        for width in [1, 1_920, 65_536, 1_000_000] {
+            for rows in [8, 9, 12, 100, 1_080] {
+                for threads in [1, 12, 256] {
+                    let workers = composite_workers(width * rows, rows, threads);
+                    assert!(
+                        workers * row_buffers <= rows * CANONICAL_BYTES_PER_PIXEL,
+                        "{workers} workers for {width}x{rows}"
+                    );
+                }
+            }
+        }
+        assert_eq!(composite_workers(1_920 * 1_080, 1_080, 12), 12);
+        assert_eq!(composite_workers(1_000_000, 1, 12), 1);
+    }
 }
