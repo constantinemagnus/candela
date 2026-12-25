@@ -857,7 +857,9 @@ impl DecodeTarget {
     /// `decoded_bytes` is the size of the pixels in [`RawImage`], and
     /// `codec_bytes` of what is only needed to decode them.
     ///
-    /// INVARIANT: only previews charge `codec_bytes`. The check for a whole
+    /// INVARIANT: a preview is allowed whenever the whole image is, since it never
+    /// holds more (`previews_are_allowed_wherever_the_image_is`). Beyond that, only
+    /// previews charge `codec_bytes`. The check for a whole
     /// image includes the canonical store, which is allocated after the codec is
     /// done and leaves it room. Without that store, a decoder must name every
     /// buffer that grows with the image (`previews_charge_codec_buffers`).
@@ -887,7 +889,17 @@ impl DecodeTarget {
                 let required = decoded_bytes
                     .checked_add(codec_bytes.max(conversion))
                     .ok_or(DecodeError::SizeOverflow)?;
-                validate_ceiling(required, limits)
+                validate_ceiling(required, limits).or_else(|error| {
+                    validate_image_memory(
+                        width,
+                        height,
+                        stored_channels,
+                        decoded_bytes,
+                        limits,
+                        None,
+                    )
+                    .map_err(|_| error)
+                })
             }
         }
     }
@@ -1141,6 +1153,12 @@ pub(super) fn finalize_preview(
     let required = estimated_preview_bytes(out_w, out_h, raw.alpha.stored_channels())?
         .saturating_add(u64_from_usize(raw.pixels.byte_len()))
         .saturating_add(u64_from_usize(tree_bytes));
+    // The whole image keeps its pixels out of this sum, so either can be smaller.
+    // A gain map that fits one must fit the other, or the colors would differ.
+    let whole_image = estimated_memory_cost_bytes(out_w, out_h, raw.alpha.stored_channels())?
+        .saturating_add(estimated_conversion_scratch_bytes(out_w, out_h)?)
+        .saturating_add(u64_from_usize(tree_bytes));
+    let required = required.min(whole_image);
     validate_ceiling(required, limits)?;
     let gain_map_budget =
         usize::try_from(u64_from_usize(limits.memory_ceiling_bytes).saturating_sub(required))

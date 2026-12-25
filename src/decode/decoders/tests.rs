@@ -6412,6 +6412,33 @@ fn previews_charge_codec_buffers() {
     }
 }
 
+/// A thumbnail holds less than the whole image, whose check counts less of what
+/// the codec needs. Files that open must not lose their thumbnail.
+#[test]
+fn previews_are_allowed_wherever_the_image_is() {
+    let whole = DecodeTarget::Image {
+        maximum_retained_bytes: None,
+    };
+    let pixels = 6_144 * 5_120_u64;
+    let check = |target: DecodeTarget, codec_bytes: u64, mib: u64| {
+        let limits = DecodeLimits::from_memory_ceiling_mib(mib);
+        target
+            .validate_memory(6_144, 5_120, 3, pixels * 6, codec_bytes, limits)
+            .is_ok()
+    };
+    for mib in (128..=1_024).step_by(32) {
+        for codec_bytes in [0, pixels * 6, pixels * 12, u64::MAX / 2] {
+            assert!(
+                check(PREVIEW, codec_bytes, mib) || !check(whole, codec_bytes, mib),
+                "{codec_bytes} codec bytes in {mib} MiB"
+            );
+        }
+    }
+    // A tiled 10-bit 4:4:4 AVIF at the strip's limit, and one that needs more.
+    assert!(check(PREVIEW, pixels * 12, THUMBNAIL_CEILING_MIB));
+    assert!(!check(PREVIEW, pixels * 12, 400));
+}
+
 /// dav1d holds a picture twice while it applies film grain. Only 4:2:2 and
 /// 4:4:4 with more than 8 bits then takes more than the estimated 6 bytes per
 /// pixel, and a file without a valid `av1C` may be that.
@@ -6441,11 +6468,11 @@ fn avif_previews_leave_room_for_film_grain() {
     };
     let grid = |tile_config: Vec<u8>| {
         let mut avif = TestAvifBuilder::new(1);
-        let extent = avif.add_prop(box_ispe(8_688, 3_840));
+        let extent = avif.add_prop(box_ispe(8_688, 4_800));
         let config = avif.add_prop(tile_config);
         // One row of two tiles.
         let mut descriptor = vec![0, 0, 0, 1];
-        descriptor.extend([8_688_u16, 3_840].map(u16::to_be_bytes).concat());
+        descriptor.extend([8_688_u16, 4_800].map(u16::to_be_bytes).concat());
         avif.add_item(1, *b"grid", descriptor, vec![extent]);
         for tile in [2, 3] {
             avif.add_item(tile, *b"av01", AV1_QUADRANTS_4X2.to_vec(), vec![config]);
@@ -6737,6 +6764,22 @@ fn svg_previews_are_drawn_at_a_reduced_size() {
     assert!(full.store.coarse_pixels()[3] > 0.0);
     let preview = decode_preview(pattern.as_bytes(), limits()).expect("SVG preview");
     assert_same_preview(&preview, &full, "pattern with tiny tiles");
+
+    // Without antialiasing, a stripe under half a pixel wide is not drawn at all.
+    let stripes = |rendering: &str| {
+        let content = format!(
+            r##"<defs><pattern id="p" width="8" height="8" patternUnits="userSpaceOnUse"><rect width="1" height="8" fill="#f00" {rendering}/></pattern></defs><rect width="100%" height="100%" fill="url(#p)"/>"##
+        );
+        svg(1024, 1024, &content)
+    };
+    for rendering in ["crispEdges", "optimizeSpeed"] {
+        let svg = stripes(&format!(r#"shape-rendering="{rendering}""#));
+        let full = decode_memory(svg.as_bytes(), limits()).expect("SVG");
+        let preview = decode_preview(svg.as_bytes(), limits()).expect("SVG preview");
+        assert!(preview.pixels.iter().any(|pixel| pixel[3] > 0.0));
+        assert_same_preview(&preview, &full, rendering);
+    }
+    assert_eq!(sizes(&stripes("")), ((1024, 1024), (224, 224)));
 }
 
 #[test]

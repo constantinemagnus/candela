@@ -398,10 +398,11 @@ pub(super) fn decode(
         let width = raster_w.min(width.saturating_mul(PREVIEW_OVERSAMPLING));
         let height = raster_h.min(height.saturating_mul(PREVIEW_OVERSAMPLING));
         // Drawn this small, content may vanish that the whole image shows, such
-        // as patterns with tiny tiles. Those keep the size of the whole image.
-        let viewport = RenderTarget::Viewport;
+        // as patterns with tiny tiles and thin shapes without antialiasing. Those
+        // keep the size of the whole image.
+        let reduced = RenderTarget::Reduced;
         let transform = scale(width, height);
-        validate_svg_effects(&tree, transform, width, height, effect_limits, viewport)
+        validate_svg_effects(&tree, transform, width, height, effect_limits, reduced)
             .is_ok()
             .then_some((width, height))
     } else {
@@ -875,6 +876,8 @@ impl From<EffectError> for SvgViewportRenderError {
 enum RenderTarget {
     Canvas,
     Viewport,
+    /// A thumbnail's, which may also not lose thin shapes.
+    Reduced,
 }
 
 #[derive(Clone, Copy)]
@@ -1061,6 +1064,13 @@ fn walk_group_children(
         match node {
             usvg::Node::Group(group) => walk_group(group, ctx, transform, depth + 1, budget)?,
             usvg::Node::Path(path) => {
+                if ctx.target == RenderTarget::Reduced
+                    && !path.rendering_mode().use_shape_antialiasing()
+                {
+                    return Err(EffectError::Unfaithful(
+                        "a shape without antialiasing can vanish at a smaller size",
+                    ));
+                }
                 if let Some(fill) = path.fill() {
                     walk_paint(fill.paint(), ctx, transform, depth + 1, budget)?;
                 }
@@ -1094,7 +1104,7 @@ fn walk_paint(
     let Some((pw, ph, pat_bytes)) = check_pattern_dimensions(pattern, transform, budget)? else {
         // resvg skips a fill whose tile rounds to nothing. Zoomed out, the
         // preview may still show it.
-        if ctx.target == RenderTarget::Viewport {
+        if ctx.target != RenderTarget::Canvas {
             return Err(EffectError::Unfaithful(
                 "a pattern tile is smaller than a pixel at this zoom",
             ));
@@ -1202,7 +1212,7 @@ fn walk_group(
     };
     let layer_ts = inv_rest.pre_concat(transform);
     if has_filters
-        && ctx.target == RenderTarget::Viewport
+        && ctx.target != RenderTarget::Canvas
         && filter_reads_past_crop(group, layer_ts, max_bbox, needed_bbox)
     {
         return Err(EffectError::Unfaithful(

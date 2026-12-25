@@ -185,8 +185,10 @@ fn preview_scale(
             // Lossless files cannot be scaled.
             let (width, height) = decoder.scaled_dimensions(scale)?;
             let size = (u32::try_from(width).ok()?, u32::try_from(height).ok()?);
-            (size.0 >= full.0.saturating_mul(PREVIEW_OVERSAMPLING)
-                && size.1 >= full.1.saturating_mul(PREVIEW_OVERSAMPLING)
+            // The preview can shrink a large image further.
+            let preview = coarse_dimensions(size.0, size.1);
+            (preview.0 >= full.0.saturating_mul(PREVIEW_OVERSAMPLING)
+                && preview.1 >= full.1.saturating_mul(PREVIEW_OVERSAMPLING)
                 && thumbnail(size.0, size.1) == full)
                 .then_some((scale, size))
         })
@@ -635,4 +637,29 @@ fn slice_gcontainer_gain_map(file_bytes: &[u8], info: GContainerGainMap) -> Opti
     let start = end.checked_sub(info.gain_map_length)?;
     let slice = file_bytes.get(start..end)?;
     slice.starts_with(&[0xFF, 0xD8]).then_some(slice)
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use super::*;
+
+    #[test]
+    fn large_previews_keep_enough_pixels_after_they_shrink_again() {
+        let mut jpeg = include_bytes!("../../../tests/fixtures/zone-plate.jpg").to_vec();
+        let frame = jpeg
+            .windows(2)
+            .position(|marker| marker == [0xFF, 0xC0] || marker == [0xFF, 0xC2])
+            .expect("frame header");
+        let mut scaled_size = |width: u16, height: u16, bounds| {
+            jpeg[frame + 5..frame + 7].copy_from_slice(&height.to_be_bytes());
+            jpeg[frame + 7..frame + 9].copy_from_slice(&width.to_be_bytes());
+            let mut decoder = JpegDecoder::new(ZCursor::new(jpeg.as_slice()));
+            decoder.decode_headers().expect("headers");
+            let size = (u32::from(width), u32::from(height));
+            preview_scale(&decoder, size, bounds).map(|(_, size)| size)
+        };
+        // Half of it would shrink to 1500x750 again, too few for 472x236.
+        assert_eq!(scaled_size(6_000, 3_000, (472, 336)), None);
+        assert_eq!(scaled_size(6_000, 3_000, (236, 168)), Some((1_500, 750)));
+    }
 }
