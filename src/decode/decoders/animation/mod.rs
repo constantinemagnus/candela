@@ -6,6 +6,7 @@
 //! RGBA16F pixels (`8` bytes/pixel) ready for direct in-place GPU upload.
 
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 use std::{fs, io};
 
@@ -23,6 +24,23 @@ mod jxl;
 mod webp;
 
 pub(super) use avis::decode_avis_first_frame_planes;
+
+/// Zero-copy shared byte buffer suitable for `std::io::Cursor` without cloning
+/// the underlying `Vec<u8>` into a new `Arc<[u8]>` allocation.
+#[derive(Clone)]
+pub(super) struct SharedBytes(Arc<Vec<u8>>);
+
+impl SharedBytes {
+    pub(super) fn new(bytes: Vec<u8>) -> Self {
+        Self(Arc::new(bytes))
+    }
+}
+
+impl AsRef<[u8]> for SharedBytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
 
 pub(super) fn check_memory_budget(required: usize, limit: usize) -> Result<(), DecodeError> {
     if required > limit {

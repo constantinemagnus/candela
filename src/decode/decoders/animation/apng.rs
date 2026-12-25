@@ -3,18 +3,18 @@
 //! non-animation `IDAT` fallback skipping.
 
 use std::io::{self, Cursor};
-use std::sync::Arc;
 
 use png::{BitDepth, BlendOp, ColorType, DisposeOp, Reader};
+use rayon::prelude::*;
 
 use super::{
-    AnimationFrame, AnimationInfo, LoopPolicy, check_memory_budget, clamp_apng_delay, clipped_rect,
-    conversion_peak_bytes,
+    AnimationFrame, AnimationInfo, ClippedRect, LoopPolicy, SharedBytes, check_memory_budget,
+    clamp_apng_delay, clipped_rect,
 };
 use crate::decode::decoders::pipeline::{
-    AlphaMode, FrameColorConverter, Orientation, PixelSlice, PixelStats, allocate_vec,
-    canonical_to_rgba16f_bytes, checked_pixel_count, downscale_canonical_rgba16f,
-    extract_exif_orientation, pack_already_premultiplied, validate_dimensions,
+    AlphaMode, CHUNK_PIXELS, FrameColorConverter, Orientation, PixelSlice, allocate_vec,
+    checked_pixel_count, extract_exif_orientation, pack_premultiplied_canvas_rgba16f,
+    validate_dimensions,
 };
 use crate::decode::decoders::png::{
     PngHeaderMetadata, assumed_linear_unit, extract_header_metadata, map_png_error, open_reader,
@@ -32,10 +32,10 @@ struct PendingDisposal {
 }
 
 pub(super) struct ApngAnimation {
-    bytes: Arc<[u8]>,
+    bytes: SharedBytes,
     limits: DecodeLimits,
     reader_budget: usize,
-    reader: Reader<Cursor<Arc<[u8]>>>,
+    reader: Reader<Cursor<SharedBytes>>,
     canvas_w: u32,
     canvas_h: u32,
     orientation: Orientation,
@@ -55,8 +55,8 @@ impl ApngAnimation {
         bytes: Vec<u8>,
         limits: DecodeLimits,
     ) -> Result<Option<(AnimationInfo, Self)>, DecodeError> {
-        let bytes: Arc<[u8]> = Arc::from(bytes);
-        let reader = create_png_reader(Arc::clone(&bytes), limits, limits.memory_ceiling_bytes)?;
+        let bytes = SharedBytes::new(bytes);
+        let reader = create_png_reader(bytes.clone(), limits, limits.memory_ceiling_bytes)?;
         let Some(actl) = reader.info().animation_control() else {
             return Ok(None);
         };
@@ -80,7 +80,7 @@ impl ApngAnimation {
             intensity_target,
             exif_raw,
             ..
-        } = extract_header_metadata(reader.info(), &bytes, limits)?;
+        } = extract_header_metadata(reader.info(), bytes.as_ref(), limits)?;
         let orientation = exif_raw
             .as_deref()
             .map_or_else(Default::default, extract_exif_orientation);
@@ -174,21 +174,14 @@ impl ApngAnimation {
         }
 
         let (fc, output_info, required_buf) = self.read_next_encoded_frame()?;
-        self.apply_disposal();
         let interlaced = self.reader.info().interlaced;
         // In `png 0.18.1`, interlaced Adam7 expansion writes rows using the
         // full IHDR canvas stride (`canvas_w`) into `frame_buf[..required_buf]`,
         // even when `fcTL.width < IHDR.width`.
-        let (frame_slice, src_stride_pixels) = if interlaced {
-            (
-                &self.frame_buf[..required_buf],
-                usize_from_u32(self.canvas_w),
-            )
+        let (frame_slice_len, src_stride_pixels) = if interlaced {
+            (required_buf, usize_from_u32(self.canvas_w))
         } else {
-            (
-                &self.frame_buf[..output_info.buffer_size()],
-                usize_from_u32(output_info.width),
-            )
+            (output_info.buffer_size(), usize_from_u32(output_info.width))
         };
 
         let rect = clipped_rect(
@@ -206,83 +199,123 @@ impl ApngAnimation {
         } else {
             fc.dispose_op
         };
+        let skip_disposal = fc.blend_op == BlendOp::Source
+            && effective_dispose != DisposeOp::Previous
+            && self.pending_disposal.is_some_and(|d| {
+                rect.left <= d.left
+                    && rect.top <= d.top
+                    && rect.left + rect.width >= d.left + d.width
+                    && rect.top + rect.height >= d.top + d.height
+            });
+        if skip_disposal {
+            self.pending_disposal = None;
+        } else {
+            self.apply_disposal();
+        }
+
         if effective_dispose == DisposeOp::Previous {
             let rect_pixels = rect
                 .width
                 .checked_mul(rect.height)
                 .ok_or(DecodeError::SizeOverflow)?;
             if self.backup.len() < rect_pixels {
-                let backup_after = rect_pixels
-                    .max(self.backup.capacity())
-                    .checked_mul(size_of::<[f32; 4]>())
-                    .ok_or(DecodeError::SizeOverflow)?;
-                let canvas_bytes = self
-                    .canvas
-                    .len()
-                    .checked_mul(size_of::<[f32; 4]>())
-                    .ok_or(DecodeError::SizeOverflow)?;
-                let canonical_bytes = self
-                    .canvas
-                    .len()
-                    .checked_mul(CANONICAL_BYTES_PER_PIXEL)
-                    .ok_or(DecodeError::SizeOverflow)?;
-                let target_bytes = checked_pixel_count(target_w, target_h)?
-                    .checked_mul(CANONICAL_BYTES_PER_PIXEL)
-                    .ok_or(DecodeError::SizeOverflow)?;
-                let (out_w, out_h) = self
-                    .orientation
-                    .oriented_dimensions(self.canvas_w, self.canvas_h);
-                let conversion_peak = conversion_peak_bytes(
-                    canonical_bytes,
-                    target_bytes,
-                    (out_w, out_h) != (target_w, target_h),
+                let conversion_peak = self.render_peak_bytes(target_w, target_h)?;
+                self.check_live_budget(
+                    rect_pixels.max(self.backup.capacity()),
+                    self.frame_buf.capacity(),
+                    conversion_peak,
                 )?;
-                let peak = canvas_bytes
-                    .checked_add(backup_after)
-                    .and_then(|b| b.checked_add(self.frame_buf.capacity()))
-                    .and_then(|b| b.checked_add(conversion_peak))
-                    .ok_or(DecodeError::SizeOverflow)?;
-                check_memory_budget(peak, self.limits.memory_ceiling_bytes)?;
                 self.backup = allocate_vec(rect_pixels, false)?;
             }
         }
-        let channels = output_info.color_type.samples();
-        let wide = output_info.bit_depth == BitDepth::Sixteen;
-        let mut words = allocate_vec::<u16>(if wide { rect.width * channels } else { 0 }, false)?;
-        let mut linear = allocate_vec::<[f32; 4]>(rect.width, false)?;
-        let sample_bytes = if wide { 2 } else { 1 };
-        for y in 0..rect.height {
-            let offset = y * src_stride_pixels * channels * sample_bytes;
-            let encoded = &frame_slice[offset..offset + rect.width * channels * sample_bytes];
-            let pixels = if wide {
-                for (word, pair) in words.iter_mut().zip(encoded.as_chunks::<2>().0) {
-                    *word = u16::from_be_bytes(*pair);
-                }
-                PixelSlice::U16 {
-                    samples: &words,
-                    channels,
-                }
+
+        if rect.width > 0 && rect.height > 0 {
+            let channels = output_info.color_type.samples();
+            let wide = output_info.bit_depth == BitDepth::Sixteen;
+            let frame_slice = &self.frame_buf[..frame_slice_len];
+            let rect_pixels = rect
+                .width
+                .checked_mul(rect.height)
+                .ok_or(DecodeError::SizeOverflow)?;
+            let u16_table = if wide {
+                self.converter.direct_u16_table(rect_pixels)?
             } else {
-                PixelSlice::U8 {
-                    samples: encoded,
-                    channels,
-                }
+                None
             };
-            self.converter.linear_row(pixels, &mut linear)?;
-            let start = (rect.top + y) * usize_from_u32(self.canvas_w) + rect.left;
-            let dst = &mut self.canvas[start..start + rect.width];
-            if effective_dispose == DisposeOp::Previous {
-                self.backup[y * rect.width..(y + 1) * rect.width].copy_from_slice(dst);
-            }
-            match fc.blend_op {
-                BlendOp::Source => dst.copy_from_slice(&linear),
-                BlendOp::Over => {
-                    for (background, foreground) in dst.iter_mut().zip(&linear) {
-                        let remaining = 1.0 - foreground[3];
-                        for (d, s) in background.iter_mut().zip(foreground) {
-                            *d = s + *d * remaining;
-                        }
-                    }
+            let canvas_w = usize_from_u32(self.canvas_w);
+            let canvas_rect_rows =
+                &mut self.canvas[rect.top * canvas_w..(rect.top + rect.height) * canvas_w];
+            let workers = if rect_pixels >= CHUNK_PIXELS && rect.height > 1 {
+                rayon::current_num_threads()
+                    .min(rect_pixels.div_ceil(CHUNK_PIXELS))
+                    .min(rect.height)
+                    .max(1)
+            } else {
+                1
+            };
+            if workers <= 1 {
+                let backup_rows = (effective_dispose == DisposeOp::Previous)
+                    .then(|| &mut self.backup[..rect.height * rect.width]);
+                composite_apng_band(
+                    &self.converter,
+                    canvas_w,
+                    0,
+                    canvas_rect_rows,
+                    backup_rows,
+                    frame_slice,
+                    src_stride_pixels,
+                    rect,
+                    channels,
+                    wide,
+                    fc.blend_op,
+                    u16_table,
+                )?;
+            } else {
+                let rows_per_band = rect.height.div_ceil(workers).max(1);
+                let canvas_band_len = rows_per_band * canvas_w;
+                if effective_dispose == DisposeOp::Previous {
+                    let backup_band_len = rows_per_band * rect.width;
+                    let backup_rect_rows = &mut self.backup[..rect.height * rect.width];
+                    canvas_rect_rows
+                        .par_chunks_mut(canvas_band_len)
+                        .zip(backup_rect_rows.par_chunks_mut(backup_band_len))
+                        .enumerate()
+                        .try_for_each(|(band_idx, (canvas_band, backup_band))| {
+                            composite_apng_band(
+                                &self.converter,
+                                canvas_w,
+                                band_idx * rows_per_band,
+                                canvas_band,
+                                Some(backup_band),
+                                frame_slice,
+                                src_stride_pixels,
+                                rect,
+                                channels,
+                                wide,
+                                fc.blend_op,
+                                u16_table,
+                            )
+                        })?;
+                } else {
+                    canvas_rect_rows
+                        .par_chunks_mut(canvas_band_len)
+                        .enumerate()
+                        .try_for_each(|(band_idx, canvas_band)| {
+                            composite_apng_band(
+                                &self.converter,
+                                canvas_w,
+                                band_idx * rows_per_band,
+                                canvas_band,
+                                None,
+                                frame_slice,
+                                src_stride_pixels,
+                                rect,
+                                channels,
+                                wide,
+                                fc.blend_op,
+                                u16_table,
+                            )
+                        })?;
                 }
             }
         }
@@ -312,6 +345,15 @@ impl ApngAnimation {
         // Apply the previous frame's disposal before compositing this frame.
         if let Some(disposal) = self.pending_disposal.take() {
             let stride = usize_from_u32(self.canvas_w);
+            if disposal.op == DisposeOp::Background
+                && disposal.left == 0
+                && disposal.width == stride
+            {
+                let start = disposal.top * stride;
+                let end = (disposal.top + disposal.height) * stride;
+                self.canvas[start..end].fill([0.0; 4]);
+                return;
+            }
             for y in 0..disposal.height {
                 let start = (disposal.top + y) * stride + disposal.left;
                 let dst = &mut self.canvas[start..start + disposal.width];
@@ -327,67 +369,71 @@ impl ApngAnimation {
         }
     }
 
-    fn render_canvas(&self, target_w: u32, target_h: u32) -> Result<(Vec<u8>, f32), DecodeError> {
+    fn render_peak_bytes(&self, target_w: u32, target_h: u32) -> Result<usize, DecodeError> {
         let (out_w, out_h) = self
             .orientation
             .oriented_dimensions(self.canvas_w, self.canvas_h);
-        let retained = self
-            .canvas
-            .len()
-            .checked_add(self.backup.capacity())
-            .and_then(|n| n.checked_mul(size_of::<[f32; 4]>()))
-            .and_then(|b| b.checked_add(self.frame_buf.capacity()))
-            .ok_or(DecodeError::SizeOverflow)?;
         let canonical_bytes = self
             .canvas
             .len()
             .checked_mul(CANONICAL_BYTES_PER_PIXEL)
             .ok_or(DecodeError::SizeOverflow)?;
-        let target_bytes = checked_pixel_count(target_w, target_h)?
-            .checked_mul(CANONICAL_BYTES_PER_PIXEL)
+        if (out_w, out_h) == (target_w, target_h) {
+            Ok(canonical_bytes)
+        } else {
+            let target_bytes = checked_pixel_count(target_w, target_h)?
+                .checked_mul(CANONICAL_BYTES_PER_PIXEL)
+                .ok_or(DecodeError::SizeOverflow)?;
+            canonical_bytes
+                .checked_add(target_bytes)
+                .ok_or(DecodeError::SizeOverflow)
+        }
+    }
+
+    fn check_live_budget(
+        &self,
+        backup_pixels: usize,
+        frame_buf_bytes: usize,
+        conversion_bytes: usize,
+    ) -> Result<usize, DecodeError> {
+        let retained = self
+            .canvas
+            .len()
+            .checked_add(backup_pixels)
+            .and_then(|n| n.checked_mul(size_of::<[f32; 4]>()))
+            .and_then(|b| b.checked_add(frame_buf_bytes))
             .ok_or(DecodeError::SizeOverflow)?;
-        let scaling = (out_w, out_h) != (target_w, target_h);
-        let conversion_peak = conversion_peak_bytes(canonical_bytes, target_bytes, scaling)?;
         let peak = retained
-            .checked_add(conversion_peak)
+            .checked_add(conversion_bytes)
             .ok_or(DecodeError::SizeOverflow)?;
         check_memory_budget(peak, self.limits.memory_ceiling_bytes)?;
+        Ok(retained)
+    }
+
+    fn render_canvas(&self, target_w: u32, target_h: u32) -> Result<(Vec<u8>, f32), DecodeError> {
+        let conversion_peak = self.render_peak_bytes(target_w, target_h)?;
+        let retained = self.check_live_budget(
+            self.backup.capacity(),
+            self.frame_buf.capacity(),
+            conversion_peak,
+        )?;
         let remaining_limits = DecodeLimits {
             memory_ceiling_bytes: self.limits.memory_ceiling_bytes.saturating_sub(retained),
         };
-
-        let width = usize_from_u32(out_w);
-        let mut canonical = allocate_vec(self.canvas.len(), true)?;
-        let mut stats = PixelStats::EMPTY;
-        for (i, pixel) in canonical.iter_mut().enumerate() {
-            let (x, y) =
-                self.orientation
-                    .source_coords(i % width, i / width, width, usize_from_u32(out_h));
-            let [red, green, blue, alpha] = self.canvas[y * usize_from_u32(self.canvas_w) + x];
-            if alpha > 0.0 {
-                stats.add(&[red / alpha, green / alpha, blue / alpha]);
-            }
-            *pixel = pack_already_premultiplied(&[red, green, blue], alpha)?;
-        }
-        let source_peak_nits = self.converter.frame_peak(&stats);
-        let pixels = if scaling {
-            downscale_canonical_rgba16f(
-                &canonical,
-                out_w,
-                out_h,
-                target_w,
-                target_h,
-                remaining_limits,
-            )?
-        } else {
-            canonical_to_rgba16f_bytes(&canonical, remaining_limits)?
-        };
-
-        Ok((pixels, source_peak_nits))
+        pack_premultiplied_canvas_rgba16f(
+            &self.canvas,
+            self.canvas_w,
+            self.canvas_h,
+            self.orientation,
+            target_w,
+            target_h,
+            &self.converter,
+            remaining_limits,
+        )
     }
 
     pub(super) fn rewind(&mut self) -> Result<(), DecodeError> {
-        self.reader = create_png_reader(Arc::clone(&self.bytes), self.limits, self.reader_budget)?;
+        self.reader = create_png_reader(self.bytes.clone(), self.limits, self.reader_budget)?;
         self.canvas.fill([0.0; 4]);
         self.pending_disposal = None;
         self.next_index = 0;
@@ -420,23 +466,14 @@ impl ApngAnimation {
             .reader
             .output_buffer_size()
             .ok_or(DecodeError::SizeOverflow)?;
-        let canvas_and_backup = self
-            .canvas
-            .len()
-            .checked_add(self.backup.capacity())
-            .and_then(|n| n.checked_mul(size_of::<[f32; 4]>()))
-            .ok_or(DecodeError::SizeOverflow)?;
         let frame_after = self.frame_buf.capacity().max(required_buf);
-        let canonical_bytes = self
+        let worst_conversion = self
             .canvas
             .len()
             .checked_mul(CANONICAL_BYTES_PER_PIXEL)
+            .and_then(|b| b.checked_mul(2))
             .ok_or(DecodeError::SizeOverflow)?;
-        let total = canvas_and_backup
-            .checked_add(frame_after)
-            .and_then(|b| b.checked_add(canonical_bytes.checked_mul(2)?))
-            .ok_or(DecodeError::SizeOverflow)?;
-        check_memory_budget(total, self.limits.memory_ceiling_bytes)?;
+        self.check_live_budget(self.backup.capacity(), frame_after, worst_conversion)?;
         if self.frame_buf.len() < required_buf {
             self.frame_buf
                 .try_reserve(required_buf - self.frame_buf.len())
@@ -454,11 +491,81 @@ impl ApngAnimation {
     }
 }
 
+#[expect(clippy::too_many_arguments)]
+fn composite_apng_band(
+    converter: &FrameColorConverter,
+    canvas_w: usize,
+    band_start_y: usize,
+    canvas_band: &mut [[f32; 4]],
+    mut backup_band: Option<&mut [[f32; 4]]>,
+    frame_slice: &[u8],
+    src_stride_pixels: usize,
+    rect: ClippedRect,
+    channels: usize,
+    wide: bool,
+    blend_op: BlendOp,
+    u16_table: Option<&[f32]>,
+) -> Result<(), DecodeError> {
+    let mut scratch = converter.new_linear_row_scratch(rect.width)?;
+    let mut words = if wide {
+        allocate_vec::<u16>(rect.width * channels, false)?
+    } else {
+        Vec::new()
+    };
+    let mut linear = if blend_op == BlendOp::Over {
+        allocate_vec::<[f32; 4]>(rect.width, false)?
+    } else {
+        Vec::new()
+    };
+    let sample_bytes = if wide { 2 } else { 1 };
+    let src_row_bytes = rect.width * channels * sample_bytes;
+    let src_stride_bytes = src_stride_pixels * channels * sample_bytes;
+
+    for (local_y, canvas_row) in canvas_band.chunks_exact_mut(canvas_w).enumerate() {
+        let y = band_start_y + local_y;
+        let offset = y * src_stride_bytes;
+        let encoded = &frame_slice[offset..offset + src_row_bytes];
+        let pixels = if wide {
+            for (word, pair) in words.iter_mut().zip(encoded.as_chunks::<2>().0) {
+                *word = u16::from_be_bytes(*pair);
+            }
+            PixelSlice::U16 {
+                samples: &words,
+                channels,
+            }
+        } else {
+            PixelSlice::U8 {
+                samples: encoded,
+                channels,
+            }
+        };
+        let dst = &mut canvas_row[rect.left..rect.left + rect.width];
+        if let Some(backup) = backup_band.as_deref_mut() {
+            backup[local_y * rect.width..(local_y + 1) * rect.width].copy_from_slice(dst);
+        }
+        match blend_op {
+            BlendOp::Source => {
+                converter.convert_linear_row(pixels, dst, &mut scratch, u16_table)?;
+            }
+            BlendOp::Over => {
+                converter.convert_linear_row(pixels, &mut linear, &mut scratch, u16_table)?;
+                for (background, foreground) in dst.iter_mut().zip(&linear) {
+                    let remaining = 1.0 - foreground[3];
+                    for (d, s) in background.iter_mut().zip(foreground) {
+                        *d = s + *d * remaining;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn create_png_reader(
-    bytes: Arc<[u8]>,
+    bytes: SharedBytes,
     limits: DecodeLimits,
     budget_bytes: usize,
-) -> Result<Reader<Cursor<Arc<[u8]>>>, DecodeError> {
+) -> Result<Reader<Cursor<SharedBytes>>, DecodeError> {
     open_reader(Cursor::new(bytes), limits, budget_bytes.max(1))
 }
 

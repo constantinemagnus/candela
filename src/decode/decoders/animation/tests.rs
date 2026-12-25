@@ -3584,3 +3584,207 @@ fn animated_jxl_associated_alpha_matches_static_poster_support() {
         );
     }
 }
+
+#[test]
+#[expect(clippy::too_many_lines)]
+fn apng_parallel_bands_icc_blend_dispose_rotate_and_hdr16_match_exact() {
+    use std::io::Write;
+    let limits = DecodeLimits::from_memory_ceiling_mib(64);
+    let (width, height) = (280_u32, 260_u32); // 72_800 px > CHUNK_PIXELS (exercises parallel bands)
+    let count = usize::try_from(width * height).expect("pixel count");
+
+    // Build an iCCP chunk containing Display P3.
+    let p3_icc = moxcms::ColorProfile::new_display_p3()
+        .encode()
+        .expect("encode p3 icc");
+    let mut iccp = Vec::new();
+    iccp.extend_from_slice(b"Display P3\0");
+    iccp.push(0); // zlib deflate
+    let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+    enc.write_all(&p3_icc).expect("zlib icc");
+    iccp.extend_from_slice(&enc.finish().expect("finish zlib"));
+
+    // EXIF Orientation = 6 (Rotate90 CW).
+    let exif_tiff: Vec<u8> = vec![
+        b'I', b'I', 0x2A, 0x00, 0x08, 0x00, 0x00, 0x00, 0x01, 0x00, 0x12, 0x01, 0x03, 0x00, 0x01,
+        0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ];
+
+    let mut f0_raw = Vec::with_capacity(count * 4);
+    for idx in 0..count {
+        let red = u8::try_from((idx * 17 + 13) % 256).expect("r");
+        let green = u8::try_from((idx * 31 + 7) % 256).expect("g");
+        let blue = u8::try_from((idx * 53 + 29) % 256).expect("b");
+        let alpha = if idx % 11 == 0 { 0 } else { 255 };
+        f0_raw.extend_from_slice(&[red, green, blue, alpha]);
+    }
+    // Frame 1: semi-transparent green overlay blended Over frame 0, then disposed to Previous.
+    let f1_raw = [0, 200, 0, 128].repeat(count);
+    // Frame 2: partial sub-rect after DisposeOp::Previous so f0 restoration is visible outside f2.
+    let f2_raw = [0, 0, 255, 255].repeat(10 * 10);
+    // Frame 3: full-canvas BlendOp::Source after DisposeOp::Background (exercises skip_disposal).
+    let f3_raw = [200, 100, 50, 255].repeat(count);
+
+    let bytes = build_apng(&ApngTestSpec {
+        width,
+        height,
+        bit_depth: 8,
+        color_type: 6,
+        num_plays: 1,
+        extra_chunks: &[(*b"iCCP", iccp), (*b"eXIf", exif_tiff)],
+        fallback_idat: None,
+        frames: &[
+            ApngTestFrame {
+                width,
+                height,
+                x_offset: 0,
+                y_offset: 0,
+                delay_num: 1,
+                delay_den: 25,
+                dispose_op: 0, // None
+                blend_op: 0,   // Source
+                raw_pixels: f0_raw,
+            },
+            ApngTestFrame {
+                width,
+                height,
+                x_offset: 0,
+                y_offset: 0,
+                delay_num: 1,
+                delay_den: 25,
+                dispose_op: 2, // Previous (saves f0)
+                blend_op: 1,   // Over
+                raw_pixels: f1_raw,
+            },
+            ApngTestFrame {
+                width: 10,
+                height: 10,
+                x_offset: 0,
+                y_offset: 0,
+                delay_num: 1,
+                delay_den: 25,
+                dispose_op: 1, // Background on 10x10
+                blend_op: 0,   // Source
+                raw_pixels: f2_raw,
+            },
+            ApngTestFrame {
+                width,
+                height,
+                x_offset: 0,
+                y_offset: 0,
+                delay_num: 1,
+                delay_den: 25,
+                dispose_op: 0,
+                blend_op: 0,
+                raw_pixels: f3_raw,
+            },
+        ],
+    });
+
+    // Frame 0 of rotated Display P3 ICC APNG must match static decode pixel-for-pixel.
+    let still = crate::decode::decode_memory(&bytes, limits).expect("static ICC APNG");
+    assert_eq!((still.width, still.height), (height, width));
+    let mut stream = AnimationStream::open_memory(bytes, limits)
+        .expect("open ICC APNG")
+        .expect("is animated");
+    let fr0 = stream.next_frame().expect("fr0").expect("some");
+    assert_eq!((fr0.width, fr0.height), (height, width));
+    let mut still_row = vec![0.0_f32; usize::try_from(height).expect("w") * 4];
+    for row_y in [0_u32, 1, 139, width - 1] {
+        still
+            .store
+            .read_canonical_row_range_rgba_f32(row_y, 0, &mut still_row)
+            .expect("row");
+        for col_x in [0_u32, 13, 129, height - 1] {
+            let actual = decode_rgba16f_pixel(&fr0.pixels, height, col_x, row_y);
+            let base = usize::try_from(col_x).expect("x") * 4;
+            let expected = [
+                still_row[base],
+                still_row[base + 1],
+                still_row[base + 2],
+                still_row[base + 3],
+            ];
+            assert_rgba_approx(actual, expected, 1e-4);
+        }
+    }
+
+    let fr1 = stream.next_frame().expect("fr1").expect("some");
+    assert_ne!(fr1.pixels, fr0.pixels, "fr1 should blend green Over f0");
+
+    // Frame 2 restored f0 via DisposeOp::Previous outside the 10x10 top-left source rect.
+    // Under Rotate90 CW, source (200, 150) maps to oriented (height - 1 - 150, 200) = (109, 200).
+    let fr2 = stream.next_frame().expect("fr2").expect("some");
+    let restored_px = decode_rgba16f_pixel(&fr2.pixels, height, height - 1 - 150, 200);
+    let initial_px = decode_rgba16f_pixel(&fr0.pixels, height, height - 1 - 150, 200);
+    assert_eq!(
+        restored_px, initial_px,
+        "DisposeOp::Previous must restore exact f0 pixels"
+    );
+
+    // Frame 3: downscale target exercises scaling path on rotated canvas.
+    stream.set_target_dimensions(height / 2, width / 2);
+    let fr3 = stream.next_frame().expect("fr3").expect("some");
+    assert_eq!((fr3.width, fr3.height), (height / 2, width / 2));
+    assert!(decode_rgba16f_pixel(&fr3.pixels, height / 2, 0, 0)[0] > 0.3);
+
+    // Large 16-bit HDR PQ APNG (>= 65_536 samples) exercises cached 16-bit LUT + HDR stats.
+    let cicp = vec![9_u8, 16, 0, 1]; // BT.2020 PQ full range
+    let mut hdr_frame0 = Vec::with_capacity(count * 6);
+    for idx in 0..count {
+        let code: u16 = if idx % 2 == 0 { 49_000 } else { 32_768 };
+        for _ in 0..3 {
+            hdr_frame0.extend_from_slice(&code.to_be_bytes());
+        }
+    }
+    let hdr_frame1 = hdr_frame0.clone();
+    let pq_bytes = build_apng(&ApngTestSpec {
+        width,
+        height,
+        bit_depth: 16,
+        color_type: 2,
+        num_plays: 1,
+        extra_chunks: &[(*b"cICP", cicp)],
+        fallback_idat: None,
+        frames: &[
+            ApngTestFrame {
+                width,
+                height,
+                x_offset: 0,
+                y_offset: 0,
+                delay_num: 1,
+                delay_den: 25,
+                dispose_op: 0,
+                blend_op: 0,
+                raw_pixels: hdr_frame0,
+            },
+            ApngTestFrame {
+                width,
+                height,
+                x_offset: 0,
+                y_offset: 0,
+                delay_num: 1,
+                delay_den: 25,
+                dispose_op: 0,
+                blend_op: 0,
+                raw_pixels: hdr_frame1,
+            },
+        ],
+    });
+    let pq_still = crate::decode::decode_memory(&pq_bytes, limits).expect("static PQ16 APNG");
+    let mut pq_stream = AnimationStream::open_memory(pq_bytes, limits)
+        .expect("open PQ16 APNG")
+        .expect("is animated");
+    let pq0 = pq_stream.next_frame().expect("pq0").expect("some");
+    let pq1 = pq_stream.next_frame().expect("pq1").expect("some");
+    assert_eq!(pq0.pixels, pq1.pixels);
+    assert_eq!(
+        pq0.source_peak_nits.to_bits(),
+        pq1.source_peak_nits.to_bits()
+    );
+    assert!(
+        (f64::from(pq0.source_peak_nits) - pq_still.source_peak.nits()).abs() < 1e-3,
+        "PQ16 APNG peak {} != static {}",
+        pq0.source_peak_nits,
+        pq_still.source_peak.nits()
+    );
+}
