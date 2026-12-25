@@ -65,7 +65,7 @@ pub(super) fn conversion_peak_bytes(
             .checked_add(dst_bytes)
             .ok_or(DecodeError::SizeOverflow)
     } else {
-        src_bytes.checked_mul(2).ok_or(DecodeError::SizeOverflow)
+        Ok(src_bytes)
     }
 }
 

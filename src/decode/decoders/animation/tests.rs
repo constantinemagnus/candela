@@ -3788,3 +3788,86 @@ fn apng_parallel_bands_icc_blend_dispose_rotate_and_hdr16_match_exact() {
         pq_still.source_peak.nits()
     );
 }
+
+#[test]
+fn gif_indexed_local_palette_oob_index_disposal_downscale_and_rewind() {
+    let mut bytes = Vec::new();
+    {
+        // Global palette: only 2 colors (idx 0 = red, idx 1 = green).
+        let global_palette = [255_u8, 0, 0, 0, 255, 0];
+        let mut encoder = gif::Encoder::new(&mut bytes, 4, 2, &global_palette).expect("gif enc");
+        encoder.set_repeat(gif::Repeat::Infinite).expect("repeat");
+
+        // Frame 0: global palette, all red (idx 0), Keep.
+        let mut f0 = gif::Frame::from_indexed_pixels(4, 2, vec![0; 8], None);
+        f0.delay = 5;
+        f0.dispose = DisposalMethod::Keep;
+        encoder.write_frame(&f0).expect("f0");
+
+        // Frame 1: local 2-color palette (idx 0 = blue, idx 1 = white), transparent = Some(1),
+        // pixel 0 = idx 0 (blue), pixel 1 = idx 1 (transparent -> stays red),
+        // pixel 2 = idx 3 (out-of-range >= 2 -> must act transparent -> stays red),
+        // pixel 3 = idx 0 (blue). Dispose = Previous (restores red canvas for frame 2).
+        let mut f1 = gif::Frame::from_indexed_pixels(4, 1, vec![0, 1, 3, 0], Some(1));
+        f1.palette = Some(vec![0, 0, 255, 255, 255, 255]);
+        f1.delay = 5;
+        f1.dispose = DisposalMethod::Previous;
+        encoder.write_frame(&f1).expect("f1");
+
+        // Frame 2: global palette, single green pixel at (1, 0), Dispose = Background.
+        let mut f2 = gif::Frame::from_indexed_pixels(1, 1, vec![1], None);
+        f2.left = 1;
+        f2.top = 0;
+        f2.delay = 5;
+        f2.dispose = DisposalMethod::Background;
+        encoder.write_frame(&f2).expect("f2");
+
+        // Frame 3: transparent pixel at (1, 0) reveals Background-cleared pixel.
+        let mut f3 = gif::Frame::from_indexed_pixels(1, 1, vec![0], Some(0));
+        f3.left = 1;
+        f3.top = 0;
+        f3.delay = 5;
+        f3.dispose = DisposalMethod::Keep;
+        encoder.write_frame(&f3).expect("f3");
+    }
+
+    let limits = DecodeLimits::from_memory_ceiling_mib(64);
+    let mut stream = AnimationStream::open_memory(bytes, limits)
+        .expect("open gif")
+        .expect("is animated");
+    let red = expected_srgb_to_bt2020_premul([255, 0, 0, 255]);
+    let green = expected_srgb_to_bt2020_premul([0, 255, 0, 255]);
+    let blue = expected_srgb_to_bt2020_premul([0, 0, 255, 255]);
+
+    let fr0 = stream.next_frame().expect("f0").expect("some");
+    let fr1 = stream.next_frame().expect("f1").expect("some");
+    assert_rgba_approx(decode_rgba16f_pixel(&fr1.pixels, 4, 0, 0), blue, 1e-3);
+    assert_rgba_approx(decode_rgba16f_pixel(&fr1.pixels, 4, 1, 0), red, 1e-3);
+    assert_rgba_approx(decode_rgba16f_pixel(&fr1.pixels, 4, 2, 0), red, 1e-3);
+    assert_rgba_approx(decode_rgba16f_pixel(&fr1.pixels, 4, 3, 0), blue, 1e-3);
+
+    // Frame 2: Previous restored (0,0) back to red, and blitted green at (1,0).
+    let fr2 = stream.next_frame().expect("f2").expect("some");
+    assert_rgba_approx(decode_rgba16f_pixel(&fr2.pixels, 4, 0, 0), red, 1e-3);
+    assert_rgba_approx(decode_rgba16f_pixel(&fr2.pixels, 4, 1, 0), green, 1e-3);
+
+    // Frame 3: Background cleared (1,0) to transparent [0,0,0,0].
+    let fr3 = stream.next_frame().expect("f3").expect("some");
+    assert_rgba_approx(decode_rgba16f_pixel(&fr3.pixels, 4, 1, 0), [0.0; 4], 1e-6);
+    assert_rgba_approx(decode_rgba16f_pixel(&fr3.pixels, 4, 0, 0), red, 1e-3);
+    assert!(stream.next_frame().expect("eof").is_none());
+
+    // Rewind must reproduce frame 0 and frame 1 bit-for-bit, and downscaling works.
+    stream.rewind().expect("rewind");
+    assert_eq!(
+        stream.next_frame().expect("f0'").expect("some").pixels,
+        fr0.pixels
+    );
+    assert_eq!(
+        stream.next_frame().expect("f1'").expect("some").pixels,
+        fr1.pixels
+    );
+    stream.set_target_dimensions(2, 1);
+    let scaled = stream.next_frame().expect("scaled").expect("some");
+    assert_eq!((scaled.width, scaled.height), (2, 1));
+}

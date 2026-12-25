@@ -106,8 +106,17 @@ pub(super) fn open_decoder<R: Read>(
     limits: DecodeLimits,
     budget_bytes: usize,
 ) -> Result<Decoder<R>, DecodeError> {
+    open_decoder_with_output(input, limits, budget_bytes, ColorOutput::RGBA)
+}
+
+pub(super) fn open_decoder_with_output<R: Read>(
+    input: R,
+    limits: DecodeLimits,
+    budget_bytes: usize,
+    color_output: ColorOutput,
+) -> Result<Decoder<R>, DecodeError> {
     let mut options = DecodeOptions::new();
-    options.set_color_output(ColorOutput::RGBA);
+    options.set_color_output(color_output);
     let memory_limit = NonZeroU64::new(u64_from_usize(budget_bytes).max(1))
         .expect("memory limit is clamped to at least 1 byte");
     options.set_memory_limit(MemoryLimit::Bytes(memory_limit));
