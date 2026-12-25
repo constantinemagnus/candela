@@ -11,6 +11,7 @@ use std::io;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 
+use half::prelude::{HalfBitsSliceExt, HalfFloatSliceExt};
 use jxl::api::{
     Event, ExtraChannel, JxlBasicInfo, JxlBitDepth, JxlColorEncoding, JxlColorProfile, JxlDecoder,
     JxlDecoderOptions, JxlOutputBuffer, JxlParallelRunner, JxlParallelRunnerFun, JxlPixelFormat,
@@ -25,10 +26,10 @@ use crate::color::{
     SourceIntensityTarget, hlg_inverse_oetf, hlg_system_gamma, pq_eotf,
 };
 use crate::decode::decoders::pipeline::{
-    AlphaMode, PixelStats, allocate_vec, canonical_to_rgba16f_bytes, checked_pixel_count,
-    downscale_canonical_rgba16f, finite_alpha, input_range, measured_source_peak,
-    pack_premultiplied, premultiply, profile_error, profile_intent, supported_input_range,
-    validate_dimensions,
+    AlphaMode, HALF_BATCH_PIXELS, PixelStats, allocate_vec, checked_pixel_count,
+    downscale_canonical_rgba16f, finite_alpha, input_range, measured_source_peak, pack_batch,
+    premultiply, profile_error, profile_intent, supported_input_range, validate_dimensions,
+    write_rgba16f_le_bytes,
 };
 use crate::decode::{CANONICAL_BYTES_PER_PIXEL, CanonicalPixel, DecodeError, DecodeLimits};
 use crate::units::usize_from_u32;
@@ -158,6 +159,42 @@ struct JxlColorConverter {
     linear_calibrated: bool,
 }
 
+/// Element representation for in-place JXL conversion (`CanonicalPixel` for
+/// downscaling/tests, `[u8; 8]` for zero-copy unscaled frame output).
+trait JxlPixelElem: Copy + Send + Sync {
+    fn to_native_bits(self) -> CanonicalPixel;
+    fn write_packed_batch(packed_u16: &[u16], dst: &mut [Self]);
+}
+
+impl JxlPixelElem for CanonicalPixel {
+    #[inline]
+    fn to_native_bits(self) -> CanonicalPixel {
+        self
+    }
+
+    #[inline]
+    fn write_packed_batch(packed_u16: &[u16], dst: &mut [Self]) {
+        dst.as_flattened_mut().copy_from_slice(packed_u16);
+    }
+}
+
+impl JxlPixelElem for [u8; CANONICAL_BYTES_PER_PIXEL] {
+    #[inline]
+    fn to_native_bits(self) -> CanonicalPixel {
+        [
+            u16::from_ne_bytes([self[0], self[1]]),
+            u16::from_ne_bytes([self[2], self[3]]),
+            u16::from_ne_bytes([self[4], self[5]]),
+            u16::from_ne_bytes([self[6], self[7]]),
+        ]
+    }
+
+    #[inline]
+    fn write_packed_batch(packed_u16: &[u16], dst: &mut [Self]) {
+        write_rgba16f_le_bytes(packed_u16, dst);
+    }
+}
+
 impl JxlColorConverter {
     #[expect(clippy::cast_possible_truncation)] // JXL intensity is f32 metadata.
     fn new(
@@ -252,13 +289,19 @@ impl JxlColorConverter {
         if self.gray { 1 } else { 3 }
     }
 
+    #[cfg(test)]
     fn unpack(&self, pixel: CanonicalPixel, channel: usize) -> f32 {
-        let mut value = half::f16::from_bits(pixel[channel]).to_f32();
+        let value = half::f16::from_bits(pixel[channel]).to_f32();
         let alpha = if self.alpha_mode == JxlAlphaMode::Straight {
             1.0
         } else {
             finite_alpha(half::f16::from_bits(pixel[3]).to_f32())
         };
+        self.unpack_sample(value, alpha)
+    }
+
+    #[inline]
+    fn unpack_sample(&self, mut value: f32, alpha: f32) -> f32 {
         // The nominal range bounds stored samples. Unpremultiplication can
         // recover valid above-white color even from integer samples. In lossy
         // XYB with an SDR transfer, color above its alpha is codec noise
@@ -279,6 +322,11 @@ impl JxlColorConverter {
         }
     }
 
+    #[inline]
+    fn needs_normalize(&self) -> bool {
+        self.hlg_gamma.is_some() || self.scale.to_bits() != 1.0_f32.to_bits()
+    }
+
     fn normalize(&self, rgb: &mut [f32; 3]) {
         let multiplier = self.hlg_gamma.map_or(self.scale, |gamma| {
             let luminance = rgb[0].mul_add(
@@ -296,7 +344,7 @@ impl JxlColorConverter {
         }
     }
 
-    fn maximum_luminance(&self, pixels: &[CanonicalPixel]) -> Result<f32, DecodeError> {
+    fn maximum_luminance<P: JxlPixelElem>(&self, pixels: &[P]) -> Result<f32, DecodeError> {
         let weights = if self.gray {
             [1.0, 0.0, 0.0]
         } else if let Some(transform) = &self.transform {
@@ -318,7 +366,9 @@ impl JxlColorConverter {
         Ok(pixels
             .par_iter()
             .map(|pixel| {
-                let rgba = pixel.map(|value| half::f16::from_bits(value).to_f32());
+                let rgba = pixel
+                    .to_native_bits()
+                    .map(|value| half::f16::from_bits(value).to_f32());
                 if !rgba[3].is_finite()
                     || rgba[3] <= 0.0
                     || rgba[..channels].iter().any(|value| !value.is_finite())
@@ -339,17 +389,157 @@ impl JxlColorConverter {
             .reduce(|| 0.0, f32::max))
     }
 
+    fn unpack_chunk<P: JxlPixelElem>(
+        &self,
+        chunk: &[P],
+        input: &mut [f32],
+        alphas: &mut [f32],
+        channels: usize,
+        opaque: bool,
+    ) {
+        let mut raw_bits = [[0_u16; 4]; HALF_BATCH_PIXELS];
+        let mut rgba_f32 = [[0.0_f32; 4]; HALF_BATCH_PIXELS];
+        let fast_straight_rgb = channels == 3
+            && self.alpha_mode == JxlAlphaMode::Straight
+            && self.inverse_transfer == InverseTransfer::None;
+
+        for (batch_idx, src_batch) in chunk.chunks(HALF_BATCH_PIXELS).enumerate() {
+            let count = src_batch.len();
+            let bits_batch = &mut raw_bits[..count];
+            for (dst, &pixel) in bits_batch.iter_mut().zip(src_batch) {
+                *dst = pixel.to_native_bits();
+            }
+            let f32_batch = &mut rgba_f32[..count];
+            bits_batch
+                .as_flattened()
+                .reinterpret_cast::<half::f16>()
+                .convert_to_f32_slice(f32_batch.as_flattened_mut());
+
+            let base = batch_idx * HALF_BATCH_PIXELS;
+            if !opaque {
+                for (dst_alpha, rgba) in alphas[base..base + count].iter_mut().zip(f32_batch.iter())
+                {
+                    *dst_alpha = finite_alpha(rgba[3]);
+                }
+            }
+            let dst_in = &mut input[base * channels..(base + count) * channels];
+            if fast_straight_rgb {
+                let dst_rgb = dst_in.as_chunks_mut::<3>().0;
+                if self.clamp_to_nominal_range {
+                    for (dst, rgba) in dst_rgb.iter_mut().zip(f32_batch.iter()) {
+                        *dst = [
+                            rgba[0].clamp(0.0, 1.0),
+                            rgba[1].clamp(0.0, 1.0),
+                            rgba[2].clamp(0.0, 1.0),
+                        ];
+                    }
+                } else {
+                    for (dst, rgba) in dst_rgb.iter_mut().zip(f32_batch.iter()) {
+                        *dst = [rgba[0], rgba[1], rgba[2]];
+                    }
+                }
+            } else {
+                for (samples, rgba) in dst_in.chunks_exact_mut(channels).zip(f32_batch.iter()) {
+                    let alpha = if self.alpha_mode == JxlAlphaMode::Straight {
+                        1.0
+                    } else {
+                        finite_alpha(rgba[3])
+                    };
+                    for (channel, value) in samples.iter_mut().enumerate() {
+                        *value = self.unpack_sample(rgba[channel], alpha);
+                    }
+                }
+            }
+        }
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn pack_chunk<P: JxlPixelElem>(
+        &self,
+        rgb: &mut [[f32; 3]],
+        alphas: &[f32],
+        dst: &mut [P],
+        opaque: bool,
+        needs_normalize: bool,
+        track_stats: bool,
+        noisy_alpha: f32,
+        stats: &mut PixelStats,
+    ) -> Result<(), DecodeError> {
+        if needs_normalize {
+            for pixel in rgb.iter_mut() {
+                self.normalize(pixel);
+            }
+        }
+        let mut premultiplied = [[0.0_f32; 4]; HALF_BATCH_PIXELS];
+        let mut packed = [0_u16; HALF_BATCH_PIXELS * 4];
+        let mut stat_batch = [[0.0_f32; 3]; HALF_BATCH_PIXELS];
+
+        for (batch_idx, (rgb_batch, dst_batch)) in rgb
+            .chunks(HALF_BATCH_PIXELS)
+            .zip(dst.chunks_mut(HALF_BATCH_PIXELS))
+            .enumerate()
+        {
+            let count = rgb_batch.len();
+            let alpha_batch = if opaque {
+                &[][..]
+            } else {
+                let base = batch_idx * HALF_BATCH_PIXELS;
+                &alphas[base..base + count]
+            };
+            if track_stats {
+                if opaque || (noisy_alpha == 0.0 && alpha_batch.iter().all(|&a| a > 0.0)) {
+                    stats.add_all(rgb_batch);
+                } else {
+                    let mut n = 0;
+                    for (pixel, &alpha) in rgb_batch.iter().zip(alpha_batch) {
+                        if alpha > 0.0 {
+                            stat_batch[n] = if alpha <= noisy_alpha {
+                                premultiply(pixel, alpha)
+                            } else {
+                                *pixel
+                            };
+                            n += 1;
+                        }
+                    }
+                    if n > 0 {
+                        stats.add_all(&stat_batch[..n]);
+                    }
+                }
+            }
+            let premul = &mut premultiplied[..count];
+            if opaque {
+                for (out, pixel) in premul.iter_mut().zip(rgb_batch) {
+                    *out = [pixel[0], pixel[1], pixel[2], 1.0];
+                }
+            } else {
+                for ((out, pixel), &alpha) in premul.iter_mut().zip(rgb_batch).zip(alpha_batch) {
+                    let [r, g, b] = premultiply(pixel, alpha);
+                    *out = [r, g, b, alpha];
+                }
+            }
+            let packed_slice = &mut packed[..count * 4];
+            pack_batch(premul.as_flattened(), packed_slice)?;
+            P::write_packed_batch(packed_slice, dst_batch);
+        }
+        Ok(())
+    }
+
     /// Converts decoded JXL RGBA16F pixels in-place to premultiplied linear
     /// BT.2020 RGBA16F, returning the frame's measured `source_peak_nits`.
-    fn convert_in_place(&mut self, pixels: &mut [CanonicalPixel]) -> Result<f32, DecodeError> {
+    fn convert_in_place<P: JxlPixelElem>(&mut self, pixels: &mut [P]) -> Result<f32, DecodeError> {
         if !self.linear_calibrated {
             self.scale = self
                 .source
                 .linear_scale(|| self.maximum_luminance(pixels))?;
             self.linear_calibrated = true;
         }
+        if pixels.is_empty() {
+            return Ok(HDR_REFERENCE_WHITE_NITS);
+        }
         let channels = self.input_channels();
         let opaque = self.header_alpha == AlphaMode::Opaque;
+        let needs_normalize = self.needs_normalize();
+        let track_stats = self.source.dynamic_range != SourceDynamicRange::Sdr;
         // Unpremultiplied lossy XYB color under a small alpha can be amplified
         // codec noise, which would raise the peak and with it the tone mapping
         // of the whole frame. In linear light, premultiplying again cancels
@@ -359,49 +549,69 @@ impl JxlColorConverter {
         } else {
             0.0
         };
+
+        let total_chunks = pixels.len().div_ceil(CHUNK_PIXELS);
+        let workers = total_chunks.min(rayon::current_num_threads()).max(1);
+        let chunks_per_worker = total_chunks.div_ceil(workers);
+        let band_pixels = chunks_per_worker
+            .checked_mul(CHUNK_PIXELS)
+            .ok_or(DecodeError::SizeOverflow)?;
+
         let stats = pixels
-            .par_chunks_mut(CHUNK_PIXELS)
-            .map(|chunk| -> Result<PixelStats, DecodeError> {
-                let mut input = allocate_vec::<f32>(chunk.len() * channels, false)?;
-                let mut output = allocate_vec::<f32>(chunk.len() * 3, false)?;
-                for (pixel, samples) in chunk.iter().zip(input.chunks_exact_mut(channels)) {
-                    for (channel, value) in samples.iter_mut().enumerate() {
-                        *value = self.unpack(*pixel, channel);
-                    }
-                }
-                if let Some(range) = &self.input_range
-                    && input
-                        .iter()
-                        .any(|value| !value.is_finite() || !range.contains(value))
-                {
-                    return Err(profile_error(
-                        "extended-range samples with a range-limited ICC profile are not supported",
-                    ));
-                }
-                if let Some(transform) = &self.transform {
-                    transform
-                        .transform(&input, &mut output)
-                        .map_err(profile_error)?;
+            .par_chunks_mut(band_pixels)
+            .map(|band| -> Result<PixelStats, DecodeError> {
+                let scratch_pixels = band.len().min(CHUNK_PIXELS);
+                let mut input = allocate_vec::<f32>(scratch_pixels * channels, false)?;
+                let mut output = if self.transform.is_some() {
+                    allocate_vec::<[f32; 3]>(scratch_pixels, false)?
                 } else {
-                    output.copy_from_slice(&input);
-                }
+                    Vec::new()
+                };
+                let mut alphas = if opaque {
+                    Vec::new()
+                } else {
+                    allocate_vec::<f32>(scratch_pixels, false)?
+                };
                 let mut stats = PixelStats::EMPTY;
-                for (pixel, rgb_slice) in chunk.iter_mut().zip(output.as_chunks::<3>().0) {
-                    let mut rgb = *rgb_slice;
-                    self.normalize(&mut rgb);
-                    let alpha = if opaque {
-                        1.0
+
+                // INVARIANT: the transform gets slices of `CHUNK_PIXELS` in output order.
+                for chunk in band.chunks_mut(CHUNK_PIXELS) {
+                    let count = chunk.len();
+                    let in_slice = &mut input[..count * channels];
+                    let alpha_slice = if opaque {
+                        &mut [][..]
                     } else {
-                        finite_alpha(half::f16::from_bits(pixel[3]).to_f32())
+                        &mut alphas[..count]
                     };
-                    if alpha > 0.0 {
-                        if alpha <= noisy_alpha {
-                            stats.add(&premultiply(&rgb, alpha));
-                        } else {
-                            stats.add(&rgb);
-                        }
+                    self.unpack_chunk(chunk, in_slice, alpha_slice, channels, opaque);
+                    if let Some(range) = &self.input_range
+                        && in_slice
+                            .iter()
+                            .any(|value| !value.is_finite() || !range.contains(value))
+                    {
+                        return Err(profile_error(
+                            "extended-range samples with a range-limited ICC profile are not supported",
+                        ));
                     }
-                    *pixel = pack_premultiplied(&rgb, alpha)?;
+                    let rgb = if let Some(transform) = &self.transform {
+                        let out_rgb = &mut output[..count];
+                        transform
+                            .transform(in_slice, out_rgb.as_flattened_mut())
+                            .map_err(profile_error)?;
+                        out_rgb
+                    } else {
+                        in_slice.as_chunks_mut::<3>().0
+                    };
+                    self.pack_chunk(
+                        rgb,
+                        alpha_slice,
+                        chunk,
+                        opaque,
+                        needs_normalize,
+                        track_stats,
+                        noisy_alpha,
+                        &mut stats,
+                    )?;
                 }
                 Ok(stats)
             })
@@ -425,7 +635,6 @@ pub(super) struct JxlAnimationStream {
     width: u32,
     height: u32,
     extra_count: usize,
-    pixel_buf: Vec<CanonicalPixel>,
     converter: JxlColorConverter,
     finished_pass: bool,
     next_index: u32,
@@ -491,7 +700,6 @@ impl JxlAnimationStream {
             converter.input_channels(),
         )?;
         check_memory_budget(required, limits.memory_ceiling_bytes)?;
-        let pixel_buf = allocate_vec::<CanonicalPixel>(pixel_count, true)?;
 
         let loop_policy = if animation.num_loops == 0 {
             LoopPolicy::Infinite
@@ -516,7 +724,6 @@ impl JxlAnimationStream {
                 width,
                 height,
                 extra_count,
-                pixel_buf,
                 converter,
                 finished_pass: false,
                 next_index: 0,
@@ -533,8 +740,9 @@ impl JxlAnimationStream {
         if self.finished_pass {
             return Ok(None);
         }
+        let pixel_count = checked_pixel_count(self.width, self.height)?;
         let required = jxl_frame_budget(
-            self.pixel_buf.len(),
+            pixel_count,
             self.width,
             self.height,
             target_w,
@@ -564,37 +772,34 @@ impl JxlAnimationStream {
             .unwrap_or(0.0);
         let delay = clamp_jxl_delay_ms(duration_ms);
 
-        let mut buffers = [JxlOutputBuffer::new(
-            bytemuck::cast_slice_mut(&mut self.pixel_buf),
-            usize_from_u32(self.height),
-            usize_from_u32(self.width) * CANONICAL_BYTES_PER_PIXEL,
-        )];
-        let mut slice = &self.bytes[self.cursor..];
-        let complete_event = advance(
-            &mut self.decoder,
-            &mut slice,
-            Some(&mut buffers),
-            self.limits,
-        )?;
-        self.cursor = self.bytes.len().saturating_sub(slice.len());
-
-        let has_more_frames = match complete_event {
-            Event::FrameComplete { has_more_frames } => has_more_frames,
-            other => return Err(unexpected_event(other)),
-        };
-
-        let source_peak_nits = self.converter.convert_in_place(&mut self.pixel_buf)?;
-        let pixels = if target_w != self.width || target_h != self.height {
-            downscale_canonical_rgba16f(
-                &self.pixel_buf,
+        let scaling = target_w != self.width || target_h != self.height;
+        let row_bytes = usize_from_u32(self.width)
+            .checked_mul(CANONICAL_BYTES_PER_PIXEL)
+            .ok_or(DecodeError::SizeOverflow)?;
+        let (pixels, source_peak_nits, has_more_frames) = if scaling {
+            let mut pixel_buf = allocate_vec::<CanonicalPixel>(pixel_count, true)?;
+            let has_more_frames =
+                self.decode_frame_bytes(bytemuck::cast_slice_mut(&mut pixel_buf), row_bytes)?;
+            let source_peak_nits = self.converter.convert_in_place(&mut pixel_buf)?;
+            let pixels = downscale_canonical_rgba16f(
+                &pixel_buf,
                 self.width,
                 self.height,
                 target_w,
                 target_h,
                 self.limits,
-            )?
+            )?;
+            (pixels, source_peak_nits, has_more_frames)
         } else {
-            canonical_to_rgba16f_bytes(&self.pixel_buf, self.limits)?
+            let byte_len = pixel_count
+                .checked_mul(CANONICAL_BYTES_PER_PIXEL)
+                .ok_or(DecodeError::SizeOverflow)?;
+            let mut pixels = allocate_vec::<u8>(byte_len, true)?;
+            let has_more_frames = self.decode_frame_bytes(&mut pixels, row_bytes)?;
+            let source_peak_nits = self
+                .converter
+                .convert_in_place(pixels.as_chunks_mut::<CANONICAL_BYTES_PER_PIXEL>().0)?;
+            (pixels, source_peak_nits, has_more_frames)
         };
 
         let index = self.next_index;
@@ -611,6 +816,30 @@ impl JxlAnimationStream {
             source_peak_nits,
             pixels,
         }))
+    }
+
+    fn decode_frame_bytes(
+        &mut self,
+        output: &mut [u8],
+        row_bytes: usize,
+    ) -> Result<bool, DecodeError> {
+        let mut buffers = [JxlOutputBuffer::new(
+            output,
+            usize_from_u32(self.height),
+            row_bytes,
+        )];
+        let mut slice = &self.bytes[self.cursor..];
+        let complete_event = advance(
+            &mut self.decoder,
+            &mut slice,
+            Some(&mut buffers),
+            self.limits,
+        )?;
+        self.cursor = self.bytes.len().saturating_sub(slice.len());
+        match complete_event {
+            Event::FrameComplete { has_more_frames } => Ok(has_more_frames),
+            other => Err(unexpected_event(other)),
+        }
     }
 
     pub(super) fn rewind(&mut self) -> Result<(), DecodeError> {
@@ -829,8 +1058,9 @@ fn jxl_output_processing(
 #[cfg(test)]
 mod tests {
     use super::{
-        AlphaMode, JxlAlphaMode, JxlColorConverter, JxlSourceCalibration, jxl_alpha_mode,
-        jxl_working_profile,
+        AlphaMode, JxlAlphaMode, JxlColorConverter, JxlColorEncoding, JxlColorProfile,
+        JxlPrimaries, JxlSourceCalibration, JxlTransferFunction, JxlWhitePoint, RenderingIntent,
+        jxl_alpha_mode, jxl_working_profile,
     };
     use crate::color::{HDR_REFERENCE_WHITE_NITS, SourceDynamicRange, SourceIntensityTarget};
     use crate::decode::CanonicalPixel;
@@ -931,5 +1161,102 @@ mod tests {
             .convert_in_place(&mut pixels.clone())
             .expect("XYB linear");
         assert!((peak - HDR_REFERENCE_WHITE_NITS).abs() < 1e-3);
+    }
+
+    #[test]
+    fn batched_bytes_and_canonical_convert_in_place_match_across_chunks() {
+        // 70_000 pixels spans > 1 `CHUNK_PIXELS` chunk, exercising multi-band scratch reuse.
+        let count = 70_000_usize;
+        let canonical_src: Vec<CanonicalPixel> = (0..count)
+            .map(|i| {
+                let red = f32::from(u16::try_from((i * 17) % 1000).expect("u16")) / 1000.0;
+                let green = f32::from(u16::try_from((i * 31) % 1000).expect("u16")) / 1000.0;
+                let blue = f32::from(u16::try_from((i * 53) % 1000).expect("u16")) / 1000.0;
+                let alpha = if i % 7 == 0 {
+                    0.0
+                } else if i % 13 == 0 {
+                    0.05
+                } else {
+                    1.0
+                };
+                packed([red, green, blue, alpha])
+            })
+            .collect();
+        let bytes_src: Vec<[u8; 8]> = canonical_src
+            .iter()
+            .map(|px| {
+                let mut out = [0_u8; 8];
+                for (c, bits) in px.iter().enumerate() {
+                    out[c * 2..c * 2 + 2].copy_from_slice(&bits.to_ne_bytes());
+                }
+                out
+            })
+            .collect();
+
+        let srgb_profile = JxlColorProfile::Simple(JxlColorEncoding::RgbColorSpace {
+            white_point: JxlWhitePoint::D65,
+            primaries: JxlPrimaries::SRGB,
+            transfer_function: JxlTransferFunction::SRGB,
+            rendering_intent: RenderingIntent::Relative,
+        });
+        let pq_profile = JxlColorProfile::Simple(JxlColorEncoding::RgbColorSpace {
+            white_point: JxlWhitePoint::D65,
+            primaries: JxlPrimaries::BT2100,
+            transfer_function: JxlTransferFunction::PQ,
+            rendering_intent: RenderingIntent::Relative,
+        });
+
+        for (name, profile, alpha_mode, header_alpha, dr) in [
+            (
+                "sRGB CMS opaque",
+                &srgb_profile,
+                JxlAlphaMode::Straight,
+                AlphaMode::Opaque,
+                SourceDynamicRange::Sdr,
+            ),
+            (
+                "PQ straight alpha",
+                &pq_profile,
+                JxlAlphaMode::Straight,
+                AlphaMode::Straight,
+                SourceDynamicRange::Pq,
+            ),
+            (
+                "Linear associated XYB",
+                &jxl_working_profile(),
+                JxlAlphaMode::AssociatedXybLinear,
+                AlphaMode::Associated,
+                SourceDynamicRange::Linear,
+            ),
+        ] {
+            let mut conv_a = JxlColorConverter::new(
+                profile,
+                profile,
+                alpha_mode,
+                header_alpha,
+                source(dr, true),
+            )
+            .expect(name);
+            let mut conv_b = JxlColorConverter::new(
+                profile,
+                profile,
+                alpha_mode,
+                header_alpha,
+                source(dr, true),
+            )
+            .expect(name);
+            let mut canon = canonical_src.clone();
+            let mut bytes = bytes_src.clone();
+            let peak_a = conv_a.convert_in_place(&mut canon).expect(name);
+            let peak_b = conv_b.convert_in_place(&mut bytes).expect(name);
+            assert_eq!(peak_a.to_bits(), peak_b.to_bits(), "{name} peak");
+            for (idx, (c_px, b_px)) in canon.iter().zip(bytes.iter()).enumerate() {
+                let mut expected = [0_u8; 8];
+                for (ch, bits) in c_px.iter().enumerate() {
+                    expected[ch * 2..ch * 2 + 2].copy_from_slice(&bits.to_le_bytes());
+                }
+                assert_eq!(*b_px, expected, "{name} pixel {idx}");
+            }
+        }
     }
 }

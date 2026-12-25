@@ -3129,7 +3129,7 @@ fn mat3_mul_vec3_f32(matrix: &[[f32; 3]; 3], vec: [f32; 3]) -> [f32; 3] {
     ]
 }
 
-const HALF_BATCH_PIXELS: usize = 256;
+pub(super) const HALF_BATCH_PIXELS: usize = 256;
 
 /// Precomputed sanitized `f16 -> f32` lookup tables for every 16-bit bit
 /// pattern, matching `sanitize_float` (color) and `finite_alpha` (alpha)
