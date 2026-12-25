@@ -77,6 +77,28 @@ fn picture_plane_bytes(pic: &Picture) -> Result<usize, DecodeError> {
     Ok(total)
 }
 
+fn extract_emitted_planes(
+    emitted: &EmittedPicture,
+    expected_extents: Option<(u32, u32)>,
+    base_retained_bytes: usize,
+    limits: DecodeLimits,
+) -> Result<DecodedPlanes, DecodeError> {
+    let copy_peak = base_retained_bytes
+        .checked_add(
+            emitted
+                .plane_bytes
+                .checked_mul(2)
+                .ok_or(DecodeError::SizeOverflow)?,
+        )
+        .ok_or(DecodeError::SizeOverflow)?;
+    if copy_peak > limits.memory_ceiling_bytes {
+        return Err(DecodeError::DecoderMemoryLimit {
+            limit: limits.memory_ceiling_bytes,
+        });
+    }
+    extract_picture_planes(&emitted.picture, expected_extents, limits)
+}
+
 struct TrackDecoder {
     bytes: Arc<Vec<u8>>,
     samples: Vec<TrackSample>,
@@ -544,19 +566,17 @@ impl AvisAnimation {
             return Ok(None);
         };
 
-        let color_copy_peak = self
+        let color_base = self
             .color_decoder
             .retained_bytes()
             .checked_add(alpha_retained)
-            .and_then(|b| b.checked_add(color_emitted.plane_bytes.checked_mul(2)?))
             .ok_or(DecodeError::SizeOverflow)?;
-        if color_copy_peak > self.limits.memory_ceiling_bytes {
-            return Err(DecodeError::DecoderMemoryLimit {
-                limit: self.limits.memory_ceiling_bytes,
-            });
-        }
-        let color_planes =
-            extract_picture_planes(&color_emitted.picture, self.expected_extents, self.limits)?;
+        let color_planes = extract_emitted_planes(
+            &color_emitted,
+            self.expected_extents,
+            color_base,
+            self.limits,
+        )?;
         let color_pts = color_emitted.pts;
         let color_duration = color_emitted.duration;
         drop(color_emitted);
@@ -568,18 +588,13 @@ impl AvisAnimation {
             .ok_or(DecodeError::SizeOverflow)?;
         let (alpha_planes, alpha_full_range) = if let Some(alpha) = &mut self.alpha_stream {
             let alpha_emitted = alpha.pair_for_color(color_pts, self.timescale, color_retained)?;
-            let alpha_copy_peak = color_retained
+            let alpha_base = color_retained
                 .checked_add(alpha.retained_bytes())
-                .and_then(|b| b.checked_add(alpha_emitted.plane_bytes.checked_mul(2)?))
                 .ok_or(DecodeError::SizeOverflow)?;
-            if alpha_copy_peak > self.limits.memory_ceiling_bytes {
-                return Err(DecodeError::DecoderMemoryLimit {
-                    limit: self.limits.memory_ceiling_bytes,
-                });
-            }
-            let planes = extract_picture_planes(
-                &alpha_emitted.picture,
+            let planes = extract_emitted_planes(
+                &alpha_emitted,
                 alpha.expected_extents,
+                alpha_base,
                 self.limits,
             )?;
             drop(alpha_emitted);
@@ -815,16 +830,11 @@ pub(in crate::decode::decoders) fn decode_avis_first_frame_planes(
     let color_emitted = color_decoder
         .next_picture(owned_len)?
         .ok_or_else(|| avis_err("AVIS sequence produced no visible frames"))?;
-    let color_copy_peak = owned_len
+    let color_base = owned_len
         .checked_add(color_decoder.retained_bytes())
-        .and_then(|b| b.checked_add(color_emitted.plane_bytes.checked_mul(2)?))
         .ok_or(DecodeError::SizeOverflow)?;
-    if color_copy_peak > limits.memory_ceiling_bytes {
-        return Err(DecodeError::DecoderMemoryLimit {
-            limit: limits.memory_ceiling_bytes,
-        });
-    }
-    let color_planes = extract_picture_planes(&color_emitted.picture, expected_extents, limits)?;
+    let color_planes =
+        extract_emitted_planes(&color_emitted, expected_extents, color_base, limits)?;
     let color_pts = color_emitted.pts;
     drop(color_emitted);
     drop(color_decoder);
@@ -854,16 +864,10 @@ pub(in crate::decode::decoders) fn decode_avis_first_frame_planes(
             held: None,
         };
         let alpha_emitted = alpha_state.pair_for_color(color_pts, color_timescale, reserved)?;
-        let alpha_copy_peak = reserved
+        let alpha_base = reserved
             .checked_add(alpha_state.retained_bytes())
-            .and_then(|b| b.checked_add(alpha_emitted.plane_bytes.checked_mul(2)?))
             .ok_or(DecodeError::SizeOverflow)?;
-        if alpha_copy_peak > limits.memory_ceiling_bytes {
-            return Err(DecodeError::DecoderMemoryLimit {
-                limit: limits.memory_ceiling_bytes,
-            });
-        }
-        let planes = extract_picture_planes(&alpha_emitted.picture, alpha_extents, limits)?;
+        let planes = extract_emitted_planes(&alpha_emitted, alpha_extents, alpha_base, limits)?;
         if planes.width != color_planes.width || planes.height != color_planes.height {
             return Err(avis_err(
                 "AVIS alpha frame dimensions do not match color frame",
