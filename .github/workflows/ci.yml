@@ -71,18 +71,21 @@ jobs:
       - name: Lint shell scripts
         run: git ls-files -z '*.sh' | xargs -0 shellcheck
 
-      - name: Install Vulkan SDK and Lavapipe
-        uses: jakoch/install-vulkan-sdk-action@7fe84289ddbf750f7eff9f8e4588e600e1dd06c8 # pin v1.8.1
-        with:
-          install_lavapipe: true
+      - name: Install Lavapipe
+        run: sudo apt-get install -y mesa-vulkan-drivers vulkan-tools
 
       - name: Show Vulkan device information
         run: vulkaninfo --summary
 
       - name: Run tests and generate coverage
         run: |
-          cargo llvm-cov --workspace --all-targets --locked \
-            --lcov --output-path lcov.info -- --include-ignored --test-threads=1
+          # --no-report keeps earlier profiles, which the build cache may restore.
+          cargo llvm-cov clean --workspace
+          cargo llvm-cov --no-report --workspace --all-targets --locked
+          # The ignored tests need a GPU and run one at a time.
+          cargo llvm-cov --no-report --workspace --all-targets --locked \
+            -- --ignored --test-threads=1
+          cargo llvm-cov report --workspace --lcov --output-path lcov.info
           test -s lcov.info
 
       - name: SonarQube scan
