@@ -300,12 +300,7 @@ impl StripLayout {
         let stored_row_bytes = width
             .checked_mul(stored_samples)?
             .checked_mul(sample_bytes)?;
-        // It also accepts a list of sample formats of any length.
-        let formats = decoder
-            .image_ifd()
-            .find_entry(Tag::SampleFormat)
-            .map_or(0, |entry| entry.count());
-        if stored_row_bytes != row_bytes || formats > u64_from_usize(stored_samples) {
+        if stored_row_bytes != row_bytes {
             return None;
         }
         let rows_per_strip = usize_from_u32(decoder.chunk_dimensions().1);
@@ -317,8 +312,12 @@ impl StripLayout {
         {
             return None;
         }
+        let count = height.div_ceil(rows_per_strip);
+        if !reads_short_tags(decoder, stored_samples, count) {
+            return None;
+        }
         Some(Self {
-            count: height.div_ceil(rows_per_strip),
+            count,
             row_bytes,
             bytes_per_strip: row_bytes * rows_per_strip,
             samples: layout.complete_len / sample_bytes,
@@ -332,8 +331,11 @@ impl StripLayout {
         directory_bytes: u64,
         check_memory: impl Fn(u64) -> Result<(), DecodeError>,
     ) -> bool {
-        self.decoders_bytes(directory_bytes)
-            .is_some_and(|bytes| check_memory(bytes).is_ok())
+        // 0 means that `precheck_ifd0` could not follow the directory.
+        directory_bytes != 0
+            && self
+                .decoders_bytes(directory_bytes)
+                .is_some_and(|bytes| check_memory(bytes).is_ok())
     }
 
     /// Memory of one decoder per thread. Each one reads the directory again, and
@@ -377,6 +379,33 @@ impl StripLayout {
             .ok()?;
         Some(result)
     }
+}
+
+/// Whether the tags that `tiff` reads to open an image are as long as they need to
+/// be. It accepts some at any length, such as text that ends early or a list of
+/// sample formats, and reads all of it for each decoder.
+fn reads_short_tags(decoder: &mut Decoder<Cursor<&[u8]>>, samples: usize, strips: usize) -> bool {
+    let directory = decoder.image_ifd();
+    let count = |tag| directory.find_entry(tag).map_or(0, |entry| entry.count());
+    let strips = u64_from_usize(strips);
+    [
+        Tag::ImageWidth,
+        Tag::ImageLength,
+        Tag::Compression,
+        Tag::PhotometricInterpretation,
+        Tag::SamplesPerPixel,
+        Tag::RowsPerStrip,
+        Tag::PlanarConfiguration,
+        Tag::Predictor,
+    ]
+    .into_iter()
+    .all(|tag| count(tag) <= 1)
+        && [Tag::BitsPerSample, Tag::ExtraSamples, Tag::SampleFormat]
+            .into_iter()
+            .all(|tag| count(tag) <= u64_from_usize(samples))
+        && count(Tag::ChromaSubsampling) <= 2
+        && count(Tag::StripOffsets) == strips
+        && count(Tag::StripByteCounts) == strips
 }
 
 // The TIFF decoder reports two-sample gray as Multiband even with explicit alpha.
@@ -1105,6 +1134,7 @@ mod tests {
         assert!(layout.fits(directory_bytes, check(needed)));
         assert!(!layout.fits(directory_bytes, check(needed - 1)));
         assert!(!layout.fits(u64::MAX, check(u64::MAX)));
+        assert!(!layout.fits(0, check(u64::MAX)), "directory not measured");
     }
 
     /// Replaces a directory entry whose value fits into it.
@@ -1132,6 +1162,27 @@ mod tests {
         formats[entry + 8..entry + 12].copy_from_slice(&list.to_le_bytes());
         assert!(strips(&formats, 8).is_none(), "long list of formats");
         assert!(pixels(&formats).is_ok());
+
+        // Text ends at its first zero, so `tiff` accepts these as one number after
+        // it has read them in full.
+        for (tag, first) in [(Tag::BitsPerSample, 8), (Tag::ResolutionUnit, 1)] {
+            let mut text = raw.clone();
+            let list = u32::try_from(text.len()).expect("offset");
+            text.extend([first, 1]);
+            text.resize(text.len() + usize_from_u32(count), 0);
+            let entry = value_at(&text, tag) - 8;
+            if tag == Tag::ResolutionUnit {
+                let new = Tag::ChromaSubsampling.to_u16();
+                text[entry..entry + 2].copy_from_slice(&new.to_le_bytes());
+            } else {
+                text[usize_from_u32(list) + 1] = 0;
+            }
+            text[entry + 2..entry + 4].copy_from_slice(&Type::ASCII.to_u16().to_le_bytes());
+            text[entry + 4..entry + 8].copy_from_slice(&count.to_le_bytes());
+            text[entry + 8..entry + 12].copy_from_slice(&list.to_le_bytes());
+            assert!(strips(&text, 8).is_none(), "{tag:?} as long text");
+            assert!(pixels(&text).is_ok(), "{tag:?}");
+        }
 
         // The same rows as three fourths of the pixels, with a dropped sample.
         let mut dropped = raw;
