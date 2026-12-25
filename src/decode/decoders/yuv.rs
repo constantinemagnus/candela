@@ -8,6 +8,10 @@ use super::pipeline::{CHUNK_PIXELS, PixelData, allocate_vec};
 use crate::decode::DecodeError;
 use crate::units::usize_from_u32;
 
+/// Color pixels converted together, few enough for the first-level cache. Even,
+/// so that every batch starts at the same phase of subsampled chroma.
+const BATCH_PIXELS: usize = 256;
+
 /// Chroma subsampling layout of planar YUV / monochrome frames.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum YuvLayout {
@@ -77,10 +81,10 @@ impl PlaneRef<'_> {
         )
     }
 
-    fn samples<const HIGH: bool>(&self, row: usize, left: usize) -> impl Iterator<Item = f32> {
+    fn samples<const HIGH: bool>(&self, row: usize) -> impl Iterator<Item = f32> {
         let start = row * self.stride_bytes;
         let bytes = if HIGH { 2 } else { 1 };
-        let range = start + left * bytes..start + usize_from_u32(self.width) * bytes;
+        let range = start..start + usize_from_u32(self.width) * bytes;
         self.bytes[range].chunks_exact(bytes).map(|sample| {
             if HIGH {
                 f32::from(u16::from_ne_bytes([sample[0], sample[1]]))
@@ -88,6 +92,22 @@ impl PlaneRef<'_> {
                 f32::from(sample[0])
             }
         })
+    }
+
+    /// Fills `out` with the samples of a row from column `left` on.
+    fn read<const HIGH: bool>(&self, row: usize, left: usize, out: &mut [f32]) {
+        let bytes = if HIGH { 2 } else { 1 };
+        let start = row * self.stride_bytes + left * bytes;
+        let samples = &self.bytes[start..start + out.len() * bytes];
+        if HIGH {
+            for (out, &sample) in out.iter_mut().zip(samples.as_chunks::<2>().0) {
+                *out = f32::from(u16::from_ne_bytes(sample));
+            }
+        } else {
+            for (out, &sample) in out.iter_mut().zip(samples) {
+                *out = f32::from(sample);
+            }
+        }
     }
 }
 
@@ -341,7 +361,7 @@ struct Rows<'a> {
 }
 
 impl Rows<'_> {
-    fn convert<T: Send>(&self, out: &mut [T], quantize: impl Fn(f32) -> T + Sync) {
+    fn convert<T: Copy + Default + Send>(&self, out: &mut [T], quantize: impl Fn(f32) -> T + Sync) {
         let stride = usize_from_u32(self.frame.width) * self.channels;
         let convert = |(row, dst): (usize, &mut [T])| {
             if self.frame.bit_depth > 8 {
@@ -364,52 +384,80 @@ impl Rows<'_> {
         }
     }
 
-    fn color_row<const HIGH: bool, T>(
+    fn color_row<const HIGH: bool, T: Copy + Default>(
         &self,
         row: usize,
         dst: &mut [T],
         quantize: &impl Fn(f32) -> T,
     ) {
-        let y = self.frame.y.samples::<HIGH>(row, 0);
-        let pixels = dst.chunks_exact_mut(self.channels);
-        let Some(c) = &self.chroma else {
-            for (pixel, raw) in pixels.zip(y) {
+        let Some(chroma) = &self.chroma else {
+            let pixels = dst.chunks_exact_mut(self.channels);
+            for (pixel, raw) in pixels.zip(self.frame.y.samples::<HIGH>(row)) {
                 pixel[0] = quantize(self.coeffs.luma(raw));
             }
             return;
         };
-        let cy = (c.top + row) >> c.sub_y;
-        let cx = c.left >> c.sub_x;
-        let uv = c.u.samples::<HIGH>(cy, cx).zip(c.v.samples::<HIGH>(cy, cx));
-        let phase = (c.sub_x != 0).then_some(c.left % 2);
-        let pairs = pixels.zip(y);
         match self.frame.matrix {
-            YuvMatrix::Identity => self.write_rgb(pairs, uv, phase, YuvCoeffs::identity, quantize),
-            YuvMatrix::YCgCo => self.write_rgb(pairs, uv, phase, YuvCoeffs::ycgco, quantize),
-            _ => self.write_rgb(pairs, uv, phase, YuvCoeffs::ycbcr, quantize),
+            YuvMatrix::Identity => {
+                self.rgb_row::<HIGH, T>(chroma, row, dst, YuvCoeffs::identity, quantize);
+            }
+            YuvMatrix::YCgCo => {
+                self.rgb_row::<HIGH, T>(chroma, row, dst, YuvCoeffs::ycgco, quantize);
+            }
+            _ => self.rgb_row::<HIGH, T>(chroma, row, dst, YuvCoeffs::ycbcr, quantize),
         }
     }
 
-    fn write_rgb<'a, T: 'a>(
+    /// Works on whole arrays, one step per loop, so that the compiler can use
+    /// SIMD. Each pixel gets the same operations as on its own.
+    fn rgb_row<const HIGH: bool, T: Copy + Default>(
         &self,
-        pixels: impl Iterator<Item = (&'a mut [T], f32)>,
-        uv: impl Iterator<Item = (f32, f32)>,
-        phase: Option<usize>,
+        chroma: &Chroma<'_>,
+        row: usize,
+        dst: &mut [T],
         matrix: impl Fn(&YuvCoeffs, f32, f32, f32) -> [f32; 3],
         quantize: &impl Fn(f32) -> T,
     ) {
-        let write = |((pixel, y), (u, v)): ((&mut [T], f32), (f32, f32))| {
-            let rgb = matrix(&self.coeffs, y, u, v);
-            pixel[0] = quantize(rgb[0]);
-            pixel[1] = quantize(rgb[1]);
-            pixel[2] = quantize(rgb[2]);
-        };
-        if let Some(phase) = phase {
-            // An odd crop starts on the second luma sample of the first pair.
-            let repeated = uv.flat_map(|uv| [uv; 2]).skip(phase);
-            pixels.zip(repeated).for_each(write);
-        } else {
-            pixels.zip(uv).for_each(write);
+        let chroma_row = (chroma.top + row) >> chroma.sub_y;
+        // An odd crop starts on the second luma sample of the first pair.
+        let phase = chroma.left & chroma.sub_x;
+        let mut luma = [0.0; BATCH_PIXELS];
+        let mut uv = [[0.0; BATCH_PIXELS]; 2];
+        let mut pairs = [0.0; BATCH_PIXELS / 2 + 1];
+        let mut rgb = [[T::default(); BATCH_PIXELS]; 3];
+        for (batch, pixels) in dst.chunks_mut(BATCH_PIXELS * self.channels).enumerate() {
+            let first = batch * BATCH_PIXELS;
+            let count = pixels.len() / self.channels;
+            self.frame.y.read::<HIGH>(row, first, &mut luma[..count]);
+            let left = (chroma.left + first) >> chroma.sub_x;
+            for (plane, out) in [chroma.u, chroma.v].into_iter().zip(&mut uv) {
+                if chroma.sub_x == 0 {
+                    plane.read::<HIGH>(chroma_row, left, &mut out[..count]);
+                } else {
+                    let pairs = &mut pairs[..(phase + count).div_ceil(2)];
+                    plane.read::<HIGH>(chroma_row, left, pairs);
+                    let (single, doubled) = out[..count].split_at_mut(phase);
+                    single.fill(pairs[0]);
+                    for (out, &sample) in doubled.chunks_mut(2).zip(&pairs[phase..]) {
+                        out.fill(sample);
+                    }
+                }
+            }
+
+            // Converting the unused end of the last batch too keeps the length constant.
+            let [u, v] = &uv;
+            let [red, green, blue] = &mut rgb;
+            for x in 0..BATCH_PIXELS {
+                let color = matrix(&self.coeffs, luma[x], u[x], v[x]);
+                red[x] = quantize(color[0]);
+                green[x] = quantize(color[1]);
+                blue[x] = quantize(color[2]);
+            }
+            for (x, pixel) in pixels.chunks_exact_mut(self.channels).enumerate() {
+                pixel[0] = red[x];
+                pixel[1] = green[x];
+                pixel[2] = blue[x];
+            }
         }
     }
 }
@@ -431,30 +479,42 @@ impl AlphaPlane<'_> {
         };
         for (pixel, raw) in dst
             .chunks_exact_mut(channels)
-            .zip(self.plane.samples::<HIGH>(row, 0))
+            .zip(self.plane.samples::<HIGH>(row))
         {
             pixel[channels - 1] = quantize((raw - offset) / range);
         }
     }
 }
 
+/// `value.round()` for 0 to 65,535, without the function call that `round` is
+/// on CPUs without SSE4.1.
+///
+/// INVARIANT: same results as `round`, which `value + 0.5` does not give
+/// (`round_code_matches_round`). The fraction is exact, so the comparison is too.
+#[inline]
+#[expect(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+fn round_code(value: f32) -> i32 {
+    let whole = value as i32;
+    whole + i32::from(value - whole as f32 >= 0.5)
+}
+
 #[inline]
 #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 fn float_to_u8(value: f32) -> u8 {
-    (value.clamp(0.0, 1.0) * 255.0).round() as u8
+    round_code(value.clamp(0.0, 1.0) * 255.0) as u8
 }
 
 #[inline]
 #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 pub(super) fn float_to_u16(value: f32) -> u16 {
-    (value.clamp(0.0, 1.0) * 65_535.0).round() as u16
+    round_code(value.clamp(0.0, 1.0) * 65_535.0) as u16
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
         AlphaPlane, PixelData, PlaneRef, YuvCoeffs, YuvFrame, YuvLayout, YuvMatrix,
-        bit_depth_max_u16, float_to_u8, float_to_u16, yuv_region,
+        bit_depth_max_u16, float_to_u8, float_to_u16, round_code, yuv_region,
     };
 
     fn samples(data: PixelData) -> Vec<u16> {
@@ -462,6 +522,21 @@ mod tests {
             PixelData::U8 { samples, .. } => samples.into_iter().map(u16::from).collect(),
             PixelData::U16 { samples, .. } => samples,
             _ => panic!("expected interleaved integer output"),
+        }
+    }
+
+    #[test]
+    fn round_code_matches_round() {
+        #[expect(clippy::cast_possible_truncation)] // Codes fit i32.
+        let same = |value: f32| round_code(value) == value.round() as i32;
+        // The results can only differ next to whole and half codes.
+        for code in 0..=u16::MAX {
+            for value in [f32::from(code), f32::from(code) + 0.5] {
+                assert!(same(value) && same(value.next_down().max(0.0)) && same(value.next_up()));
+            }
+        }
+        for bits in (0..65_535.0_f32.to_bits()).step_by(9_973) {
+            assert!(same(f32::from_bits(bits)), "{:e}", f32::from_bits(bits));
         }
     }
 
@@ -477,7 +552,10 @@ mod tests {
                 ] {
                     for matrix in [YuvMatrix::Identity, YuvMatrix::YCgCo, YuvMatrix::Bt2020Ncl] {
                         for alpha in [false, true] {
-                            check_crop(depth, full, layout, matrix, alpha);
+                            // One short batch, and two whole ones with a short third.
+                            for width in [7, 519] {
+                                check_crop(width, depth, full, layout, matrix, alpha);
+                            }
                         }
                     }
                 }
@@ -485,11 +563,19 @@ mod tests {
         }
     }
 
-    fn check_crop(depth: u8, full: bool, layout: YuvLayout, matrix: YuvMatrix, alpha: bool) {
+    fn check_crop(
+        width: u16,
+        depth: u8,
+        full: bool,
+        layout: YuvLayout,
+        matrix: YuvMatrix,
+        alpha: bool,
+    ) {
+        let stride = width + 4;
         let max = bit_depth_max_u16(depth);
         let mut bytes = Vec::new();
         let code = |i: u16| i.wrapping_mul(173) & max;
-        for i in 0..96 {
+        for i in 0..stride * 8 {
             if depth > 8 {
                 bytes.extend_from_slice(&code(i).to_ne_bytes());
             } else {
@@ -499,12 +585,12 @@ mod tests {
         let bps = if depth > 8 { 2 } else { 1 };
         let plane = |offset: usize| PlaneRef {
             bytes: &bytes[offset * bps..],
-            stride_bytes: 11 * bps,
-            width: 8,
+            stride_bytes: usize::from(stride) * bps,
+            width: u32::from(width) + 1,
             height: 6,
         };
         let frame = YuvFrame {
-            width: 7,
+            width: u32::from(width),
             height: 5,
             bit_depth: depth,
             layout,
@@ -529,8 +615,8 @@ mod tests {
         };
         let mut expected = Vec::new();
         for row in 0..5 {
-            for x in 0..7 {
-                let index = row * 11 + x;
+            for x in 0..width {
+                let index = row * stride + x;
                 let luma = f32::from(code(index));
                 if layout == YuvLayout::Monochrome {
                     expected.push(quantize(coeffs.luma(luma)));
@@ -545,8 +631,8 @@ mod tests {
                     } else {
                         row + 1
                     };
-                    let u = f32::from(code(cy * 11 + cx + 1));
-                    let v = f32::from(code(cy * 11 + cx + 2));
+                    let u = f32::from(code(cy * stride + cx + 1));
+                    let v = f32::from(code(cy * stride + cx + 2));
                     let rgb = match matrix {
                         YuvMatrix::Identity => coeffs.identity(luma, u, v),
                         YuvMatrix::YCgCo => coeffs.ycgco(luma, u, v),
@@ -570,7 +656,7 @@ mod tests {
         assert_eq!(
             samples(actual),
             expected,
-            "{layout:?} {matrix:?} {depth} {full} {alpha}"
+            "{width} {layout:?} {matrix:?} {depth} {full} {alpha}"
         );
     }
 }
