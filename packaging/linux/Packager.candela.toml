@@ -2,7 +2,7 @@
 # fields such as the version in sync with Cargo.toml.
 name = "candela"
 product-name = "Candela"
-version = "0.2.0"
+version = "0.3.0"
 identifier = "io.github.constantinemagnus.candela"
 description = "Minimalist GPU-accelerated multi-format HDR/SDR image and animation viewer"
 authors = ["Constantine Magnus", "Andrin Brunner"]

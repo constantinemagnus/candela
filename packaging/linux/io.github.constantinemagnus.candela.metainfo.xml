@@ -78,6 +78,11 @@
   </branding>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="0.3.0" date="2026-12-25">
+      <description>
+        <p>Adds a toggleable folder thumbnail strip to the toolbar with fast preview decoding, major performance improvements across still decoding, streaming animations, and Lanczos2 resampling, a branded Windows installer, and hardened memory bounds.</p>
+      </description>
+    </release>
     <release version="0.2.0" date="2026-12-20">
       <description>
         <p>Dynamic SVG/SVGZ viewport re-rasterization on zoom and pan with a persistent resampling worker, plus upstream XL-View 0.7.0 improvements including faster decoding, DirectX 12 on Windows, and ARM64 builds.</p>
