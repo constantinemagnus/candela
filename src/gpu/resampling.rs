@@ -39,7 +39,7 @@ impl ResamplingSource {
         match self {
             Self::Raster(store) => resample_lanczos2(store, view, scratch, is_canceled),
             Self::Svg(svg) => {
-                scratch.release_raster_buffers();
+                scratch.retain_only_output();
                 svg.render_viewport_rgba16f(
                     (view.target.width, view.target.height),
                     (view.center_x, view.center_y),
@@ -1690,7 +1690,7 @@ mod tests {
     }
 
     #[test]
-    fn switching_reused_scratch_from_raster_to_svg_drops_raster_buffers() {
+    fn an_svg_render_keeps_only_an_output_of_its_own_size() {
         use xl_view::decode::{DecodeLimits, decode_memory};
 
         let raster = test_source();
@@ -1703,8 +1703,9 @@ mod tests {
 
         let mut scratch = ResamplingScratch::default();
         raster
-            .render(centered_view((1, 1), (32, 32), 2.0), &mut scratch, || false)
+            .render(centered_view((1, 1), (40, 40), 2.0), &mut scratch, || false)
             .expect("raster render");
+        prepare_buffer(&mut scratch.upload_staging, 4096, "test staging").expect("staging");
         let raster_bytes = scratch.allocated_bytes();
         let output_bytes = scratch.output.capacity();
         assert!(
@@ -1718,8 +1719,8 @@ mod tests {
         .expect("svg render");
         assert_eq!(
             scratch.allocated_bytes(),
-            scratch.output.capacity(),
-            "SVG render must drop stale raster-only buffers while keeping output"
+            32 * 32 * 8,
+            "the SVG memory check counts exactly one output"
         );
     }
 }

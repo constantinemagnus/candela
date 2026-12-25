@@ -129,6 +129,8 @@ fn build_axis_contributions(
         .into());
     }
 
+    release_oversized(&mut contributions.bounds, usize_from_u32(target_size));
+    release_oversized(&mut contributions.weights, maximum_weights);
     contributions
         .bounds
         .try_reserve_exact(usize_from_u32(target_size))
@@ -260,16 +262,38 @@ impl ResamplingScratch {
         }
     }
 
-    /// Drops raster-only buffers while retaining `output` and `upload_staging`,
-    /// so switching a reused scratch from raster to SVG does not carry stale
-    /// convolution allocations.
-    pub(super) fn release_raster_buffers(&mut self) {
-        self.source_rows = Vec::new();
-        self.horizontal_rows = Vec::new();
-        self.active_rows = VecDeque::new();
-        self.free_row_buffers = Vec::new();
-        self.horizontal = AxisContributions::default();
-        self.vertical = AxisContributions::default();
+    /// Drops everything except `output`. An SVG render counts only its output
+    /// against `DecodeLimits`, so nothing else may stay allocated next to it.
+    pub(super) fn retain_only_output(&mut self) {
+        *self = Self {
+            output: std::mem::take(&mut self.output),
+            ..Self::default()
+        };
+    }
+
+    /// Resizes both row batches. Buffers kept from an earlier job count toward
+    /// `MAX_RESAMPLING_ROW_BATCH_BYTES`, so they go if they don't fit into it.
+    fn prepare_row_batches(
+        &mut self,
+        source_pixels: usize,
+        horizontal_pixels: usize,
+    ) -> Result<(), ResampleError> {
+        let kept_pixels = self
+            .source_rows
+            .capacity()
+            .max(source_pixels)
+            .saturating_add(self.horizontal_rows.capacity().max(horizontal_pixels));
+        if allocation_bytes::<RgbaF32>(kept_pixels) > MAX_RESAMPLING_ROW_BATCH_BYTES {
+            self.source_rows = Vec::new();
+            self.horizontal_rows = Vec::new();
+        }
+        prepare_buffer(&mut self.source_rows, source_pixels, "source row batch")?;
+        prepare_buffer(
+            &mut self.horizontal_rows,
+            horizontal_pixels,
+            "horizontal row batch",
+        )?;
+        Ok(())
     }
 
     pub(super) fn allocated_bytes(&self) -> usize {
@@ -301,6 +325,20 @@ fn allocation_bytes<T>(capacity: usize) -> usize {
     capacity.saturating_mul(std::mem::size_of::<T>())
 }
 
+/// Whether a kept buffer is small enough to reuse for `length` elements. The
+/// slack avoids a new allocation at every step of a resize.
+fn is_reusable(capacity: usize, length: usize) -> bool {
+    capacity <= length.saturating_mul(2).max(256)
+}
+
+/// INVARIANT: scratch kept between jobs never holds more than twice what the
+/// current job needs (`kept_scratch_shrinks_with_the_job`).
+fn release_oversized<T>(values: &mut Vec<T>, length: usize) {
+    if !is_reusable(values.capacity(), length) {
+        *values = Vec::new();
+    }
+}
+
 fn resampling_row_batch_capacity(
     source_row_pixels: usize,
     target_row_pixels: usize,
@@ -324,7 +362,7 @@ fn take_row_buffer(
     width: usize,
 ) -> Result<Vec<RgbaF32>, ResampleError> {
     while let Some(mut samples) = free_row_buffers.pop() {
-        if samples.capacity() >= width && samples.capacity() <= width.saturating_mul(2).max(256) {
+        if samples.capacity() >= width && is_reusable(samples.capacity(), width) {
             samples.clear();
             samples.resize(width, RgbaF32::default());
             return Ok(samples);
@@ -715,16 +753,7 @@ fn resample_lanczos2_rows(
         .checked_mul(batch_capacity)
         .ok_or_else(|| io::Error::other("horizontal row batch size overflowed"))?;
 
-    prepare_buffer(
-        &mut scratch.source_rows,
-        source_batch_pixels,
-        "source row batch",
-    )?;
-    prepare_buffer(
-        &mut scratch.horizontal_rows,
-        horizontal_batch_pixels,
-        "horizontal row batch",
-    )?;
+    scratch.prepare_row_batches(source_batch_pixels, horizontal_batch_pixels)?;
 
     let mut next_target_y = 0_u32;
     let mut source_rows_read = 0_usize;
@@ -809,13 +838,14 @@ fn ensure_output_rows_complete(
 }
 
 /// Resizes `values` to `length` using checked reservation and parallel
-/// initialization for newly grown spans above 1 MiB. Returns whether `values`
-/// already held existing elements.
+/// initialization for newly grown spans above 1 MiB. Replaces a buffer that is
+/// far too large. Returns whether `values` still holds earlier elements.
 pub(super) fn prepare_buffer<T: Clone + Default + Send>(
     values: &mut Vec<T>,
     length: usize,
     label: &str,
 ) -> Result<bool, ResampleError> {
+    release_oversized(values, length);
     let had_existing = !values.is_empty();
     if values.len() < length {
         let extra = length - values.len();
@@ -1181,6 +1211,49 @@ mod tests {
         scratch.source_rows = allocate_zeroed(32, "test source rows").unwrap();
         scratch.horizontal_rows = allocate_zeroed(16, "test horizontal rows").unwrap();
         assert!(scratch.allocated_bytes() >= 192 + 48 * std::mem::size_of::<RgbaF32>());
+    }
+
+    #[test]
+    fn kept_scratch_shrinks_with_the_job() {
+        let source = checkerboard_fixture((64, 64));
+        let small = centered_view((64, 64), (8, 8), 1.0);
+        let large = centered_view((64, 64), (512, 512), 8.0);
+
+        let mut fresh = ResamplingScratch::default();
+        resample_test_into_scratch((64, 64), &source, small, &mut fresh, || false).unwrap();
+        let mut reused = ResamplingScratch::default();
+        resample_test_into_scratch((64, 64), &source, large, &mut reused, || false).unwrap();
+        let large_bytes = reused.allocated_bytes();
+        // Far more weights than any view above needs.
+        reused.horizontal.weights.reserve_exact(1 << 20);
+        reused.vertical.weights.reserve_exact(1 << 20);
+        resample_test_into_scratch((64, 64), &source, small, &mut reused, || false).unwrap();
+
+        assert_eq!(reused.output, fresh.output);
+        // Room for the lists of buffers and the minimum size that is kept.
+        let slack = 64 * 1024;
+        assert!(large_bytes > 8 * slack, "{large_bytes}");
+        assert!(
+            reused.allocated_bytes() <= 2 * fresh.allocated_bytes() + slack,
+            "{} bytes kept, a fresh job needs {}",
+            reused.allocated_bytes(),
+            fresh.allocated_bytes()
+        );
+    }
+
+    #[test]
+    fn kept_row_batches_stay_within_their_limit() {
+        let limit = MAX_RESAMPLING_ROW_BATCH_BYTES / std::mem::size_of::<RgbaF32>();
+        let mut scratch = ResamplingScratch::default();
+        scratch
+            .prepare_row_batches(limit / 16 * 15, limit / 16)
+            .unwrap();
+        // Half of the kept source batch is still in use, so it isn't oversized
+        // by itself. It just leaves too little room for the other batch.
+        scratch.prepare_row_batches(limit / 2, limit / 2).unwrap();
+        assert_eq!(scratch.source_rows.len(), limit / 2);
+        assert_eq!(scratch.horizontal_rows.len(), limit / 2);
+        assert!(scratch.source_rows.capacity() + scratch.horizontal_rows.capacity() <= limit);
     }
 
     #[test]

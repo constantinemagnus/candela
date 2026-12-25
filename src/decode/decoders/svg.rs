@@ -890,7 +890,14 @@ struct WalkContext {
 /// Resizes `output` to `byte_len` using checked reservation and parallel
 /// zero-fill for newly allocated >1 MiB spans. Returns whether `output`
 /// already held existing bytes that letterbox margins must clear.
+///
+/// INVARIANT: `output` never holds more than the `byte_len` that `effect_limits`
+/// counts, so a buffer of another size is replaced
+/// (`an_svg_render_keeps_only_an_output_of_its_own_size`).
 fn prepare_viewport_output(output: &mut Vec<u8>, byte_len: usize) -> Result<bool, io::Error> {
+    if output.capacity() != byte_len {
+        *output = Vec::new();
+    }
     let had_existing = !output.is_empty();
     if output.len() < byte_len {
         let extra = byte_len - output.len();
