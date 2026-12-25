@@ -1,5 +1,7 @@
 //! Radiance RGBE and XYZE, including flat, legacy and planar RLE scanlines.
 
+use rayon::prelude::*;
+
 use super::pipeline::{
     AlphaMode, ColorSpec, Orientation, PixelData, Primaries, RawImage, allocate_vec,
     validate_image_memory, white_point_label,
@@ -20,6 +22,9 @@ struct RadianceHeader {
     height: u32,
 }
 
+/// Scanlines read before several threads convert them.
+const BATCH_ROWS: usize = 64;
+
 pub(super) fn decode(
     bytes: &[u8],
     limits: DecodeLimits,
@@ -37,36 +42,40 @@ pub(super) fn decode(
     let decode_bytes = sample_count
         .checked_mul(size_of::<f32>())
         .ok_or(DecodeError::SizeOverflow)?;
-    validate_image_memory(
-        width,
-        height,
-        AlphaMode::Opaque.stored_channels(),
-        u64_from_usize(
-            decode_bytes
-                .checked_add(stride.checked_mul(4).ok_or(DecodeError::SizeOverflow)?)
-                .ok_or(DecodeError::SizeOverflow)?,
-        ),
-        limits,
-        maximum_retained_bytes,
-    )?;
+    let batch_rows = batch_rows(stride, usize_from_u32(height), |encoded_bytes| {
+        validate_image_memory(
+            width,
+            height,
+            AlphaMode::Opaque.stored_channels(),
+            u64_from_usize(
+                decode_bytes
+                    .checked_add(encoded_bytes)
+                    .ok_or(DecodeError::SizeOverflow)?,
+            ),
+            limits,
+            maximum_retained_bytes,
+        )
+    })?;
+    let encoded_pixels = stride * batch_rows;
 
     let mut samples = allocate_vec::<f32>(sample_count, false)?;
-    let mut row = allocate_vec::<[u8; 4]>(stride, false)?;
-    for output in samples.chunks_exact_mut(stride * 3) {
-        read_scanline(&mut input, &mut row)?;
-        for (rgb, &[r, g, b, e]) in output.as_chunks_mut::<3>().0.iter_mut().zip(&row) {
-            // powi can overflow its reciprocal's denominator below 2^-127.
-            let scale = match e {
-                0 => 0.0,
-                1..=8 => f32::from_bits(1 << (i32::from(e) + 13)),
-                _ => 2.0_f32.powi(i32::from(e) - 136),
-            };
-            rgb.copy_from_slice(&[
-                f32::from(r) * scale,
-                f32::from(g) * scale,
-                f32::from(b) * scale,
-            ]);
+    let mut encoded = allocate_vec::<[u8; 4]>(encoded_pixels, false)?;
+    let scales = exponent_scales();
+    // Where a scanline starts is known only once the one before it is read.
+    for output in samples.chunks_mut(encoded_pixels * 3) {
+        let encoded = &mut encoded[..output.len() / 3];
+        for row in encoded.chunks_exact_mut(stride) {
+            read_scanline(&mut input, row)?;
         }
+        output
+            .par_chunks_exact_mut(stride * 3)
+            .zip(encoded.par_chunks_exact(stride))
+            .for_each(|(output, row)| {
+                for (rgb, &[r, g, b, e]) in output.as_chunks_mut::<3>().0.iter_mut().zip(row) {
+                    let scale = scales[usize::from(e)];
+                    *rgb = [r, g, b].map(|mantissa| f32::from(mantissa) * scale);
+                }
+            });
     }
 
     if (header_meta.exposure - 1.0).abs() > 1.0e-7 {
@@ -116,6 +125,37 @@ pub(super) fn decode(
     })
 }
 
+/// How many encoded scanlines to hold at a time: [`BATCH_ROWS`], or just one
+/// when `check_memory` rejects the bytes of that many.
+fn batch_rows(
+    stride: usize,
+    height: usize,
+    check_memory: impl Fn(usize) -> Result<(), DecodeError>,
+) -> Result<usize, DecodeError> {
+    let check = |rows: usize| {
+        let encoded_bytes = stride
+            .checked_mul(size_of::<[u8; 4]>())
+            .and_then(|row_bytes| row_bytes.checked_mul(rows))
+            .ok_or(DecodeError::SizeOverflow)?;
+        check_memory(encoded_bytes).map(|()| rows)
+    };
+    check(height.min(BATCH_ROWS)).or_else(|_| check(1))
+}
+
+/// The factor for each shared exponent.
+fn exponent_scales() -> [f32; 256] {
+    let mut scales = [0.0; 256];
+    for (scale, e) in scales.iter_mut().zip(0..=u8::MAX) {
+        // powi can overflow its reciprocal's denominator below 2^-127.
+        *scale = match e {
+            0 => 0.0,
+            1..=8 => f32::from_bits(1 << (i32::from(e) + 13)),
+            _ => 2.0_f32.powi(i32::from(e) - 136),
+        };
+    }
+    scales
+}
+
 fn invalid(message: &'static str) -> DecodeError {
     DecodeError::Decoder(Box::new(std::io::Error::new(
         std::io::ErrorKind::InvalidData,
@@ -156,8 +196,11 @@ fn read_scanline(input: &mut &[u8], row: &mut [[u8; 4]]) -> Result<(), DecodeErr
                         pixel[channel] = value;
                     }
                 } else {
-                    for pixel in packet {
-                        pixel[channel] = byte(input)?;
+                    let values = input
+                        .split_off(..count)
+                        .ok_or_else(|| invalid("truncated Radiance scanline"))?;
+                    for (pixel, &value) in packet.iter_mut().zip(values) {
+                        pixel[channel] = value;
                     }
                 }
             }
@@ -293,4 +336,62 @@ fn parse_primaries(value: &str) -> Option<Primaries> {
         blue: [values[4], values[5]],
         white: [values[6], values[7]],
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batches_shrink_to_one_scanline_near_the_memory_limit() {
+        // 1,000 pixels take 4,000 encoded bytes.
+        let rows = |height, limit| {
+            batch_rows(1_000, height, |bytes| {
+                if bytes <= limit {
+                    Ok(())
+                } else {
+                    Err(DecodeError::SizeOverflow)
+                }
+            })
+        };
+        assert_eq!(rows(900, 256_000).expect("64 rows"), 64);
+        assert_eq!(rows(900, 255_999).expect("one row"), 1);
+        assert_eq!(rows(10, 40_000).expect("whole image"), 10);
+        assert_eq!(rows(900, 4_000).expect("one row"), 1);
+        assert!(rows(900, 3_999).is_err());
+        assert!(batch_rows(usize::MAX, 2, |_| Ok(())).is_err());
+    }
+
+    #[test]
+    fn an_image_that_fits_with_one_encoded_scanline_decodes() {
+        let mut file = b"#?RGBE\nFORMAT=32-bit_rle_rgbe\n\n-Y 200 +X 1000\n".to_vec();
+        file.extend((0..800_000_u32).map(|index| (index % 251).to_le_bytes()[0]));
+        let decode = |bytes: u64| {
+            let limits = DecodeLimits {
+                memory_ceiling_bytes: usize::try_from(bytes).expect("usize"),
+            };
+            super::decode(&file, limits, None).map(|raw| match raw.pixels {
+                PixelData::F32 { samples, .. } => samples,
+                _ => panic!("expected float RGB"),
+            })
+        };
+        let Err(DecodeError::OutputMemoryLimit { required, .. }) = decode(1_000) else {
+            panic!("1,000 bytes are too little");
+        };
+        // The float samples and one encoded scanline of 4,000 bytes.
+        let limits = DecodeLimits {
+            memory_ceiling_bytes: 1_000,
+        };
+        let channels = AlphaMode::Opaque.stored_channels();
+        let expected = validate_image_memory(1_000, 200, channels, 2_404_000, limits, None);
+        assert!(
+            matches!(expected, Err(DecodeError::OutputMemoryLimit { required: bytes, .. }) if bytes == required)
+        );
+        assert!(decode(required - 1).is_err());
+        let one_row = decode(required).expect("one encoded scanline fits");
+        let whole_batch = decode(1 << 30).expect("a whole batch fits");
+        // Not `assert_eq!`, which would print every pixel.
+        let same = one_row == whole_batch;
+        assert!(same);
+    }
 }

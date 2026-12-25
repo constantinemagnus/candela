@@ -4889,6 +4889,41 @@ fn radiance_planar_and_legacy_runs() {
 }
 
 #[test]
+fn radiance_batches_keep_every_scanline_in_place() {
+    // More than two batches, with a planar scanline after each flat one. Red
+    // starts at 2, because the pixel (1, 1, 1) marks a run.
+    let (width, height) = (9_u8, 131_u8);
+    let mut file =
+        format!("#?RGBE\nFORMAT=32-bit_rle_rgbe\n\n-Y {height} +X {width}\n").into_bytes();
+    let mut expected = Vec::new();
+    for y in 0..height {
+        let row: Vec<[u8; 4]> = (0..width).map(|x| [y + 2, x, y ^ x, 120 + x]).collect();
+        if y % 2 == 0 {
+            file.extend_from_slice(row.as_flattened());
+        } else {
+            file.extend_from_slice(&[2, 2, 0, width]);
+            for channel in 0..4 {
+                file.push(width);
+                file.extend(row.iter().map(|pixel| pixel[channel]));
+            }
+        }
+        for [r, g, b, e] in row {
+            let scale = 2.0_f32.powi(i32::from(e) - 136);
+            expected.extend([r, g, b].map(|value| f32::from(value) * scale));
+        }
+    }
+    let decode = |file: &[u8]| {
+        super::hdr::decode(file, limits(), None).map(|raw| match raw.pixels {
+            super::pipeline::PixelData::F32 { samples, .. } => samples,
+            _ => panic!("expected float RGB"),
+        })
+    };
+    assert_eq!(decode(&file).expect("decode Radiance"), expected);
+    file.pop();
+    assert!(decode(&file).is_err(), "the last scanline is truncated");
+}
+
+#[test]
 fn radiance_rejects_bad_runs_and_excess_memory() {
     let header = b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 8\n";
     for (data, message) in [
