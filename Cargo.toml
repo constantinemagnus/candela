@@ -150,6 +150,11 @@ unsafe_code = "forbid"
 all = "warn"
 pedantic = "warn"
 
+# Tests decode real images, which is slow with unoptimized decoders. In `dev` rather
+# than `test`, so that builds and tests share the compiled dependencies.
+[profile.dev.package."*"]
+opt-level = 2
+
 [profile.release]
 lto = "thin"
 strip = "debuginfo"
