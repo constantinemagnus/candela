@@ -1082,7 +1082,13 @@ impl GpuState {
             tile_gpu_bytes,
             self.device.limits().max_texture_array_layers,
         );
-        if desired_capacity == image.bindings.tile_cache.capacity() {
+        if !tile_cache_needs_rebuild(
+            image.bindings.tile_cache.capacity(),
+            image.bindings.tile_cache.gpu_bytes(),
+            desired_capacity,
+            tile_gpu_bytes,
+        ) {
+            debug_assert!(image.gpu_budget_bytes() <= self.gpu_memory_limit_bytes);
             return false;
         }
         let tile_cache = match TileCache::active(
@@ -1598,6 +1604,22 @@ fn create_image_state(
         },
         resampling_reservation,
     ))
+}
+
+/// Returns whether the existing tile cache must be replaced: either because
+/// the working set needs more slots, or because the current cache exceeds the
+/// remaining `tile_gpu_bytes` budget.
+///
+/// INVARIANT: shrinking the window while the existing cache still fits
+/// `tile_gpu_bytes` keeps resident tiles warm without exceeding
+/// `gpu_memory_limit_bytes` (`tile_cache_keeps_in_budget_slots_when_viewport_shrinks`).
+const fn tile_cache_needs_rebuild(
+    current_capacity: u32,
+    current_gpu_bytes: u64,
+    desired_capacity: u32,
+    tile_gpu_bytes: u64,
+) -> bool {
+    current_capacity < desired_capacity || current_gpu_bytes > tile_gpu_bytes
 }
 
 fn resampling_reservation(

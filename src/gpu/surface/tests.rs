@@ -487,6 +487,56 @@ fn resampling_reserves_gpu_memory_before_tiles() {
 }
 
 #[test]
+fn tile_cache_keeps_in_budget_slots_when_viewport_shrinks() {
+    let tile_bytes = |slots: u32| {
+        rgba16f_texture_budget_bytes(
+            tile_texture_extent(),
+            tile_texture_extent(),
+            crate::gpu::tiles::TILE_MIP_LEVEL_COUNT,
+            slots,
+        )
+    };
+    let large_budget = 900 * 1024 * 1024;
+    let current = working_set_capacity(96, (2049, 1537), large_budget, u32::MAX);
+    let smaller = working_set_capacity(96, (2048, 1536), large_budget, u32::MAX);
+    assert!(current > smaller);
+
+    // Same capacity and within budget: no rebuild.
+    assert!(!tile_cache_needs_rebuild(
+        current,
+        tile_bytes(current),
+        current,
+        large_budget,
+    ));
+    // Viewport shrank across a 512 px tile boundary, but the existing cache
+    // still fits `tile_gpu_bytes`: keep resident tiles instead of rebuilding.
+    assert!(!tile_cache_needs_rebuild(
+        current,
+        tile_bytes(current),
+        smaller,
+        large_budget,
+    ));
+    // Viewport grew and needs more slots than the cache holds: must rebuild.
+    assert!(tile_cache_needs_rebuild(
+        smaller,
+        tile_bytes(smaller),
+        current,
+        large_budget,
+    ));
+    // Tightening `tile_gpu_bytes` below the current cache's footprint MUST
+    // shrink/rebuild even when `current > desired`, preserving the GPU limit.
+    let tight_budget = tile_bytes(smaller);
+    assert!(tile_cache_needs_rebuild(
+        current,
+        tile_bytes(current),
+        smaller,
+        tight_budget,
+    ));
+    // Dropping to zero budget rebuilds an active cache back to fallback.
+    assert!(tile_cache_needs_rebuild(smaller, tile_bytes(smaller), 0, 0,));
+}
+
+#[test]
 fn svg_views_resample_immediately_while_rasters_stay_debounced() {
     assert_eq!(resampling_timing(true), ResamplingTiming::Immediate);
     assert_eq!(resampling_timing(false), ResamplingTiming::Debounced);
