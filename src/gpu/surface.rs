@@ -767,7 +767,7 @@ impl GpuState {
                 height,
             )?;
         } else {
-            let mut upload = AnimationUploadState::new(&self.device, width, height)?;
+            let upload = AnimationUploadState::new(&self.device, width, height)?;
             upload.validate_frame(pixels, width, height)?;
 
             let needs_new_texture = {

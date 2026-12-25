@@ -1,9 +1,8 @@
 //! Single-texture in-place GPU uploader for animated images.
 //!
 //! Keeps one full-resolution (or budget-clamped) linear BT.2020 `Rgba16Float`
-//! texture bound as `coarse_texture` with a single reusable upload staging
-//! buffer and cached linear mip generator, avoiding per-frame allocations,
-//! bind-group rebuilds, and tile/resampler worker churn.
+//! texture bound as `coarse_texture` with a cached linear mip generator,
+//! avoiding bind-group rebuilds and tile/resampler worker churn.
 
 #![cfg_attr(not(test), warn(clippy::unwrap_used))]
 
@@ -24,14 +23,15 @@ pub(super) struct AnimationUploadState {
     mip_levels: u32,
     gpu_bytes: u64,
     layout: TextureUploadLayout,
-    staging: Vec<u8>,
+    row_bytes: u32,
     mip_generator: LinearMipGenerator,
 }
 
 impl AnimationUploadState {
     pub(super) fn new(device: &wgpu::Device, width: u32, height: u32) -> Result<Self, io::Error> {
         let layout = TextureUploadLayout::rgba16f(width, height, "animation frame upload")?;
-        let staging = layout.allocate_staging();
+        let row_bytes = u32::try_from(layout.source_row_range(0).len())
+            .expect("the layout only accepts rows whose size fits u32");
         let mip_levels = mip_level_count(width, height);
         let gpu_bytes = rgba16f_texture_budget_bytes(width, height, mip_levels, 1);
         let mip_generator = LinearMipGenerator::new(device);
@@ -41,7 +41,7 @@ impl AnimationUploadState {
             mip_levels,
             gpu_bytes,
             layout,
-            staging,
+            row_bytes,
             mip_generator,
         })
     }
@@ -77,8 +77,9 @@ impl AnimationUploadState {
         self.gpu_bytes
     }
 
-    pub(super) const fn staging_bytes(&self) -> usize {
-        self.layout.staging_bytes()
+    /// Size of a frame, which wgpu copies into a temporary buffer of its own.
+    pub(super) fn staging_bytes(&self) -> usize {
+        self.layout.source_row_range(self.height - 1).end
     }
 
     pub(super) fn validate_frame(
@@ -102,7 +103,7 @@ impl AnimationUploadState {
     /// Uploads one packed premultiplied RGBA16F animation frame in-place and
     /// regenerates the linear mip chain in one locked GPU submission.
     pub(super) fn upload_frame(
-        &mut self,
+        &self,
         workers: &WorkerContext,
         texture: &wgpu::Texture,
         pixels: &[u8],
@@ -112,11 +113,22 @@ impl AnimationUploadState {
         self.validate_frame(pixels, width, height)?;
 
         let _guard = lock_unpoisoned(&workers.submission_lock);
-        for stripe in self.layout.stripes() {
-            self.layout.copy_stripe(pixels, stripe, &mut self.staging);
-            self.layout
-                .write_stripe(&workers.queue, texture, 0, &self.staging, stripe);
-        }
+        // `write_texture` copies the frame into its own staging memory and
+        // aligns the rows there, so it needs no padded copy from us.
+        workers.queue.write_texture(
+            texture.as_image_copy(),
+            pixels,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(self.row_bytes),
+                rows_per_image: None,
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
         self.submit_mips(workers, texture);
         Ok(())
     }
@@ -295,7 +307,105 @@ pub(super) fn negotiate_animation_target_dimensions(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+
     use super::*;
+    use crate::gpu::test_utils::request_native_test_gpu;
+
+    /// Bytes per row of a readback of a texture level at most 32 pixels wide.
+    const READBACK_ROW: u32 = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+
+    /// Reads one mip level back, tightly packed.
+    fn read_level(workers: &WorkerContext, texture: &wgpu::Texture, level: u32) -> Vec<u8> {
+        let width = (texture.width() >> level).max(1);
+        let height = (texture.height() >> level).max(1);
+        let buffer = workers.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("animation readback"),
+            size: u64::from(READBACK_ROW * height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = workers
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                mip_level: level,
+                ..texture.as_image_copy()
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(READBACK_ROW),
+                    rows_per_image: None,
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        workers.queue.submit([encoder.finish()]);
+        buffer.map_async(wgpu::MapMode::Read, .., Result::unwrap);
+        workers
+            .device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+        let mapped = buffer.get_mapped_range(..).unwrap();
+        mapped
+            .chunks_exact(usize::try_from(READBACK_ROW).unwrap())
+            .flat_map(|row| &row[..usize::try_from(width).unwrap() * CANONICAL_BYTES_PER_PIXEL])
+            .copied()
+            .collect()
+    }
+
+    #[test]
+    #[ignore = "requires a native GPU adapter for texture readback"]
+    fn upload_replaces_every_row_and_mip_level_of_the_previous_frame() {
+        let (device, queue) = request_native_test_gpu(
+            wgpu::Features::empty(),
+            "animation upload test requires a native GPU adapter",
+        );
+        let workers = WorkerContext {
+            device,
+            queue,
+            work_ready: Arc::new(|| {}),
+            submission_lock: Arc::new(Mutex::new(())),
+        };
+        // 40-byte rows, which are not a multiple of the 256 bytes GPUs copy.
+        let (width, height) = (5_u32, 3_u32);
+        let upload = AnimationUploadState::new(&workers.device, width, height).unwrap();
+        assert_eq!(upload.staging_bytes(), 5 * 3 * 8);
+        let texture = upload.create_texture(&workers.device);
+
+        // A frame with a different value in every sample, then a flat one.
+        let mut gradient = Vec::new();
+        for sample in 0..width * height * 4 {
+            let value = f32::from(u8::try_from(sample).unwrap()) / 64.0;
+            gradient.extend(half::f16::from_f32(value).to_le_bytes());
+        }
+        let flat = half::f16::from_f32(0.5).to_le_bytes().repeat(5 * 3 * 4);
+        for frame in [&gradient, &flat] {
+            upload
+                .upload_frame(&workers, &texture, frame, width, height)
+                .unwrap();
+            assert_eq!(&read_level(&workers, &texture, 0), frame);
+        }
+        for level in 1..upload.mip_levels() {
+            let pixels = read_level(&workers, &texture, level);
+            // The levels of a 5x3 image hold 2x1 pixels and 1x1 pixel.
+            let expected = &flat[..if level == 1 { 16 } else { 8 }];
+            assert_eq!(pixels, expected, "mip level {level}");
+        }
+
+        assert!(
+            upload
+                .upload_frame(&workers, &texture, &flat[8..], width, height)
+                .is_err()
+        );
+    }
 
     #[test]
     fn animation_texture_dimensions_preserve_aspect_within_limits() {
