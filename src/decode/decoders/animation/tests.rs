@@ -1828,6 +1828,58 @@ fn avis_multiframe_stts_timing_elst_loops_co64_stz2_and_rewind() {
 }
 
 #[test]
+fn avis_frame_threading_keeps_frames_order_and_errors() {
+    let limits = DecodeLimits::from_memory_ceiling_mib(64);
+    let colors = [
+        (AV1_TILE_4X4_RED, [255, 0, 0, 255]),
+        (AV1_TILE_4X4_GREEN, [0, 255, 0, 255]),
+        (AV1_SDR_4X4_GRAY, [200, 200, 200, 255]),
+    ];
+    let open = |samples: Vec<(&'static [u8], u32)>| {
+        let track = AvisTestTrack::color(1, 4, 4, 1_000, samples);
+        AnimationStream::open_memory(build_avis(&[track], &[]), limits)
+            .unwrap()
+            .unwrap()
+    };
+    let assert_frames = |stream: &mut AnimationStream, count: usize| {
+        for index in 0..count {
+            let frame = stream.next_frame().unwrap().expect("frame was dropped");
+            assert_eq!(usize::try_from(frame.index).unwrap(), index);
+            assert_eq!(frame.delay, Duration::from_millis(20 + index as u64));
+            let expected = expected_srgb_to_bt2020_premul(colors[index % 3].1);
+            let pixel = decode_rgba16f_pixel(&frame.pixels, 4, 0, 0);
+            assert_rgba_approx(pixel, expected, 0.02);
+        }
+    };
+    let samples = |count: usize| -> Vec<(&'static [u8], u32)> {
+        (0..count)
+            .map(|i| (colors[i % 3].0, 20 + u32::try_from(i).unwrap()))
+            .collect()
+    };
+
+    // Every frame arrives, also after a rewind with frames in flight.
+    for count in 2..=8 {
+        let mut stream = open(samples(count));
+        for rewind_after in [1, count] {
+            assert_frames(&mut stream, rewind_after);
+            stream.rewind().unwrap();
+        }
+        assert_frames(&mut stream, count);
+        assert!(stream.next_frame().unwrap().is_none());
+    }
+
+    // The frames before a broken sample arrive before its error.
+    for good in 1..=4 {
+        let mut broken = samples(good);
+        broken.push((&[0xFF; 14], 20));
+        broken.extend(samples(2));
+        let mut stream = open(broken);
+        assert_frames(&mut stream, good);
+        assert!(stream.next_frame().is_err());
+    }
+}
+
+#[test]
 fn avis_ctts_v0_and_v1_reorder_presentation_frames_and_durations() {
     // Decode order: [RED (DTS=0), GREEN (DTS=40), GRAY (DTS=80)].
     // ctts v1 signed offsets: [+50, -40, +40] -> PTS = [50, 0, 120].

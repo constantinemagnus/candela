@@ -1287,9 +1287,17 @@ pub(super) fn create_dav1d_decoder(
     limits: DecodeLimits,
     n_threads: u32,
 ) -> Result<Decoder, DecodeError> {
+    create_dav1d_decoder_with_delay(limits, n_threads, 1)
+}
+
+pub(super) fn create_dav1d_decoder_with_delay(
+    limits: DecodeLimits,
+    n_threads: u32,
+    max_frame_delay: u32,
+) -> Result<Decoder, DecodeError> {
     let mut settings = Settings::new();
     settings.set_n_threads(n_threads);
-    settings.set_max_frame_delay(1);
+    settings.set_max_frame_delay(max_frame_delay);
     settings.set_all_layers(false);
     // Bound the coded AV1 frame by the memory ceiling (at least 6 bytes/px).
     // The prefetch budget is not applied here: coded frames can be padded or

@@ -18,8 +18,8 @@ use super::{
     conversion_peak_bytes,
 };
 use crate::decode::decoders::avif::{
-    BitstreamCicp, DecodedPlanes, create_dav1d_decoder, extract_picture_planes, resolve_cicp,
-    resolve_color_and_target,
+    BitstreamCicp, DecodedPlanes, create_dav1d_decoder_with_delay, extract_picture_planes,
+    resolve_cicp, resolve_color_and_target,
 };
 use crate::decode::decoders::isobmff::{
     AvisSequence, CleanAperture, ContentLightLevel, Crop, MasteringDisplay, NclxColor, TrackRepeat,
@@ -107,8 +107,14 @@ struct TrackDecoder {
     /// of `reorder_buf`.
     suffix_min_pts: Vec<i64>,
     decoder: Decoder,
+    max_frame_delay: u32,
     next_feed_idx: usize,
     has_pending_data: bool,
+    /// Whether the last call into `decoder` was a `get_picture` that followed
+    /// the last input. Another one makes dav1d wait for its frames in flight.
+    polled_since_input: bool,
+    /// An input error held back until the frames before it are emitted.
+    input_error: Option<DecodeError>,
     eof_drained: bool,
     last_emitted_sample: Option<usize>,
     emit_seq: u32,
@@ -125,6 +131,7 @@ impl TrackDecoder {
         reserved_bytes: usize,
         limits: DecodeLimits,
         n_threads: u32,
+        max_frame_delay: u32,
     ) -> Result<Self, DecodeError> {
         let suffix_bytes = samples
             .len()
@@ -151,14 +158,17 @@ impl TrackDecoder {
             running_min = running_min.min(sample.pts);
             suffix_min_pts[idx] = running_min;
         }
-        let decoder = create_dav1d_decoder(limits, n_threads)?;
+        let decoder = create_dav1d_decoder_with_delay(limits, n_threads, max_frame_delay)?;
         Ok(Self {
             bytes,
             samples,
             suffix_min_pts,
             decoder,
+            max_frame_delay,
             next_feed_idx: 0,
             has_pending_data: false,
+            polled_since_input: false,
+            input_error: None,
             eof_drained: false,
             last_emitted_sample: None,
             emit_seq: 0,
@@ -177,6 +187,8 @@ impl TrackDecoder {
         self.decoder.flush();
         self.next_feed_idx = 0;
         self.has_pending_data = false;
+        self.polled_since_input = false;
+        self.input_error = None;
         self.eof_drained = false;
         self.last_emitted_sample = None;
         self.emit_seq = 0;
@@ -267,20 +279,41 @@ impl TrackDecoder {
                 return Ok(None);
             }
 
-            match self.decoder.get_picture() {
-                Ok(pic) => {
-                    stalled_pending_spins = 0;
-                    self.push_emitted(pic, peer_retained_bytes)?;
+            // INVARIANT: a second `get_picture` without input in between makes
+            // dav1d drain, which idles its frame threads. So with a frame delay,
+            // new input goes first, and only the end of the input drains.
+            // Checked by `avis_frame_threading_keeps_frames_order_and_errors`.
+            let input_ended =
+                self.input_error.is_some() || self.next_feed_idx >= self.samples.len();
+            let draining = input_ended && !self.has_pending_data;
+            if self.max_frame_delay == 1 || !self.polled_since_input || draining {
+                let was_polled = std::mem::replace(&mut self.polled_since_input, true);
+                match self.decoder.get_picture() {
+                    Ok(pic) => {
+                        stalled_pending_spins = 0;
+                        self.push_emitted(pic, peer_retained_bytes)?;
+                        continue;
+                    }
+                    Err(Dav1dError::Again) => {}
+                    Err(err) => return Err(map_dav1d_error(err, self.limits)),
+                }
+                if draining {
+                    if self.max_frame_delay > 1 && !was_polled {
+                        continue;
+                    }
+                    if let Some(err) = self.input_error.take() {
+                        return Err(err);
+                    }
+                    self.eof_drained = true;
                     continue;
                 }
-                Err(Dav1dError::Again) => {}
-                Err(err) => return Err(map_dav1d_error(err, self.limits)),
             }
 
             if self.has_pending_data {
                 match self.decoder.send_pending_data() {
                     Ok(()) => {
                         self.has_pending_data = false;
+                        self.polled_since_input = false;
                         stalled_pending_spins = 0;
                     }
                     Err(Dav1dError::Again) => match self.decoder.get_picture() {
@@ -298,46 +331,64 @@ impl TrackDecoder {
                         }
                         Err(err) => return Err(map_dav1d_error(err, self.limits)),
                     },
-                    Err(err) => return Err(map_dav1d_error(err, self.limits)),
+                    Err(err) => {
+                        self.has_pending_data = false;
+                        self.fail_input(map_dav1d_error(err, self.limits))?;
+                    }
                 }
                 continue;
             }
 
-            if self.next_feed_idx < self.samples.len() {
-                let idx = self.next_feed_idx;
-                self.next_feed_idx += 1;
-                let sample = self.samples[idx];
-                if sample.size == 0 {
-                    continue;
-                }
-                let end = sample
-                    .offset
-                    .checked_add(sample.size)
-                    .ok_or(DecodeError::SizeOverflow)?;
-                if end > self.bytes.len() {
-                    return Err(avis_err("AVIS sample slice extends past end of buffer"));
-                }
-                let slice = SharedRange {
-                    bytes: Arc::clone(&self.bytes),
-                    start: sample.offset,
-                    end,
-                };
-                let offset_i64 = i64::try_from(idx).map_err(|_| DecodeError::SizeOverflow)?;
-                let duration_i64 = i64::try_from(sample.duration).unwrap_or(i64::MAX);
-                match self.decoder.send_data(
-                    slice,
-                    Some(offset_i64),
-                    Some(sample.pts),
-                    Some(duration_i64),
-                ) {
-                    Ok(()) => {}
-                    Err(Dav1dError::Again) => self.has_pending_data = true,
-                    Err(err) => return Err(map_dav1d_error(err, self.limits)),
-                }
-                continue;
+            if let Err(err) = self.feed_next_sample() {
+                self.fail_input(err)?;
             }
+        }
+    }
 
-            self.eof_drained = true;
+    /// Reports an input error at once if no earlier frame can be in flight.
+    fn fail_input(&mut self, err: DecodeError) -> Result<(), DecodeError> {
+        if self.max_frame_delay == 1 {
+            return Err(err);
+        }
+        self.polled_since_input = false;
+        self.input_error = Some(err);
+        Ok(())
+    }
+
+    fn feed_next_sample(&mut self) -> Result<(), DecodeError> {
+        let idx = self.next_feed_idx;
+        self.next_feed_idx += 1;
+        let sample = self.samples[idx];
+        if sample.size == 0 {
+            return Ok(());
+        }
+        let end = sample
+            .offset
+            .checked_add(sample.size)
+            .ok_or(DecodeError::SizeOverflow)?;
+        if end > self.bytes.len() {
+            return Err(avis_err("AVIS sample slice extends past end of buffer"));
+        }
+        let slice = SharedRange {
+            bytes: Arc::clone(&self.bytes),
+            start: sample.offset,
+            end,
+        };
+        let offset_i64 = i64::try_from(idx).map_err(|_| DecodeError::SizeOverflow)?;
+        let duration_i64 = i64::try_from(sample.duration).unwrap_or(i64::MAX);
+        self.polled_since_input = false;
+        match self.decoder.send_data(
+            slice,
+            Some(offset_i64),
+            Some(sample.pts),
+            Some(duration_i64),
+        ) {
+            Ok(()) => Ok(()),
+            Err(Dav1dError::Again) => {
+                self.has_pending_data = true;
+                Ok(())
+            }
+            Err(err) => Err(map_dav1d_error(err, self.limits)),
         }
     }
 }
@@ -455,7 +506,7 @@ impl AvisAnimation {
             .as_ref()
             .map_or(0, |track| track.samples.len());
         let has_alpha = sequence.alpha_track.is_some();
-        precheck_sequence_memory(
+        let required = precheck_sequence_memory(
             &color_track,
             crop.width,
             crop.height,
@@ -475,12 +526,14 @@ impl AvisAnimation {
 
         let shared_bytes = Arc::new(bytes);
         let threads = u32::try_from(rayon::current_num_threads().clamp(1, 4)).unwrap_or(1);
+        let max_frame_delay = frame_delay(threads, required, limits);
         let color_decoder = TrackDecoder::new(
             Arc::clone(&shared_bytes),
             color_track.samples,
             0,
             limits,
             threads,
+            max_frame_delay,
         )?;
         let (alpha_stream, alpha_mode) = if let Some(alpha_track) = sequence.alpha_track {
             let alpha_extents = if alpha_track.clap.is_some() {
@@ -494,6 +547,7 @@ impl AvisAnimation {
                 color_decoder.retained_bytes(),
                 limits,
                 threads,
+                max_frame_delay,
             )?;
             let mode = if sequence.alpha_premultiplied {
                 AlphaMode::Associated
@@ -826,6 +880,7 @@ pub(in crate::decode::decoders) fn decode_avis_first_frame_planes(
         owned_len,
         limits,
         threads,
+        1,
     )?;
     let color_emitted = color_decoder
         .next_picture(owned_len)?
@@ -855,6 +910,7 @@ pub(in crate::decode::decoders) fn decode_avis_first_frame_planes(
             reserved,
             limits,
             threads,
+            1,
         )?;
         let mut alpha_state = AlphaStreamState {
             decoder: alpha_decoder,
@@ -881,6 +937,19 @@ pub(in crate::decode::decoders) fn decode_avis_first_frame_planes(
     Ok((color_planes, alpha_planes))
 }
 
+/// Lets dav1d decode the next frame while Candela converts the current one.
+///
+/// The second frame context took less memory than `required_bytes` in 8-bit,
+/// 10-bit and alpha sequences, so it is used only if the limit holds twice that.
+/// More threads or a longer delay were not faster.
+fn frame_delay(threads: u32, required_bytes: usize, limits: DecodeLimits) -> u32 {
+    if threads > 1 && required_bytes <= limits.memory_ceiling_bytes / 2 {
+        2
+    } else {
+        1
+    }
+}
+
 #[expect(clippy::too_many_arguments)]
 fn precheck_sequence_memory(
     color_track: &crate::decode::decoders::isobmff::AvisTrack,
@@ -891,7 +960,7 @@ fn precheck_sequence_memory(
     has_alpha: bool,
     alpha_samples: usize,
     limits: DecodeLimits,
-) -> Result<(), DecodeError> {
+) -> Result<usize, DecodeError> {
     let high_bit_depth = color_track.av1_config.is_some_and(|cfg| cfg.bit_depth > 8);
     let bps = if high_bit_depth { 2_usize } else { 1_usize };
     let channels = if has_alpha { 4_usize } else { 3_usize };
@@ -917,7 +986,8 @@ fn precheck_sequence_memory(
         .and_then(|b| b.checked_add(canonical_bytes.checked_mul(2)?))
         .and_then(|b| b.checked_add(suffix_bytes))
         .ok_or(DecodeError::SizeOverflow)?;
-    check_memory_budget(required, limits.memory_ceiling_bytes)
+    check_memory_budget(required, limits.memory_ceiling_bytes)?;
+    Ok(required)
 }
 
 fn map_dav1d_error(error: Dav1dError, limits: DecodeLimits) -> DecodeError {
@@ -934,4 +1004,19 @@ fn avis_err(message: impl Into<String>) -> DecodeError {
         io::ErrorKind::InvalidData,
         message.into(),
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DecodeLimits, frame_delay};
+
+    #[test]
+    fn frame_threading_needs_threads_and_twice_the_memory() {
+        let limits = DecodeLimits {
+            memory_ceiling_bytes: 1_000,
+        };
+        assert_eq!(frame_delay(4, 500, limits), 2);
+        assert_eq!(frame_delay(4, 501, limits), 1);
+        assert_eq!(frame_delay(1, 500, limits), 1);
+    }
 }
