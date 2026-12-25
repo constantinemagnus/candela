@@ -908,8 +908,9 @@ fn jxl_conversion_scratch_bytes(
         .div_ceil(CHUNK_PIXELS)
         .min(rayon::current_num_threads())
         .max(1);
+    // Converter input, RGB output and alpha.
     let floats_per_pixel = input_channels
-        .checked_add(3)
+        .checked_add(4)
         .ok_or(DecodeError::SizeOverflow)?;
     workers
         .checked_mul(chunk_pixels)
@@ -939,7 +940,7 @@ pub(super) fn jxl_frame_budget(
         let target_bytes = checked_pixel_count(target_w, target_h)?
             .checked_mul(CANONICAL_BYTES_PER_PIXEL)
             .ok_or(DecodeError::SizeOverflow)?;
-        // `self.pixel_buf`, `scaled`, and the serialized output all coexist.
+        // Only one scaled copy exists. The second one is a margin.
         frame_bytes
             .checked_add(
                 target_bytes

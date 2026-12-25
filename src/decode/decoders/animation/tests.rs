@@ -3460,9 +3460,9 @@ fn webp_canvas_u32_overflow_is_rejected() {
 
 #[test]
 fn jxl_frame_budget_includes_scratch_and_downscale_buffers() {
-    // One 65_536-pixel chunk (512 KiB frame) needs 65_536 * 6 * 4 = 1536 KiB f32 scratch -> 2048 KiB total.
+    // One 65_536-pixel chunk (512 KiB frame) needs 65_536 * 7 * 4 = 1792 KiB f32 scratch -> 2304 KiB total.
     let single_chunk = super::jxl::jxl_frame_budget(65_536, 256, 256, 256, 256, 3).unwrap();
-    assert!(single_chunk >= 2 * 1024 * 1024, "got {single_chunk}");
+    assert!(single_chunk >= 2304 * 1024, "got {single_chunk}");
 
     // Downscaling holds source pixel_buf + scaled + serialized simultaneously.
     let scaled = super::jxl::jxl_frame_budget(1_000_000, 1_000, 1_000, 900, 900, 1).unwrap();
