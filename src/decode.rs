@@ -336,6 +336,7 @@ impl DecodedTileStore {
     /// Panics only if a `u32` tile dimension cannot fit `usize`, which cannot
     /// occur on targets with at least 32-bit pointers.
     pub fn read_tile_rgba16f(&self, tile_x: u32, tile_y: u32) -> Result<Vec<u8>, io::Error> {
+        const TILE_EXTENT: usize = (TILE_SIZE + TILE_GUTTER * 2) as usize;
         if tile_x >= self.tile_columns() || tile_y >= self.tile_rows() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -345,41 +346,93 @@ impl DecodedTileStore {
 
         let extent = TILE_SIZE + TILE_GUTTER * 2;
         let extent_usize = usize_from_u32(extent);
+        debug_assert_eq!(extent_usize, TILE_EXTENT);
         let row_bytes = extent_usize
             .checked_mul(CANONICAL_BYTES_PER_PIXEL)
             .ok_or_else(|| io::Error::other("tile row size overflowed"))?;
-        let mut output = vec![
-            0_u8;
-            row_bytes
-                .checked_mul(extent_usize)
-                .ok_or_else(|| io::Error::other("tile size overflowed"))?
-        ];
+        let total_bytes = row_bytes
+            .checked_mul(extent_usize)
+            .ok_or_else(|| io::Error::other("tile size overflowed"))?;
+        let mut output = Vec::new();
+        output
+            .try_reserve_exact(total_bytes)
+            .map_err(io::Error::other)?;
+
         let origin_x = tile_x * TILE_SIZE;
         let origin_y = tile_y * TILE_SIZE;
         let row_samples = usize_from_u32(self.width) * self.channels;
+        let left_gutter = usize_from_u32(TILE_GUTTER.saturating_sub(origin_x).min(extent));
+        let src_start_px = usize_from_u32(origin_x.saturating_sub(TILE_GUTTER));
+        let remaining = extent_usize - left_gutter;
+        let interior_len = (usize_from_u32(self.width) - src_start_px).min(remaining);
+        let right_gutter = remaining - interior_len;
+        let one_le = half::f16::ONE.to_bits().to_le();
+        let mut row_buf: [CanonicalPixel; TILE_EXTENT] = [[0; 4]; TILE_EXTENT];
+        let mut previous_source_y: Option<u32> = None;
 
         for output_y in 0..extent {
             let source_y = origin_y
                 .saturating_add(output_y)
                 .saturating_sub(TILE_GUTTER)
                 .min(self.height - 1);
-            let source_row = &self.samples[usize_from_u32(source_y) * row_samples..][..row_samples];
-            let destination_row = &mut output[usize_from_u32(output_y) * row_bytes..][..row_bytes];
-            let destination_pixels = destination_row
-                .as_chunks_mut::<CANONICAL_BYTES_PER_PIXEL>()
-                .0;
-            for (output_x, destination) in (0..extent).zip(destination_pixels) {
-                let source_x = origin_x
-                    .saturating_add(output_x)
-                    .saturating_sub(TILE_GUTTER)
-                    .min(self.width - 1);
-                let pixel =
-                    &source_row[usize_from_u32(source_x) * self.channels..][..self.channels];
-                let alpha = pixel.get(3).copied().unwrap_or(half::f16::ONE.to_bits());
-                *destination =
-                    bytemuck::cast([pixel[0], pixel[1], pixel[2], alpha].map(u16::to_le));
+            if previous_source_y == Some(source_y) {
+                let previous_row_start = output.len() - row_bytes;
+                output.extend_from_within(previous_row_start..);
+                continue;
             }
+            let source_row = &self.samples[usize_from_u32(source_y) * row_samples..][..row_samples];
+            if self.channels == 4 {
+                if left_gutter > 0 {
+                    let first = [source_row[0], source_row[1], source_row[2], source_row[3]]
+                        .map(u16::to_le);
+                    row_buf[..left_gutter].fill(first);
+                    output.extend_from_slice(bytemuck::cast_slice(&row_buf[..left_gutter]));
+                }
+                let interior = &source_row[src_start_px * 4..(src_start_px + interior_len) * 4];
+                if cfg!(target_endian = "little") {
+                    output.extend_from_slice(bytemuck::cast_slice(interior));
+                } else {
+                    for (dst, &[r, g, b, a]) in row_buf[..interior_len]
+                        .iter_mut()
+                        .zip(interior.as_chunks::<4>().0)
+                    {
+                        *dst = [r.to_le(), g.to_le(), b.to_le(), a.to_le()];
+                    }
+                    output.extend_from_slice(bytemuck::cast_slice(&row_buf[..interior_len]));
+                }
+                if right_gutter > 0 {
+                    let last = &source_row[row_samples - 4..];
+                    let pixel = [last[0], last[1], last[2], last[3]].map(u16::to_le);
+                    row_buf[..right_gutter].fill(pixel);
+                    output.extend_from_slice(bytemuck::cast_slice(&row_buf[..right_gutter]));
+                }
+            } else {
+                if left_gutter > 0 {
+                    let first = [
+                        source_row[0].to_le(),
+                        source_row[1].to_le(),
+                        source_row[2].to_le(),
+                        one_le,
+                    ];
+                    row_buf[..left_gutter].fill(first);
+                }
+                let interior = &source_row[src_start_px * 3..(src_start_px + interior_len) * 3];
+                for (dst, &[r, g, b]) in row_buf[left_gutter..left_gutter + interior_len]
+                    .iter_mut()
+                    .zip(interior.as_chunks::<3>().0)
+                {
+                    *dst = [r.to_le(), g.to_le(), b.to_le(), one_le];
+                }
+                if right_gutter > 0 {
+                    let last = &source_row[row_samples - 3..];
+                    let pixel = [last[0].to_le(), last[1].to_le(), last[2].to_le(), one_le];
+                    row_buf[left_gutter + interior_len..].fill(pixel);
+                }
+                output.extend_from_slice(bytemuck::cast_slice(&row_buf));
+            }
+            previous_source_y = Some(source_y);
         }
+        debug_assert_eq!(output.len(), total_bytes);
         Ok(output)
     }
 
@@ -707,6 +760,78 @@ mod tests {
             row
         };
         assert_eq!(read_row(&opaque), read_row(&rgba));
+    }
+
+    fn scalar_read_tile_rgba16f(
+        samples: &[u16],
+        channels: usize,
+        width: u32,
+        height: u32,
+        tile_x: u32,
+        tile_y: u32,
+    ) -> Vec<u8> {
+        let extent = TILE_SIZE + TILE_GUTTER * 2;
+        let extent_usize = usize_from_u32(extent);
+        let row_bytes = extent_usize * CANONICAL_BYTES_PER_PIXEL;
+        let mut output = vec![0_u8; row_bytes * extent_usize];
+        let origin_x = tile_x * TILE_SIZE;
+        let origin_y = tile_y * TILE_SIZE;
+        let row_samples = usize_from_u32(width) * channels;
+        for output_y in 0..extent {
+            let source_y = origin_y
+                .saturating_add(output_y)
+                .saturating_sub(TILE_GUTTER)
+                .min(height - 1);
+            let source_row = &samples[usize_from_u32(source_y) * row_samples..][..row_samples];
+            let destination_row = &mut output[usize_from_u32(output_y) * row_bytes..][..row_bytes];
+            for (output_x, destination) in (0..extent).zip(
+                destination_row
+                    .as_chunks_mut::<CANONICAL_BYTES_PER_PIXEL>()
+                    .0,
+            ) {
+                let source_x = origin_x
+                    .saturating_add(output_x)
+                    .saturating_sub(TILE_GUTTER)
+                    .min(width - 1);
+                let pixel = &source_row[usize_from_u32(source_x) * channels..][..channels];
+                let alpha = pixel.get(3).copied().unwrap_or(half::f16::ONE.to_bits());
+                *destination =
+                    bytemuck::cast([pixel[0], pixel[1], pixel[2], alpha].map(u16::to_le));
+            }
+        }
+        output
+    }
+
+    #[test]
+    fn read_tile_rgba16f_matches_scalar_across_edge_and_interior_shapes() {
+        for (width, height) in [
+            (1, 1),
+            (7, 9),
+            (512, 512),
+            (513, 519),
+            (520, 528),
+            (1030, 1025),
+        ] {
+            for channels in [3_usize, 4] {
+                let sample_count = usize_from_u32(width) * usize_from_u32(height) * channels;
+                let samples: Vec<u16> = (0..sample_count)
+                    .map(|index| u16::try_from((index * 251 + 17) & 0xffff).unwrap())
+                    .collect();
+                let store = tile_store(width, height, channels, samples.clone());
+                for tile_y in 0..store.tile_rows() {
+                    for tile_x in 0..store.tile_columns() {
+                        let actual = store.read_tile_rgba16f(tile_x, tile_y).unwrap();
+                        let expected = scalar_read_tile_rgba16f(
+                            &samples, channels, width, height, tile_x, tile_y,
+                        );
+                        assert_eq!(
+                            actual, expected,
+                            "mismatch for {width}x{height} ch={channels} tile ({tile_x}, {tile_y})"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
