@@ -518,3 +518,37 @@ fn wide_transposed_batches_do_not_tile_single_rows() {
         }
     }
 }
+
+#[test]
+fn srgb_u8_rgba_row_conversion_matches_scalar_bit_for_bit() {
+    // 256 all-transparent pixels + 256 mixed pixels (all 256 alphas) + 17 tail pixels.
+    let mut src = Vec::with_capacity((HALF_BATCH_PIXELS * 2 + 17) * 4);
+    for _ in 0..HALF_BATCH_PIXELS {
+        src.extend_from_slice(&[123, 45, 200, 0]);
+    }
+    for a in 0..=u8::MAX {
+        src.extend_from_slice(&[a.wrapping_mul(3), a.wrapping_mul(7), a.wrapping_mul(11), a]);
+    }
+    for i in 0..17_u8 {
+        let a = if i % 3 == 0 { 0 } else { 255 - i * 10 };
+        src.extend_from_slice(&[i * 13, 255 - i * 9, i * 5, a]);
+    }
+
+    let matrix = Primaries::BT709
+        .to_bt2020_matrix()
+        .unwrap()
+        .expect("BT.709 matrix");
+    let mut expected = Vec::with_capacity(src.len() * 2);
+    for &[r, g, b, a] in src.as_chunks::<4>().0 {
+        let linear = [r, g, b].map(|code| srgb_eotf_f32(f32::from(code) / 255.0));
+        let rgb = mat3_mul_vec3_f32(&matrix, linear);
+        let packed = pack_premultiplied(&rgb, f32::from(a) / 255.0).unwrap();
+        for bits in packed {
+            expected.extend_from_slice(&bits.to_le_bytes());
+        }
+    }
+
+    let mut actual = vec![0xAA_u8; expected.len()];
+    convert_straight_srgb_u8_rgba_row_to_canonical_rgba16f(&src, &mut actual).unwrap();
+    assert_eq!(actual, expected);
+}

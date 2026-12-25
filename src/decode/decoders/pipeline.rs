@@ -939,7 +939,7 @@ fn validate_retained_bytes(
 }
 
 /// Larger buffers are cleared by several threads.
-const SERIAL_CLEAR_BYTES: usize = mib_to_usize_bytes(1);
+pub(super) const SERIAL_CLEAR_BYTES: usize = mib_to_usize_bytes(1);
 
 pub(super) fn allocate_vec<T: Clone + Default + Send>(
     count: usize,
@@ -2546,12 +2546,39 @@ pub(super) fn convert_straight_srgb_u8_rgba_row_to_canonical_rgba16f(
     }
     let matrix = &*MATRIX;
     let table = &*LINEAR;
-    for (&[r, g, b, a], pixel) in src.iter().zip(dst) {
-        let linear = [r, g, b].map(|code| table[usize::from(code)]);
-        let rgb = mat3_mul_vec3_f32(matrix, linear);
-        let packed = pack_premultiplied(&rgb, f32::from(a) / 255.0)?;
-        for (dst, bits) in pixel.as_chunks_mut::<2>().0.iter_mut().zip(packed) {
-            dst.copy_from_slice(&bits.to_le_bytes());
+    let mut linear_pixels = [[0.0_f32; 4]; HALF_BATCH_PIXELS];
+    let mut packed_bits = [0_u16; HALF_BATCH_PIXELS * 4];
+    for (src_chunk, dst_chunk) in src
+        .chunks(HALF_BATCH_PIXELS)
+        .zip(dst.chunks_mut(HALF_BATCH_PIXELS))
+    {
+        if src_chunk.iter().all(|pixel| pixel[3] == 0) {
+            dst_chunk.fill([0_u8; CANONICAL_BYTES_PER_PIXEL]);
+            continue;
+        }
+        let count = src_chunk.len();
+        let floats = &mut linear_pixels[..count];
+        for (&[r, g, b, a], pixel) in src_chunk.iter().zip(floats.iter_mut()) {
+            if a == 0 {
+                *pixel = [0.0; 4];
+                continue;
+            }
+            let linear = [r, g, b].map(|code| table[usize::from(code)]);
+            let rgb = mat3_mul_vec3_f32(matrix, linear);
+            let alpha = f32::from(a) / 255.0;
+            let [pr, pg, pb] = premultiply(&rgb, alpha);
+            *pixel = [pr, pg, pb, alpha];
+        }
+        let packed = &mut packed_bits[..count * 4];
+        pack_batch(floats.as_flattened(), packed)?;
+        if cfg!(target_endian = "little") {
+            dst_chunk
+                .as_flattened_mut()
+                .copy_from_slice(bytemuck::cast_slice(packed));
+        } else {
+            for (dst_pixel, bits) in dst_chunk.iter_mut().zip(packed.as_chunks::<4>().0) {
+                *dst_pixel = bytemuck::cast(bits.map(u16::to_le));
+            }
         }
     }
     Ok(())

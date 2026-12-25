@@ -12,12 +12,13 @@ use std::io::{self, Cursor, Read};
 use std::sync::{Arc, OnceLock};
 
 use flate2::read::MultiGzDecoder;
+use rayon::prelude::*;
 use resvg::{tiny_skia, usvg};
 
 use super::fit_dimensions;
 use super::pipeline::{
     AlphaMode, ColorSpec, DecodeTarget, Orientation, PREVIEW_OVERSAMPLING, PixelData, RawImage,
-    coarse_dimensions, convert_straight_srgb_u8_rgba_row_to_canonical_rgba16f,
+    SERIAL_CLEAR_BYTES, coarse_dimensions, convert_straight_srgb_u8_rgba_row_to_canonical_rgba16f,
     validate_image_memory,
 };
 use crate::color::SourceIntensityTarget;
@@ -55,6 +56,9 @@ pub struct SvgSource {
     retained_tree_bytes: usize,
     logical_dimensions: (u32, u32),
     limits: DecodeLimits,
+    /// True if walking the tree can visit any isolated group, pattern, nested
+    /// SVG, or exceed `MAX_TREE_WALK_DEPTH`. Immutable once parsed.
+    has_effects: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -156,22 +160,31 @@ impl SvgSource {
         let remaining = effect_limits(self.limits, self.retained_tree_bytes, byte_len)
             .map_err(SvgViewportRenderError::EffectBudgetExceeded)?;
         if render_w != 0 && render_h != 0 {
-            validate_svg_effects(
-                &self.tree,
-                transform,
-                render_w,
-                render_h,
-                remaining,
-                RenderTarget::Viewport,
-            )?;
+            if self.has_effects {
+                validate_svg_effects(
+                    &self.tree,
+                    transform,
+                    render_w,
+                    render_h,
+                    remaining,
+                    RenderTarget::Viewport,
+                )?;
+            } else {
+                // INVARIANT: `has_effects == false` proves `walk_group_children`
+                // cannot reach any isolated group, pattern, nested SVG, or depth
+                // error, so only the base pixmap check in `validate_svg_effects`
+                // can reject this view (checked by `svg_has_effects_matches_walk`).
+                let base_bytes = pixmap_bytes_u64(render_w, render_h).map_err(EffectError::from)?;
+                EffectBudget::new(remaining.memory_ceiling_bytes, base_bytes)
+                    .map_err(EffectError::from)?;
+            }
         }
 
-        output.clear();
-        output
-            .try_reserve_exact(byte_len)
-            .map_err(io::Error::other)?;
-        output.resize(byte_len, 0);
+        let had_existing = prepare_viewport_output(output, byte_len)?;
         if render_w == 0 || render_h == 0 {
+            if had_existing {
+                zero_bytes(output);
+            }
             return Ok(0);
         }
 
@@ -185,22 +198,14 @@ impl SvgSource {
             return Err(SvgViewportRenderError::Canceled);
         }
         let mut samples = pixmap.take();
-        let stride = usize_from_u32(viewport_w) * CANONICAL_BYTES_PER_PIXEL;
-        let x0 = usize_from_u32(left) * CANONICAL_BYTES_PER_PIXEL;
-        let x1 = usize_from_u32(right) * CANONICAL_BYTES_PER_PIXEL;
-        let rows = samples.chunks_exact_mut(usize_from_u32(render_w) * 4);
-        for (y, row) in rows.enumerate() {
-            if y % 16 == 0 && is_canceled() {
-                return Err(SvgViewportRenderError::Canceled);
-            }
-            unpremultiply_srgb_rgba(row);
-            let offset = (usize_from_u32(top) + y) * stride;
-            convert_straight_srgb_u8_rgba_row_to_canonical_rgba16f(
-                row,
-                &mut output[offset + x0..offset + x1],
-            )
-            .map_err(io::Error::other)?;
-        }
+        convert_viewport_rows(
+            &mut samples,
+            output,
+            (viewport_w, viewport_h),
+            (left, top, right, bottom),
+            had_existing,
+            is_canceled,
+        )?;
         Ok(samples.len())
     }
 }
@@ -429,11 +434,13 @@ pub(super) fn decode(
     let mut samples = pixmap.take();
     unpremultiply_srgb_rgba(&mut samples);
 
+    let has_effects = group_children_have_effects(tree.root(), 0);
     let svg_source = SvgSource {
         tree: Arc::new(tree),
         retained_tree_bytes,
         logical_dimensions,
         limits,
+        has_effects,
     };
     Ok(RawImage {
         svg: Some(Arc::new(svg_source)),
@@ -875,6 +882,140 @@ struct WalkContext {
     max_bbox: tiny_skia::IntRect,
     needed_bbox: tiny_skia::IntRect,
     target: RenderTarget,
+}
+
+/// Resizes `output` to `byte_len` using checked reservation and parallel
+/// zero-fill for newly allocated >1 MiB spans. Returns whether `output`
+/// already held existing bytes that letterbox margins must clear.
+fn prepare_viewport_output(output: &mut Vec<u8>, byte_len: usize) -> Result<bool, io::Error> {
+    let had_existing = !output.is_empty();
+    if output.len() < byte_len {
+        let extra = byte_len - output.len();
+        output.try_reserve_exact(extra).map_err(io::Error::other)?;
+        if extra > SERIAL_CLEAR_BYTES {
+            output.par_extend(rayon::iter::repeat_n(0_u8, extra));
+        } else {
+            output.resize(byte_len, 0);
+        }
+    } else {
+        output.truncate(byte_len);
+    }
+    Ok(had_existing)
+}
+
+fn convert_viewport_rows(
+    samples: &mut [u8],
+    output: &mut [u8],
+    (viewport_w, viewport_h): (u32, u32),
+    (left, top, right, bottom): (u32, u32, u32, u32),
+    had_existing: bool,
+    mut is_canceled: impl FnMut() -> bool,
+) -> Result<(), SvgViewportRenderError> {
+    let render_w = right - left;
+    let render_h = bottom - top;
+    let stride = usize_from_u32(viewport_w) * CANONICAL_BYTES_PER_PIXEL;
+    let x0 = usize_from_u32(left) * CANONICAL_BYTES_PER_PIXEL;
+    let x1 = usize_from_u32(right) * CANONICAL_BYTES_PER_PIXEL;
+    let top_usize = usize_from_u32(top);
+    let bottom_usize = usize_from_u32(bottom);
+    let render_h_usize = usize_from_u32(render_h);
+    if had_existing {
+        if top > 0 {
+            zero_bytes(&mut output[..top_usize * stride]);
+        }
+        if bottom < viewport_h {
+            zero_bytes(&mut output[bottom_usize * stride..]);
+        }
+    }
+    let src_row_bytes = usize_from_u32(render_w) * 4;
+    let dst_rendered = &mut output[top_usize * stride..bottom_usize * stride];
+    let band_rows = if render_h_usize <= 256 { 16 } else { 64 };
+    let src_band_bytes = band_rows * src_row_bytes;
+    let dst_band_bytes = band_rows * stride;
+    let use_parallel = usize_from_u32(render_w).saturating_mul(band_rows) >= 32_768;
+    let convert_row = |(src_row, dst_row): (&mut [u8], &mut [u8])| -> Result<(), io::Error> {
+        if had_existing {
+            if x0 > 0 {
+                dst_row[..x0].fill(0);
+            }
+            if x1 < stride {
+                dst_row[x1..].fill(0);
+            }
+        }
+        unpremultiply_srgb_rgba(src_row);
+        convert_straight_srgb_u8_rgba_row_to_canonical_rgba16f(src_row, &mut dst_row[x0..x1])
+            .map_err(io::Error::other)
+    };
+    for (src_band, dst_band) in samples
+        .chunks_mut(src_band_bytes)
+        .zip(dst_rendered.chunks_mut(dst_band_bytes))
+    {
+        if is_canceled() {
+            return Err(SvgViewportRenderError::Canceled);
+        }
+        if use_parallel {
+            src_band
+                .par_chunks_exact_mut(src_row_bytes)
+                .zip(dst_band.par_chunks_exact_mut(stride))
+                .try_for_each(convert_row)?;
+        } else {
+            src_band
+                .chunks_exact_mut(src_row_bytes)
+                .zip(dst_band.chunks_exact_mut(stride))
+                .try_for_each(convert_row)?;
+        }
+    }
+    Ok(())
+}
+
+fn zero_bytes(slice: &mut [u8]) {
+    if slice.len() > SERIAL_CLEAR_BYTES {
+        slice
+            .par_chunks_mut(SERIAL_CLEAR_BYTES)
+            .for_each(|chunk| chunk.fill(0));
+    } else {
+        slice.fill(0);
+    }
+}
+
+/// Returns true if `walk_group_children` can visit any isolated group, pattern,
+/// nested SVG, or exceed `MAX_TREE_WALK_DEPTH`.
+fn group_children_have_effects(parent: &usvg::Group, depth: usize) -> bool {
+    if depth > MAX_TREE_WALK_DEPTH {
+        return true;
+    }
+    for node in parent.children() {
+        match node {
+            usvg::Node::Group(group) => {
+                if group.should_isolate() || group_children_have_effects(group, depth + 1) {
+                    return true;
+                }
+            }
+            usvg::Node::Path(path) => {
+                if path
+                    .fill()
+                    .is_some_and(|fill| matches!(fill.paint(), usvg::Paint::Pattern(_)))
+                    || path
+                        .stroke()
+                        .is_some_and(|stroke| matches!(stroke.paint(), usvg::Paint::Pattern(_)))
+                {
+                    return true;
+                }
+            }
+            usvg::Node::Text(text) => {
+                let flattened = text.flattened();
+                if flattened.should_isolate() || group_children_have_effects(flattened, depth + 1) {
+                    return true;
+                }
+            }
+            usvg::Node::Image(image) => {
+                if matches!(image.kind(), usvg::ImageKind::SVG(_)) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Walks the parsed `usvg::Tree` before `resvg::render` to ensure transformed
@@ -2060,4 +2201,150 @@ fn pixmap_bytes_u64(width: u32, height: u32) -> Result<u64, DecodeError> {
 // One byte per pixel. Two u32 factors cannot overflow u64.
 fn alpha_mask_bytes(size: tiny_skia::IntSize) -> u64 {
     u64::from(size.width()) * u64::from(size.height())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::decode::decode_memory;
+
+    #[test]
+    fn svg_has_effects_matches_walk() {
+        let cases: &[(&str, &str, bool)] = &[
+            (
+                "plain rect",
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32">
+                    <rect width="32" height="32" fill="red"/>
+                </svg>"#,
+                false,
+            ),
+            (
+                "nested non-isolated groups with fill-opacity",
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32">
+                    <g transform="translate(2,2)"><g><circle cx="10" cy="10" r="8" fill="blue" fill-opacity="0.5"/></g></g>
+                </svg>"#,
+                false,
+            ),
+            (
+                "shape opacity creates an isolated group in usvg",
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32">
+                    <circle cx="10" cy="10" r="8" fill="blue" opacity="0.5"/>
+                </svg>"#,
+                true,
+            ),
+            (
+                "isolated opacity group",
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32">
+                    <g opacity="0.5"><rect width="16" height="16" fill="red"/><rect x="8" width="16" height="16" fill="blue"/></g>
+                </svg>"#,
+                true,
+            ),
+            (
+                "pattern fill",
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32">
+                    <defs><pattern id="p" width="4" height="4" patternUnits="userSpaceOnUse"><rect width="2" height="2" fill="white"/></pattern></defs>
+                    <rect width="32" height="32" fill="url(#p)"/>
+                </svg>"#,
+                true,
+            ),
+            (
+                "pattern stroke",
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32">
+                    <defs><pattern id="p" width="4" height="4" patternUnits="userSpaceOnUse"><rect width="2" height="2" fill="white"/></pattern></defs>
+                    <rect width="32" height="32" fill="none" stroke="url(#p)" stroke-width="2"/>
+                </svg>"#,
+                true,
+            ),
+            (
+                "filter",
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32">
+                    <defs><filter id="f"><feGaussianBlur stdDeviation="1"/></filter></defs>
+                    <rect width="32" height="32" fill="white" filter="url(#f)"/>
+                </svg>"#,
+                true,
+            ),
+            (
+                "mask",
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32">
+                    <defs><mask id="m"><rect width="16" height="16" fill="white"/></mask></defs>
+                    <rect width="32" height="32" fill="white" mask="url(#m)"/>
+                </svg>"#,
+                true,
+            ),
+            (
+                "clip path",
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32">
+                    <defs><clipPath id="c"><rect width="16" height="16"/></clipPath></defs>
+                    <rect width="32" height="32" fill="white" clip-path="url(#c)"/>
+                </svg>"#,
+                true,
+            ),
+        ];
+        for &(name, xml, expected) in cases {
+            let image = decode_memory(xml.as_bytes(), DecodeLimits::from_memory_ceiling_mib(8))
+                .expect(name);
+            let source = image.svg.as_ref().expect("svg source");
+            assert_eq!(source.has_effects, expected, "{name}");
+            if !expected {
+                // Full walk must agree with the base-budget fast path across
+                // transforms and tight limits.
+                for (w, h, scale) in [(32, 32, 1.0_f32), (64, 64, 0.25), (128, 128, 8.0)] {
+                    let ts = tiny_skia::Transform::from_scale(scale, scale);
+                    let base = pixmap_bytes_u64(w, h).unwrap();
+                    let exact = DecodeLimits {
+                        memory_ceiling_bytes: usize::try_from(base).unwrap(),
+                    };
+                    let short = DecodeLimits {
+                        memory_ceiling_bytes: usize::try_from(base - 1).unwrap(),
+                    };
+                    assert!(
+                        validate_svg_effects(&source.tree, ts, w, h, exact, RenderTarget::Viewport)
+                            .is_ok(),
+                        "{name} {w}x{h} exact"
+                    );
+                    assert!(
+                        validate_svg_effects(&source.tree, ts, w, h, short, RenderTarget::Viewport)
+                            .is_err(),
+                        "{name} {w}x{h} short"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn svg_viewport_reused_output_matches_fresh_across_layouts() {
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="128" height="96">
+            <rect x="8" y="8" width="112" height="80" fill="#33aa55" opacity="0.6"/>
+            <circle cx="64" cy="48" r="30" fill="#ff2288"/>
+        </svg>"##;
+        let image = decode_memory(svg, DecodeLimits::from_memory_ceiling_mib(64)).expect("svg");
+        let source = image.svg.as_ref().expect("svg source");
+
+        // Exercise both small (serial) and >1 MiB (parallel clear + parallel row band)
+        // viewports, including letterboxed, full-bleed, cropped, growing, shrinking,
+        // and offscreen renders into a dirty reused buffer.
+        let views = [
+            ((512, 512), (64.0, 48.0), 2.5),   // 2 MiB, letterboxed all 4 sides
+            ((512, 512), (64.0, 48.0), 8.0),   // 2 MiB, full-bleed (no margins)
+            ((300, 200), (40.0, 30.0), 1.0),   // shrinking buffer, letterboxed
+            ((600, 400), (64.0, 48.0), 2.0),   // growing >1 MiB from non-empty
+            ((512, 512), (900.0, 900.0), 1.0), // offscreen into dirty >1 MiB buffer
+            ((64, 64), (32.0, 32.0), 1.0),     // small buffer after large
+        ];
+        let mut reused = vec![0xFF_u8; 256 * 256 * CANONICAL_BYTES_PER_PIXEL];
+        for (viewport, center, scale) in views {
+            let mut fresh = Vec::new();
+            let fresh_bytes = source
+                .render_viewport_rgba16f(viewport, center, scale, &mut fresh, || false)
+                .expect("fresh render");
+            let reused_bytes = source
+                .render_viewport_rgba16f(viewport, center, scale, &mut reused, || false)
+                .expect("reused render");
+            assert_eq!(reused_bytes, fresh_bytes, "{viewport:?}");
+            assert_eq!(reused, fresh, "reused output diverged for {viewport:?}");
+            // Poison buffer before next iteration to verify stale bytes never leak.
+            reused.fill(0xCD);
+        }
+    }
 }
