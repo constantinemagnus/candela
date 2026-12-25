@@ -561,14 +561,22 @@ fn conversion_buffers_fit_the_memory_estimate() {
 /// A gain map that is dropped for lack of memory changes the thumbnail's colors.
 #[test]
 fn previews_give_gain_maps_the_memory_that_the_image_gives() {
-    let budget = |preview: bool, mib: u64| {
+    let budget = |preview: bool, eight_bit: bool, mib: u64| {
         let budget = Arc::new(std::sync::Mutex::new(0));
         let seen = Arc::clone(&budget);
         let channel = IsoChannel::validated(0.0, 1.0, 1.0, 0.0, 0.0).expect("channel");
-        let count = 1_024 * 1_024 * 3;
-        let pixels = PixelData::U16 {
-            samples: vec![30_000; count],
-            channels: 3,
+        let count = 2_048 * 2_048 * 3;
+        // Decoded 16-bit samples are as large as the canonical image, others smaller.
+        let pixels = if eight_bit {
+            PixelData::U8 {
+                samples: vec![120; count],
+                channels: 3,
+            }
+        } else {
+            PixelData::U16 {
+                samples: vec![30_000; count],
+                channels: 3,
+            }
         };
         let pq = ColorSpec::from_cicp(9, 16, 0, true).expect("PQ");
         let raw = RawImage {
@@ -587,7 +595,7 @@ fn previews_give_gain_maps_the_memory_that_the_image_gives() {
                     GainMapPixels::from_u8(1, 1, 1, &[128])
                 }),
             }),
-            ..raw_image((1_024, 1_024), pixels, AlphaMode::Opaque, pq)
+            ..raw_image((2_048, 2_048), pixels, AlphaMode::Opaque, pq)
         };
         let limits = DecodeLimits::from_memory_ceiling_mib(mib);
         if preview {
@@ -599,10 +607,12 @@ fn previews_give_gain_maps_the_memory_that_the_image_gives() {
         }
         *budget.lock().expect("budget")
     };
-    for mib in [96, 128, 256] {
-        let whole = budget(false, mib);
-        assert!(whole > 0);
-        assert!(budget(true, mib) >= whole, "{mib} MiB");
+    for eight_bit in [true, false] {
+        for mib in [192, 256] {
+            let whole = budget(false, eight_bit, mib);
+            assert!(whole > 0);
+            assert_eq!(budget(true, eight_bit, mib), whole, "{mib} MiB");
+        }
     }
 }
 

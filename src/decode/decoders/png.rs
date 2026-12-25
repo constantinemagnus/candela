@@ -46,10 +46,19 @@ pub(super) fn decode(
     // EXPAND turns tRNS into an alpha channel, which the output color type includes.
     let (color_type, bit_depth) = reader.output_color_type();
     let has_alpha = matches!(color_type, ColorType::GrayscaleAlpha | ColorType::Rgba);
-    // `png` keeps up to five encoded rows in a buffer that grows to twice that,
-    // and two more rows. Only extremely wide images have rows that matter.
+    // `png` keeps up to six encoded rows in a buffer that grows to twice that, and
+    // a copy of one. Interlaced images also need a decoded row of the full width.
+    // Only extremely wide images have rows that matter.
     let row_bytes = u64_from_usize(reader.info().raw_row_length());
-    let codec_bytes = row_bytes.saturating_mul(u64::from(header_h.min(5)) * 2 + 2);
+    let interlaced_row_bytes = if reader.info().interlaced {
+        let row = reader.output_line_size(reader.info().width);
+        u64_from_usize(row.ok_or(DecodeError::SizeOverflow)?)
+    } else {
+        0
+    };
+    let codec_bytes = row_bytes
+        .saturating_mul(u64::from(header_h.min(6)) * 2 + 1)
+        .saturating_add(interlaced_row_bytes);
     // `decode_pixel_buffer` copies 16-bit samples to change their byte order.
     let copied_bytes = if bit_depth == BitDepth::Sixteen {
         frame_bytes

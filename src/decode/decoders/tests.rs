@@ -6544,6 +6544,47 @@ fn avif_previews_do_not_trust_a_wrong_av1c() {
     assert!(!fits(picture[..5].to_vec()), "truncated");
 }
 
+/// Tiles and samples can overlap. A file of 20 MB could list its bytes as a
+/// quarter of a million samples, and must not be read as often.
+#[test]
+fn grain_checks_do_not_read_overlapping_units_again() {
+    const TILES: u16 = 8;
+    let limits = DecodeLimits::from_memory_ceiling_mib(THUMBNAIL_CEILING_MIB);
+    let mut avif = TestAvifBuilder::new(1);
+    let extent = avif.add_prop(box_ispe(8_688, 4_800));
+    let config = avif.add_prop(box_av1c(0, 0));
+    // One row of tiles.
+    let mut descriptor = vec![0, 0, 0, TILES.to_be_bytes()[1] - 1];
+    descriptor.extend([8_688_u16, 4_800].map(u16::to_be_bytes).concat());
+    avif.add_item(1, *b"grid", descriptor, vec![extent]);
+    // Padding units outweigh the headers of the file.
+    let mut picture = AV1_ALPHA_4X2_HALF.to_vec();
+    picture.extend([0x7A, 0].repeat(4_096));
+    for tile in 0..TILES {
+        avif.add_item(2 + tile, *b"av01", picture.clone(), vec![config]);
+    }
+    avif.add_iref(*b"dimg", 1, (2..2 + TILES).collect());
+    let mut file = avif.build();
+    let is_too_large = |file: &[u8]| {
+        let result = decode_preview(file, limits);
+        matches!(result, Err(DecodeError::OutputMemoryLimit { .. }))
+    };
+    assert!(!is_too_large(&file));
+
+    // Now every tile is made of all of them. An entry of 16 bytes ends with the
+    // offset and the length, and the first one is the grid's.
+    let table = file.windows(4).position(|kind| kind == b"iloc");
+    let entries = table.expect("iloc") + 12;
+    let first: [u8; 4] = file[entries + 16 + 8..][..4].try_into().expect("offset");
+    let length = picture.len() * usize::from(TILES);
+    let length = u32::try_from(length).expect("length").to_be_bytes();
+    for tile in 1..=usize::from(TILES) {
+        let extent = &mut file[entries + tile * 16 + 8..][..8];
+        extent.copy_from_slice(&[first, length].concat());
+    }
+    assert!(is_too_large(&file));
+}
+
 /// A few kilobytes can hold one row of hundreds of megabytes, and `png` keeps
 /// several of them.
 #[test]
@@ -6563,28 +6604,58 @@ fn png_previews_charge_the_rows_of_the_codec() {
         Err(DecodeError::OutputMemoryLimit { required, .. }) if required >= 4 * 64_000_000
     ));
     assert!(matches!(result(3_000, 3_000), Err(DecodeError::Decoder(_))));
+    // Six rows in a buffer that can grow to twice that, and a copy of one.
+    assert!(matches!(
+        result(16_000_000, 12),
+        Err(DecodeError::OutputMemoryLimit { required, .. })
+            if required >= (12 + 6 * 2 + 1) * 64_000_000
+    ));
+
+    // One bit per pixel in the file, and four bytes in the decoded row.
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut header = [32_000_000_u32, 1].map(u32::to_be_bytes).concat();
+    header.extend([1, 3, 0, 0, 1]);
+    write_png_chunk(&mut png, *b"IHDR", &header);
+    write_png_chunk(&mut png, *b"PLTE", &[1, 2, 3]);
+    write_png_chunk(&mut png, *b"tRNS", &[128]);
+    write_png_chunk(&mut png, *b"eXIf", &build_exif_tiff(6, "")[..]);
+    write_png_chunk(&mut png, *b"IDAT", &[]);
+    let result = decode_preview(&png, DecodeLimits::from_memory_ceiling_mib(160));
+    assert!(
+        matches!(
+            result,
+            Err(DecodeError::OutputMemoryLimit { required, .. }) if required >= 2 * 128_000_000
+        ),
+        "{result:?}"
+    );
 }
 
 #[cfg(feature = "heic")]
 #[test]
 fn heic_codec_threads_do_not_multiply_with_tiles() {
-    let threads = |color: [u8; 4], alpha: Option<[u8; 4]>| {
+    let threads_with = |color: [u8; 4], alpha: Option<[u8; 4]>, alpha_urn: &str| {
         let mut heic = TestAvifBuilder::new(1);
         let extent = heic.add_prop(box_ispe(4, 2));
         heic.add_item(1, color, vec![0], vec![extent]);
         if let Some(alpha) = alpha {
-            let auxiliary = heic.add_prop(box_auxc(super::isobmff::ALPHA_AUX_URN));
+            let auxiliary = heic.add_prop(box_auxc(alpha_urn));
             heic.add_item(2, alpha, vec![0], vec![extent, auxiliary]);
             heic.add_iref(*b"auxl", 2, vec![1]);
         }
         let file = heic.build();
         let container = super::isobmff::AvifContainer::parse(&file, limits()).expect("container");
-        super::heic::codec_threads(Some(&container), 1)
+        super::heic::codec_threads(Some(&container), 1, alpha.is_some())
     };
+    let threads = |color, alpha| threads_with(color, alpha, super::isobmff::ALPHA_AUX_URN);
     let most = threads(*b"hvc1", None);
     assert_eq!(threads(*b"hvc1", Some(*b"hvc1")), most);
-    let default = super::heic::codec_threads(None, 1);
+    let default = super::heic::codec_threads(None, 1, false);
     assert_eq!(threads(*b"hvc1", Some(*b"grid")), default);
+    let hevc_alpha = "urn:mpeg:hevc:2015:auxid:1";
+    assert_eq!(threads_with(*b"hvc1", Some(*b"hvc1"), hevc_alpha), most);
+    assert_eq!(threads_with(*b"hvc1", Some(*b"grid"), hevc_alpha), default);
+    // Alpha that only `libheif` recognizes could be anything.
+    assert_eq!(threads_with(*b"hvc1", Some(*b"hvc1"), "urn:other"), default);
     assert_eq!(threads(*b"grid", None), default);
     assert_ne!(most, default);
 }

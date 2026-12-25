@@ -14,7 +14,7 @@ use super::avif::{container_hdr_target, gain_pixels, resolve_primary_and_tmap, t
 use super::gain_map::{
     GainMapCandidate, GainMapEquation, GainMapMetadata, GainMapPixels, parse_apple_hdr_headroom,
 };
-use super::isobmff::{AvifContainer, strip_isobmff_exif_header};
+use super::isobmff::{ALPHA_AUX_URN, AvifContainer, strip_isobmff_exif_header};
 use super::pipeline::{
     AlphaMode, ColorSpec, DecodeTarget, Orientation, PixelData, RawImage, allocate_vec,
     stored_channels,
@@ -28,6 +28,7 @@ use crate::metadata::{MAX_METADATA_BYTES, parse_exif, parse_xmp};
 use crate::units::{u64_from_usize, usize_from_u32};
 
 const APPLE_HDR_GAIN_MAP_URN: &str = "urn:com:apple:photo:2020:aux:hdrgainmap";
+const HEVC_ALPHA_AUX_URN: &str = "urn:mpeg:hevc:2015:auxid:1";
 const MAX_METADATA_BLOCKS: usize = 1_024;
 const MAX_CODEC_THREADS: usize = 12;
 const CODEC_DEFAULT_THREADS: u32 = 0;
@@ -89,7 +90,7 @@ pub(super) fn decode(
     // Decode in `ColorSpace::Undefined` so `libheif` keeps native YCbCr/RGB/Monochrome
     // planes without silently converting PQ/HLG HDR inputs to sRGB.
     // `libheif` applies `irot`/`imir`/`clap` by default (`ignore_transformations == false`).
-    let codec_threads = codec_threads(container.as_ref(), id);
+    let codec_threads = codec_threads(container.as_ref(), id, has_alpha);
     let image = decode_native(lib_heif, &handle, codec_threads)?;
     let dec_w = image.width();
     let dec_h = image.height();
@@ -201,16 +202,28 @@ pub(super) fn decode(
 /// `libde265` decodes on one thread unless told otherwise. Only an item that is
 /// one coded image gets more, because the tiles of a grid already decode in
 /// parallel and each of them would start its own threads. The same goes for its
-/// alpha, which `libheif` decodes with the same options.
-pub(super) fn codec_threads(container: Option<&AvifContainer<'_>>, item_id: u32) -> u32 {
+/// alpha, which `libheif` decodes with the same options. If the item with the
+/// alpha isn't found, it may be a grid.
+pub(super) fn codec_threads(
+    container: Option<&AvifContainer<'_>>,
+    item_id: u32,
+    has_alpha: bool,
+) -> u32 {
     let is_coded_image = container.is_some_and(|container| {
         let is_coded = |id| {
             container
                 .item_info(id)
                 .is_some_and(|item| item.item_type == *b"hvc1")
         };
-        let alpha = container.find_alpha_item(item_id);
-        is_coded(item_id) && alpha.is_none_or(|(id, _)| is_coded(id))
+        let mut alpha_items = container.items_referencing(*b"auxl", item_id);
+        alpha_items.retain(|&id| {
+            matches!(
+                container.item_aux_urn(id),
+                Some(ALPHA_AUX_URN | HEVC_ALPHA_AUX_URN)
+            )
+        });
+        let alpha_is_coded = !alpha_items.is_empty() && alpha_items.into_iter().all(is_coded);
+        is_coded(item_id) && (!has_alpha || alpha_is_coded)
     });
     if is_coded_image {
         u32::try_from(rayon::current_num_threads().min(MAX_CODEC_THREADS)).unwrap_or(1)

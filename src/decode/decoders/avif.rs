@@ -6,6 +6,7 @@
 //! orientation per MIAF), `auxl`+`prem` alpha, ICC, `clli`/`mdcv`, EXIF/XMP,
 //! and ISO 21496-1 `tmap` HDR gain maps.
 
+use std::collections::BTreeSet;
 use std::io;
 use std::sync::Mutex;
 
@@ -318,16 +319,25 @@ fn decode_avis_first_frame<'a>(
 /// INVARIANT: dav1d follows the sequence headers in `obus` and not the `av1C`
 /// box, so a wrong box must not lower the estimate
 /// (`avif_previews_do_not_trust_a_wrong_av1c`).
+///
+/// INVARIANT: a file can list the same bytes many thousand times, so all calls
+/// for it share `unread_bytes`, which starts at its size. Scanning takes no longer
+/// than reading the file once (`grain_checks_do_not_read_overlapping_units_again`).
 fn grain_exceeds_estimate<'a>(
     config: Option<Av1Config>,
     obus: impl IntoIterator<Item = Option<&'a [u8]>>,
+    unread_bytes: &mut usize,
 ) -> bool {
     if config.is_none_or(|config| config.seq_profile != 0) {
         return true;
     }
     let mut found = false;
     for obus in obus {
-        match obus.and_then(finds_only_profile_0) {
+        let has_header = obus.and_then(|obus| {
+            *unread_bytes = unread_bytes.checked_sub(obus.len())?;
+            finds_only_profile_0(obus)
+        });
+        match has_header {
             Some(has_header) => found |= has_header,
             None => return true,
         }
@@ -336,10 +346,11 @@ fn grain_exceeds_estimate<'a>(
 }
 
 fn track_grain_exceeds_estimate(bytes: &[u8], sequence: &AvisSequence) -> bool {
-    let exceeds_estimate = |track: &AvisTrack| {
+    let mut unread_bytes = bytes.len();
+    let mut exceeds_estimate = |track: &AvisTrack| {
         let samples = track.samples.iter();
         let obus = samples.map(|sample| bytes.get(sample.offset..)?.get(..sample.size));
-        grain_exceeds_estimate(track.av1_config, obus)
+        grain_exceeds_estimate(track.av1_config, obus, &mut unread_bytes)
     };
     exceeds_estimate(&sequence.color_track)
         || sequence.alpha_track.as_ref().is_some_and(exceeds_estimate)
@@ -380,17 +391,24 @@ fn finds_only_profile_0(mut obus: &[u8]) -> Option<bool> {
 
 /// How many pictures of 6 bytes per pixel decoding `item_id` can hold at once.
 /// Each tile of a grid can be as large as the canvas it is copied into.
-fn pictures_held(container: &AvifContainer<'_>, item_id: u32) -> u64 {
-    let grain_exceeds_estimate = |id| {
-        let obus = container.read_item_bytes(id, usize::MAX).ok();
-        grain_exceeds_estimate(container.item_av1_config(id), [obus.as_deref()])
+fn pictures_held(container: &AvifContainer<'_>, item_id: u32, unread_bytes: &mut usize) -> u64 {
+    // Only items in one piece are checked. This runs before any memory check, and
+    // putting the others together could take any amount.
+    let mut grain_exceeds_estimate = |id| {
+        let config = container.item_av1_config(id);
+        grain_exceeds_estimate(config, [container.item_slice(id)], unread_bytes)
     };
     if container
         .item_info(item_id)
         .is_some_and(|item| item.item_type == *b"grid")
     {
-        let tiles = container.references_from(*b"dimg", item_id);
-        2 + u64::from(tiles.iter().any(|&tile| grain_exceeds_estimate(tile)))
+        // Equal tiles can share one item.
+        let tiles: BTreeSet<_> = container
+            .references_from(*b"dimg", item_id)
+            .iter()
+            .copied()
+            .collect();
+        2 + u64::from(tiles.into_iter().any(grain_exceeds_estimate))
     } else {
         1 + u64::from(grain_exceeds_estimate(item_id))
     }
@@ -416,10 +434,13 @@ fn precheck_declared_memory(
             .ok_or(DecodeError::SizeOverflow)?;
         // The planes come first, and the RGB buffer is checked once their size is
         // known.
+        let mut unread_bytes = container.file_len();
+        let mut pictures_held = |id| pictures_held(container, id, &mut unread_bytes);
         let pictures = match target {
             DecodeTarget::Image { .. } => 1,
-            DecodeTarget::Preview { .. } => pictures_held(container, color_item_id)
-                .max(alpha_item_id.map_or(1, |id| pictures_held(container, id))),
+            DecodeTarget::Preview { .. } => {
+                pictures_held(color_item_id).max(alpha_item_id.map_or(1, pictures_held))
+            }
         };
         target.validate_memory(
             out_w,

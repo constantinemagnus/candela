@@ -1167,11 +1167,14 @@ pub(super) fn finalize_preview(
     let whole_image = estimated_memory_cost_bytes(out_w, out_h, raw.alpha.stored_channels())?
         .saturating_add(estimated_conversion_scratch_bytes(out_w, out_h)?)
         .saturating_add(u64_from_usize(tree_bytes));
-    let required = required.min(whole_image);
-    validate_ceiling(required, limits)?;
-    let gain_map_budget =
-        usize::try_from(u64_from_usize(limits.memory_ceiling_bytes).saturating_sub(required))
-            .unwrap_or(usize::MAX);
+    let limit = u64_from_usize(limits.memory_ceiling_bytes);
+    let counted = if whole_image <= limit {
+        whole_image
+    } else {
+        required
+    };
+    validate_ceiling(counted, limits)?;
+    let gain_map_budget = usize::try_from(limit - counted).unwrap_or(usize::MAX);
     let conversion = Conversion::prepare(&mut raw, gain_map_budget, limits, &|| Rendition::Sdr)?;
 
     let (width, height, pixels, stats) = convert_preview(&raw, out_w, out_h, &conversion)?;

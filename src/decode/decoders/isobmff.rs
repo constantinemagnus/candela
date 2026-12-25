@@ -442,6 +442,28 @@ impl<'a> AvifContainer<'a> {
         (exif_id, xmp_id)
     }
 
+    /// The payload of `item_id` in place. `None` if it is not one piece of the
+    /// file, so nothing is ever copied.
+    pub(super) fn item_slice(&self, item_id: u32) -> Option<&'a [u8]> {
+        let location = self.locations.get(&item_id)?;
+        let source = match location.construction_method {
+            0 => self.file,
+            1 => self.idat?,
+            _ => return None,
+        };
+        let [extent] = location.extents.as_slice() else {
+            return None;
+        };
+        let start = usize::try_from(location.base_offset.checked_add(extent.offset)?).ok()?;
+        source
+            .get(start..)?
+            .get(..usize::try_from(extent.length).ok()?)
+    }
+
+    pub(super) const fn file_len(&self) -> usize {
+        self.file.len()
+    }
+
     /// Reads the assembled payload bytes for `item_id`, enforcing `max_bytes`.
     pub(super) fn read_item_bytes(
         &self,

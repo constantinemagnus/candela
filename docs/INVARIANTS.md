@@ -28,7 +28,7 @@ What must stay true across changes, and what checks it. The upstream boundary is
 - All frames an animation keeps in memory share one 64 MiB budget (`RING_MAX_BYTES`). A larger frame stops playback instead of exceeding it.
 - The thumbnail worker pauses while an image is opened or preloaded, but still converts images that are already decoded. `set_requests` replaces its queue with every missing thumbnail in view, so scrolling, resizing and pausing strand none.
 - Thumbnails are limited to 512 MiB per decode, 128 textures, and 3 decoded images waiting for conversion.
-- `decode_file_preview` gives exactly the coarse preview and peak of a full SDR decode, without the canonical image. Only previews of JPEGs and SVGs may have fewer pixels, but at least 4 per thumbnail pixel in each direction if the full decode has them. The memory check of a JPEG still counts the full size, and a pattern that would vanish keeps an SVG at its full size. A decoder that takes a `DecodeTarget` must charge every buffer its codec holds, because no canonical storage in the check covers them.
+- `decode_file_preview` gives exactly the coarse preview and peak of a full SDR decode, without the canonical image. Only previews of JPEGs and SVGs may have fewer pixels, but at least 4 per thumbnail pixel in each direction if the full decode has them. The memory check of a JPEG still counts the full size, and a pattern that would vanish keeps an SVG at its full size. A preview is always allowed where the whole image is. Beyond that, a decoder that takes a `DecodeTarget` must charge every buffer its codec holds, because no canonical storage in the check covers them.
 - Shutdown never waits for a running decode or thumbnail.
 
 ## UI and the fork boundary
