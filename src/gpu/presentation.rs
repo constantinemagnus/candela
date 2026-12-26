@@ -5,7 +5,7 @@ use super::tiles::TileCache;
 
 const PARAM_BUFFER_USAGE: wgpu::BufferUsages =
     wgpu::BufferUsages::UNIFORM.union(wgpu::BufferUsages::COPY_DST);
-const PRESENTATION_PARAM_WORD_COUNT: usize = 20;
+const PRESENTATION_PARAM_WORD_COUNT: usize = 21;
 /// The sidebar, the toolbar and the toast. Matches `MAX_BLUR_PANELS` in
 /// presentation.wgsl.
 pub(super) const MAX_BLUR_PANELS: usize = 3;
@@ -45,6 +45,7 @@ pub(super) struct PresentationParams {
     pub(super) tile_columns: u32,
     pub(super) tile_gutter: u32,
     pub(super) resampled_viewport: bool,
+    pub(super) quarter_turns: u32,
 }
 
 impl PresentationParams {
@@ -70,6 +71,7 @@ impl PresentationParams {
             self.tile_columns,
             self.tile_gutter,
             u32::from(self.resampled_viewport),
+            self.quarter_turns,
         ]
     }
 

@@ -36,7 +36,7 @@ use super::resampling::{
 use super::tiles::maximum_capacity;
 use super::tiles::{TileCache, tile_texture_extent, working_set_capacity};
 use super::upload::upload_staging_buffer_bytes;
-use super::view::ViewTransform;
+use super::view::{KeptView, ViewTransform};
 use super::{
     BACKEND_UNAVAILABLE_MESSAGE, FailureReporter, GpuCallbacks, GpuOptions, WorkerContext,
     lock_unpoisoned,
@@ -672,23 +672,14 @@ impl GpuState {
     fn prepare_image_install(
         &self,
         image: &DecodedImage,
-        preserve_view: bool,
+        kept_view: KeptView,
     ) -> Result<PreparedImageInstall, GpuOperationError> {
-        let width = image.width;
-        let height = image.height;
-        let view_transform = self
-            .image
-            .loaded()
-            .filter(|loaded| preserve_view && loaded.dimensions == (width, height))
-            .map_or_else(
-                || {
-                    ViewTransform::fit(
-                        PhysicalSize::new(width, height),
-                        PhysicalSize::new(self.config.width, self.config.height),
-                    )
-                },
-                |loaded| loaded.view_transform,
-            );
+        let view_transform = ViewTransform::replacing(
+            self.image.loaded().map(|loaded| loaded.view_transform),
+            kept_view,
+            PhysicalSize::new(image.width, image.height),
+            PhysicalSize::new(self.config.width, self.config.height),
+        );
         let (image_state, resampling_reservation) = create_image_state(
             &self.workers,
             self.resampling_thread.as_ref(),
@@ -737,15 +728,15 @@ impl GpuState {
         }
     }
 
-    /// Installs `image`. With `preserve_view`, an image of the same size as
-    /// the one shown keeps its zoom and pan instead of being fitted again.
+    /// Installs `image`, fitted to the window except for what `kept_view`
+    /// takes over from the shown one.
     pub fn set_image(
         &mut self,
         image: &Arc<DecodedImage>,
-        preserve_view: bool,
+        kept_view: KeptView,
     ) -> Result<(), GpuOperationError> {
         self.ensure_resampling_thread();
-        let prepared = self.prepare_image_install(image, preserve_view)?;
+        let prepared = self.prepare_image_install(image, kept_view)?;
         self.commit_image_install(prepared);
         self.window.request_redraw();
         Ok(())
@@ -961,6 +952,15 @@ impl GpuState {
         self.change_view(|view| view.pan_by(delta_x, delta_y));
     }
 
+    /// Turns only what is shown, never the file or its pixels.
+    pub fn rotate_clockwise(&mut self) {
+        self.change_view(ViewTransform::rotate_clockwise);
+    }
+
+    pub fn rotate_counterclockwise(&mut self) {
+        self.change_view(ViewTransform::rotate_counterclockwise);
+    }
+
     pub fn exposure_stops(&self) -> f32 {
         self.rendering_options.exposure_stops
     }
@@ -985,7 +985,7 @@ impl GpuState {
 
     pub fn reset_view_and_exposure(&mut self) {
         self.rendering_options.exposure_stops = 0.0;
-        self.change_view(ViewTransform::set_fit);
+        self.change_view(ViewTransform::reset);
     }
 
     /// Applies `change` to the loaded image's view, then schedules the work,
@@ -1583,8 +1583,12 @@ fn reconcile_animation_logical_dimensions(
         return false;
     }
     *dimensions = (logical_width, logical_height);
-    *view_transform =
-        ViewTransform::fit(PhysicalSize::new(logical_width, logical_height), viewport);
+    *view_transform = ViewTransform::replacing(
+        Some(*view_transform),
+        KeptView::Rotation,
+        PhysicalSize::new(logical_width, logical_height),
+        viewport,
+    );
     true
 }
 
@@ -1706,8 +1710,12 @@ fn resampling_reservation(
     allow_unit_scale: bool,
 ) -> ResamplingReservation {
     let Some(required) = view_transform.and_then(|view| {
+        // INVARIANT: the same sides as in `ViewportResampler::request_view`.
+        // Texture rows are padded, so a turned viewport may need more bytes,
+        // and a reservation that is too small leaves the image soft
+        // (`a_rotated_viewport_fits_its_own_reservation`).
         required_resampling_gpu_bytes(
-            viewport_dimensions,
+            view.rotation().image_sides(viewport_dimensions),
             view.scale(),
             maximum_texture_dimension,
             allow_unit_scale,
@@ -1776,6 +1784,7 @@ fn shader_parameters(
         (view.center().x as f32, view.center().y as f32)
     });
     let view_scale = view_transform.map_or(1.0, |view| view.scale() as f32);
+    let quarter_turns = view_transform.map_or(0, |view| view.rotation().quarter_turns());
     let OutputLuminance {
         peak_nits: output_peak_nits,
         white_nits,
@@ -1820,6 +1829,7 @@ fn shader_parameters(
         tile_columns: 0,
         tile_gutter: TILE_GUTTER,
         resampled_viewport: false,
+        quarter_turns,
     }
 }
 

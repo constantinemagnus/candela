@@ -556,8 +556,10 @@ impl ViewportResampler {
     ) -> bool {
         let desired = view_transform
             .and_then(|view| {
+                // Resampled in the image's own orientation. The presentation
+                // shader turns the result.
                 resampling_target(
-                    viewport_dimensions,
+                    view.rotation().image_sides(viewport_dimensions),
                     view.scale(),
                     self.memory_limit_bytes,
                     maximum_texture_dimension,

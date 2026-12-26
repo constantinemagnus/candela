@@ -498,6 +498,28 @@ fn resampling_reserves_gpu_memory_before_tiles() {
     );
 }
 
+/// A window whose resampled texture takes one MiB more once it is turned,
+/// because texture rows are padded.
+const VIEWPORT_THAT_GROWS_WHEN_TURNED: (u32, u32) = (1_928, 1_025);
+
+#[test]
+fn a_rotated_viewport_fits_its_own_reservation() {
+    let viewport = VIEWPORT_THAT_GROWS_WHEN_TURNED;
+    let bytes = |(width, height)| rgba16f_texture_budget_bytes(width, height, 1, 1);
+    assert!(bytes((viewport.1, viewport.0)) > bytes(viewport));
+
+    let mut view = ViewTransform::fit(PhysicalSize::new(600, 400), viewport.into());
+    for quarter_turns in 0..4 {
+        assert_eq!(view.rotation().quarter_turns(), quarter_turns);
+        assert_eq!(
+            resampling_reservation(viewport, Some(view), 16_384, u64::MAX, false),
+            ResamplingReservation::Reserved(bytes(turned_sides(quarter_turns, viewport))),
+            "{quarter_turns} turns"
+        );
+        view.rotate_clockwise();
+    }
+}
+
 #[test]
 fn tile_cache_keeps_in_budget_slots_when_viewport_shrinks() {
     let tile_bytes = |slots: u32| {
@@ -2010,8 +2032,19 @@ fn read_presentation(
     queue: &wgpu::Queue,
     presentation: &PresentationResources,
     format: TextureFormat,
-    (viewport_width, viewport_height): (u32, u32),
+    viewport: (u32, u32),
 ) -> Vec<[f32; 4]> {
+    read_presentation_rows(device, queue, presentation, format, viewport).swap_remove(0)
+}
+
+/// Draws `presentation` like a frame and reads all rows of its pixels.
+fn read_presentation_rows(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    presentation: &PresentationResources,
+    format: TextureFormat,
+    (viewport_width, viewport_height): (u32, u32),
+) -> Vec<Vec<[f32; 4]>> {
     let pixel_bytes = match format {
         TextureFormat::Rgba8UnormSrgb | TextureFormat::Rgb10a2Unorm => 4,
         _ => unreachable!("offscreen test used unsupported target format"),
@@ -2088,10 +2121,364 @@ fn read_presentation(
     device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
     receiver.recv().unwrap().unwrap();
     let mapped = readback.get_mapped_range(..).unwrap();
-    let pixels = decode_readback_row(&mapped, format, viewport_width);
+    let rows = mapped
+        .chunks(usize::try_from(bytes_per_row).unwrap())
+        .map(|row| decode_readback_row(row, format, viewport_width))
+        .collect();
     drop(mapped);
     readback.unmap();
-    pixels
+    rows
+}
+
+/// The pixel of a `width` by `height` picture that is at `(x, y)` after so many
+/// clockwise quarter turns.
+fn pixel_before_turning(
+    quarter_turns: u32,
+    (width, height): (u32, u32),
+    (x, y): (u32, u32),
+) -> (u32, u32) {
+    match quarter_turns {
+        0 => (x, y),
+        1 => (y, height - 1 - x),
+        2 => (width - 1 - x, height - 1 - y),
+        3 => (width - 1 - y, x),
+        _ => unreachable!("a picture has four sides"),
+    }
+}
+
+const fn turned_sides(quarter_turns: u32, (width, height): (u32, u32)) -> (u32, u32) {
+    if quarter_turns.is_multiple_of(2) {
+        (width, height)
+    } else {
+        (height, width)
+    }
+}
+
+/// The one source of pixels that a test frame shows. The others are black or
+/// missing.
+#[derive(Clone, Copy, Debug)]
+enum SamplingPath {
+    Coarse,
+    Tiles,
+    Resampled,
+}
+
+/// Presents images like the application, but without a window.
+struct RotationTest {
+    workers: WorkerContext,
+    work_ready: std::sync::mpsc::Receiver<()>,
+    resampling_thread: ResamplingThread,
+    ui_layer: EguiLayer,
+    image_sampler: wgpu::Sampler,
+}
+
+impl RotationTest {
+    const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+    fn new() -> Self {
+        let OffscreenTestGpu { device, queue } = OffscreenTestGpu::new();
+        let (sender, work_ready) = std::sync::mpsc::channel();
+        let workers = WorkerContext {
+            device: device.clone(),
+            queue,
+            work_ready: Arc::new(move || {
+                let _ = sender.send(());
+            }),
+            submission_lock: Arc::new(Mutex::new(())),
+        };
+        Self {
+            resampling_thread: ResamplingThread::spawn(workers.clone()).unwrap(),
+            workers,
+            work_ready,
+            ui_layer: EguiLayer::new(&device, 1, 1),
+            image_sampler: device.create_sampler(&image_sampler_descriptor()),
+        }
+    }
+
+    fn image_state(
+        &self,
+        image: &DecodedImage,
+        path: SamplingPath,
+        view: ViewTransform,
+        viewport: (u32, u32),
+    ) -> ImageState {
+        let WorkerContext { device, queue, .. } = &self.workers;
+        let (mut state, _) = create_image_state(
+            &self.workers,
+            Some(&self.resampling_thread),
+            viewport,
+            128 * BYTES_PER_MIB,
+            image,
+            view,
+        )
+        .unwrap();
+        let bindings = &mut state.bindings;
+        if !matches!(path, SamplingPath::Coarse) {
+            bindings.coarse_texture =
+                create_coarse_texture(device, queue, &[0.0; 4], 1, 1).unwrap();
+        }
+        if matches!(path, SamplingPath::Tiles) {
+            bindings.tile_cache.request_view(queue, view);
+            assert!(bindings.tile_cache.misses() > 0);
+            for _ in 0..bindings.tile_cache.misses() {
+                self.work_ready.recv_timeout(Self::TIMEOUT).unwrap();
+            }
+            bindings.tile_cache.process_completions(queue).unwrap();
+        } else {
+            bindings.tile_cache = TileCache::fallback(device);
+        }
+        if matches!(path, SamplingPath::Resampled) {
+            let timing = ResamplingTiming::Immediate;
+            let resampler = &mut bindings.viewport_resampler;
+            resampler.request_view(device, viewport, Some(view), 16_384, timing);
+            self.work_ready
+                .recv_timeout(Self::TIMEOUT)
+                .expect("the view should be resampled");
+            resampler.process_completions(device);
+            assert!(resampler.is_active(), "{:?} stays soft", view.rotation());
+        }
+        state
+    }
+
+    fn present(
+        &self,
+        state: ImageState,
+        viewport: (u32, u32),
+        frosted: bool,
+    ) -> Vec<Vec<[f32; 4]>> {
+        let WorkerContext { device, queue, .. } = &self.workers;
+        let candidate = SurfaceCandidate {
+            color_space: SurfaceColorSpace::Srgb,
+            format: TextureFormat::Rgba8UnormSrgb,
+        };
+        let context = PresentationContext {
+            selection: test_surface_selection(candidate, HDR_REFERENCE_WHITE_NITS),
+            rendering_options: RENDERING_OPTIONS,
+            viewport_dimensions: viewport,
+            diagnostics_pattern: false,
+            ui_texture: self.ui_layer.texture(),
+            image_sampler: &self.image_sampler,
+        };
+        let image = ImageResources::Loaded(state);
+        let bindings = image
+            .bindings()
+            .presentation(context.ui_texture, context.image_sampler);
+        let params = context.params(&image);
+        let mut presentation =
+            PresentationResources::new(device, candidate, false, params, &bindings);
+        if frosted {
+            // Larger than the window, so its edges are not in the frame.
+            let panel = BlurPanel {
+                left: -10.0,
+                top: -10.0,
+                right: 1_000.0,
+                bottom: 1_000.0,
+                corner_radius: 0.0,
+                opacity: 1.0,
+            };
+            presentation.set_blur_panels(
+                queue,
+                BlurPanels {
+                    panels: vec![panel],
+                    radius: 3.0,
+                },
+            );
+        }
+        read_presentation_rows(device, queue, &presentation, candidate.format, viewport)
+    }
+}
+
+/// The sRGB color of a pixel, which differs from those around it.
+fn asymmetric_color(x: u32, y: u32) -> [u8; 3] {
+    [40 + 35 * (x % 7), 30 + 20 * (y % 12), 60 + 60 * (x / 7 % 4)]
+        .map(|channel| u8::try_from(channel.min(255)).unwrap())
+}
+
+fn asymmetric_raster((width, height): (u32, u32)) -> Arc<DecodedImage> {
+    let mut file = format!("P6\n{width} {height}\n255\n").into_bytes();
+    for y in 0..height {
+        for x in 0..width {
+            file.extend(asymmetric_color(x, y));
+        }
+    }
+    decode_memory(&file, DecodeLimits::from_memory_ceiling_mib(64)).unwrap()
+}
+
+fn asymmetric_svg((width, height): (u32, u32)) -> Arc<DecodedImage> {
+    use std::fmt::Write as _;
+
+    let mut file =
+        format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}">"#);
+    for y in 0..height {
+        for x in 0..width {
+            let [red, green, blue] = asymmetric_color(x, y);
+            write!(
+                file,
+                r#"<rect x="{x}" y="{y}" width="1" height="1" fill="rgb({red},{green},{blue})"/>"#
+            )
+            .unwrap();
+        }
+    }
+    file.push_str("</svg>");
+    decode_memory(file.as_bytes(), DecodeLimits::from_memory_ceiling_mib(64)).unwrap()
+}
+
+fn view_after_turns(mut view: ViewTransform, quarter_turns: u32) -> ViewTransform {
+    for _ in 0..quarter_turns {
+        view.rotate_clockwise();
+    }
+    assert_eq!(view.rotation().quarter_turns(), quarter_turns);
+    view
+}
+
+/// At 1:1 every image pixel is one window pixel, so the frame must hold the
+/// very pixels of the image, turned.
+#[test]
+#[ignore = "requires a native GPU adapter for offscreen rotation"]
+fn rotated_images_show_every_pixel_in_its_place() {
+    // Even sizes put image pixels on window pixels without snapping.
+    const SMALL: (u32, u32) = (6, 4);
+    // Too large for a full-size coarse preview, so it is shown in tiles.
+    const STRIP: (u32, u32) = (4_608, 12);
+    let test = RotationTest::new();
+    let small = asymmetric_raster(SMALL);
+    let svg = asymmetric_svg(SMALL);
+    let strip = asymmetric_raster(STRIP);
+    // The middle of the strip's view is a border between two tiles.
+    for (image, path, middle, viewport) in [
+        (&small, SamplingPath::Coarse, (3, 2), (10, 8)),
+        (&svg, SamplingPath::Resampled, (3, 2), (10, 8)),
+        (&strip, SamplingPath::Tiles, (1_024, 6), (40, 24)),
+    ] {
+        let size = (image.width, image.height);
+        let mut view = ViewTransform::fit(size.into(), viewport.into());
+        view.set_one_to_one();
+        view.pan_by(f64::from(size.0) / 2.0 - f64::from(middle.0), 0.0);
+        for quarter_turns in 0..4 {
+            let view = view_after_turns(view, quarter_turns);
+            let state = test.image_state(image, path, view, viewport);
+            let frame = test.present(state, viewport, false);
+
+            let (width, height) = turned_sides(quarter_turns, size);
+            // The same point in the turned image.
+            let (middle_x, middle_y) = match quarter_turns {
+                0 => middle,
+                1 => (size.1 - middle.1, middle.0),
+                2 => (size.0 - middle.0, size.1 - middle.1),
+                _ => (middle.1, size.0 - middle.0),
+            };
+            for (window_y, row) in (0_u32..).zip(&frame) {
+                for (window_x, pixel) in (0_u32..).zip(row) {
+                    let x = (middle_x + window_x).checked_sub(viewport.0 / 2);
+                    let y = (middle_y + window_y).checked_sub(viewport.1 / 2);
+                    let expected = x.zip(y).filter(|&(x, y)| x < width && y < height).map_or(
+                        [0; 3],
+                        |position| {
+                            let (x, y) = pixel_before_turning(quarter_turns, size, position);
+                            asymmetric_color(x, y)
+                        },
+                    );
+                    for (channel, code) in pixel.iter().zip(expected) {
+                        let actual = srgb_oetf(f64::from(*channel)) * 255.0;
+                        assert!(
+                            (actual - f64::from(code)).abs() <= 2.0,
+                            "{path:?}, {quarter_turns} turns, window pixel ({window_x}, \
+                             {window_y}): expected {expected:?}, got {actual} in {pixel:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// At other scales pixels are filtered. The frame must be the upright one of a
+/// window with swapped sides, turned.
+#[test]
+#[ignore = "requires a native GPU adapter for offscreen rotation"]
+fn rotated_images_are_filtered_like_upright_ones() {
+    const VIEWPORT: (u32, u32) = (70, 33);
+    let test = RotationTest::new();
+    let raster = asymmetric_raster((24, 10));
+    let svg = asymmetric_svg((24, 10));
+    let strip = asymmetric_raster((4_608, 12));
+    for (image, path, frosted) in [
+        (&raster, SamplingPath::Coarse, false),
+        (&raster, SamplingPath::Coarse, true),
+        (&raster, SamplingPath::Resampled, false),
+        (&svg, SamplingPath::Resampled, false),
+        (&strip, SamplingPath::Tiles, false),
+    ] {
+        for quarter_turns in 0..4 {
+            let sides = turned_sides(quarter_turns, VIEWPORT);
+            let view = |viewport: (u32, u32)| {
+                let mut view =
+                    ViewTransform::fit((image.width, image.height).into(), viewport.into());
+                if matches!(path, SamplingPath::Tiles) {
+                    // Shows a border between two tiles.
+                    let middle = (f64::from(viewport.0) / 2.0, f64::from(viewport.1) / 2.0);
+                    view.zoom_at(middle.into(), 0.75 / view.scale());
+                    view.pan_by(1_280.0 * 0.75, 0.0);
+                }
+                view
+            };
+            let upright = test.present(
+                test.image_state(image, path, view(sides), sides),
+                sides,
+                frosted,
+            );
+            let turned = view_after_turns(view(VIEWPORT), quarter_turns);
+            let turned = test.present(
+                test.image_state(image, path, turned, VIEWPORT),
+                VIEWPORT,
+                frosted,
+            );
+            let colors: std::collections::HashSet<_> = upright
+                .iter()
+                .flatten()
+                .map(|pixel| pixel.map(f32::to_bits))
+                .collect();
+            assert!(colors.len() > 20, "{path:?} shows {} colors", colors.len());
+            for (y, row) in (0_u32..).zip(&turned) {
+                for (x, pixel) in (0_u32..).zip(row) {
+                    let source = pixel_before_turning(quarter_turns, sides, (x, y));
+                    let [source_x, source_y] =
+                        [source.0, source.1].map(|index| usize::try_from(index).unwrap());
+                    let expected = upright[source_y][source_x];
+                    assert_rgba_close(
+                        &format!("{path:?}, {quarter_turns} turns, window pixel ({x}, {y}),"),
+                        pixel.map(|channel| srgb_oetf(f64::from(channel)) * 255.0),
+                        expected.map(|channel| srgb_oetf(f64::from(channel)) * 255.0),
+                        2.0,
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a native GPU adapter for viewport uploads"]
+fn rotated_views_become_sharp_and_half_a_turn_stays_sharp() {
+    let viewport = VIEWPORT_THAT_GROWS_WHEN_TURNED;
+    let test = RotationTest::new();
+    let raster = asymmetric_raster((24, 10));
+    let svg = asymmetric_svg((24, 10));
+    for image in [&raster, &svg] {
+        for quarter_turns in 0..4 {
+            let view = ViewTransform::fit((24, 10).into(), viewport.into());
+            let mut view = view_after_turns(view, quarter_turns);
+            let mut state = test.image_state(image, SamplingPath::Resampled, view, viewport);
+
+            view.rotate_clockwise();
+            view.rotate_clockwise();
+            let resampler = &mut state.bindings.viewport_resampler;
+            let timing = ResamplingTiming::Debounced;
+            let device = &test.workers.device;
+            assert!(!resampler.request_view(device, viewport, Some(view), 16_384, timing));
+            assert!(resampler.is_active());
+        }
+    }
 }
 
 #[test]
@@ -2153,8 +2540,13 @@ fn a_cleared_image_leaves_the_empty_state_and_another_can_be_installed() {
     };
     assert_shown(&presentation, "the first image", [1.0; 3]);
 
+    let shown = image.loaded_mut().unwrap();
+    shown.view_transform.rotate_clockwise();
+    assert_eq!(context.params(&image).quarter_turns, 1);
+
     context.clear_image(&workers, &mut presentation, &mut image);
     assert!(image.loaded().is_none());
+    assert_eq!(context.params(&image).quarter_turns, 0);
     // EMPTY_STATE_GREY in presentation.wgsl.
     assert_shown(&presentation, "the empty state", [0.012; 3]);
 
@@ -2290,4 +2682,27 @@ fn animation_activation_updates_logical_dimensions_and_refits_view_when_poster_d
     assert!((view.scale() - expected.scale()).abs() < 1.0e-9);
     assert!((view.center().x - expected.center().x).abs() < 1.0e-9);
     assert!((view.center().y - expected.center().y).abs() < 1.0e-9);
+}
+
+#[test]
+fn animation_frames_keep_the_rotation() {
+    let viewport = PhysicalSize::new(1024, 768);
+    let mut dimensions = (512, 512);
+    let mut view = ViewTransform::fit(dimensions.into(), viewport);
+    view.rotate_clockwise();
+    // Both frames of the poster's size and the first one of another size.
+    for (width, height, changes) in [(512, 512, false), (1920, 1080, true)] {
+        assert_eq!(
+            reconcile_animation_logical_dimensions(
+                &mut dimensions,
+                &mut view,
+                width,
+                height,
+                viewport,
+            ),
+            changes
+        );
+        assert_eq!(view.rotation().quarter_turns(), 1);
+    }
+    assert!((view.scale() - 768.0 / 1920.0).abs() < 1.0e-9);
 }

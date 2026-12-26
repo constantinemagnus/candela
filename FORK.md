@@ -101,8 +101,8 @@ Candela is structured to keep rebases onto upstream `andrinbr/xl-view` mechanica
 - **Self-contained fork modules:** Multi-format decoders live under `src/decode/decoders/`, animation playback lives in `src/app/animation.rs` and `src/gpu/animation.rs`, and the thumbnail strip lives in `src/app/thumbnails.rs` and `src/ui/strip.rs`, wired into upstream code via minimal hooks.
 - **Sibling packaging files:** Linux desktop/AppStream files (`packaging/linux/io.github.constantinemagnus.candela.*`) and `packaging/arch/PKGBUILD` sit alongside upstream's `packaging/linux/io.github.andrinbr.xl-view.*`, keeping upstream packaging files at zero diff against `main`.
 - **Frozen upstream core files:** The following upstream files are kept strictly untouched so upstream GPU/UI/JXL improvements rebase cleanly:
-  - `src/gpu/presentation.rs`
-  - `src/gpu/shaders/presentation.wgsl`
+  - `src/gpu/presentation.rs` (except the view rotation, see below)
+  - `src/gpu/shaders/presentation.wgsl` (except the view rotation, see below)
   - `src/gpu/tiles.rs`
   - `src/gpu/mip.rs`
   - `src/gpu/upload.rs`
@@ -115,6 +115,7 @@ Candela is structured to keep rebases onto upstream `andrinbr/xl-view` mechanica
   - `src/decode/rows.rs`
   - `deny.toml`
   - (`src/decode/pipeline.rs` carries only the single-line `svg: None` field initializer in `DecodedImage`.)
+  - (`src/gpu/presentation.rs` and `src/gpu/shaders/presentation.wgsl` carry only the view rotation from Candela: the last uniform, `quarter_turns`, and in the shader `window_to_image`, `resampled_texel` and their one use each in `image_position_at` and `canonical_input`. `src/gpu/presentation/tests.rs` lists the uniform.)
 - **Candela-modified upstream files:**
   - GPU & rendering: `src/gpu.rs`, `src/gpu/resampling.rs`, `src/gpu/resampling/convolution.rs`, `src/gpu/surface.rs`, `src/gpu/surface/tests.rs`, `src/gpu/view.rs`
   - Thumbnail strip hooks: `src/ui.rs` (module), `src/ui/theme.rs` (two icons), `src/ui/runtime.rs` (texture upload, visible range), `src/ui/view.rs` (toolbar button, strip and its wider panel, toast offset above the strip). The strip shares the toolbar's panel, so `MAX_BLUR_PANELS` stays 3.

@@ -53,6 +53,8 @@ struct Params {
     tile_columns: u32,
     tile_gutter: u32,
     resampled_viewport: u32,
+    // How far the image is turned clockwise, from 0 to 3.
+    quarter_turns: u32,
 }
 
 @group(0) @binding(0) var<uniform> params: Params;
@@ -100,12 +102,31 @@ fn background(position: vec2u) -> vec3f {
     return select(vec3f(0.18), vec3f(0.32), alternate == 1u);
 }
 
+// Turns a distance in the window into the one along the image's own axes.
+// Mirrored by Rotation::window_to_image in view.rs.
+fn window_to_image(distance: vec2f) -> vec2f {
+    switch params.quarter_turns {
+        case 1u: { return vec2f(distance.y, -distance.x); }
+        case 2u: { return -distance; }
+        case 3u: { return vec2f(-distance.y, distance.x); }
+        default: { return distance; }
+    }
+}
+
+// The texel of the resampled texture for a window pixel. The texture has the
+// image's orientation, so its sides are swapped after an odd number of turns.
+fn resampled_texel(position: vec2u) -> vec2i {
+    let half_viewport = vec2f(f32(params.viewport_width), f32(params.viewport_height)) * 0.5;
+    let offset = window_to_image(vec2f(position) + vec2f(0.5) - half_viewport);
+    return vec2i(floor(abs(window_to_image(half_viewport)) + offset));
+}
+
 // The point of the image that the center of a window pixel shows, in image
 // pixels.
 fn image_position_at(position: vec2u) -> vec2f {
     let viewport_center = vec2f(f32(params.viewport_width), f32(params.viewport_height)) * 0.5;
     return vec2f(params.view_center_x, params.view_center_y)
-        + (vec2f(position) + vec2f(0.5) - viewport_center) / params.view_scale;
+        + window_to_image(vec2f(position) + vec2f(0.5) - viewport_center) / params.view_scale;
 }
 
 fn canonical_input(uv: vec2f, position: vec2u) -> vec4f {
@@ -129,6 +150,7 @@ fn canonical_input(uv: vec2f, position: vec2u) -> vec4f {
     // jump and incorrectly select the smallest mip for the boundary quad.
     // One window pixel covers 1 / view_scale image pixels, so dpdx is not
     // needed. Without it, fs_main can skip this function under a panel.
+    // Quarter turns only swap these two, which leaves the LOD the same.
     let image_position_dx = vec2f(1.0 / params.view_scale, 0.0);
     let image_position_dy = vec2f(0.0, 1.0 / params.view_scale);
     let image_extent = vec2f(f32(params.image_width), f32(params.image_height));
@@ -138,7 +160,7 @@ fn canonical_input(uv: vec2f, position: vec2u) -> vec4f {
     if params.resampled_viewport == 1u {
         // The resampled texture has one texel per current physical viewport
         // pixel, so no second reconstruction filter is needed here.
-        rgba = textureLoad(resampled_texture, vec2i(position), 0);
+        rgba = textureLoad(resampled_texture, resampled_texel(position), 0);
     } else {
         // Half-open bounds, tested on the position because division is
         // inexact on GPUs: a fragment exactly on the far edge is outside.

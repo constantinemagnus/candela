@@ -240,6 +240,24 @@ impl Headless {
     }
 
     fn key_event(&mut self, code: KeyCode, repeat: bool, is_synthetic: bool) {
+        self.key_state_event(code, ElementState::Pressed, repeat, is_synthetic);
+    }
+
+    fn release_key(&mut self, code: KeyCode) {
+        self.key_state_event(code, ElementState::Released, false, false);
+    }
+
+    fn change_modifiers(&mut self, modifiers: ModifiersState) {
+        self.event(WindowEvent::ModifiersChanged(modifiers.into()));
+    }
+
+    fn key_state_event(
+        &mut self,
+        code: KeyCode,
+        state: ElementState,
+        repeat: bool,
+        is_synthetic: bool,
+    ) {
         self.event(WindowEvent::KeyboardInput {
             device_id: None,
             event: KeyEvent {
@@ -247,7 +265,7 @@ impl Headless {
                 logical_key: Key::Character("".into()),
                 text: None,
                 location: KeyLocation::Standard,
-                state: ElementState::Pressed,
+                state,
                 repeat,
                 text_with_all_modifiers: None,
                 key_without_modifiers: Key::Character("".into()),
@@ -480,6 +498,7 @@ fn application(toolbar: ToolbarMode) -> Application {
         present_timeout_retries: 0,
         pinch_fit_block: None,
         primary_click: PrimaryClickTracker::default(),
+        rotating_arrows: RotatingArrows::default(),
         revealer: Revealer::new(|_, _| {
             let error = std::io::Error::other("no file manager in this test");
             Err(reveal::RevealError::Launch(error))
@@ -690,10 +709,214 @@ fn a_held_arrow_key_steps_even_if_folder_searches_are_slower_than_its_repeats() 
     }
 }
 
+const fn primary_modifier() -> ModifiersState {
+    if cfg!(target_os = "macos") {
+        ModifiersState::META
+    } else {
+        ModifiersState::CONTROL
+    }
+}
+
 #[test]
-fn home_end_and_reload_do_nothing_without_an_image() {
+fn rotating_never_leaves_the_image() {
+    let mut headless = Headless::open_folder(3, ToolbarMode::Pinned);
+    headless.show(1);
+    let opened = headless.app.open_generation;
+    let primary = primary_modifier();
+    for key in [KeyCode::ArrowLeft, KeyCode::ArrowRight] {
+        for modifiers in [primary, primary | ModifiersState::SHIFT] {
+            headless.app.modifiers = modifiers;
+            for (repeat, is_synthetic) in [(false, false), (true, false), (false, true)] {
+                headless.key_event(key, repeat, is_synthetic);
+                assert_eq!(headless.app.session.search_target(), None);
+                assert_eq!(headless.app.session.take_notice(), None);
+            }
+        }
+        headless.app.modifiers = ModifiersState::empty();
+    }
+    assert_eq!(headless.app.open_generation, opened);
+    assert_eq!(headless.shown(), headless.paths[1]);
+    headless.press_key(KeyCode::ArrowRight, false);
+    assert!(headless.app.session.search_target().is_some());
+}
+
+#[test]
+fn an_arrow_held_while_the_window_gets_the_focus_does_nothing() {
+    let primary = primary_modifier();
+    for (key, index) in [(KeyCode::ArrowLeft, 0), (KeyCode::ArrowRight, 2)] {
+        for held in [primary, ModifiersState::empty()] {
+            let mut headless = Headless::open_folder(3, ToolbarMode::Pinned);
+            headless.show(1);
+            let opened = headless.app.open_generation;
+            // The order on Windows: held keys, then the modifiers.
+            headless.key_event(key, false, true);
+            assert_eq!(headless.app.session.search_target(), None, "{key:?}");
+            headless.change_modifiers(held);
+            assert_eq!(headless.app.open_generation, opened);
+
+            // The key is still down, so its real repeats follow. A plain arrow
+            // steps on with them, and a rotate shortcut needs a new press.
+            headless.press_key(key, true);
+            if held == primary {
+                assert_eq!(headless.app.session.search_target(), None, "{key:?}");
+                headless.change_modifiers(ModifiersState::empty());
+                headless.press_key(key, false);
+            }
+            assert!(headless.app.session.search_target().is_some(), "{key:?}");
+            let shown = headless.paths[index].clone();
+            headless.settle(&shown);
+        }
+    }
+}
+
+#[test]
+fn a_held_rotate_shortcut_never_navigates() {
+    type Hold = fn(&mut Headless, KeyCode, ModifiersState);
+    let primary = primary_modifier();
+    // Each ends with the modifier released and the arrow still held.
+    let holds: [(&str, Hold); 5] = [
+        ("a shortcut", |headless, key, primary| {
+            headless.change_modifiers(primary);
+            headless.press_key(key, false);
+            headless.press_key(key, true);
+        }),
+        ("an extra modifier", |headless, key, primary| {
+            headless.change_modifiers(primary | ModifiersState::SHIFT);
+            headless.press_key(key, false);
+        }),
+        (
+            "a modifier reported after the arrow",
+            |headless, key, primary| {
+                headless.key_event(key, false, true);
+                headless.change_modifiers(primary);
+                headless.press_key(key, true);
+            },
+        ),
+        ("a new focus", |headless, key, primary| {
+            // The order on Windows.
+            headless.key_event(key, false, true);
+            headless.change_modifiers(primary);
+            headless.event(WindowEvent::Focused(true));
+        }),
+        ("another arrow meanwhile", |headless, key, primary| {
+            headless.change_modifiers(primary);
+            headless.press_key(key, false);
+            let other = match key {
+                KeyCode::ArrowLeft => KeyCode::ArrowRight,
+                _ => KeyCode::ArrowLeft,
+            };
+            // It navigates, and then only the first one is still held.
+            headless.change_modifiers(ModifiersState::empty());
+            headless.press_key(other, false);
+            assert!(headless.app.session.search_target().is_some());
+            headless.release_key(other);
+            headless.show(1);
+        }),
+    ];
+    for (key, index) in [(KeyCode::ArrowLeft, 0), (KeyCode::ArrowRight, 2)] {
+        for (name, hold) in holds {
+            let mut headless = Headless::open_folder(3, ToolbarMode::Pinned);
+            headless.show(1);
+            let searches = |headless: &Headless| headless.app.session.search_target().is_some();
+            hold(&mut headless, key, primary);
+            headless.change_modifiers(ModifiersState::empty());
+            for _ in 0..3 {
+                headless.press_key(key, true);
+                assert!(!searches(&headless), "{key:?}, {name}");
+            }
+
+            headless.release_key(key);
+            headless.press_key(key, false);
+            assert!(searches(&headless), "{key:?}, {name}");
+            let shown = headless.paths[index].clone();
+            headless.settle(&shown);
+        }
+    }
+}
+
+#[test]
+fn a_plain_hold_navigates_whatever_was_held_before() {
+    let primary = primary_modifier();
+    for (key, other, index) in [
+        (KeyCode::ArrowLeft, KeyCode::ArrowRight, 0),
+        (KeyCode::ArrowRight, KeyCode::ArrowLeft, 2),
+    ] {
+        // The first repeat after `start` must navigate.
+        let navigates = |start: &dyn Fn(&mut Headless)| {
+            let mut headless = Headless::open_folder(3, ToolbarMode::Pinned);
+            headless.show(1);
+            start(&mut headless);
+            // Ends the search of a press, so that only the repeat counts.
+            headless.show(1);
+            headless.press_key(key, true);
+            assert!(headless.app.session.search_target().is_some(), "{key:?}");
+            let shown = headless.paths[index].clone();
+            headless.settle(&shown);
+        };
+        let rotate = |headless: &mut Headless, key| {
+            headless.change_modifiers(primary);
+            headless.press_key(key, false);
+            headless.change_modifiers(ModifiersState::empty());
+        };
+        navigates(&|headless| headless.press_key(key, false));
+        // The release of the shortcut's arrow never arrived.
+        navigates(&|headless| {
+            rotate(headless, key);
+            headless.press_key(key, false);
+        });
+        // The arrow was pressed for another window meanwhile.
+        navigates(&|headless| {
+            rotate(headless, key);
+            headless.event(WindowEvent::Focused(false));
+            headless.key_event(key, false, true);
+            headless.event(WindowEvent::Focused(true));
+        });
+        // The other arrow is still held for its shortcut.
+        navigates(&|headless| {
+            rotate(headless, other);
+            headless.press_key(key, false);
+        });
+    }
+}
+
+#[test]
+fn only_the_shown_file_keeps_its_rotation() {
+    let mut headless = Headless::open_folder(3, ToolbarMode::Pinned);
+    let shown = headless.paths[0].clone();
+    headless.settle(&shown);
+    let kept_view_of = |headless: &mut Headless, index: usize| {
+        let path = headless.paths[index].clone();
+        let direction = Some(FolderDirection::Next);
+        let install = headless.app.session.select_path(path, direction);
+        headless.app.kept_view(&install.expect("a preloaded image"))
+    };
+    assert_eq!(kept_view_of(&mut headless, 1), gpu::KeptView::Nothing);
+    assert_eq!(kept_view_of(&mut headless, 0), gpu::KeptView::Rotation);
+
+    headless.hold_decodes = true;
+    headless.press_key(KeyCode::F5, false);
+    headless.run_until("the new decode", |headless| !headless.held.is_empty());
+    let Some(UserEvent::DecodeComplete(reloaded)) = headless.held.pop() else {
+        panic!("only decodes are held");
+    };
+    let DecodeEffect::Install(install) = headless.app.session.handle_decode_completion(*reloaded)
+    else {
+        panic!("the reloaded image should be ready to install");
+    };
+    assert_eq!(headless.app.kept_view(&install), gpu::KeptView::Rotation);
+
+    // The welcome screen and a pasted image have no file.
+    headless.app.install_image(install);
+    headless.app.close_image();
+    assert_eq!(kept_view_of(&mut headless, 0), gpu::KeptView::Nothing);
+}
+
+#[test]
+fn home_end_reload_and_rotation_do_nothing_without_an_image() {
     let mut app = application(ToolbarMode::Pinned);
     for action in [
+        KeyboardAction::RotateClockwise,
+        KeyboardAction::RotateCounterClockwise,
         KeyboardAction::FirstImage,
         KeyboardAction::LastImage,
         KeyboardAction::Reload,

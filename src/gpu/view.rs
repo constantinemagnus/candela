@@ -11,6 +11,76 @@ pub enum ViewMode {
     Manual,
 }
 
+/// How far the image is turned on screen, clockwise. The pixels and every image
+/// position keep the orientation of the decoded image.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Rotation {
+    #[default]
+    None,
+    Quarter,
+    Half,
+    ThreeQuarters,
+}
+
+impl Rotation {
+    const fn clockwise(self) -> Self {
+        match self {
+            Self::None => Self::Quarter,
+            Self::Quarter => Self::Half,
+            Self::Half => Self::ThreeQuarters,
+            Self::ThreeQuarters => Self::None,
+        }
+    }
+
+    const fn counterclockwise(self) -> Self {
+        self.clockwise().clockwise().clockwise()
+    }
+
+    /// The value of `Params.quarter_turns` in presentation.wgsl.
+    pub const fn quarter_turns(self) -> u32 {
+        match self {
+            Self::None => 0,
+            Self::Quarter => 1,
+            Self::Half => 2,
+            Self::ThreeQuarters => 3,
+        }
+    }
+
+    /// Turns a distance in the window into the one along the image's own axes.
+    ///
+    /// INVARIANT: the same as `window_to_image` in presentation.wgsl. The
+    /// offscreen test `rotated_images_show_every_pixel_in_its_place` compares
+    /// the shader with pixels turned on the CPU.
+    fn window_to_image(self, x: f64, y: f64) -> (f64, f64) {
+        match self {
+            Self::None => (x, y),
+            Self::Quarter => (y, -x),
+            Self::Half => (-x, -y),
+            Self::ThreeQuarters => (-y, x),
+        }
+    }
+
+    /// The width and height of a part of the window, along the image's own
+    /// axes.
+    pub const fn image_sides(self, (width, height): (u32, u32)) -> (u32, u32) {
+        match self {
+            Self::None | Self::Half => (width, height),
+            Self::Quarter | Self::ThreeQuarters => (height, width),
+        }
+    }
+}
+
+/// What a newly installed image takes over from the view of the shown one.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum KeptView {
+    /// It is another image.
+    Nothing,
+    /// It is the same image, but fitted again.
+    Rotation,
+    /// It is the same image. If its size is the same too, zoom and pan stay.
+    Everything,
+}
+
 /// Visible image region in image pixels, clamped to the image.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ImageBounds {
@@ -27,6 +97,7 @@ pub struct ViewTransform {
     center: PhysicalPosition<f64>,
     scale: f64,
     mode: ViewMode,
+    rotation: Rotation,
 }
 
 impl ViewTransform {
@@ -40,9 +111,68 @@ impl ViewTransform {
             ),
             scale: 1.0,
             mode: ViewMode::Fit,
+            rotation: Rotation::None,
         };
         view.refit();
         view
+    }
+
+    /// The view of an image that replaces the one shown in `previous`.
+    pub fn replacing(
+        previous: Option<Self>,
+        kept: KeptView,
+        image: PhysicalSize<u32>,
+        viewport: PhysicalSize<u32>,
+    ) -> Self {
+        let mut view = Self::fit(image, viewport);
+        match (kept, previous) {
+            (KeptView::Everything, Some(previous)) if previous.image == image => return previous,
+            (KeptView::Everything | KeptView::Rotation, Some(previous)) => {
+                view.set_rotation(previous.rotation);
+            }
+            (KeptView::Nothing, _) | (_, None) => {}
+        }
+        view
+    }
+
+    pub fn rotation(self) -> Rotation {
+        self.rotation
+    }
+
+    pub fn rotate_clockwise(&mut self) {
+        self.set_rotation(self.rotation.clockwise());
+    }
+
+    pub fn rotate_counterclockwise(&mut self) {
+        self.set_rotation(self.rotation.counterclockwise());
+    }
+
+    /// Fits the image again, without a rotation.
+    pub fn reset(&mut self) {
+        self.rotation = Rotation::None;
+        self.set_fit();
+    }
+
+    /// Keeps the zoom mode and, unless the image is fitted, the scale and the
+    /// image point in the middle of the window.
+    fn set_rotation(&mut self, rotation: Rotation) {
+        self.rotation = rotation;
+        // The sides of the window along the image's axes may have changed.
+        self.set_viewport(self.viewport);
+    }
+
+    /// The window's size along the image's own axes.
+    fn image_viewport(&self) -> PhysicalSize<u32> {
+        self.rotation.image_sides(self.viewport.into()).into()
+    }
+
+    /// How far a window position is from the middle of the window, along the
+    /// image's own axes but in window pixels.
+    fn offset_from_middle(&self, position: PhysicalPosition<f64>) -> (f64, f64) {
+        self.rotation.window_to_image(
+            position.x - f64::from(self.viewport.width) / 2.0,
+            position.y - f64::from(self.viewport.height) / 2.0,
+        )
     }
 
     /// The center to render from. At scale 1.0 it is snapped so image pixel
@@ -56,9 +186,10 @@ impl ViewTransform {
             let half_viewport = f64::from(viewport) / 2.0;
             (center - half_viewport).round() + half_viewport
         };
+        let viewport = self.image_viewport();
         PhysicalPosition::new(
-            snap(self.center.x, self.viewport.width),
-            snap(self.center.y, self.viewport.height),
+            snap(self.center.x, viewport.width),
+            snap(self.center.y, viewport.height),
         )
     }
 
@@ -69,8 +200,9 @@ impl ViewTransform {
     /// The part of the image that is rendered.
     pub fn visible_image_bounds(self) -> ImageBounds {
         let center = self.center();
-        let half_width = f64::from(self.viewport.width) / self.scale / 2.0;
-        let half_height = f64::from(self.viewport.height) / self.scale / 2.0;
+        let viewport = self.image_viewport();
+        let half_width = f64::from(viewport.width) / self.scale / 2.0;
+        let half_height = f64::from(viewport.height) / self.scale / 2.0;
         ImageBounds {
             left: (center.x - half_width).max(0.0),
             top: (center.y - half_height).max(0.0),
@@ -117,9 +249,10 @@ impl ViewTransform {
         // Anchor on the rendered center, which is snapped at 1:1, so the
         // image point shown under the cursor stays there.
         let rendered_center = self.center();
+        let (offset_x, offset_y) = self.offset_from_middle(cursor);
         let image_at_cursor = PhysicalPosition::new(
-            rendered_center.x + (cursor.x - f64::from(self.viewport.width) / 2.0) / old_scale,
-            rendered_center.y + (cursor.y - f64::from(self.viewport.height) / 2.0) / old_scale,
+            rendered_center.x + offset_x / old_scale,
+            rendered_center.y + offset_y / old_scale,
         );
         // Fit can already exceed the usual absolute limit for tiny images. Base the manual limit
         // on both values so the first zoom-in never makes a fitted image smaller.
@@ -127,8 +260,8 @@ impl ViewTransform {
         // Keep fit reachable when a very large image needs a scale below the usual minimum.
         self.scale = requested_scale.clamp(MIN_SCALE.min(fit_scale), maximum_scale);
         self.center = PhysicalPosition::new(
-            image_at_cursor.x - (cursor.x - f64::from(self.viewport.width) / 2.0) / self.scale,
-            image_at_cursor.y - (cursor.y - f64::from(self.viewport.height) / 2.0) / self.scale,
+            image_at_cursor.x - offset_x / self.scale,
+            image_at_cursor.y - offset_y / self.scale,
         );
         self.mode = ViewMode::Manual;
         self.clamp_center();
@@ -141,6 +274,7 @@ impl ViewTransform {
         if !delta_x.is_finite() || !delta_y.is_finite() {
             return;
         }
+        let (delta_x, delta_y) = self.rotation.window_to_image(delta_x, delta_y);
         self.center.x -= delta_x / self.scale;
         self.center.y -= delta_y / self.scale;
         self.clamp_center();
@@ -155,10 +289,9 @@ impl ViewTransform {
     }
 
     fn fit_scale(&self) -> f64 {
-        let width_scale =
-            f64::from(self.viewport.width.max(1)) / f64::from(self.image.width.max(1));
-        let height_scale =
-            f64::from(self.viewport.height.max(1)) / f64::from(self.image.height.max(1));
+        let viewport = self.image_viewport();
+        let width_scale = f64::from(viewport.width.max(1)) / f64::from(self.image.width.max(1));
+        let height_scale = f64::from(viewport.height.max(1)) / f64::from(self.image.height.max(1));
         width_scale.min(height_scale).max(f64::MIN_POSITIVE)
     }
 
@@ -167,16 +300,12 @@ impl ViewTransform {
     }
 
     fn clamp_center(&mut self) {
-        self.center.x = clamp_axis(
-            self.center.x,
-            self.image.width,
-            self.viewport.width,
-            self.scale,
-        );
+        let viewport = self.image_viewport();
+        self.center.x = clamp_axis(self.center.x, self.image.width, viewport.width, self.scale);
         self.center.y = clamp_axis(
             self.center.y,
             self.image.height,
-            self.viewport.height,
+            viewport.height,
             self.scale,
         );
     }
@@ -481,5 +610,198 @@ mod tests {
         let scale = view.scale();
         view.set_viewport(PhysicalSize::new(1200, 900));
         assert_near(view.scale(), scale);
+    }
+
+    /// Where an image point is in a copy of the image whose pixels are turned.
+    fn turned_point(
+        rotation: Rotation,
+        image: PhysicalSize<u32>,
+        (x, y): (f64, f64),
+    ) -> (f64, f64) {
+        let (width, height) = (f64::from(image.width), f64::from(image.height));
+        match rotation {
+            Rotation::None => (x, y),
+            Rotation::Quarter => (height - y, x),
+            Rotation::Half => (width - x, height - y),
+            Rotation::ThreeQuarters => (y, width - x),
+        }
+    }
+
+    fn rotated(mut view: ViewTransform, rotation: Rotation) -> ViewTransform {
+        while view.rotation() != rotation {
+            view.rotate_clockwise();
+        }
+        view
+    }
+
+    const ROTATIONS: [Rotation; 4] = [
+        Rotation::None,
+        Rotation::Quarter,
+        Rotation::Half,
+        Rotation::ThreeQuarters,
+    ];
+
+    #[test]
+    fn fit_uses_the_sides_of_the_rotated_image() {
+        let image = PhysicalSize::new(4000, 1000);
+        let mut view = ViewTransform::fit(image, PhysicalSize::new(1000, 500));
+        for (rotation, scale) in [
+            (Rotation::None, 0.25),
+            (Rotation::Quarter, 0.125),
+            (Rotation::Half, 0.25),
+            (Rotation::ThreeQuarters, 0.125),
+            (Rotation::None, 0.25),
+        ] {
+            assert_eq!(view.rotation(), rotation);
+            assert_eq!(view.mode, ViewMode::Fit);
+            assert_near(view.scale(), scale);
+            assert_eq!(view.center(), PhysicalPosition::new(2000.0, 500.0));
+            view.rotate_clockwise();
+        }
+        view = ViewTransform::fit(image, PhysicalSize::new(1000, 500));
+        view.rotate_counterclockwise();
+        assert_eq!(view.rotation(), Rotation::ThreeQuarters);
+        view.rotate_clockwise();
+        assert_eq!(view.rotation(), Rotation::None);
+    }
+
+    /// Everything the user does must feel as if the file itself was turned.
+    #[test]
+    fn a_rotated_view_moves_like_one_of_a_turned_image() {
+        type Step = fn(&mut ViewTransform);
+        let image = PhysicalSize::new(4000, 1000);
+        let viewport = PhysicalSize::new(1000, 600);
+        let steps: [(&str, Step); 12] = [
+            ("fit", ViewTransform::set_fit),
+            ("1:1", ViewTransform::set_one_to_one),
+            ("pan at 1:1", |view| view.pan_by(-120.0, 70.0)),
+            ("pan past the top left", |view| view.pan_by(1e6, 1e6)),
+            ("pan past the bottom right", |view| view.pan_by(-1e6, -1e6)),
+            ("pan back", |view| view.pan_by(333.0, 45.0)),
+            ("zoom in at the cursor", |view| {
+                view.zoom_at(PhysicalPosition::new(900.0, 50.0), 2.5);
+            }),
+            ("pan while zoomed", |view| view.pan_by(-31.0, 17.0)),
+            ("resize", |view| {
+                view.set_viewport(PhysicalSize::new(800, 700));
+            }),
+            ("zoom out at the cursor", |view| {
+                view.zoom_at(PhysicalPosition::new(100.0, 650.0), 0.6);
+            }),
+            ("zoom out to the fit stop", |view| {
+                assert!(view.zoom_at(PhysicalPosition::new(10.0, 20.0), 0.001));
+            }),
+            ("resize while fitted", |view| {
+                view.set_viewport(PhysicalSize::new(640, 480));
+            }),
+        ];
+        for rotation in ROTATIONS {
+            let mut view = rotated(ViewTransform::fit(image, viewport), rotation);
+            let turned: PhysicalSize<u32> = rotation.image_sides(image.into()).into();
+            let mut model = ViewTransform::fit(turned, viewport);
+            for (name, step) in steps {
+                step(&mut view);
+                step(&mut model);
+                assert_eq!(view.mode, model.mode, "{rotation:?}, {name}");
+                assert_near(view.scale(), model.scale());
+                let near = |point: (f64, f64), expected: (f64, f64)| {
+                    let (x, y) = turned_point(rotation, image, point);
+                    assert!(
+                        (x - expected.0).abs() < 1e-6 && (y - expected.1).abs() < 1e-6,
+                        "{rotation:?}, {name}: ({x}, {y}) != {expected:?}"
+                    );
+                };
+                near(view.center().into(), model.center().into());
+                // The tiles that are loaded cover exactly what is visible.
+                let (shown, expected) = (view.visible_image_bounds(), model.visible_image_bounds());
+                let (left, top) = turned_point(rotation, image, (shown.left, shown.top));
+                let (right, bottom) = turned_point(rotation, image, (shown.right, shown.bottom));
+                assert_near(left.min(right), expected.left);
+                assert_near(left.max(right), expected.right);
+                assert_near(top.min(bottom), expected.top);
+                assert_near(top.max(bottom), expected.bottom);
+            }
+        }
+    }
+
+    #[test]
+    fn rotating_keeps_the_zoom_and_the_point_in_the_middle() {
+        let image = PhysicalSize::new(4000, 3000);
+        let fitted = ViewTransform::fit(image, PhysicalSize::new(1000, 600));
+        let mut one_to_one = fitted;
+        one_to_one.set_one_to_one();
+        let mut manual = fitted;
+        manual.zoom_at(PhysicalPosition::new(500.0, 300.0), 8.0);
+        for mut view in [one_to_one, manual] {
+            view.pan_by(-200.0, 100.0);
+            let before = view;
+            for _ in 0..4 {
+                view.rotate_clockwise();
+                assert_eq!(view.mode, before.mode);
+                assert_near(view.scale(), before.scale());
+                assert_eq!(view.center(), before.center());
+            }
+            assert_eq!(view.rotation(), Rotation::None);
+
+            // At the edge, the longer side of the window moves the view.
+            view.pan_by(1e6, 1e6);
+            view.rotate_clockwise();
+            let bounds = view.visible_image_bounds();
+            assert_near(bounds.left, 200.0 / view.scale());
+            assert_near(bounds.right, 800.0 / view.scale());
+            assert_near(bounds.top, 0.0);
+            assert_near(bounds.bottom, 1000.0 / view.scale());
+        }
+    }
+
+    #[test]
+    fn only_a_reset_ends_the_rotation() {
+        let viewport = PhysicalSize::new(1000, 500);
+        let mut view = ViewTransform::fit(PhysicalSize::new(4000, 1000), viewport);
+        view.rotate_clockwise();
+        view.set_one_to_one();
+        view.set_fit();
+        view.set_viewport(viewport);
+        assert_eq!(view.rotation(), Rotation::Quarter);
+        assert_near(view.scale(), 0.125);
+
+        view.set_one_to_one();
+        view.reset();
+        assert_eq!(view.rotation(), Rotation::None);
+        assert_eq!(view.mode, ViewMode::Fit);
+        assert_near(view.scale(), 0.25);
+    }
+
+    #[test]
+    fn a_replacement_takes_over_what_is_kept_of_the_view() {
+        let viewport = PhysicalSize::new(1000, 500);
+        let image = PhysicalSize::new(4000, 1000);
+        let mut shown = rotated(ViewTransform::fit(image, viewport), Rotation::Quarter);
+        shown.set_one_to_one();
+        shown.pan_by(0.0, 300.0);
+        let replace = |kept, image| ViewTransform::replacing(Some(shown), kept, image, viewport);
+
+        let other = replace(KeptView::Nothing, image);
+        assert_eq!(other.rotation(), Rotation::None);
+        assert_near(other.scale(), 0.25);
+
+        let reloaded = replace(KeptView::Rotation, image);
+        assert_eq!(reloaded.rotation(), Rotation::Quarter);
+        assert_eq!(reloaded.mode, ViewMode::Fit);
+        assert_near(reloaded.scale(), 0.125);
+
+        let swapped = replace(KeptView::Everything, image);
+        assert_eq!(swapped.rotation(), Rotation::Quarter);
+        assert_eq!(swapped.mode, ViewMode::OneToOne);
+        assert_eq!(swapped.center(), shown.center());
+
+        // Zoom and pan mean nothing in an image of another size.
+        let resized = replace(KeptView::Everything, PhysicalSize::new(2000, 1000));
+        assert_eq!(resized.rotation(), Rotation::Quarter);
+        assert_eq!(resized.mode, ViewMode::Fit);
+        assert_near(resized.scale(), 0.25);
+
+        let first = ViewTransform::replacing(None, KeptView::Rotation, image, viewport);
+        assert_eq!(first.rotation(), Rotation::None);
     }
 }

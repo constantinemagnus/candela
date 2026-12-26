@@ -77,7 +77,8 @@ use self::folder::{
     FolderDirection, FolderListing, FolderPosition, FolderReadError, FolderTarget, NeighborPaths,
 };
 use self::input::{
-    FullscreenState, KeyboardAction, PrimaryClickTracker, image_cursor, keyboard_action,
+    FullscreenState, KeyboardAction, PrimaryClickTracker, RotatingArrows, image_cursor,
+    keyboard_action,
 };
 use self::reveal::{RevealResult, Revealer};
 use self::session::{
@@ -246,6 +247,7 @@ struct Application {
     pinch_fit_block: Option<PinchDirection>,
     primary_click: PrimaryClickTracker,
     revealer: Revealer,
+    rotating_arrows: RotatingArrows,
     session: ImageSession,
     title_hdr_surface: Option<bool>,
     toolbar: ToolbarMode,
@@ -327,8 +329,9 @@ impl Application {
 
     fn install_image(&mut self, install: PendingImageInstall) {
         let previous_image_report = self.current_image_finished_report("replaced");
+        let kept_view = self.kept_view(&install);
         if let Some(gpu) = self.gpu.as_mut() {
-            if let Err(error) = gpu.set_image(install.image(), install.preserves_view()) {
+            if let Err(error) = gpu.set_image(install.image(), kept_view) {
                 tracing::warn!(
                     path = %install.path().display(),
                     purpose = "demand",
@@ -370,6 +373,18 @@ impl Application {
         self.update_cursor();
         self.request_redraw();
         self.sync_image_rendition();
+    }
+
+    /// The shown file, also after F5, is still the same image and stays rotated
+    /// (`only_the_shown_file_keeps_its_rotation`).
+    fn kept_view(&self, install: &PendingImageInstall) -> gpu::KeptView {
+        if install.preserves_view() {
+            gpu::KeptView::Everything
+        } else if self.session.current_path() == Some(install.path()) {
+            gpu::KeptView::Rotation
+        } else {
+            gpu::KeptView::Nothing
+        }
     }
 
     fn clear_present_retry(&mut self) {
@@ -1052,7 +1067,7 @@ impl Application {
     fn show_pasted_image(&mut self, pasted: &PastedImage) {
         let previous_image_report = self.current_image_finished_report("replaced");
         if let Some(gpu) = self.gpu.as_mut() {
-            if let Err(error) = gpu.set_image(&pasted.image, false) {
+            if let Err(error) = gpu.set_image(&pasted.image, gpu::KeptView::Nothing) {
                 tracing::warn!(%error, "failed to install the pasted image on the GPU");
                 self.session
                     .notify(Notice::error("Failed to display the pasted image"));
@@ -1844,6 +1859,8 @@ impl Application {
             (KeyboardAction::PanRight, Some(gpu)) => gpu.pan_by(-KEYBOARD_PAN_STEP_PIXELS, 0.0),
             (KeyboardAction::PanUp, Some(gpu)) => gpu.pan_by(0.0, KEYBOARD_PAN_STEP_PIXELS),
             (KeyboardAction::PanDown, Some(gpu)) => gpu.pan_by(0.0, -KEYBOARD_PAN_STEP_PIXELS),
+            (KeyboardAction::RotateClockwise, Some(gpu)) => gpu.rotate_clockwise(),
+            (KeyboardAction::RotateCounterClockwise, Some(gpu)) => gpu.rotate_counterclockwise(),
             (
                 KeyboardAction::TogglePlayback
                 | KeyboardAction::StepFrameBackward
@@ -1953,6 +1970,7 @@ impl Application {
             self.handle_pointer_departure();
             return;
         }
+        self.rotating_arrows.window_focused(self.modifiers);
         if !self.refresh_display_state(
             event_loop,
             "window regained focus",
@@ -2171,6 +2189,11 @@ impl Application {
         if event.state != ElementState::Pressed {
             return;
         }
+        let rotating = self.rotating_arrows.press(
+            event.physical_key,
+            self.modifiers,
+            event.repeat || is_synthetic,
+        );
         if let Some(action) = keyboard_action(event.physical_key, self.modifiers, self.fullscreen) {
             if event.repeat && !action.allows_key_repeat() {
                 return;
@@ -2184,7 +2207,7 @@ impl Application {
                     action,
                     KeyboardAction::PreviousImage | KeyboardAction::NextImage
                 )
-                && self.session.search_target().is_some()
+                && (rotating || self.session.search_target().is_some())
             {
                 return;
             }
@@ -2534,7 +2557,7 @@ impl ApplicationHandler for Application {
             Ok(mut gpu) => {
                 let mut installed_initial_image = false;
                 if let Some(image) = self.session.take_decoded_image() {
-                    if let Err(error) = gpu.set_image(&image, false) {
+                    if let Err(error) = gpu.set_image(&image, gpu::KeptView::Nothing) {
                         self.session.cancel_pending_presentation();
                         self.fail(event_loop, RuntimeError::ImageInstall(error));
                         return;
@@ -2832,6 +2855,7 @@ pub(super) fn run(cli: &Cli) -> Result<(), AppError> {
         pinch_fit_block: None,
         primary_click: PrimaryClickTracker::default(),
         revealer: Revealer::system(),
+        rotating_arrows: RotatingArrows::default(),
         // No surface exists yet, so gain map images start as their SDR image
         // unless the output is forced to PQ.
         session: ImageSession::new(

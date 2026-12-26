@@ -111,8 +111,9 @@ Output defaults to HDR when supported by the display environment and falls back 
 | `-` / Numpad `-` | Zoom out |
 | `W` `A` `S` `D` | Pan up / left / down / right |
 | `←` / `→` | Previous / next image in folder |
+| `Ctrl+←` / `Ctrl+→` (macOS: `Cmd`) | Rotate the view 90° counterclockwise / clockwise. The file stays unchanged |
 | `[` / `]` | Decrease / increase exposure |
-| `R` | Reset view and exposure |
+| `R` | Reset view, rotation and exposure |
 | `B` | Cycle background (black, middle gray, white, checkerboard) |
 | `G` | Toggle thumbnail strip (hides with the toolbar) |
 | `I` | Toggle info sidebar |

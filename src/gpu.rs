@@ -26,6 +26,7 @@ pub(crate) use surface::{
     gain_map_rendition,
 };
 pub use surface::{GpuFailure, GpuState, MAX_EXPOSURE_STOPS, OutputStatus};
+pub use view::KeptView;
 use winit::window::Window;
 
 use crate::cli::{BackgroundMode, OutputMode};

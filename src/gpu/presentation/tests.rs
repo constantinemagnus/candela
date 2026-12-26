@@ -22,6 +22,7 @@ fn distinct_parameters() -> PresentationParams {
         tile_columns: 23,
         tile_gutter: 24,
         resampled_viewport: true,
+        quarter_turns: 25,
     }
 }
 
@@ -50,6 +51,7 @@ fn parameters_serialize_in_wgsl_word_order() {
             23,                 // 17: tile_columns
             24,                 // 18: tile_gutter
             1,                  // 19: resampled_viewport
+            25,                 // 20: quarter_turns
         ]
     );
 }
@@ -163,6 +165,7 @@ fn rust_serializer_tracks_the_wgsl_field_sequence() {
             "tile_columns",
             "tile_gutter",
             "resampled_viewport",
+            "quarter_turns",
         ]
     );
 }

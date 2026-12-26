@@ -51,8 +51,9 @@ pub(super) fn keyboard_action(
         PhysicalKey::Code(KeyCode::KeyD) => Some(KeyboardAction::PanRight),
         PhysicalKey::Code(KeyCode::KeyW) => Some(KeyboardAction::PanUp),
         PhysicalKey::Code(KeyCode::KeyS) => Some(KeyboardAction::PanDown),
-        PhysicalKey::Code(KeyCode::ArrowLeft) => Some(KeyboardAction::PreviousImage),
-        PhysicalKey::Code(KeyCode::ArrowRight) => Some(KeyboardAction::NextImage),
+        PhysicalKey::Code(KeyCode::ArrowLeft | KeyCode::ArrowRight) => {
+            arrow_action(key, modifiers, cfg!(target_os = "macos"))
+        }
         PhysicalKey::Code(KeyCode::Space) => Some(KeyboardAction::TogglePlayback),
         PhysicalKey::Code(KeyCode::Comma) => Some(KeyboardAction::StepFrameBackward),
         PhysicalKey::Code(KeyCode::Period) => Some(KeyboardAction::StepFrameForward),
@@ -60,18 +61,98 @@ pub(super) fn keyboard_action(
     }
 }
 
-/// The clipboard shortcuts, which use Command on macOS and Ctrl elsewhere. Any
-/// other modifier makes it another shortcut, which does nothing.
+/// The modifier of most shortcuts: Command on macOS and Ctrl elsewhere.
+const fn primary_modifier(macos: bool) -> ModifiersState {
+    if macos {
+        ModifiersState::META
+    } else {
+        ModifiersState::CONTROL
+    }
+}
+
+/// The left and right arrow keys, which rotate with the primary modifier. With
+/// yet another one they do nothing, instead of leaving the image.
+fn arrow_action(
+    key: PhysicalKey,
+    modifiers: ModifiersState,
+    macos: bool,
+) -> Option<KeyboardAction> {
+    let (navigate, rotate) = match key {
+        PhysicalKey::Code(KeyCode::ArrowLeft) => (
+            KeyboardAction::PreviousImage,
+            KeyboardAction::RotateCounterClockwise,
+        ),
+        PhysicalKey::Code(KeyCode::ArrowRight) => {
+            (KeyboardAction::NextImage, KeyboardAction::RotateClockwise)
+        }
+        _ => return None,
+    };
+    let primary = primary_modifier(macos);
+    if modifiers.contains(primary) {
+        (modifiers == primary).then_some(rotate)
+    } else {
+        Some(navigate)
+    }
+}
+
+/// The held left and right arrow keys that were part of a rotate shortcut.
+///
+/// INVARIANT: their repeats never navigate, because the modifier is often
+/// released first (`a_held_rotate_shortcut_never_navigates`). A new press
+/// starts another hold, so a release needs no attention, and an old hold never
+/// stops new repeats (`a_plain_hold_navigates_whatever_was_held_before`).
+#[derive(Debug, Default)]
+pub(super) struct RotatingArrows {
+    left: bool,
+    right: bool,
+}
+
+impl RotatingArrows {
+    fn get_mut(&mut self, key: PhysicalKey) -> Option<&mut bool> {
+        match key {
+            PhysicalKey::Code(KeyCode::ArrowLeft) => Some(&mut self.left),
+            PhysicalKey::Code(KeyCode::ArrowRight) => Some(&mut self.right),
+            _ => None,
+        }
+    }
+
+    /// Notes a press, which goes on with a hold if it is a repeat or synthetic.
+    /// Returns whether the key is part of a rotate shortcut.
+    pub(super) fn press(
+        &mut self,
+        key: PhysicalKey,
+        modifiers: ModifiersState,
+        continues_hold: bool,
+    ) -> bool {
+        self.get_mut(key).is_some_and(|rotating| {
+            *rotating = has_primary_modifier(modifiers) || continues_hold && *rotating;
+            *rotating
+        })
+    }
+
+    /// Forgets the holds from before. An arrow may be held already, and its
+    /// next repeat may come only after the modifier is released.
+    pub(super) fn window_focused(&mut self, modifiers: ModifiersState) {
+        let rotating = has_primary_modifier(modifiers);
+        *self = Self {
+            left: rotating,
+            right: rotating,
+        };
+    }
+}
+
+fn has_primary_modifier(modifiers: ModifiersState) -> bool {
+    modifiers.contains(primary_modifier(cfg!(target_os = "macos")))
+}
+
+/// The clipboard shortcuts, which use the primary modifier. Any other modifier
+/// makes it another shortcut, which does nothing.
 fn clipboard_action(
     key: PhysicalKey,
     modifiers: ModifiersState,
     macos: bool,
 ) -> Option<KeyboardAction> {
-    let primary = if macos {
-        ModifiersState::META
-    } else {
-        ModifiersState::CONTROL
-    };
+    let primary = primary_modifier(macos);
     match key {
         PhysicalKey::Code(KeyCode::KeyC) if modifiers == primary => Some(KeyboardAction::CopyImage),
         PhysicalKey::Code(KeyCode::KeyC) if modifiers == primary | ModifiersState::SHIFT => {
@@ -197,6 +278,8 @@ pub(super) enum KeyboardAction {
     PanRight,
     PanUp,
     PanDown,
+    RotateClockwise,
+    RotateCounterClockwise,
     PreviousImage,
     NextImage,
     FirstImage,
@@ -226,6 +309,11 @@ impl KeyboardAction {
     /// Whether a key that was already held when the window got the focus acts
     /// here. It was pressed for another window, such as to delete or paste
     /// something there.
+    ///
+    /// INVARIANT: this also holds for the previous and the next image. On
+    /// Windows, winit reports held keys before the modifiers, so an arrow of a
+    /// rotate shortcut arrives here without its modifier and would leave the
+    /// image (`an_arrow_held_while_the_window_gets_the_focus_does_nothing`).
     pub(super) const fn allows_synthetic_press(self) -> bool {
         !matches!(
             self,
@@ -234,6 +322,10 @@ impl KeyboardAction {
                 | Self::CopyPath
                 | Self::Paste
                 | Self::RevealInFileManager
+                | Self::RotateClockwise
+                | Self::RotateCounterClockwise
+                | Self::PreviousImage
+                | Self::NextImage
         )
     }
 }
@@ -379,6 +471,18 @@ mod tests {
             (KeyCode::Delete, plain, KeyboardAction::Delete, false),
             (KeyCode::KeyC, primary, KeyboardAction::CopyImage, false),
             (KeyCode::KeyV, primary, KeyboardAction::Paste, false),
+            (
+                KeyCode::ArrowLeft,
+                primary,
+                KeyboardAction::RotateCounterClockwise,
+                false,
+            ),
+            (
+                KeyCode::ArrowRight,
+                primary,
+                KeyboardAction::RotateClockwise,
+                false,
+            ),
             (KeyCode::F11, plain, KeyboardAction::ToggleFullscreen, false),
             (KeyCode::Space, plain, KeyboardAction::TogglePlayback, false),
         ] {
@@ -412,20 +516,70 @@ mod tests {
         }
     }
 
-    #[test]
-    fn clipboard_shortcuts_need_exactly_their_modifiers() {
-        const CONTROL: ModifiersState = ModifiersState::CONTROL;
-        const META: ModifiersState = ModifiersState::META;
-        const SHIFT: ModifiersState = ModifiersState::SHIFT;
-        const ALT: ModifiersState = ModifiersState::ALT;
-        let every_combination = (0..16_u8).map(|bits| {
+    const CONTROL: ModifiersState = ModifiersState::CONTROL;
+    const META: ModifiersState = ModifiersState::META;
+    const SHIFT: ModifiersState = ModifiersState::SHIFT;
+    const ALT: ModifiersState = ModifiersState::ALT;
+
+    fn every_modifier_combination() -> impl Iterator<Item = ModifiersState> {
+        (0..16_u8).map(|bits| {
             [CONTROL, META, SHIFT, ALT]
                 .into_iter()
                 .enumerate()
                 .filter(|(index, _)| bits & (1 << index) != 0)
                 .fold(ModifiersState::empty(), |all, (_, modifier)| all | modifier)
-        });
-        for modifiers in every_combination {
+        })
+    }
+
+    #[test]
+    fn arrow_keys_rotate_with_exactly_the_primary_modifier_and_navigate_without_it() {
+        for modifiers in every_modifier_combination() {
+            for (macos, primary) in [(false, CONTROL), (true, META)] {
+                for (key, navigate, rotate) in [
+                    (
+                        KeyCode::ArrowLeft,
+                        KeyboardAction::PreviousImage,
+                        KeyboardAction::RotateCounterClockwise,
+                    ),
+                    (
+                        KeyCode::ArrowRight,
+                        KeyboardAction::NextImage,
+                        KeyboardAction::RotateClockwise,
+                    ),
+                ] {
+                    let expected = if modifiers == primary {
+                        Some(rotate)
+                    } else if modifiers.contains(primary) {
+                        None
+                    } else {
+                        Some(navigate)
+                    };
+                    let key = PhysicalKey::Code(key);
+                    let context = format!("{key:?} {modifiers:?} macos: {macos}");
+                    assert_eq!(arrow_action(key, modifiers, macos), expected, "{context}");
+                    if macos == cfg!(target_os = "macos") {
+                        let action = keyboard_action(key, modifiers, FullscreenState::Windowed);
+                        assert_eq!(action, expected, "{context}");
+                    }
+                }
+            }
+        }
+        for rotate in [
+            KeyboardAction::RotateClockwise,
+            KeyboardAction::RotateCounterClockwise,
+        ] {
+            assert!(!rotate.allows_key_repeat());
+            assert!(!rotate.allows_synthetic_press());
+        }
+        for navigate in [KeyboardAction::PreviousImage, KeyboardAction::NextImage] {
+            assert!(navigate.allows_key_repeat());
+            assert!(!navigate.allows_synthetic_press());
+        }
+    }
+
+    #[test]
+    fn clipboard_shortcuts_need_exactly_their_modifiers() {
+        for modifiers in every_modifier_combination() {
             for (macos, primary) in [(false, CONTROL), (true, META)] {
                 let copy = match modifiers {
                     _ if modifiers == primary => Some(KeyboardAction::CopyImage),
