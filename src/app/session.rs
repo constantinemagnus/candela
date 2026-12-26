@@ -550,6 +550,12 @@ impl ImageSession {
         self.current_path.clone().zip(self.current_key.clone())
     }
 
+    /// Whether the file of the shown image was deleted. The image stays until
+    /// another one replaces it.
+    pub(super) const fn shows_deleted_image(&self) -> bool {
+        self.deleted.is_some()
+    }
+
     /// Forgets a file that was deleted. No open, preload or decode that is
     /// still running brings it back. If it is shown,
     /// [`Self::leave_deleted_image`] says how to go on.

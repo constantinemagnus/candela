@@ -147,11 +147,11 @@ pub(super) fn is_not_ready(error: &io::Error) -> bool {
 pub(super) struct Canceled(Arc<AtomicBool>);
 
 impl Canceled {
-    fn set(&self) {
+    pub(super) fn set(&self) {
         self.0.store(true, Ordering::Relaxed);
     }
 
-    fn is_set(&self) -> bool {
+    pub(super) fn is_set(&self) -> bool {
         self.0.load(Ordering::Relaxed)
     }
 
@@ -185,7 +185,7 @@ pub(super) struct BackgroundTask {
 }
 
 impl BackgroundTask {
-    fn new(thread_name: &'static str) -> Self {
+    pub(super) fn new(thread_name: &'static str) -> Self {
         Self {
             thread_name,
             queue: Arc::default(),

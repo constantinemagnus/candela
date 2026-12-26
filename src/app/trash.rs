@@ -63,6 +63,10 @@ impl Trash {
         self.in_flight.remove(path);
     }
 
+    pub(super) fn is_moving(&self, path: &Path) -> bool {
+        self.in_flight.contains(path)
+    }
+
     pub(super) fn is_busy(&self) -> bool {
         !self.in_flight.is_empty()
     }

@@ -58,6 +58,7 @@ mod files;
 mod folder;
 mod info;
 mod input;
+mod reveal;
 mod session;
 mod thumbnails;
 mod trash;
@@ -78,6 +79,7 @@ use self::folder::{
 use self::input::{
     FullscreenState, KeyboardAction, PrimaryClickTracker, image_cursor, keyboard_action,
 };
+use self::reveal::{RevealResult, Revealer};
 use self::session::{
     DecodeEffect, ImageSession, LeaveDeleted, NavigationEffect, PendingImageInstall,
 };
@@ -243,6 +245,7 @@ struct Application {
     present_timeout_retries: u8,
     pinch_fit_block: Option<PinchDirection>,
     primary_click: PrimaryClickTracker,
+    revealer: Revealer,
     session: ImageSession,
     title_hdr_surface: Option<bool>,
     toolbar: ToolbarMode,
@@ -780,6 +783,53 @@ impl Application {
             None => self.session.notify(Notice::error(
                 "Failed to copy the path: it is not valid Unicode",
             )),
+        }
+    }
+
+    /// Shows the file of the displayed image in the file manager, also while
+    /// another one is being opened. Success needs no toast, since the file
+    /// manager shows up.
+    fn reveal_file(&mut self) {
+        let Some(path) = self.session.current_path().map(Path::to_path_buf) else {
+            return;
+        };
+        let event_sender = self.event_sender.clone();
+        let started = self
+            .revealer
+            .start(path.clone(), move |generation, path, result| {
+                event_sender.send(UserEvent::RevealFinished {
+                    generation,
+                    path,
+                    result,
+                });
+            });
+        if let Err(error) = started {
+            self.reveal_failed(&path, &error, None);
+        }
+    }
+
+    fn handle_reveal_result(&mut self, generation: u64, path: &Path, result: Option<RevealResult>) {
+        if !self.revealer.finish(generation) {
+            return;
+        }
+        match result {
+            Some(Ok(())) => {}
+            Some(Err(error)) => self.reveal_failed(path, &error, error.reason()),
+            None => self.reveal_failed(path, &"the thread crashed", None),
+        }
+    }
+
+    fn reveal_failed(&mut self, path: &Path, error: &dyn std::fmt::Display, reason: Option<&str>) {
+        tracing::warn!(path = %path.display(), %error, "failed to show the file in the file manager");
+        // INVARIANT: a failure that comes late shows only while it is still
+        // about the image on screen, whose path stays for a moment after it was
+        // deleted (`a_reveal_that_fails_too_late_shows_no_toast`).
+        let is_stale = self.session.current_path() != Some(path)
+            || self.session.shows_deleted_image()
+            || self.trash.is_moving(path);
+        if !is_stale {
+            self.session
+                .notify(Notice::error(reveal_failure(path, reason)));
         }
     }
 
@@ -1608,6 +1658,13 @@ impl Application {
         }
     }
 
+    fn handle_animation_ready(&mut self, generation: u64) {
+        if generation == self.animation.generation() {
+            let tick = self.animation.poll(Instant::now());
+            self.apply_animation_tick(tick);
+        }
+    }
+
     fn handle_user_event(&mut self, event_loop: &dyn ActiveEventLoop, event: UserEvent) {
         match event {
             UserEvent::DecodeComplete(completion) => self.handle_decode_completion(*completion),
@@ -1686,18 +1743,18 @@ impl Application {
                 path,
                 result,
             } => self.handle_folder_listing(generation, &path, result),
+            UserEvent::RevealFinished {
+                generation,
+                path,
+                result,
+            } => self.handle_reveal_result(generation, &path, result),
             UserEvent::TrashComplete { path, key, result } => {
                 self.handle_trash_result(&path, &key, result);
             }
             UserEvent::ThumbnailReady(ready) => {
                 self.handle_thumbnail_ready(ready);
             }
-            UserEvent::AnimationReady(generation) => {
-                if generation == self.animation.generation() {
-                    let tick = self.animation.poll(Instant::now());
-                    self.apply_animation_tick(tick);
-                }
-            }
+            UserEvent::AnimationReady(generation) => self.handle_animation_ready(generation),
             UserEvent::GpuWorkReady => {
                 if let Some(gpu) = self.gpu.as_mut()
                     && let Err(error) = gpu.process_background_work()
@@ -1766,6 +1823,7 @@ impl Application {
             (KeyboardAction::CopyImage, _) => self.copy_image(),
             (KeyboardAction::CopyPath, _) => self.copy_path(event_loop),
             (KeyboardAction::Paste, _) => self.paste(event_loop),
+            (KeyboardAction::RevealInFileManager, _) => self.reveal_file(),
             (KeyboardAction::Fit, Some(gpu)) => gpu.fit_view(),
             (KeyboardAction::OneToOne, Some(gpu)) => gpu.one_to_one(),
             (KeyboardAction::ZoomIn, Some(gpu)) => {
@@ -2346,6 +2404,15 @@ fn trash_failure(path: &Path, reason: Option<&str>) -> String {
     }
 }
 
+/// The toast for a file that the file manager could not show.
+fn reveal_failure(path: &Path, reason: Option<&str>) -> String {
+    let name = file_name(path);
+    match reason {
+        Some(reason) => format!("Failed to show {name} in the file manager: {reason}"),
+        None => format!("Failed to show {name} in the file manager"),
+    }
+}
+
 /// The largest thumbnail in physical pixels, the size of the largest tile.
 #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // Bounded positive thumbnail size.
 fn thumbnail_pixel_bounds(scale_factor: f64) -> (u32, u32) {
@@ -2398,6 +2465,11 @@ enum UserEvent {
     PasteDecoded {
         generation: u64,
         result: Option<Result<PastedImage, ClipboardError>>,
+    },
+    RevealFinished {
+        generation: u64,
+        path: PathBuf,
+        result: Option<RevealResult>,
     },
     DisplayChanged,
     GpuFailure(gpu::GpuFailure),
@@ -2759,6 +2831,7 @@ pub(super) fn run(cli: &Cli) -> Result<(), AppError> {
         present_timeout_retries: 0,
         pinch_fit_block: None,
         primary_click: PrimaryClickTracker::default(),
+        revealer: Revealer::system(),
         // No surface exists yet, so gain map images start as their SDR image
         // unless the output is forced to PQ.
         session: ImageSession::new(

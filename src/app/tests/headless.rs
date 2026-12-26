@@ -480,6 +480,10 @@ fn application(toolbar: ToolbarMode) -> Application {
         present_timeout_retries: 0,
         pinch_fit_block: None,
         primary_click: PrimaryClickTracker::default(),
+        revealer: Revealer::new(|_, _| {
+            let error = std::io::Error::other("no file manager in this test");
+            Err(reveal::RevealError::Launch(error))
+        }),
         session: ImageSession::new(mib_to_bytes(64), coordinator, Rendition::Sdr),
         title_hdr_surface: None,
         toolbar,
@@ -1367,4 +1371,177 @@ fn a_drop_goes_before_the_successor_of_a_deleted_image() {
     headless.app.pending_drop = None;
     let next = headless.paths[1].clone();
     headless.settle(&next);
+}
+
+/// Stands in for the file manager. It hands on every file that it is asked to
+/// show, and then waits for an outcome.
+fn fake_revealer() -> (Revealer, Receiver<PathBuf>, Sender<RevealResult>) {
+    let (call_sender, calls) = mpsc::channel();
+    let (outcome_sender, outcomes) = mpsc::channel::<RevealResult>();
+    let outcomes = std::sync::Mutex::new(outcomes);
+    let revealer = Revealer::new(move |path, _| {
+        // The test may be over.
+        let _ = call_sender.send(path.to_path_buf());
+        outcomes.lock().unwrap().recv().unwrap_or(Ok(()))
+    });
+    (revealer, calls, outcome_sender)
+}
+
+impl Headless {
+    fn press_shift_o(&mut self, repeat: bool, is_synthetic: bool) {
+        self.app.modifiers = ModifiersState::SHIFT;
+        self.key_event(KeyCode::KeyO, repeat, is_synthetic);
+        self.app.modifiers = ModifiersState::empty();
+    }
+
+    /// Replaces the shown image with one that has no file.
+    fn show_pasted(&mut self) {
+        let bytes = std::fs::read(&self.paths[0]).unwrap();
+        let limits = self.app.clipboard.decode_limits;
+        self.app.show_pasted_image(&PastedImage {
+            image: xl_view::decode::decode_memory(&bytes, limits).unwrap(),
+            encoded_bytes: 1,
+            decode_time: Duration::ZERO,
+        });
+    }
+
+    /// Handles events until the reveal has ended, without a UI pass that would
+    /// take the notice.
+    fn finish_reveal(&mut self) {
+        while self.app.revealer.is_running() {
+            let event = self.app.event_receiver.recv_timeout(TIMEOUT).unwrap();
+            self.app.handle_user_event(&HeadlessLoop, event);
+        }
+    }
+}
+
+#[test]
+fn shift_o_reveals_the_shown_file_and_reports_only_a_failure() {
+    let mut headless = Headless::open_folder(6, ToolbarMode::Pinned);
+    let first = headless.paths[0].clone();
+    headless.settle(&first);
+    let (revealer, calls, outcomes) = fake_revealer();
+    headless.app.revealer = revealer;
+
+    headless.press_shift_o(false, false);
+    assert_eq!(calls.recv_timeout(TIMEOUT).unwrap(), first);
+    // The window goes on while the file manager starts.
+    headless.step();
+    assert!(headless.app.revealer.is_running());
+    outcomes.send(Ok(())).unwrap();
+    headless.finish_reveal();
+    assert_eq!(headless.app.session.take_notice(), None);
+
+    let not_found = || std::io::Error::from(std::io::ErrorKind::NotFound);
+    for (error, text) in [
+        (
+            reveal::RevealError::Launch(not_found()),
+            "Failed to show 000.ppm in the file manager",
+        ),
+        (
+            reveal::RevealError::File(not_found()),
+            "Failed to show 000.ppm in the file manager: not found",
+        ),
+    ] {
+        headless.press_shift_o(false, false);
+        assert_eq!(calls.recv_timeout(TIMEOUT).unwrap(), first);
+        outcomes.send(Err(error)).unwrap();
+        headless.finish_reveal();
+        let notice = headless.app.session.take_notice();
+        assert_eq!(notice, Some(Notice::error(text)));
+    }
+
+    // Like copying the path, it is about the image on screen, not about the one
+    // that is still being opened. That goes on.
+    headless.hold_decodes = true;
+    headless.press_key(KeyCode::End, false);
+    headless.run_until("the slow decode", |headless| !headless.held.is_empty());
+    headless.press_shift_o(false, false);
+    assert_eq!(calls.recv_timeout(TIMEOUT).unwrap(), first);
+    outcomes.send(Ok(())).unwrap();
+    headless.finish_reveal();
+    assert_eq!(headless.app.session.take_notice(), None);
+    assert!(headless.app.session.is_opening());
+    headless.release_held();
+    assert_eq!(headless.shown(), headless.paths[5]);
+}
+
+#[test]
+fn a_reveal_that_crashes_is_a_failure() {
+    let mut headless = Headless::open_folder(1, ToolbarMode::Pinned);
+    headless.app.revealer = Revealer::new(|_, _| panic!("a bug while showing the file"));
+    headless.press_shift_o(false, false);
+    headless.finish_reveal();
+    assert_eq!(
+        headless.app.session.take_notice(),
+        Some(Notice::error("Failed to show 000.ppm in the file manager"))
+    );
+}
+
+#[test]
+fn nothing_is_revealed_without_a_file_or_for_held_keys() {
+    let mut app = application(ToolbarMode::Pinned);
+    app.handle_keyboard_action(&HeadlessLoop, KeyboardAction::RevealInFileManager);
+    assert!(!app.revealer.is_running());
+    assert_eq!(app.session.take_notice(), None);
+
+    let mut headless = Headless::open_folder(1, ToolbarMode::Pinned);
+    let (revealer, calls, _outcomes) = fake_revealer();
+    headless.app.revealer = revealer;
+    for (repeat, is_synthetic) in [(true, false), (false, true), (true, true)] {
+        headless.press_shift_o(repeat, is_synthetic);
+        assert!(!headless.app.revealer.is_running());
+    }
+
+    // A pasted image is in no folder.
+    headless.show_pasted();
+    assert!(headless.app.session.has_loaded_image());
+    headless.press_shift_o(false, false);
+    assert!(!headless.app.revealer.is_running());
+    assert_eq!(headless.app.session.take_notice(), None);
+    assert!(calls.try_recv().is_err());
+}
+
+#[test]
+fn a_reveal_that_fails_too_late_shows_no_toast() {
+    type Leave = fn(&mut Headless);
+    let leave: [(&str, bool, Leave); 6] = [
+        ("still shown", true, |_| {}),
+        ("another image", false, |headless| headless.show(1)),
+        ("a pasted image", false, Headless::show_pasted),
+        ("no image", false, |headless| headless.app.close_image()),
+        ("being deleted", false, |headless| {
+            headless.start_delete();
+        }),
+        // The image itself is still on screen.
+        ("deleted", false, |headless| {
+            headless.start_delete();
+            headless.finish_delete(Ok(()));
+            assert_eq!(headless.shown(), headless.paths[0]);
+        }),
+    ];
+    for (name, shows_toast, leave) in leave {
+        let mut headless = Headless::open_folder(3, ToolbarMode::Pinned);
+        let first = headless.paths[0].clone();
+        headless.settle(&first);
+        let (revealer, calls, outcomes) = fake_revealer();
+        headless.app.revealer = revealer;
+        headless.press_shift_o(false, false);
+        assert_eq!(calls.recv_timeout(TIMEOUT).unwrap(), first);
+
+        leave(&mut headless);
+        assert_eq!(headless.app.session.take_notice(), None, "{name}");
+        assert!(headless.app.revealer.is_running(), "{name}");
+        let error = std::io::Error::from(std::io::ErrorKind::NotFound);
+        outcomes
+            .send(Err(reveal::RevealError::File(error)))
+            .unwrap();
+        headless.finish_reveal();
+        let expected = Notice::error("Failed to show 000.ppm in the file manager: not found");
+        assert_eq!(
+            headless.app.session.take_notice(),
+            shows_toast.then_some(expected),
+            "{name}"
+        );
+    }
 }

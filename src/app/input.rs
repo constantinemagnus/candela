@@ -9,10 +9,10 @@ pub(super) fn keyboard_action(
     modifiers: ModifiersState,
     fullscreen: FullscreenState,
 ) -> Option<KeyboardAction> {
-    // Shift+O used to cycle output modes. It now does nothing instead of
-    // falling through to Open.
+    // With yet another modifier, Shift+O does nothing instead of falling
+    // through to Open.
     if modifiers.shift_key() && key == PhysicalKey::Code(KeyCode::KeyO) {
-        return None;
+        return (modifiers == ModifiersState::SHIFT).then_some(KeyboardAction::RevealInFileManager);
     }
 
     if let Some(action) = clipboard_action(key, modifiers, cfg!(target_os = "macos")) {
@@ -206,6 +206,7 @@ pub(super) enum KeyboardAction {
     CopyImage,
     CopyPath,
     Paste,
+    RevealInFileManager,
     TogglePlayback,
     StepFrameBackward,
     StepFrameForward,
@@ -228,7 +229,11 @@ impl KeyboardAction {
     pub(super) const fn allows_synthetic_press(self) -> bool {
         !matches!(
             self,
-            Self::Delete | Self::CopyImage | Self::CopyPath | Self::Paste
+            Self::Delete
+                | Self::CopyImage
+                | Self::CopyPath
+                | Self::Paste
+                | Self::RevealInFileManager
         )
     }
 }
@@ -457,6 +462,34 @@ mod tests {
             assert!(!action.allows_synthetic_press());
         }
         assert!(KeyboardAction::ToggleMetadata.allows_synthetic_press());
+    }
+
+    #[test]
+    fn shift_o_reveals_the_file_and_o_opens_another_one() {
+        const SHIFT: ModifiersState = ModifiersState::SHIFT;
+        let others = [
+            ModifiersState::CONTROL,
+            ModifiersState::ALT,
+            ModifiersState::META,
+        ];
+        let action = |modifiers| {
+            keyboard_action(
+                PhysicalKey::Code(KeyCode::KeyO),
+                modifiers,
+                FullscreenState::Windowed,
+            )
+        };
+        let reveal = KeyboardAction::RevealInFileManager;
+        assert_eq!(action(SHIFT), Some(reveal));
+        assert_eq!(action(ModifiersState::empty()), Some(KeyboardAction::Open));
+        for other in others {
+            assert_eq!(action(SHIFT | other), None, "{other:?}");
+            assert_eq!(action(other), Some(KeyboardAction::Open), "{other:?}");
+        }
+        let all = others.into_iter().fold(SHIFT, |all, other| all | other);
+        assert_eq!(action(all), None);
+        assert!(!reveal.allows_key_repeat());
+        assert!(!reveal.allows_synthetic_press());
     }
 
     #[test]
