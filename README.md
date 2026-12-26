@@ -103,6 +103,10 @@ Output defaults to HDR when supported by the display environment and falls back 
 | Key | Action |
 | --- | --- |
 | `O` / `Ctrl+O` | Open an image |
+| `Shift+O` | Show the file in the file manager |
+| `Ctrl+C` (macOS: `Cmd`) | Copy the image |
+| `Ctrl+Shift+C` (macOS: `Cmd`) | Copy the file path |
+| `Ctrl+V` (macOS: `Cmd`) | Paste an image or file |
 | `Space` | Play or pause animation |
 | `,` / `.` | Step back or forward one frame |
 | `F` | Fit image to window |
@@ -112,6 +116,9 @@ Output defaults to HDR when supported by the display environment and falls back 
 | `W` `A` `S` `D` | Pan up / left / down / right |
 | `←` / `→` | Previous / next image in folder |
 | `Ctrl+←` / `Ctrl+→` (macOS: `Cmd`) | Rotate the view 90° counterclockwise / clockwise. The file stays unchanged |
+| `Home` / `End` | First / last image in folder |
+| `F5` | Reload the image from its file |
+| `Delete` | Move the image to the system trash |
 | `[` / `]` | Decrease / increase exposure |
 | `R` | Reset view, rotation and exposure |
 | `B` | Cycle background (black, middle gray, white, checkerboard) |
