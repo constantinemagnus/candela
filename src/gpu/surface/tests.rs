@@ -1916,7 +1916,7 @@ fn assert_rgba_close(context: &str, actual: [f64; 4], expected: [f64; 4], tolera
     }
 }
 
-#[expect(clippy::too_many_arguments, clippy::too_many_lines)] // The offscreen harness keeps every shader binding and readback step visible to its callers.
+#[expect(clippy::too_many_arguments)] // The offscreen harness keeps every shader binding visible to its callers.
 fn render_offscreen_scene(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -1936,12 +1936,6 @@ fn render_offscreen_scene(
 ) -> Vec<[f32; 4]> {
     let (image_width, image_height) = image_dimensions;
     let (viewport_width, viewport_height) = viewport_dimensions;
-    let pixel_bytes = match format {
-        TextureFormat::Rgba8UnormSrgb | TextureFormat::Rgb10a2Unorm => 4,
-        _ => unreachable!("offscreen test used unsupported target format"),
-    };
-    let bytes_per_row =
-        (viewport_width * pixel_bytes).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
     let candidate = SurfaceCandidate {
         color_space,
         format,
@@ -2007,6 +2001,23 @@ fn render_offscreen_scene(
             radius: 0.5,
         },
     );
+    read_presentation(device, queue, &presentation, format, viewport_dimensions)
+}
+
+/// Draws `presentation` like a frame and reads the first row of its pixels.
+fn read_presentation(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    presentation: &PresentationResources,
+    format: TextureFormat,
+    (viewport_width, viewport_height): (u32, u32),
+) -> Vec<[f32; 4]> {
+    let pixel_bytes = match format {
+        TextureFormat::Rgba8UnormSrgb | TextureFormat::Rgb10a2Unorm => 4,
+        _ => unreachable!("offscreen test used unsupported target format"),
+    };
+    let bytes_per_row =
+        (viewport_width * pixel_bytes).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("offscreen color reference target"),
         size: wgpu::Extent3d {
@@ -2017,7 +2028,7 @@ fn render_offscreen_scene(
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: candidate.format,
+        format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
@@ -2077,10 +2088,83 @@ fn render_offscreen_scene(
     device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
     receiver.recv().unwrap().unwrap();
     let mapped = readback.get_mapped_range(..).unwrap();
-    let pixels = decode_readback_row(&mapped, candidate.format, viewport_width);
+    let pixels = decode_readback_row(&mapped, format, viewport_width);
     drop(mapped);
     readback.unmap();
     pixels
+}
+
+#[test]
+#[ignore = "requires a native GPU adapter for presenting without an image"]
+fn a_cleared_image_leaves_the_empty_state_and_another_can_be_installed() {
+    const SIZE: (u32, u32) = (4, 4);
+    let OffscreenTestGpu { device, queue } = OffscreenTestGpu::new();
+    let workers = WorkerContext {
+        device: device.clone(),
+        queue: queue.clone(),
+        work_ready: Arc::new(|| {}),
+        submission_lock: Arc::new(Mutex::new(())),
+    };
+    let candidate = SurfaceCandidate {
+        color_space: SurfaceColorSpace::Srgb,
+        format: TextureFormat::Rgba8UnormSrgb,
+    };
+    let ui_layer = crate::gpu::egui_layer::EguiLayer::new(&device, 1, 1);
+    let context = PresentationContext {
+        selection: test_surface_selection(candidate, HDR_REFERENCE_WHITE_NITS),
+        rendering_options: RenderingOptions {
+            exposure_stops: 0.0,
+            background: BackgroundMode::Black,
+        },
+        viewport_dimensions: SIZE,
+        diagnostics_pattern: false,
+        ui_texture: ui_layer.texture(),
+        image_sampler: &device.create_sampler(&image_sampler_descriptor()),
+    };
+    let install = |rgb: [u8; 3]| {
+        let mut file = b"P6\n4 4\n255\n".to_vec();
+        file.extend(rgb.repeat(16));
+        let limits = xl_view::decode::DecodeLimits::from_memory_ceiling_mib(4);
+        let image = xl_view::decode::decode_memory(&file, limits).unwrap();
+        let size = PhysicalSize::new(SIZE.0, SIZE.1);
+        let view = ViewTransform::fit(size, size);
+        let budget = 64 * BYTES_PER_MIB;
+        let (state, _) = create_image_state(&workers, None, SIZE, budget, &image, view).unwrap();
+        ImageResources::Loaded(state)
+    };
+
+    let mut image = install([255, 255, 255]);
+    let mut presentation = PresentationResources::new(
+        &device,
+        candidate,
+        false,
+        context.params(&image),
+        &image
+            .bindings()
+            .presentation(context.ui_texture, context.image_sampler),
+    );
+    let assert_shown = |presentation: &PresentationResources, what, expected: [f64; 3]| {
+        let row = read_presentation(&device, &queue, presentation, candidate.format, SIZE);
+        let [red, green, blue] = expected;
+        for pixel in row {
+            let pixel = pixel.map(f64::from);
+            assert_rgba_close(what, pixel, [red, green, blue, 1.0], 0.005);
+        }
+    };
+    assert_shown(&presentation, "the first image", [1.0; 3]);
+
+    context.clear_image(&workers, &mut presentation, &mut image);
+    assert!(image.loaded().is_none());
+    // EMPTY_STATE_GREY in presentation.wgsl.
+    assert_shown(&presentation, "the empty state", [0.012; 3]);
+
+    image = install([0, 0, 255]);
+    let bindings = image
+        .bindings()
+        .presentation(context.ui_texture, context.image_sampler);
+    presentation.rebuild_bind_group(&device, &bindings);
+    context.write_params(&queue, &presentation, &image);
+    assert_shown(&presentation, "the next image", [0.0, 0.0, 1.0]);
 }
 
 /// One egui pass that fills the whole viewport with `color`.

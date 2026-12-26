@@ -59,6 +59,7 @@ mod info;
 mod input;
 mod session;
 mod thumbnails;
+mod trash;
 
 use self::animation::{AnimationController, AnimationTick, RING_MAX_BYTES};
 use self::decoded_cache::automatic_decoded_cache_bytes;
@@ -72,8 +73,11 @@ use self::folder::{
 use self::input::{
     FullscreenState, KeyboardAction, PrimaryClickTracker, image_cursor, keyboard_action,
 };
-use self::session::{DecodeEffect, ImageSession, NavigationEffect, PendingImageInstall};
+use self::session::{
+    DecodeEffect, ImageSession, LeaveDeleted, NavigationEffect, PendingImageInstall,
+};
 use self::thumbnails::{ThumbnailCache, ThumbnailReady, ThumbnailWorker};
+use self::trash::{Trash, TrashResult};
 
 const FULLSCREEN_CURSOR_HIDE_DELAY: Duration = Duration::from_secs(2);
 const HDR_SHOWN_IN_SDR: &str = "HDR image shown in standard range";
@@ -88,6 +92,8 @@ const EXPOSURE_STEP_STOPS: f32 = 0.25;
 const WHEEL_LOG_ZOOM_PER_LINE: f64 = 0.18;
 const INITIAL_SURFACE_TIMEOUT_RETRY_DELAY: Duration = Duration::from_millis(16);
 const MAX_SURFACE_TIMEOUT_RETRY_DELAY: Duration = Duration::from_millis(250);
+/// How long quitting waits for deleted files to reach the trash.
+const TRASH_EXIT_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PinchDirection {
@@ -139,6 +145,27 @@ impl GalleryState {
         self.listing = Some(listing);
         self.last_visible_range = None;
         self.scroll_to_active = true;
+    }
+
+    /// Shows no folder, as before the first image.
+    fn clear_listing(&mut self) {
+        self.listing = None;
+        self.file_names.clear();
+        self.last_visible_range = None;
+    }
+
+    /// Takes out a deleted file. A listing or a thumbnail that is still being
+    /// made cannot bring it back.
+    fn remove_file(&mut self, path: &Path) {
+        if let Some(listing) = self.listing.as_mut()
+            && let Some(index) = listing.remove(path)
+        {
+            self.file_names.remove(index);
+        }
+        self.listing_generation = self.listing_generation.wrapping_add(1);
+        self.cache.evict_path(path);
+        self.worker.invalidate();
+        self.last_visible_range = None;
     }
 
     /// Whether the listing holds `file` in another version, because it was
@@ -202,6 +229,8 @@ struct Application {
     last_drag_position: Option<PhysicalPosition<f64>>,
     modifiers: ModifiersState,
     pending_drop: Option<PendingDrop>,
+    /// The `open_generation` of the files that were last checked for an image.
+    probe_generation: Option<u64>,
     open_generation: u64,
     present_retry_deadline: Option<Instant>,
     present_timeout_retries: u8,
@@ -210,6 +239,7 @@ struct Application {
     session: ImageSession,
     title_hdr_surface: Option<bool>,
     toolbar: ToolbarMode,
+    trash: Trash,
     /// Exists together with the window.
     ui: Option<UiRuntime>,
     /// egui's cursor while the pointer is over the UI.
@@ -520,8 +550,7 @@ impl Application {
             Err(error) => {
                 tracing::debug!(%error, "failed to list the image folder");
                 self.folder_position = None;
-                self.gallery.listing = None;
-                self.gallery.file_names.clear();
+                self.gallery.clear_listing();
             }
         }
         self.request_ui_pass();
@@ -548,6 +577,96 @@ impl Application {
         self.gallery.last_visible_range = None;
         self.start_folder_listing(path);
         self.sync_thumbnail_pause();
+    }
+
+    /// Moves the shown image to the trash. It stays on screen until that has
+    /// worked.
+    fn delete_image(&mut self) {
+        // The user may already mean the image that these files open.
+        if self.has_incoming_files() {
+            return;
+        }
+        let Some((path, key)) = self.session.deletable_file() else {
+            return;
+        };
+        let event_sender = self.event_sender.clone();
+        let started = self.trash.start(path.clone(), move |path, result| {
+            event_sender.send(UserEvent::TrashComplete { path, key, result });
+        });
+        if let Err(error) = started {
+            tracing::warn!(path = %path.display(), %error, "failed to start moving to the trash");
+            self.session
+                .notify(Notice::error(trash_failure(&path, None)));
+        }
+    }
+
+    fn handle_trash_result(&mut self, path: &Path, key: &ImageKey, result: TrashResult) {
+        self.trash.finish(path);
+        if let Err(error) = result {
+            tracing::warn!(path = %path.display(), %error, "failed to move to the trash");
+            let reason = trash::failure_reason(&error);
+            self.session
+                .notify(Notice::error(trash_failure(path, reason)));
+            return;
+        }
+        tracing::info!(path = %path.display(), "moved to the trash");
+        self.session.forget_deleted(path, key);
+        self.gallery.remove_file(path);
+        // Listings and searches that are still running may have seen the file.
+        if let Some(current) = self.session.current_path()
+            && current != path
+        {
+            self.start_folder_listing(current.to_path_buf());
+        }
+        if let Some(target) = self.session.search_target() {
+            self.navigate_folder(target);
+        }
+        self.sync_thumbnail_pause();
+        self.update_window_title();
+        self.request_ui_pass();
+    }
+
+    /// Replaces a deleted image that is still shown, unless another one is
+    /// being opened already.
+    fn leave_deleted_image(&mut self) {
+        if self.has_incoming_files() {
+            return;
+        }
+        while let Some(step) = self.session.leave_deleted_image() {
+            match step {
+                LeaveDeleted::OpenSuccessor => self.navigate_folder(FolderTarget::Successor),
+                LeaveDeleted::Close => self.close_image(),
+            }
+        }
+    }
+
+    /// Files that arrive go before the successor of a deleted image, whose late
+    /// result would otherwise discard them.
+    fn cancel_successor_search(&mut self) {
+        if self.session.cancel_successor_search() {
+            self.update_window_title();
+        }
+    }
+
+    /// Goes back to the welcome screen.
+    fn close_image(&mut self) {
+        if let Some(report) = self.current_image_finished_report("closed") {
+            diagnostics::print_report("image-finished", &report);
+        }
+        self.animation.stop();
+        self.clear_present_retry();
+        self.session.close_image();
+        if let Some(gpu) = self.gpu.as_mut() {
+            gpu.clear_image();
+        }
+        self.folder_position = None;
+        self.navigation_position = None;
+        self.gallery.clear_listing();
+        self.gallery.worker.invalidate();
+        self.stop_dragging();
+        self.update_window_title();
+        self.request_ui_pass();
+        self.request_redraw();
     }
 
     fn navigate_folder(&mut self, target: impl Into<FolderTarget>) {
@@ -1065,17 +1184,30 @@ impl Application {
         }
         let generation = self.open_generation;
         let sender = self.event_sender.clone();
-        if let Err(error) = std::thread::Builder::new()
+        let spawn = std::thread::Builder::new()
             .name("candela-image-probe".to_owned())
             .spawn(move || {
                 let path = first_image_path(&paths);
                 sender.send(UserEvent::ProbeComplete { generation, path });
-            })
-        {
-            tracing::warn!(%error, "failed to start image probe");
-            self.session
-                .notify(Notice::error("Failed to inspect the files"));
+            });
+        match spawn {
+            Ok(_) => {
+                self.probe_generation = Some(generation);
+                self.cancel_successor_search();
+            }
+            Err(error) => {
+                tracing::warn!(%error, "failed to start image probe");
+                self.session
+                    .notify(Notice::error("Failed to inspect the files"));
+            }
         }
+    }
+
+    /// Whether files were dropped or sent by the system, and it is not known
+    /// yet which image they open.
+    fn has_incoming_files(&self) -> bool {
+        self.pending_drop.as_ref().is_some_and(|drop| drop.dropped)
+            || self.probe_generation == Some(self.open_generation)
     }
 
     fn unsupported_files(&mut self) {
@@ -1089,8 +1221,15 @@ impl Application {
         if let (DecodePurpose::Prefetch { .. }, Ok(image)) =
             (completion.purpose, &completion.result)
         {
-            let file = ImageFile::from_key(&completion.path, &completion.key);
-            self.offer_thumbnail_source(file, image);
+            // One that was deleted while it was decoded has no tile any more.
+            let has_tile = self.gallery.listing.as_ref().is_some_and(|listing| {
+                let mut files = listing.files.iter();
+                files.any(|file| file.path == completion.path)
+            });
+            if has_tile {
+                let file = ImageFile::from_key(&completion.path, &completion.key);
+                self.offer_thumbnail_source(file, image);
+            }
         }
         match self.session.handle_decode_completion(completion) {
             DecodeEffect::Install(install) => self.install_image(install),
@@ -1113,6 +1252,7 @@ impl Application {
             }
             UserEvent::ProbeComplete { generation, path } => {
                 if generation == self.open_generation {
+                    self.probe_generation = None;
                     if let Some(path) = path {
                         self.select_path(path, None);
                     } else {
@@ -1166,6 +1306,9 @@ impl Application {
                 path,
                 result,
             } => self.handle_folder_listing(generation, &path, result),
+            UserEvent::TrashComplete { path, key, result } => {
+                self.handle_trash_result(&path, &key, result);
+            }
             UserEvent::ThumbnailReady(ready) => {
                 self.handle_thumbnail_ready(ready);
             }
@@ -1238,6 +1381,7 @@ impl Application {
             (KeyboardAction::FirstImage, _) => self.navigate_folder(FolderTarget::First),
             (KeyboardAction::LastImage, _) => self.navigate_folder(FolderTarget::Last),
             (KeyboardAction::Reload, _) => self.reload_image(),
+            (KeyboardAction::Delete, _) => self.delete_image(),
             (KeyboardAction::Fit, Some(gpu)) => gpu.fit_view(),
             (KeyboardAction::OneToOne, Some(gpu)) => gpu.one_to_one(),
             (KeyboardAction::ZoomIn, Some(gpu)) => {
@@ -1387,6 +1531,7 @@ impl Application {
             && pending.id == id
         {
             pending.dropped = true;
+            self.cancel_successor_search();
             self.finish_pending_drop_if_ready();
         }
     }
@@ -1560,12 +1705,23 @@ impl Application {
         }
     }
 
-    fn handle_keyboard_input(&mut self, event_loop: &dyn ActiveEventLoop, event: &KeyEvent) {
+    fn handle_keyboard_input(
+        &mut self,
+        event_loop: &dyn ActiveEventLoop,
+        event: &KeyEvent,
+        is_synthetic: bool,
+    ) {
         if event.state != ElementState::Pressed {
             return;
         }
         if let Some(action) = keyboard_action(event.physical_key, self.modifiers, self.fullscreen) {
             if event.repeat && !action.allows_key_repeat() {
+                return;
+            }
+            // Winit reports a key that is already held when the window gets
+            // the focus. It was pressed for another window, such as to delete
+            // something there.
+            if is_synthetic && action == KeyboardAction::Delete {
                 return;
             }
             self.handle_keyboard_action(event_loop, action);
@@ -1647,7 +1803,27 @@ impl Application {
         self.sync_to_surface();
     }
 
+    /// Lets files that were just deleted reach the trash before the process
+    /// ends, which would stop moving them.
+    fn finish_deletions(&mut self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        while self.trash.is_busy() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let Ok(event) = self.event_receiver.recv_timeout(remaining) else {
+                tracing::warn!("quitting before a deleted file reached the trash");
+                return;
+            };
+            if let UserEvent::TrashComplete { path, result, .. } = event {
+                self.trash.finish(&path);
+                if let Err(error) = result {
+                    tracing::warn!(path = %path.display(), %error, "failed to move to the trash");
+                }
+            }
+        }
+    }
+
     fn shutdown(&mut self) {
+        self.finish_deletions(TRASH_EXIT_TIMEOUT);
         self.animation.shutdown();
         self.session.shutdown();
         if let Some(report) = self.current_image_finished_report("shutdown") {
@@ -1729,6 +1905,15 @@ const fn toggled_gallery(visible: bool, toolbar: ToolbarMode) -> (bool, ToolbarM
     }
 }
 
+/// The toast for an image that could not be deleted.
+fn trash_failure(path: &Path, reason: Option<&str>) -> String {
+    let name = file_name(path);
+    match reason {
+        Some(reason) => format!("Failed to move {name} to the trash: {reason}"),
+        None => format!("Failed to move {name} to the trash"),
+    }
+}
+
 /// The largest thumbnail in physical pixels, the size of the largest tile.
 #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // Bounded positive thumbnail size.
 fn thumbnail_pixel_bounds(scale_factor: f64) -> (u32, u32) {
@@ -1764,6 +1949,11 @@ enum UserEvent {
         result: Result<FolderListing, FolderReadError>,
     },
     ThumbnailReady(ThumbnailReady),
+    TrashComplete {
+        path: PathBuf,
+        key: ImageKey,
+        result: TrashResult,
+    },
     DisplayChanged,
     GpuFailure(gpu::GpuFailure),
     GpuWorkReady,
@@ -1874,6 +2064,10 @@ impl ApplicationHandler for Application {
             // this comparison still runs while the window is otherwise idle.
             self.handle_window_moved(event_loop);
         }
+
+        // Every event ends here, so a deleted image is left as soon as nothing
+        // is being opened any more.
+        self.leave_deleted_image();
 
         let now = Instant::now();
         let minimized = self.window.as_ref().is_some_and(|window| {
@@ -2025,8 +2219,12 @@ impl ApplicationHandler for Application {
             }
             WindowEvent::PanGesture { delta, .. } => self.handle_pan_gesture(delta),
             WindowEvent::ModifiersChanged(modifiers) => self.modifiers = modifiers.state(),
-            WindowEvent::KeyboardInput { event, .. } => {
-                self.handle_keyboard_input(event_loop, &event);
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic,
+                ..
+            } => {
+                self.handle_keyboard_input(event_loop, &event, is_synthetic);
             }
             WindowEvent::RedrawRequested => self.handle_redraw(event_loop),
             _ => {}
@@ -2034,6 +2232,7 @@ impl ApplicationHandler for Application {
     }
 }
 
+#[expect(clippy::too_many_lines)] // Builds the whole application state in one place.
 pub(super) fn run(cli: &Cli) -> Result<(), AppError> {
     #[cfg(target_os = "linux")]
     require_native_wayland()?;
@@ -2108,6 +2307,7 @@ pub(super) fn run(cli: &Cli) -> Result<(), AppError> {
         last_drag_position: None,
         modifiers: ModifiersState::empty(),
         pending_drop: None,
+        probe_generation: None,
         open_generation: 0,
         present_retry_deadline: None,
         present_timeout_retries: 0,
@@ -2122,6 +2322,7 @@ pub(super) fn run(cli: &Cli) -> Result<(), AppError> {
         ),
         title_hdr_surface: None,
         toolbar: cli.toolbar,
+        trash: Trash::system(),
         ui: None,
         ui_cursor: None,
         window: None,

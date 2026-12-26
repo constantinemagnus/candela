@@ -107,6 +107,8 @@ pub(super) struct ImageSession {
     decoded_cache: DecodedImageCache,
     decode_queue: Box<dyn DecodeQueue>,
     decoded_image: Option<Arc<DecodedImage>>,
+    /// Set once the file of the shown image was deleted.
+    deleted: Option<DeletedImage>,
     loaded_image: Option<LoadedImageSummary>,
     navigation_generation: u64,
     /// The file that navigation chose last, until an image is installed. The
@@ -144,11 +146,32 @@ struct ImageOpenContext {
     rendition_swap: bool,
 }
 
-/// Tells decodes that read a file before its reload from those after it.
+/// How far the viewer is with leaving a deleted image, which stays on screen
+/// until another one replaces it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum DeletedImage {
+    /// Its successor is still to be found. This also holds while the user
+    /// navigates instead, because that may lead nowhere.
+    Shown,
+    /// Its successor is being looked up, or opened once the path is known. If
+    /// that fails, nothing is left to show.
+    Replacing(Option<PathBuf>),
+}
+
+/// What to do about a deleted image that is still shown.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum LeaveDeleted {
+    OpenSuccessor,
+    Close,
+}
+
+/// Tells decodes that read a file before its reload or deletion from those
+/// after it.
 #[derive(Debug)]
 struct Reload {
     key: ImageKey,
-    /// The selection that reloads the file.
+    /// The selection that reloads the file, or the first one after its
+    /// deletion.
     generation: u64,
     /// The decoder was reading the file already. That decode takes over any
     /// later demand for `key`, first of all the reload's own.
@@ -313,6 +336,7 @@ impl ImageSession {
             decoded_cache: DecodedImageCache::new(maximum_cache_bytes),
             decode_queue: Box::new(decode_queue),
             decoded_image: None,
+            deleted: None,
             loaded_image: None,
             navigation_generation: 0,
             navigation_path: None,
@@ -355,7 +379,11 @@ impl ImageSession {
                 .gain_map
                 .is_some_and(|status| status.differs_for(self.rendition))
         });
-        if !differs || self.pending_open.is_some() || self.rendition_swap_failed {
+        if !differs
+            || self.pending_open.is_some()
+            || self.rendition_swap_failed
+            || self.deleted.is_some()
+        {
             return;
         }
         let (Some(key), Some(path)) = (self.current_key.clone(), self.current_path.clone()) else {
@@ -412,6 +440,11 @@ impl ImageSession {
     ) -> Option<PendingImageInstall> {
         self.navigation_generation = self.navigation_generation.wrapping_add(1);
         self.searching = None;
+        if let Some(deleted) = self.deleted.as_mut()
+            && *deleted != DeletedImage::Replacing(Some(path.clone()))
+        {
+            *deleted = DeletedImage::Shown;
+        }
         // Any other file, such as a dropped one, moves navigation only once it
         // is shown. Without a shown image it is the only place to start from.
         self.navigation_path =
@@ -500,8 +533,111 @@ impl ImageSession {
         }
     }
 
+    /// The shown file, if deleting it now would delete what the user means.
+    /// While another image is being opened, they may already mean that one.
+    pub(super) fn deletable_file(&self) -> Option<(PathBuf, ImageKey)> {
+        if self.is_opening() || self.deleted.is_some() {
+            return None;
+        }
+        self.current_path.clone().zip(self.current_key.clone())
+    }
+
+    /// Forgets a file that was deleted. No open, preload or decode that is
+    /// still running brings it back. If it is shown,
+    /// [`Self::leave_deleted_image`] says how to go on.
+    pub(super) fn forget_deleted(&mut self, path: &Path, key: &ImageKey) {
+        if self.navigation_path.as_deref() == Some(path) {
+            self.navigation_path = None;
+        }
+        if self
+            .pending_open
+            .as_ref()
+            .is_some_and(|open| open.path == path)
+        {
+            self.pending_open = None;
+        }
+        let is_successor = matches!(
+            &self.deleted,
+            Some(DeletedImage::Replacing(Some(successor))) if successor == path
+        );
+        // A deleted successor needs one itself.
+        if is_successor || self.current_path.as_deref() == Some(path) {
+            self.deleted = Some(DeletedImage::Shown);
+        }
+        // A new plan drops the result of a running preload, which may be of
+        // the deleted file, and finds the neighbor that took its place.
+        let direction = self.prefetch_plan.as_ref().and_then(|plan| plan.direction);
+        self.prefetch_generation = self.prefetch_generation.wrapping_add(1);
+        self.prefetch_plan = None;
+        if self.pending_open.is_none() {
+            self.decode_queue.cancel_queued();
+            if self.deleted.is_none()
+                && let (Some(key), Some(path)) =
+                    (self.current_key.clone(), self.current_path.clone())
+            {
+                self.schedule_neighbor_prefetch(key, path, direction);
+            }
+        }
+        self.selection_generation = self.selection_generation.wrapping_add(1);
+        let running = self.decode_queue.contains(key);
+        self.invalidate_decodes(key.clone(), self.selection_generation, running);
+    }
+
+    /// Call this whenever nothing is going on. A deleted image stays while
+    /// another one is being opened. Otherwise its successor is opened, and if
+    /// that fails too, the image is closed.
+    pub(super) fn leave_deleted_image(&mut self) -> Option<LeaveDeleted> {
+        if self.is_opening() {
+            return None;
+        }
+        match self.deleted.as_mut()? {
+            // A successor may be gone before its own deletion is reported.
+            DeletedImage::Replacing(successor)
+                if successor.as_ref().is_none_or(|path| path.is_file()) =>
+            {
+                Some(LeaveDeleted::Close)
+            }
+            deleted => {
+                *deleted = DeletedImage::Replacing(None);
+                Some(LeaveDeleted::OpenSuccessor)
+            }
+        }
+    }
+
+    /// Stops looking for the successor of a deleted image, because the user
+    /// opens something else. If that fails, it is looked up again. Returns
+    /// whether a search was running.
+    pub(super) fn cancel_successor_search(&mut self) -> bool {
+        if self.searching != Some(FolderTarget::Successor) {
+            return false;
+        }
+        self.searching = None;
+        self.navigation_generation = self.navigation_generation.wrapping_add(1);
+        self.deleted = Some(DeletedImage::Shown);
+        true
+    }
+
+    /// Goes back to the state without an image. Navigation still continues
+    /// from a file that failed to open.
+    pub(super) fn close_image(&mut self) {
+        self.current_key = None;
+        self.current_path = None;
+        self.current_image_presentation = ImagePresentationState::Pending(None);
+        self.decoded_image = None;
+        self.deleted = None;
+        self.loaded_image = None;
+        self.prefetch_generation = self.prefetch_generation.wrapping_add(1);
+        self.prefetch_plan = None;
+        self.rendition_swap_failed = false;
+    }
+
+    /// What the running folder search looks for.
+    pub(super) const fn search_target(&self) -> Option<FolderTarget> {
+        self.searching
+    }
+
     /// Forgets the decoded image of `key`'s file, and lets no decode that read
-    /// it before the reload `generation` bring it back.
+    /// it before the selection `generation` bring it back.
     fn invalidate_decodes(&mut self, key: ImageKey, generation: u64, running: bool) {
         self.decoded_cache.evict_path(&key.normalized_path);
         self.reloads.retain(|reload| reload.key != key);
@@ -512,7 +648,8 @@ impl ImageSession {
         });
     }
 
-    /// Whether a completed demand read its file before the file was reloaded.
+    /// Whether a completed demand read its file before the file was reloaded
+    /// or deleted.
     ///
     /// INVARIANT: such a decode is neither shown nor cached, because the file
     /// may have changed while its size and time stayed the same
@@ -520,7 +657,7 @@ impl ImageSession {
     /// thread decodes, and its completions arrive in order. So the first one
     /// that carries a reload's generation or a later one is the decode that
     /// was running, if there was one, and nothing older follows it.
-    fn read_before_reload(&mut self, key: &ImageKey, selection_generation: u64) -> bool {
+    fn is_outdated(&mut self, key: &ImageKey, selection_generation: u64) -> bool {
         let stale = self.reloads.iter().any(|reload| {
             reload.key.normalized_path == key.normalized_path
                 && (selection_generation < reload.generation
@@ -551,7 +688,7 @@ impl ImageSession {
             purpose = "demand",
             selection_generation = context.generation,
             ?disposition,
-            "decoding again after a reload"
+            "decoding again, because the file was read too early"
         );
     }
 
@@ -619,6 +756,7 @@ impl ImageSession {
         self.current_path = Some(path.clone());
         self.navigation_path = None;
         self.loaded_image = Some(summary);
+        self.deleted = None;
         self.rendition_swap_failed = false;
         self.current_image_presentation =
             ImagePresentationState::Pending(Some(PendingPresentation {
@@ -831,8 +969,15 @@ impl ImageSession {
         target: impl Into<FolderTarget>,
     ) -> Option<NavigationRequest> {
         let target = target.into();
-        // If the chosen file was deleted, continue from the shown image.
-        let chosen_path = self.navigation_path.as_ref().filter(|path| path.is_file());
+        if self.deleted.is_some() && target != FolderTarget::Successor {
+            self.deleted = Some(DeletedImage::Shown);
+        }
+        // If the chosen file was deleted, continue from the shown image. A
+        // successor always takes the shown image's place.
+        let chosen_path = self
+            .navigation_path
+            .as_ref()
+            .filter(|path| target != FolderTarget::Successor && path.is_file());
         let Some(source_path) = chosen_path.or(self.current_path.as_ref()).cloned() else {
             if matches!(target, FolderTarget::Adjacent(_)) {
                 self.notify(Notice::info("Open an image first"));
@@ -883,6 +1028,9 @@ impl ImageSession {
             Ok(Some(position))
                 if matches!(target, FolderTarget::Adjacent(_)) || position.path != source_path =>
             {
+                if target == FolderTarget::Successor {
+                    self.deleted = Some(DeletedImage::Replacing(Some(position.path.clone())));
+                }
                 NavigationEffect::Select {
                     position,
                     direction: target.direction(),
@@ -945,7 +1093,7 @@ impl ImageSession {
             context.generation == selection_generation && context.key == completion.key
         });
         let is_current = current.is_some();
-        if self.read_before_reload(&completion.key, selection_generation) {
+        if self.is_outdated(&completion.key, selection_generation) {
             if is_current {
                 self.decode_pending_again();
             }

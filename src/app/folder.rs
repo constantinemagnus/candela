@@ -29,6 +29,9 @@ pub(super) enum FolderTarget {
     Adjacent(FolderDirection),
     First,
     Last,
+    /// The next image, or the previous one after the last. It replaces an
+    /// image that was deleted.
+    Successor,
 }
 
 impl FolderTarget {
@@ -37,7 +40,7 @@ impl FolderTarget {
         match self {
             Self::Adjacent(direction) => direction,
             Self::First => FolderDirection::Previous,
-            Self::Last => FolderDirection::Next,
+            Self::Last | Self::Successor => FolderDirection::Next,
         }
     }
 
@@ -46,6 +49,7 @@ impl FolderTarget {
             Self::Adjacent(direction) => direction.as_str(),
             Self::First => "first",
             Self::Last => "last",
+            Self::Successor => "next",
         }
     }
 }
@@ -95,6 +99,18 @@ impl FolderListing {
             count: self.files.len(),
         })
     }
+
+    /// Takes out a deleted file. Returns the place it had.
+    pub(super) fn remove(&mut self, path: &Path) -> Option<usize> {
+        let removed = self.files.iter().position(|file| file.path == path)?;
+        self.files.remove(removed);
+        self.current_index = match self.current_index {
+            Some(current) if current == removed => None,
+            Some(current) if current > removed => Some(current - 1),
+            unchanged => unchanged,
+        };
+        Some(removed)
+    }
 }
 
 #[derive(Debug)]
@@ -135,6 +151,8 @@ pub(super) fn find_image(
         FolderTarget::Adjacent(direction) => adjacent_index(&paths, current, direction),
         FolderTarget::First => (!paths.is_empty()).then_some(0),
         FolderTarget::Last => paths.len().checked_sub(1),
+        FolderTarget::Successor => adjacent_index(&paths, current, FolderDirection::Next)
+            .or_else(|| adjacent_index(&paths, current, FolderDirection::Previous)),
     };
     Ok(index.map(|index| FolderPosition::new(&paths, index)))
 }
@@ -328,6 +346,30 @@ mod tests {
             folder.adjacent("B2.jxl", Next),
             Some(folder.place("c.jxl", 3, 3))
         );
+    }
+
+    #[test]
+    fn the_successor_of_a_deleted_image_is_the_next_or_else_the_previous() {
+        let folder = TestFolder::new(&["a.jxl", "b.jxl", "c.jxl"]);
+        let delete = |name| {
+            std::fs::remove_file(folder.path(name)).unwrap();
+            find_image(&folder.path(name), FolderTarget::Successor).unwrap()
+        };
+        assert_eq!(delete("b.jxl"), Some(folder.place("c.jxl", 2, 2)));
+        assert_eq!(delete("c.jxl"), Some(folder.place("a.jxl", 1, 1)));
+        assert_eq!(delete("a.jxl"), None);
+    }
+
+    #[test]
+    fn removing_a_file_from_the_listing_keeps_the_current_one() {
+        let folder = TestFolder::new(&["a.jxl", "b.jxl", "c.jxl"]);
+        for (removed, current) in [("a.jxl", Some(0)), ("b.jxl", None), ("c.jxl", Some(1))] {
+            let mut listing = listing(&folder.path("b.jxl")).unwrap();
+            assert!(listing.remove(&folder.path(removed)).is_some());
+            assert_eq!(listing.files.len(), 2);
+            assert_eq!(listing.current_index, current, "{removed}");
+            assert_eq!(listing.remove(&folder.path(removed)), None);
+        }
     }
 
     #[test]

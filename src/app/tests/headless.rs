@@ -100,9 +100,15 @@ struct Headless {
     hold_decodes: bool,
     /// The same for finished thumbnails.
     hold_thumbnails: bool,
+    /// The same for files that were checked for an image.
+    hold_probes: bool,
     held: Vec<UserEvent>,
     /// The panels of the last pass.
     panels: Vec<gpu::BlurPanel>,
+    /// The files that the fake trash was asked to take. It then waits for an
+    /// outcome.
+    trash_calls: Receiver<PathBuf>,
+    trash_outcomes: Sender<TrashResult>,
     _folder: TestTempDir,
 }
 
@@ -120,14 +126,20 @@ impl Headless {
             image.resize(image.len() + 4 * 4 * 3, 128);
             std::fs::write(path, image).unwrap();
         }
+        let (trash, trash_calls, trash_outcomes) = fake_trash();
+        let mut app = application(toolbar);
+        app.trash = trash;
         let mut headless = Self {
-            app: application(toolbar),
+            app,
             size: SIZE,
             paths,
             hold_decodes: false,
             hold_thumbnails: false,
+            hold_probes: false,
             held: Vec::new(),
             panels: Vec::new(),
+            trash_calls,
+            trash_outcomes,
             _folder: folder,
         };
         headless.app.select_path(headless.paths[0].clone(), None);
@@ -143,6 +155,7 @@ impl Headless {
         while let Ok(event) = self.app.event_receiver.try_recv() {
             if self.hold_decodes && matches!(event, UserEvent::DecodeComplete(_))
                 || self.hold_thumbnails && matches!(event, UserEvent::ThumbnailReady(_))
+                || self.hold_probes && matches!(event, UserEvent::ProbeComplete { .. })
             {
                 self.held.push(event);
             } else {
@@ -185,6 +198,10 @@ impl Headless {
     }
 
     fn press_key(&mut self, code: KeyCode, repeat: bool) {
+        self.key_event(code, repeat, false);
+    }
+
+    fn key_event(&mut self, code: KeyCode, repeat: bool, is_synthetic: bool) {
         self.event(WindowEvent::KeyboardInput {
             device_id: None,
             event: KeyEvent {
@@ -197,7 +214,7 @@ impl Headless {
                 text_with_all_modifiers: None,
                 key_without_modifiers: Key::Character("".into()),
             },
-            is_synthetic: false,
+            is_synthetic,
         });
     }
 
@@ -264,6 +281,7 @@ impl Headless {
     fn release_held(&mut self) {
         self.hold_decodes = false;
         self.hold_thumbnails = false;
+        self.hold_probes = false;
         for event in std::mem::take(&mut self.held) {
             self.app.handle_user_event(&HeadlessLoop, event);
         }
@@ -301,9 +319,77 @@ impl Headless {
                 .all(|file| self.app.gallery.cache.is_ready(file))
     }
 
+    /// Shows an image of the folder and waits until nothing is going on.
+    fn show(&mut self, index: usize) {
+        let path = self.paths[index].clone();
+        self.app
+            .select_path(path.clone(), Some(FolderDirection::Next));
+        self.settle(&path);
+    }
+
+    fn settle(&mut self, shown: &Path) {
+        self.run_until("the image and its neighbors", |headless| {
+            headless.app.session.current_path() == Some(shown)
+                && !headless.app.session.is_decode_busy()
+                && (!headless.app.gallery.visible || headless.thumbnails_are_ready())
+        });
+    }
+
+    /// Presses Delete and waits until the trash is asked to take the image.
+    fn start_delete(&mut self) -> PathBuf {
+        self.press_key(KeyCode::Delete, false);
+        self.trash_calls.recv_timeout(TIMEOUT).unwrap()
+    }
+
+    /// Ends a move to the trash and handles its result, but nothing after it.
+    fn finish_delete(&mut self, outcome: TrashResult) {
+        self.trash_outcomes.send(outcome).unwrap();
+        loop {
+            let event = self.app.event_receiver.recv_timeout(TIMEOUT).unwrap();
+            let finished = matches!(event, UserEvent::TrashComplete { .. });
+            if self.hold_probes && matches!(event, UserEvent::ProbeComplete { .. }) {
+                self.held.push(event);
+                continue;
+            }
+            self.app.handle_user_event(&HeadlessLoop, event);
+            if finished {
+                return;
+            }
+        }
+    }
+
+    fn listed(&self) -> Vec<&Path> {
+        let listing = self.app.gallery.listing.as_ref().unwrap();
+        assert_eq!(self.app.gallery.file_names.len(), listing.files.len());
+        listing.files.iter().map(|file| &*file.path).collect()
+    }
+
+    /// Whether neither an image nor a thumbnail of `file` is in memory.
+    fn is_forgotten(&mut self, file: &ImageFile) -> bool {
+        let file = std::slice::from_ref(file);
+        self.app.session.decoded_image(&file[0]).is_none()
+            && self.app.gallery.cache.touch_and_find_missing(file) == file
+    }
+
     fn shown(&self) -> &Path {
         self.app.session.current_path().expect("a shown image")
     }
+}
+
+/// A trash that removes test images, once it gets an outcome that says so.
+fn fake_trash() -> (Trash, Receiver<PathBuf>, Sender<TrashResult>) {
+    let (call_sender, calls) = mpsc::channel();
+    let (outcome_sender, outcomes) = mpsc::channel::<TrashResult>();
+    let outcomes = std::sync::Mutex::new(outcomes);
+    let trash = Trash::new(move |path| {
+        let _ = call_sender.send(path.to_path_buf());
+        // The test may be over.
+        let outcome = outcomes.lock().unwrap().recv();
+        outcome.unwrap_or_else(|_| Err(::trash::into_unknown("the test ended")))?;
+        std::fs::remove_file(path).unwrap();
+        Ok(())
+    });
+    (trash, calls, outcome_sender)
 }
 
 /// The application as `run` builds it, but with a UI and no window.
@@ -348,6 +434,7 @@ fn application(toolbar: ToolbarMode) -> Application {
         last_drag_position: None,
         modifiers: ModifiersState::empty(),
         pending_drop: None,
+        probe_generation: None,
         open_generation: 0,
         present_retry_deadline: None,
         present_timeout_retries: 0,
@@ -356,6 +443,7 @@ fn application(toolbar: ToolbarMode) -> Application {
         session: ImageSession::new(mib_to_bytes(64), coordinator, Rendition::Sdr),
         title_hdr_surface: None,
         toolbar,
+        trash: Trash::new(|_| Err(::trash::into_unknown("no trash in this test"))),
         ui: Some(UiRuntime::new(1.0)),
         ui_cursor: None,
         window: None,
@@ -717,4 +805,478 @@ fn an_older_folder_listing_cannot_replace_a_newer_one() {
         assert_eq!(listing.files[0], file);
         assert_eq!(headless.app.current_folder_position(), Some((1, 2)));
     }
+}
+
+#[test]
+fn deleting_an_image_shows_the_next_one_and_forgets_the_file() {
+    let mut headless = Headless::open_folder(5, ToolbarMode::Pinned);
+    headless.press_key(KeyCode::KeyG, false);
+    headless.show(2);
+    let deleted = headless.files_in_view()[2].clone();
+    assert_eq!(deleted.path, headless.paths[2]);
+    assert!(!headless.is_forgotten(&deleted));
+    // This listing still sees the file, and ends after it is gone.
+    headless.app.start_folder_listing(deleted.path.clone());
+    let old_listing = headless.app.event_receiver.recv_timeout(TIMEOUT).unwrap();
+    assert!(matches!(
+        old_listing,
+        UserEvent::FolderListingComplete { .. }
+    ));
+
+    assert_eq!(headless.start_delete(), headless.paths[2]);
+    // The image stays until the trash has it, and is deleted only once.
+    headless.press_key(KeyCode::Delete, false);
+    headless.press_key(KeyCode::Delete, true);
+    headless.step();
+    assert_eq!(headless.shown(), headless.paths[2]);
+    assert!(headless.trash_calls.try_recv().is_err());
+
+    headless.finish_delete(Ok(()));
+    assert_eq!(headless.app.session.take_notice(), None);
+    headless.app.handle_user_event(&HeadlessLoop, old_listing);
+    assert!(headless.is_forgotten(&deleted));
+    let left = [0, 1, 3, 4].map(|index| headless.paths[index].clone());
+    assert_eq!(headless.listed(), left);
+    let next = headless.paths[3].clone();
+    headless.settle(&next);
+    // The toolbar is there, but no toast.
+    assert_eq!(headless.panels.len(), 1);
+    assert_eq!(headless.listed(), left);
+    assert_eq!(headless.app.current_folder_position(), Some((3, 4)));
+    assert!(headless.is_forgotten(&deleted));
+    assert!(headless.trash_calls.try_recv().is_err());
+    assert!(!headless.app.trash.is_busy());
+}
+
+#[test]
+fn deleting_the_last_images_goes_back_and_then_to_the_welcome_screen() {
+    let mut headless = Headless::open_folder(2, ToolbarMode::Pinned);
+    headless.show(1);
+    headless.start_delete();
+    headless.finish_delete(Ok(()));
+    let previous = headless.paths[0].clone();
+    headless.settle(&previous);
+    assert_eq!(headless.app.current_folder_position(), Some((1, 1)));
+
+    headless.start_delete();
+    headless.finish_delete(Ok(()));
+    headless.run_until("the welcome screen", |headless| {
+        !headless.app.session.has_loaded_image()
+    });
+    headless.step();
+    // Neither the toolbar nor a toast.
+    assert_eq!(headless.panels, []);
+    assert_eq!(headless.app.session.current_path(), None);
+    assert!(headless.app.gallery.listing.is_none());
+    assert_eq!(headless.app.folder_position, None);
+    assert!(!headless.app.session.is_opening());
+    // There is nothing left to delete, reload or jump to.
+    for key in [KeyCode::Delete, KeyCode::F5, KeyCode::Home, KeyCode::End] {
+        headless.press_key(key, false);
+        assert!(!headless.app.trash.is_busy());
+        assert!(!headless.app.session.is_opening());
+        assert_eq!(headless.app.session.take_notice(), None);
+    }
+
+    // Another image can be opened and deleted afterwards.
+    overwrite(&headless.paths[1]);
+    let path = headless.paths[1].clone();
+    headless.app.select_path(path.clone(), None);
+    headless.settle(&path);
+    headless.run_until("its folder", |headless| {
+        headless.app.current_folder_position() == Some((1, 1))
+    });
+    assert_eq!(headless.panels.len(), 1);
+    assert_eq!(headless.start_delete(), path);
+}
+
+#[test]
+fn an_image_that_cannot_be_deleted_stays_and_can_be_deleted_again() {
+    let mut headless = Headless::open_folder(3, ToolbarMode::Pinned);
+    headless.press_key(KeyCode::KeyG, false);
+    headless.show(1);
+    let file = headless.files_in_view()[1].clone();
+    headless.start_delete();
+    headless.finish_delete(Err(::trash::into_unknown("no trash")));
+    assert_eq!(
+        headless.app.session.take_notice(),
+        Some(Notice::error("Failed to move 001.ppm to the trash"))
+    );
+    headless.step();
+    assert_eq!(headless.shown(), headless.paths[1]);
+    assert!(!headless.app.session.is_opening());
+    assert_eq!(headless.listed(), headless.paths);
+    assert!(!headless.is_forgotten(&file));
+
+    assert_eq!(headless.start_delete(), headless.paths[1]);
+    headless.finish_delete(Ok(()));
+    let next = headless.paths[2].clone();
+    headless.settle(&next);
+}
+
+#[test]
+fn nothing_is_deleted_while_another_image_is_being_opened() {
+    let mut headless = Headless::open_folder(6, ToolbarMode::Pinned);
+    headless.settle(&headless.paths[0].clone());
+    // While the folder is searched, and while the image is decoded.
+    headless.press_key(KeyCode::End, false);
+    assert!(headless.app.session.is_opening());
+    headless.press_key(KeyCode::Delete, false);
+    assert!(!headless.app.trash.is_busy());
+    headless.hold_decodes = true;
+    headless.run_until("the slow decode", |headless| !headless.held.is_empty());
+    headless.press_key(KeyCode::Delete, false);
+    assert!(!headless.app.trash.is_busy());
+    headless.release_held();
+    assert_eq!(headless.shown(), headless.paths[5]);
+    assert_eq!(headless.start_delete(), headless.paths[5]);
+
+    let mut app = application(ToolbarMode::Pinned);
+    app.handle_keyboard_action(&HeadlessLoop, KeyboardAction::Delete);
+    assert!(!app.trash.is_busy());
+    assert_eq!(app.session.take_notice(), None);
+}
+
+#[test]
+fn an_image_shown_since_then_stays_when_the_deleted_one_is_gone() {
+    let mut headless = Headless::open_folder(5, ToolbarMode::Pinned);
+    headless.press_key(KeyCode::KeyG, false);
+    headless.show(1);
+    let deleted = headless.files_in_view()[1].clone();
+    headless.start_delete();
+    // A neighbor, so the deleted image is preloaded for it as well.
+    headless.show(2);
+    assert!(!headless.is_forgotten(&deleted));
+    // This listing still sees the deleted file.
+    headless.app.start_folder_listing(headless.paths[2].clone());
+    let old_listing = headless.app.event_receiver.recv_timeout(TIMEOUT).unwrap();
+    assert!(matches!(
+        old_listing,
+        UserEvent::FolderListingComplete { .. }
+    ));
+
+    headless.finish_delete(Ok(()));
+    assert_eq!(headless.app.session.take_notice(), None);
+    assert!(headless.is_forgotten(&deleted));
+    headless.app.handle_user_event(&HeadlessLoop, old_listing);
+    let left = [0, 2, 3, 4].map(|index| headless.paths[index].clone());
+    assert_eq!(headless.listed(), left);
+    let shown = headless.paths[2].clone();
+    headless.settle(&shown);
+    headless.run_until("the new place", |headless| {
+        headless.app.current_folder_position() == Some((2, 4))
+    });
+    assert_eq!(headless.shown(), shown);
+    assert_eq!(headless.listed(), left);
+    assert!(headless.is_forgotten(&deleted));
+    assert_eq!(headless.panels.len(), 1);
+}
+
+#[test]
+fn a_decode_that_ends_late_does_not_bring_back_a_deleted_image() {
+    let mut headless = Headless::open_folder(3, ToolbarMode::Pinned);
+    headless.press_key(KeyCode::KeyG, false);
+    headless.show(0);
+    let deleted = headless.files_in_view()[0].clone();
+    headless.start_delete();
+    // The reload has read the file before it is gone.
+    headless.hold_decodes = true;
+    headless.press_key(KeyCode::F5, false);
+    headless.run_until("the slow decode", |headless| !headless.held.is_empty());
+    headless.finish_delete(Ok(()));
+    headless.release_held();
+    assert!(headless.is_forgotten(&deleted));
+    let next = headless.paths[1].clone();
+    headless.settle(&next);
+    assert!(headless.is_forgotten(&deleted));
+    assert_eq!(headless.listed(), headless.paths[1..]);
+}
+
+#[test]
+fn a_deleted_image_is_closed_if_its_successor_cannot_be_opened() {
+    let mut headless = Headless::open_folder(3, ToolbarMode::Pinned);
+    std::fs::write(&headless.paths[1], b"broken").unwrap();
+    headless.start_delete();
+    headless.finish_delete(Ok(()));
+    headless.run_until("the welcome screen", |headless| {
+        !headless.app.session.has_loaded_image()
+    });
+    // Navigation goes on behind the broken file.
+    headless.press_key(KeyCode::ArrowRight, false);
+    let next = headless.paths[2].clone();
+    headless.settle(&next);
+}
+
+#[test]
+fn quitting_waits_for_a_deletion_to_finish() {
+    let mut headless = Headless::open_folder(1, ToolbarMode::Pinned);
+    let path = headless.start_delete();
+    headless.trash_outcomes.send(Ok(())).unwrap();
+    headless.app.finish_deletions(TIMEOUT);
+    assert!(!headless.app.trash.is_busy());
+    assert!(!path.exists());
+}
+
+#[test]
+fn quitting_does_not_wait_for_a_stalled_trash() {
+    let mut headless = Headless::open_folder(1, ToolbarMode::Pinned);
+    headless.start_delete();
+    // Other events keep coming. The trash works again only much later, so
+    // that this test fails, not hangs, without the timeout.
+    let (events, outcomes) = (
+        headless.app.event_sender.clone(),
+        headless.trash_outcomes.clone(),
+    );
+    let (test_over, over) = mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(5) {
+            events.send(UserEvent::GpuWorkReady);
+            if over.recv_timeout(Duration::from_millis(1)) != Err(mpsc::RecvTimeoutError::Timeout) {
+                return;
+            }
+        }
+        let _ = outcomes.send(Err(::trash::into_unknown("too late")));
+    });
+    let started = Instant::now();
+    headless.app.finish_deletions(Duration::from_millis(100));
+    let waited = started.elapsed();
+    drop(test_over);
+    assert!(waited >= Duration::from_millis(100), "{waited:?}");
+    assert!(waited < Duration::from_secs(3), "{waited:?}");
+    assert!(headless.app.trash.is_busy());
+}
+
+#[test]
+fn delete_held_while_the_window_gets_the_focus_deletes_nothing() {
+    let mut headless = Headless::open_folder(1, ToolbarMode::Pinned);
+    headless.key_event(KeyCode::Delete, false, true);
+    assert!(!headless.app.trash.is_busy());
+    // Other keys still act, and so does a new press.
+    headless.key_event(KeyCode::KeyI, false, true);
+    assert!(headless.app.info_visible);
+    assert_eq!(headless.start_delete(), headless.paths[0]);
+}
+
+#[test]
+fn nothing_is_deleted_while_dropped_files_are_looked_at() {
+    let mut headless = Headless::open_folder(3, ToolbarMode::Pinned);
+    let first = headless.paths[0].clone();
+    headless.settle(&first);
+    // Dropped, but their paths have not arrived.
+    headless.app.pending_drop = Some(PendingDrop {
+        id: DataTransferId::from_raw(1),
+        fetch_serial: AsyncRequestSerial::get(),
+        dropped: true,
+        data: None,
+    });
+    headless.press_key(KeyCode::Delete, false);
+    assert!(!headless.app.trash.is_busy());
+    headless.app.pending_drop = None;
+
+    // Without an extension, only the content tells that it is an image.
+    let dropped = first.with_file_name("dropped");
+    std::fs::copy(&first, &dropped).unwrap();
+    headless.app.open_paths(vec![dropped.clone()]);
+    headless.press_key(KeyCode::Delete, false);
+    assert!(!headless.app.trash.is_busy());
+    headless.settle(&dropped);
+
+    // A deletion that ends meanwhile does not get in the way of the files.
+    assert_eq!(headless.start_delete(), dropped);
+    headless
+        .app
+        .open_paths(vec![first.with_file_name("missing"), {
+            let other = first.with_file_name("other");
+            std::fs::copy(&first, &other).unwrap();
+            other
+        }]);
+    headless.hold_probes = true;
+    headless.finish_delete(Ok(()));
+    for _ in 0..3 {
+        headless.step();
+        assert_eq!(headless.shown(), dropped);
+        assert!(!headless.app.session.is_opening());
+    }
+    headless.release_held();
+    headless.settle(&first.with_file_name("other"));
+
+    // Files without an image end the wait as well.
+    headless
+        .app
+        .open_paths(vec![first.with_file_name("missing")]);
+    headless.run_until("the check of the file", |headless| {
+        !headless.app.has_incoming_files()
+    });
+    assert_eq!(headless.start_delete(), first.with_file_name("other"));
+}
+
+#[test]
+fn a_key_that_leads_nowhere_does_not_close_a_folder_with_images() {
+    // Right on the last image and Left on the first one, before the
+    // replacement of the deleted image is known.
+    for (deleted, key, replacement) in [(2, KeyCode::ArrowRight, 1), (0, KeyCode::ArrowLeft, 1)] {
+        let mut headless = Headless::open_folder(3, ToolbarMode::Pinned);
+        headless.show(deleted);
+        headless.start_delete();
+        headless.finish_delete(Ok(()));
+        // Starts to look for the replacement.
+        headless.app.about_to_wait(&HeadlessLoop);
+        assert!(headless.app.session.is_opening());
+        headless.press_key(key, false);
+        let replacement = headless.paths[replacement].clone();
+        headless.run_until("the replacement", |headless| {
+            assert!(headless.app.session.has_loaded_image());
+            headless.shown() == replacement
+        });
+    }
+}
+
+#[test]
+fn a_deleted_image_is_replaced_by_its_own_neighbor_after_a_failed_jump() {
+    let mut headless = Headless::open_folder(5, ToolbarMode::Pinned);
+    std::fs::write(&headless.paths[4], b"broken").unwrap();
+    headless.press_key(KeyCode::End, false);
+    headless.run_until("the failed jump", |headless| {
+        !headless.app.session.is_opening()
+    });
+    assert_eq!(headless.shown(), headless.paths[0]);
+    headless.start_delete();
+    headless.finish_delete(Ok(()));
+    let next = headless.paths[1].clone();
+    headless.settle(&next);
+}
+
+/// Deletes the shown image and starts to look for its successor, whose lookup
+/// has not been handled yet.
+fn delete_and_search(headless: &mut Headless) {
+    headless.start_delete();
+    headless.finish_delete(Ok(()));
+    headless.app.about_to_wait(&HeadlessLoop);
+    let target = headless.app.session.search_target();
+    assert_eq!(target, Some(FolderTarget::Successor));
+}
+
+fn assert_never_closed(headless: &Headless) {
+    assert!(headless.app.session.has_loaded_image());
+}
+
+#[test]
+fn a_successor_that_is_deleted_as_well_gets_a_successor() {
+    // The next image after the first one, and the previous before the last.
+    for (deleted, left) in [(0, 2), (2, 0)] {
+        for reported_late in [false, true] {
+            let mut headless = Headless::open_folder(3, ToolbarMode::Pinned);
+            headless.show(deleted);
+            // Not the version that was preloaded, so it has to be decoded.
+            overwrite(&headless.paths[1]);
+            let successor = headless.paths[1].clone();
+            let key = ImageKey::from_path(&successor).unwrap();
+            headless.hold_decodes = true;
+            delete_and_search(&mut headless);
+            if reported_late {
+                // Gone between the lookup and the open.
+                loop {
+                    let event = headless.app.event_receiver.recv_timeout(TIMEOUT).unwrap();
+                    let found = matches!(event, UserEvent::FolderNavigationComplete { .. });
+                    if found {
+                        std::fs::remove_file(&successor).unwrap();
+                    }
+                    headless.app.handle_user_event(&HeadlessLoop, event);
+                    if found {
+                        break;
+                    }
+                }
+                assert!(!headless.app.session.is_opening());
+            } else {
+                headless.run_until("the successor's decode", |headless| {
+                    headless.held.iter().any(|event| {
+                        matches!(event, UserEvent::DecodeComplete(done) if done.path == successor)
+                    })
+                });
+                std::fs::remove_file(&successor).unwrap();
+            }
+            let report = |headless: &mut Headless| {
+                headless.app.handle_trash_result(&successor, &key, Ok(()));
+            };
+            if !reported_late {
+                report(&mut headless);
+            }
+            headless.release_held();
+            let left = headless.paths[left].clone();
+            headless.run_until("the last image", |headless| {
+                assert_never_closed(headless);
+                headless.shown() == left
+            });
+            if reported_late {
+                report(&mut headless);
+            }
+            headless.settle(&left);
+            assert_eq!(headless.listed(), [left]);
+        }
+    }
+}
+
+#[test]
+fn files_that_arrive_go_before_the_successor_of_a_deleted_image() {
+    for is_image in [true, false] {
+        let mut headless = Headless::open_folder(3, ToolbarMode::Pinned);
+        let first = headless.paths[0].clone();
+        headless.settle(&first);
+        let arrived = first.with_file_name("arrived");
+        if is_image {
+            std::fs::copy(&first, &arrived).unwrap();
+        }
+        delete_and_search(&mut headless);
+        // The lookup ends before the check of the files does.
+        headless.hold_probes = true;
+        headless.app.open_paths(vec![arrived.clone()]);
+        headless.run_until("the check of the files", |headless| {
+            !headless.held.is_empty()
+        });
+        for _ in 0..20 {
+            headless.step();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(headless.shown(), first);
+        assert!(headless.app.has_incoming_files());
+        headless.release_held();
+        // Without an image among them, the successor is shown after all.
+        let expected = if is_image {
+            arrived
+        } else {
+            headless.paths[1].clone()
+        };
+        headless.run_until("the image that arrived", |headless| {
+            assert_never_closed(headless);
+            assert!(headless.shown() == first || headless.shown() == expected);
+            headless.shown() == expected
+        });
+    }
+}
+
+#[test]
+fn a_drop_goes_before_the_successor_of_a_deleted_image() {
+    let mut headless = Headless::open_folder(3, ToolbarMode::Pinned);
+    let first = headless.paths[0].clone();
+    headless.settle(&first);
+    delete_and_search(&mut headless);
+    let id = DataTransferId::from_raw(1);
+    headless.app.pending_drop = Some(PendingDrop {
+        id,
+        fetch_serial: AsyncRequestSerial::get(),
+        dropped: false,
+        data: None,
+    });
+    headless.app.handle_file_dropped(id);
+    for _ in 0..20 {
+        headless.step();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(headless.shown(), first);
+    assert!(!headless.app.session.is_opening());
+    // The drop came to nothing.
+    headless.app.pending_drop = None;
+    let next = headless.paths[1].clone();
+    headless.settle(&next);
 }

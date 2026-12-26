@@ -22,6 +22,8 @@ pub(super) fn keyboard_action(
         PhysicalKey::Code(KeyCode::Home) if plain => Some(KeyboardAction::FirstImage),
         PhysicalKey::Code(KeyCode::End) if plain => Some(KeyboardAction::LastImage),
         PhysicalKey::Code(KeyCode::F5) if plain => Some(KeyboardAction::Reload),
+        // Shift+Delete means deleting for good elsewhere, so it does nothing.
+        PhysicalKey::Code(KeyCode::Delete) if modifiers.is_empty() => Some(KeyboardAction::Delete),
         PhysicalKey::Code(KeyCode::KeyF) => Some(KeyboardAction::Fit),
         PhysicalKey::Code(KeyCode::Digit1 | KeyCode::Numpad1) => Some(KeyboardAction::OneToOne),
         PhysicalKey::Code(KeyCode::Equal | KeyCode::NumpadAdd) => Some(KeyboardAction::ZoomIn),
@@ -174,6 +176,7 @@ pub(super) enum KeyboardAction {
     FirstImage,
     LastImage,
     Reload,
+    Delete,
     TogglePlayback,
     StepFrameBackward,
     StepFrameForward,
@@ -242,6 +245,7 @@ mod tests {
             (KeyCode::Home, KeyboardAction::FirstImage),
             (KeyCode::End, KeyboardAction::LastImage),
             (KeyCode::F5, KeyboardAction::Reload),
+            (KeyCode::Delete, KeyboardAction::Delete),
             (KeyCode::Space, KeyboardAction::TogglePlayback),
             (KeyCode::Comma, KeyboardAction::StepFrameBackward),
             (KeyCode::Period, KeyboardAction::StepFrameForward),
@@ -297,11 +301,11 @@ mod tests {
     }
 
     #[test]
-    fn folder_jumps_and_reload_need_the_plain_key() {
+    fn folder_jumps_reload_and_delete_need_the_plain_key() {
         let action = |key, modifiers| {
             keyboard_action(PhysicalKey::Code(key), modifiers, FullscreenState::Windowed)
         };
-        for key in [KeyCode::Home, KeyCode::End, KeyCode::F5] {
+        for key in [KeyCode::Home, KeyCode::End, KeyCode::F5, KeyCode::Delete] {
             for modifiers in [
                 ModifiersState::CONTROL,
                 ModifiersState::ALT,
@@ -310,6 +314,9 @@ mod tests {
             ] {
                 assert_eq!(action(key, modifiers), None, "{key:?} {modifiers:?}");
             }
+            // Only Delete also refuses Shift.
+            let shifted = action(key, ModifiersState::SHIFT);
+            assert_eq!(shifted.is_none(), key == KeyCode::Delete, "{key:?}");
             // Holding the key down acts once.
             let plain = action(key, ModifiersState::empty()).unwrap();
             assert!(!plain.allows_key_repeat());

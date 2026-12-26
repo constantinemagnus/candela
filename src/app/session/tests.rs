@@ -1240,6 +1240,135 @@ fn a_failed_reload_also_outdates_earlier_decodes() {
 }
 
 #[test]
+fn a_running_preload_does_not_bring_back_a_deleted_neighbor() {
+    let (mut session, queue_state, image, preferred, _) = session_with_queued_neighbors();
+    let running = queue_state.lock().unwrap().prefetches[0].clone();
+    assert_eq!(running.0, preferred);
+    let shown = session.current_path().unwrap().to_path_buf();
+
+    session.forget_deleted(&preferred, &running.1);
+    complete_prefetch(&mut session, &running, Ok(image));
+
+    assert!(!session.decoded_cache.contains(&running.1));
+    assert_eq!(session.current_path(), Some(shown.as_path()));
+    assert_eq!(session.leave_deleted_image(), None);
+    // The neighbors are looked up again, because there is a new one.
+    assert!(session.begin_neighbor_lookup().is_some());
+}
+
+#[test]
+fn a_deleted_image_is_left_once_and_closed_if_nothing_replaces_it() {
+    let (path, key, image) = decoded_fixture();
+    let other = fixture_path("jxl/alpha.jxl");
+    let next = Some(FolderDirection::Next);
+    let queue = FakeDecodeQueue::new(DecodeQueueDisposition::Queued);
+    let queue_state = Arc::clone(&queue.state);
+    let mut session = ImageSession::with_decode_queue(64 * 1024 * 1024, queue);
+    assert_eq!(session.deletable_file(), None);
+    show(&mut session, &queue_state, &path, &image);
+    assert_eq!(session.leave_deleted_image(), None);
+    assert_eq!(session.deletable_file(), Some((path.clone(), key.clone())));
+
+    // The user went on before the file was gone, but that image is broken.
+    session.select_path(other.clone(), next);
+    session.forget_deleted(&path, &key);
+    assert_eq!(session.leave_deleted_image(), None);
+    complete_demand(&mut session, &queue_state, Err(DecodeError::Canceled));
+    assert_eq!(
+        session.leave_deleted_image(),
+        Some(LeaveDeleted::OpenSuccessor)
+    );
+    // It is gone already.
+    assert_eq!(session.deletable_file(), None);
+    // The successor takes the place of the deleted image, not of the broken
+    // one, where other navigation continues.
+    assert_eq!(
+        session.navigation_path.as_deref(),
+        Some(fixture_path("jxl/alpha.jxl").as_path())
+    );
+    let request = session.begin_navigation(FolderTarget::Successor).unwrap();
+    assert_eq!(request.source_path, path);
+    assert_eq!(session.leave_deleted_image(), None);
+    session.handle_navigation_result(
+        request.generation,
+        request.target,
+        &request.source_path,
+        Ok(None),
+    );
+    assert_eq!(session.leave_deleted_image(), Some(LeaveDeleted::Close));
+    session.close_image();
+    assert_eq!(session.leave_deleted_image(), None);
+    assert!(!session.has_loaded_image());
+
+    show(&mut session, &queue_state, &other, &image);
+    assert_eq!(session.leave_deleted_image(), None);
+    assert!(session.deletable_file().is_some());
+}
+
+/// Shows an image, deletes its file and finds `successor` for it.
+fn session_with_successor(successor: &Path) -> (ImageSession, Arc<Mutex<FakeDecodeState>>) {
+    let (path, key, image) = decoded_fixture();
+    let queue = FakeDecodeQueue::new(DecodeQueueDisposition::Queued);
+    let queue_state = Arc::clone(&queue.state);
+    let mut session = ImageSession::with_decode_queue(64 * 1024 * 1024, queue);
+    show(&mut session, &queue_state, &path, &image);
+    session.forget_deleted(&path, &key);
+    find_successor(&mut session, successor);
+    (session, queue_state)
+}
+
+fn find_successor(session: &mut ImageSession, successor: &Path) {
+    let step = session.leave_deleted_image();
+    assert_eq!(step, Some(LeaveDeleted::OpenSuccessor));
+    let request = session.begin_navigation(FolderTarget::Successor).unwrap();
+    let effect = session.handle_navigation_result(
+        request.generation,
+        request.target,
+        &request.source_path,
+        Ok(Some(FolderPosition {
+            path: successor.to_path_buf(),
+            index: 1,
+            count: 1,
+        })),
+    );
+    let NavigationEffect::Select {
+        position,
+        direction,
+    } = effect
+    else {
+        panic!("the successor should be opened");
+    };
+    session.select_path(position.path, Some(direction));
+}
+
+#[test]
+fn only_a_failed_successor_closes_a_deleted_image() {
+    let successor = fixture_path("jxl/alpha.jxl");
+    let clicked = fixture_path("jxl/grayscale.jxl");
+    let failed = || Err(DecodeError::Canceled);
+
+    let (mut session, queue_state) = session_with_successor(&successor);
+    complete_demand(&mut session, &queue_state, failed());
+    assert_eq!(session.leave_deleted_image(), Some(LeaveDeleted::Close));
+
+    // The successor is deleted as well, while it is being opened. A new file
+    // may have its name already.
+    let (mut session, _) = session_with_successor(&successor);
+    let key = ImageKey::from_path(&successor).unwrap();
+    session.forget_deleted(&successor, &key);
+    find_successor(&mut session, &clicked);
+    assert!(session.is_opening());
+
+    // The user clicks another image meanwhile, which cannot be opened.
+    let (mut session, queue_state) = session_with_successor(&successor);
+    session.select_path(clicked, Some(FolderDirection::Next));
+    complete_demand(&mut session, &queue_state, failed());
+    find_successor(&mut session, &successor);
+    complete_demand(&mut session, &queue_state, failed());
+    assert_eq!(session.leave_deleted_image(), Some(LeaveDeleted::Close));
+}
+
+#[test]
 fn a_search_without_a_result_keeps_the_pending_open_in_the_title() {
     let queue = FakeDecodeQueue::new(DecodeQueueDisposition::Queued);
     let mut session = ImageSession::with_decode_queue(64 * 1024 * 1024, queue);

@@ -169,6 +169,15 @@ struct ImageBindings {
 }
 
 impl ImageBindings {
+    fn fallback(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
+        Self {
+            coarse_texture: create_coarse_texture(device, queue, &[0.0; 4], 1, 1)
+                .expect("a one-pixel coarse-preview fallback texture must fit"),
+            tile_cache: TileCache::fallback(device),
+            viewport_resampler: ViewportResampler::fallback(device, 0),
+        }
+    }
+
     fn presentation<'a>(
         &'a self,
         ui_texture: &'a wgpu::Texture,
@@ -181,6 +190,70 @@ impl ImageBindings {
             ui_texture,
             image_sampler,
         }
+    }
+}
+
+/// Everything that a frame shows besides the image. It needs no surface, so
+/// tests can present an image without one.
+struct PresentationContext<'a> {
+    selection: SurfaceSelection,
+    rendering_options: RenderingOptions,
+    viewport_dimensions: (u32, u32),
+    diagnostics_pattern: bool,
+    ui_texture: &'a wgpu::Texture,
+    image_sampler: &'a wgpu::Sampler,
+}
+
+impl PresentationContext<'_> {
+    fn params(&self, image: &ImageResources) -> PresentationParams {
+        let loaded = image.loaded();
+        let view_transform = loaded.map(|image| image.view_transform);
+        let bindings = image.bindings();
+        let mut params = shader_parameters(
+            self.selection,
+            self.rendering_options,
+            loaded.map(|image| image.dimensions),
+            loaded.map_or_else(
+                || unloaded_source_peak_nits(self.diagnostics_pattern),
+                |image| image.source_peak_nits,
+            ),
+            self.viewport_dimensions,
+            view_transform,
+            self.diagnostics_pattern,
+        );
+        params.tiled_image = bindings.tile_cache.should_sample(view_transform);
+        params.tile_columns = bindings.tile_cache.tile_columns();
+        params.resampled_viewport = bindings.viewport_resampler.is_active();
+        params
+    }
+
+    fn write_params(
+        &self,
+        queue: &wgpu::Queue,
+        presentation: &PresentationResources,
+        image: &ImageResources,
+    ) {
+        let params = self.params(image).to_ne_bytes();
+        queue.write_buffer(&presentation.params_buffer, 0, params.as_flattened());
+    }
+
+    /// Frees the shown image and presents the state before the first one.
+    fn clear_image(
+        &self,
+        workers: &WorkerContext,
+        presentation: &mut PresentationResources,
+        image: &mut ImageResources,
+    ) {
+        let fallback = {
+            let _submission_guard = lock_unpoisoned(&workers.submission_lock);
+            ImageBindings::fallback(&workers.device, &workers.queue)
+        };
+        *image = ImageResources::Fallback(fallback);
+        let bindings = image
+            .bindings()
+            .presentation(self.ui_texture, self.image_sampler);
+        presentation.rebuild_bind_group(&workers.device, &bindings);
+        self.write_params(&workers.queue, presentation, image);
     }
 }
 
@@ -371,15 +444,7 @@ pub(super) fn initialize(
         "GPU surface initialized"
     );
 
-    let coarse_texture = create_coarse_texture(&device, &queue, &[0.0; 4], 1, 1)
-        .expect("a one-pixel coarse-preview fallback texture must fit");
-    let tile_cache = TileCache::fallback(&device);
-    let viewport_resampler = ViewportResampler::fallback(&device, 0);
-    let fallback_image_bindings = ImageBindings {
-        coarse_texture,
-        tile_cache,
-        viewport_resampler,
-    };
+    let fallback_image_bindings = ImageBindings::fallback(&device, &queue);
     let egui_layer = EguiLayer::new(&device, config.width, config.height);
     let image_sampler = device.create_sampler(&image_sampler_descriptor());
     let submission_lock = Arc::new(Mutex::new(()));
@@ -530,11 +595,15 @@ const fn unloaded_source_peak_nits(diagnostics_pattern: bool) -> f32 {
 }
 
 impl GpuState {
-    fn source_peak_nits(&self) -> f32 {
-        self.image.loaded().map_or_else(
-            || unloaded_source_peak_nits(self.diagnostics_pattern),
-            |image| image.source_peak_nits,
-        )
+    fn presentation_context(&self) -> PresentationContext<'_> {
+        PresentationContext {
+            selection: self.selection,
+            rendering_options: self.rendering_options,
+            viewport_dimensions: (self.config.width, self.config.height),
+            diagnostics_pattern: self.diagnostics_pattern,
+            ui_texture: self.egui_layer.texture(),
+            image_sampler: &self.image_sampler,
+        }
     }
 
     pub fn is_hdr_surface(&self) -> bool {
@@ -680,6 +749,21 @@ impl GpuState {
         self.commit_image_install(prepared);
         self.window.request_redraw();
         Ok(())
+    }
+
+    /// Goes back to the state before the first image and frees the shown one.
+    pub fn clear_image(&mut self) {
+        // Not `presentation_context`, which would borrow the image as well.
+        let context = PresentationContext {
+            selection: self.selection,
+            rendering_options: self.rendering_options,
+            viewport_dimensions: (self.config.width, self.config.height),
+            diagnostics_pattern: self.diagnostics_pattern,
+            ui_texture: self.egui_layer.texture(),
+            image_sampler: &self.image_sampler,
+        };
+        context.clear_image(&self.workers, &mut self.presentation, &mut self.image);
+        self.window.request_redraw();
     }
 
     /// Starts the shared resampling thread on first use, and again if it has
@@ -1483,24 +1567,8 @@ impl GpuState {
     }
 
     fn update_params(&self) {
-        let image_dimensions = self.image.loaded().map(|image| image.dimensions);
-        let view_transform = self.image.loaded().map(|image| image.view_transform);
-        let bindings = self.image.bindings();
-        let mut params = shader_parameters(
-            self.selection,
-            self.rendering_options,
-            image_dimensions,
-            self.source_peak_nits(),
-            (self.config.width, self.config.height),
-            view_transform,
-            self.diagnostics_pattern,
-        );
-        params.tiled_image = bindings.tile_cache.should_sample(view_transform);
-        params.tile_columns = bindings.tile_cache.tile_columns();
-        params.resampled_viewport = bindings.viewport_resampler.is_active();
-        let params = params.to_ne_bytes();
-        self.queue
-            .write_buffer(&self.presentation.params_buffer, 0, params.as_flattened());
+        self.presentation_context()
+            .write_params(&self.queue, &self.presentation, &self.image);
     }
 }
 
