@@ -168,8 +168,9 @@ Candela is a fork of [XL-View](https://github.com/andrinbr/xl-view) by Andrin Br
 Candela works offline and doesn't send telemetry or personal data to its
 developers or third parties.
 
-Candela reads images and their metadata locally. It doesn't modify, move, or
-delete your images. You can view image metadata in the info sidebar.
+Candela reads images and their metadata locally. It doesn't modify your images,
+and moves an image to the system trash only when you ask it to. You can view
+image metadata in the info sidebar.
 Candela relies on your operating system's security and access controls to
 protect local data.
 
