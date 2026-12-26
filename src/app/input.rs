@@ -15,7 +15,13 @@ pub(super) fn keyboard_action(
         return None;
     }
 
+    // With Ctrl, Alt or Super these keys stay free for other shortcuts.
+    let plain = !(modifiers.control_key() || modifiers.alt_key() || modifiers.meta_key());
+
     match key {
+        PhysicalKey::Code(KeyCode::Home) if plain => Some(KeyboardAction::FirstImage),
+        PhysicalKey::Code(KeyCode::End) if plain => Some(KeyboardAction::LastImage),
+        PhysicalKey::Code(KeyCode::F5) if plain => Some(KeyboardAction::Reload),
         PhysicalKey::Code(KeyCode::KeyF) => Some(KeyboardAction::Fit),
         PhysicalKey::Code(KeyCode::Digit1 | KeyCode::Numpad1) => Some(KeyboardAction::OneToOne),
         PhysicalKey::Code(KeyCode::Equal | KeyCode::NumpadAdd) => Some(KeyboardAction::ZoomIn),
@@ -165,6 +171,9 @@ pub(super) enum KeyboardAction {
     PanDown,
     PreviousImage,
     NextImage,
+    FirstImage,
+    LastImage,
+    Reload,
     TogglePlayback,
     StepFrameBackward,
     StepFrameForward,
@@ -230,6 +239,9 @@ mod tests {
             (KeyCode::KeyS, KeyboardAction::PanDown),
             (KeyCode::ArrowLeft, KeyboardAction::PreviousImage),
             (KeyCode::ArrowRight, KeyboardAction::NextImage),
+            (KeyCode::Home, KeyboardAction::FirstImage),
+            (KeyCode::End, KeyboardAction::LastImage),
+            (KeyCode::F5, KeyboardAction::Reload),
             (KeyCode::Space, KeyboardAction::TogglePlayback),
             (KeyCode::Comma, KeyboardAction::StepFrameBackward),
             (KeyCode::Period, KeyboardAction::StepFrameForward),
@@ -282,6 +294,26 @@ mod tests {
             ),
             None,
         );
+    }
+
+    #[test]
+    fn folder_jumps_and_reload_need_the_plain_key() {
+        let action = |key, modifiers| {
+            keyboard_action(PhysicalKey::Code(key), modifiers, FullscreenState::Windowed)
+        };
+        for key in [KeyCode::Home, KeyCode::End, KeyCode::F5] {
+            for modifiers in [
+                ModifiersState::CONTROL,
+                ModifiersState::ALT,
+                ModifiersState::META,
+                ModifiersState::CONTROL | ModifiersState::SHIFT,
+            ] {
+                assert_eq!(action(key, modifiers), None, "{key:?} {modifiers:?}");
+            }
+            // Holding the key down acts once.
+            let plain = action(key, ModifiersState::empty()).unwrap();
+            assert!(!plain.allows_key_repeat());
+        }
     }
 
     #[test]

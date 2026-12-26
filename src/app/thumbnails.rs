@@ -45,6 +45,8 @@ pub(super) struct ThumbnailImage {
 #[derive(Debug)]
 pub(super) struct ThumbnailReady {
     pub(super) file: ImageFile,
+    /// See [`ThumbnailWorker::is_current`].
+    generation: u64,
     /// `None` when the image could not be decoded within the limits.
     pub(super) image: Option<ThumbnailImage>,
 }
@@ -64,6 +66,8 @@ struct WorkerState {
     pending: VecDeque<ImageFile>,
     /// The file of the running job.
     active: Option<ImageFile>,
+    /// Counts the calls of [`ThumbnailWorker::invalidate`].
+    generation: u64,
     paused: bool,
     shutdown: bool,
 }
@@ -179,6 +183,25 @@ impl ThumbnailWorker {
         state.pending.clear();
         state.decoded.clear();
     }
+
+    /// Drops all queued work and the result of a running job, which may have
+    /// the wrong size or show an old state of its file.
+    ///
+    /// INVARIANT: the running file no longer counts as being made, so the next
+    /// `set_requests` queues it again. Its tile would otherwise load forever
+    /// (`an_invalidated_job_delivers_nothing_and_its_file_is_made_again`).
+    pub(super) fn invalidate(&self) {
+        self.clear();
+        let mut state = lock(&self.shared);
+        state.generation = state.generation.wrapping_add(1);
+        state.active = None;
+    }
+
+    /// Whether `ready` was made after the last `invalidate`. One that was
+    /// already delivered may still wait in the event queue.
+    pub(super) fn is_current(&self, ready: &ThumbnailReady) -> bool {
+        ready.generation == lock(&self.shared).generation
+    }
 }
 
 impl Drop for ThumbnailWorker {
@@ -209,14 +232,14 @@ fn run_worker(
     deliver: &dyn Fn(ThumbnailReady),
 ) {
     loop {
-        let (job, bounds) = {
+        let (job, bounds, generation) = {
             let mut state = lock(shared);
             loop {
                 if state.shutdown {
                     return;
                 }
                 if let Some(job) = state.next_job() {
-                    break (job, state.bounds);
+                    break (job, state.bounds, state.generation);
                 }
                 state = shared.1.wait(state).unwrap_or_else(PoisonError::into_inner);
             }
@@ -244,8 +267,15 @@ fn run_worker(
         if state.shutdown {
             return;
         }
+        if state.generation != generation {
+            continue;
+        }
         drop(state);
-        deliver(ThumbnailReady { file, image });
+        deliver(ThumbnailReady {
+            file,
+            generation,
+            image,
+        });
     }
 }
 
@@ -304,6 +334,11 @@ impl ThumbnailCache {
         if !self.is_ready(&file) {
             self.insert(file, CacheValue::Failed);
         }
+    }
+
+    /// Drops the thumbnail or the failure of `path` in every version of the file.
+    pub(super) fn evict_path(&mut self, path: &Path) {
+        self.entries.retain(|file, _| file.path != path);
     }
 
     /// Drops every thumbnail, such as those made for another display scale.
@@ -584,6 +619,31 @@ mod tests {
     }
 
     #[test]
+    fn an_invalidated_job_delivers_nothing_and_its_file_is_made_again() {
+        let (worker, started, release, ready) = blocking_worker();
+        let all = files(0..2);
+        worker.set_requests(all.clone(), Vec::new(), BOUNDS);
+        assert_eq!(started.recv_timeout(TIMEOUT).unwrap(), all[0].path);
+        worker.invalidate();
+        assert!(lock(&worker.shared).pending.is_empty());
+
+        // The file is still being decoded for the old request.
+        worker.set_requests(all[..1].to_vec(), Vec::new(), (160, 112));
+        assert_eq!(lock(&worker.shared).pending, &all[..1]);
+        release.send(()).unwrap();
+        assert_eq!(started.recv_timeout(TIMEOUT).unwrap(), all[0].path);
+        assert!(ready.try_recv().is_err());
+        release.send(()).unwrap();
+        let thumbnail = ready.recv_timeout(TIMEOUT).unwrap();
+        assert_eq!(thumbnail.file, all[0]);
+        assert!(worker.is_current(&thumbnail));
+
+        // One that was delivered before is recognized as well.
+        worker.invalidate();
+        assert!(!worker.is_current(&thumbnail));
+    }
+
+    #[test]
     fn dropping_the_worker_does_not_wait_for_a_running_decode() {
         let (worker, started, release, ready) = blocking_worker();
         worker.set_requests(files(0..1), Vec::new(), BOUNDS);
@@ -630,6 +690,19 @@ mod tests {
         // A decode that was already running may still fail afterwards.
         cache.insert_failed(file.clone());
         assert!(cache.is_ready(&file));
+    }
+
+    #[test]
+    fn evicting_a_path_drops_failures_and_every_version_of_the_file() {
+        let [failed, ready] = [1, 2].map(|len| ImageFile::for_test("image", len));
+        let other = ImageFile::for_test("other", 1);
+        let mut cache = ThumbnailCache::default();
+        cache.insert_failed(failed.clone());
+        cache.insert_ready(ready.clone(), texture());
+        cache.insert_failed(other.clone());
+        cache.evict_path(&failed.path);
+        let missing = cache.touch_and_find_missing(&[failed.clone(), ready.clone(), other]);
+        assert_eq!(missing, [failed, ready]);
     }
 
     #[test]

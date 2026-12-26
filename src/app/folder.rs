@@ -23,6 +23,39 @@ impl FolderDirection {
     }
 }
 
+/// The image that folder navigation looks for.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum FolderTarget {
+    Adjacent(FolderDirection),
+    First,
+    Last,
+}
+
+impl FolderTarget {
+    /// The way to the image, which its opening and preloading follow.
+    pub(super) const fn direction(self) -> FolderDirection {
+        match self {
+            Self::Adjacent(direction) => direction,
+            Self::First => FolderDirection::Previous,
+            Self::Last => FolderDirection::Next,
+        }
+    }
+
+    pub(super) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Adjacent(direction) => direction.as_str(),
+            Self::First => "first",
+            Self::Last => "last",
+        }
+    }
+}
+
+impl From<FolderDirection> for FolderTarget {
+    fn from(direction: FolderDirection) -> Self {
+        Self::Adjacent(direction)
+    }
+}
+
 /// The place of an image in its folder, such as 3 of 12.
 #[derive(Debug, Eq, PartialEq)]
 pub(super) struct FolderPosition {
@@ -92,13 +125,17 @@ impl FolderReadError {
     }
 }
 
-/// The image before or after `current`, with its place in the folder.
-pub(super) fn adjacent_image(
+/// The `target` image in the folder of `current`, with its place there.
+pub(super) fn find_image(
     current: &Path,
-    direction: FolderDirection,
+    target: FolderTarget,
 ) -> Result<Option<FolderPosition>, FolderReadError> {
     let paths = visible_images(current)?;
-    let index = adjacent_index(&paths, current, direction);
+    let index = match target {
+        FolderTarget::Adjacent(direction) => adjacent_index(&paths, current, direction),
+        FolderTarget::First => (!paths.is_empty()).then_some(0),
+        FolderTarget::Last => paths.len().checked_sub(1),
+    };
     Ok(index.map(|index| FolderPosition::new(&paths, index)))
 }
 
@@ -234,7 +271,7 @@ mod tests {
         }
 
         fn adjacent(&self, name: &str, direction: FolderDirection) -> Option<FolderPosition> {
-            adjacent_image(&self.path(name), direction).unwrap()
+            find_image(&self.path(name), direction.into()).unwrap()
         }
 
         fn position(&self, name: &str) -> Option<FolderPosition> {
@@ -259,6 +296,23 @@ mod tests {
         let prefetched = neighbors(&folder.path("b.jxl")).unwrap();
         assert_eq!(prefetched.previous, Some(folder.path("a.jxl")));
         assert_eq!(prefetched.next, Some(folder.path("c.jxl")));
+    }
+
+    #[test]
+    fn jumps_find_the_ends_of_the_folder_from_any_image() {
+        let folder = TestFolder::new(&["._sidecar.jxl", "a.jxl", "b.jxl", "c.jxl"]);
+        let find = |name, target| find_image(&folder.path(name), target).unwrap();
+        // The last two are a hidden image and one that was deleted.
+        for name in ["a.jxl", "b.jxl", "c.jxl", "._sidecar.jxl", "missing.jxl"] {
+            let first = Some(folder.place("a.jxl", 1, 3));
+            assert_eq!(find(name, FolderTarget::First), first, "{name}");
+            let last = Some(folder.place("c.jxl", 3, 3));
+            assert_eq!(find(name, FolderTarget::Last), last, "{name}");
+        }
+        let empty = TestFolder::new(&["notes.txt"]);
+        for target in [FolderTarget::First, FolderTarget::Last] {
+            assert_eq!(find_image(&empty.path("a.jxl"), target).unwrap(), None);
+        }
     }
 
     #[test]

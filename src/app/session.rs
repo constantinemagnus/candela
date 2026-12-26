@@ -15,7 +15,9 @@ use xl_view::units::milliseconds;
 
 use super::decoded_cache::{CachedDecodedImage, DecodedImageCache};
 use super::files::{ImageFile, file_name, io_failure_reason, open_failure};
-use super::folder::{FolderDirection, FolderPosition, FolderReadError, NeighborPaths};
+use super::folder::{
+    FolderDirection, FolderPosition, FolderReadError, FolderTarget, NeighborPaths,
+};
 use super::info::{DecodeTiming, LoadedImageSummary};
 use crate::ui::Notice;
 
@@ -114,11 +116,13 @@ pub(super) struct ImageSession {
     pending_open: Option<ImageOpenContext>,
     prefetch_generation: u64,
     prefetch_plan: Option<PrefetchPlan>,
+    /// Reloads that a decode from before them may still follow.
+    reloads: Vec<Reload>,
     rendition: Rendition,
     /// Stops retrying a swap of the shown image after it failed once.
     rendition_swap_failed: bool,
-    /// The direction of a folder search that is still running.
-    searching: Option<FolderDirection>,
+    /// What a folder search that is still running looks for.
+    searching: Option<FolderTarget>,
     selection_generation: u64,
     /// Waits here until the UI takes it.
     notice: Option<Notice>,
@@ -138,6 +142,17 @@ struct ImageOpenContext {
     direction: Option<FolderDirection>,
     /// Replaces the shown image with its other gain map rendition.
     rendition_swap: bool,
+}
+
+/// Tells decodes that read a file before its reload from those after it.
+#[derive(Debug)]
+struct Reload {
+    key: ImageKey,
+    /// The selection that reloads the file.
+    generation: u64,
+    /// The decoder was reading the file already. That decode takes over any
+    /// later demand for `key`, first of all the reload's own.
+    running: bool,
 }
 
 #[derive(Debug)]
@@ -254,7 +269,7 @@ pub(super) enum DecodeEffect {
 
 pub(super) struct NavigationRequest {
     pub(super) generation: u64,
-    pub(super) direction: FolderDirection,
+    pub(super) target: FolderTarget,
     pub(super) source_path: PathBuf,
 }
 
@@ -304,6 +319,7 @@ impl ImageSession {
             pending_open: None,
             prefetch_generation: 0,
             prefetch_plan: None,
+            reloads: Vec::new(),
             rendition: Rendition::Sdr,
             rendition_swap_failed: false,
             searching: None,
@@ -375,6 +391,25 @@ impl ImageSession {
         path: PathBuf,
         direction: Option<FolderDirection>,
     ) -> Option<PendingImageInstall> {
+        self.open(path, direction, false)
+    }
+
+    /// Reads the shown file again, even if it has not changed. Returns its
+    /// path, or `None` without an image.
+    pub(super) fn reload(&mut self) -> Option<PathBuf> {
+        let path = self.current_path.clone()?;
+        // The folder stays the same, so its other decoded images are kept.
+        let cached = self.open(path.clone(), Some(FolderDirection::Next), true);
+        debug_assert!(cached.is_none(), "the image was just evicted");
+        Some(path)
+    }
+
+    fn open(
+        &mut self,
+        path: PathBuf,
+        direction: Option<FolderDirection>,
+        reload: bool,
+    ) -> Option<PendingImageInstall> {
         self.navigation_generation = self.navigation_generation.wrapping_add(1);
         self.searching = None;
         // Any other file, such as a dropped one, moves navigation only once it
@@ -388,6 +423,13 @@ impl ImageSession {
         self.decode_queue.cancel_queued();
         let generation = self.selection_generation;
         let started = Instant::now();
+        // Before the file is looked up, which may fail. Decodes from before
+        // the reload are outdated all the same.
+        if reload && let Some(key) = self.current_key.clone() {
+            // Queued work was canceled above, so this one is running.
+            let running = self.decode_queue.contains(&key);
+            self.invalidate_decodes(key, generation, running);
+        }
         let key = match ImageKey::from_path(&path) {
             Ok(key) => key,
             Err(error) => {
@@ -405,6 +447,10 @@ impl ImageSession {
                 return None;
             }
         };
+        if reload {
+            // A symbolic link may lead to another file by now.
+            self.decoded_cache.evict_path(&key.normalized_path);
+        }
         let context = ImageOpenContext {
             generation,
             key: key.clone(),
@@ -433,7 +479,14 @@ impl ImageSession {
                 cache_hit: true,
             })
         } else {
-            let disposition = self.decode_queue.request_demand(path, key, generation);
+            let disposition = self
+                .decode_queue
+                .request_demand(path, key.clone(), generation);
+            if reload {
+                // Only a running decode can be promoted here, as above.
+                let running = disposition == DecodeQueueDisposition::Promoted;
+                self.invalidate_decodes(key, generation, running);
+            }
             tracing::debug!(
                 path = %context.path.display(),
                 purpose = "demand",
@@ -445,6 +498,61 @@ impl ImageSession {
             self.pending_open = Some(context);
             None
         }
+    }
+
+    /// Forgets the decoded image of `key`'s file, and lets no decode that read
+    /// it before the reload `generation` bring it back.
+    fn invalidate_decodes(&mut self, key: ImageKey, generation: u64, running: bool) {
+        self.decoded_cache.evict_path(&key.normalized_path);
+        self.reloads.retain(|reload| reload.key != key);
+        self.reloads.push(Reload {
+            key,
+            generation,
+            running,
+        });
+    }
+
+    /// Whether a completed demand read its file before the file was reloaded.
+    ///
+    /// INVARIANT: such a decode is neither shown nor cached, because the file
+    /// may have changed while its size and time stayed the same
+    /// (`a_decode_that_was_running_before_a_reload_is_not_its_result`). One
+    /// thread decodes, and its completions arrive in order. So the first one
+    /// that carries a reload's generation or a later one is the decode that
+    /// was running, if there was one, and nothing older follows it.
+    fn read_before_reload(&mut self, key: &ImageKey, selection_generation: u64) -> bool {
+        let stale = self.reloads.iter().any(|reload| {
+            reload.key.normalized_path == key.normalized_path
+                && (selection_generation < reload.generation
+                    || reload.running && reload.key == *key)
+        });
+        self.reloads
+            .retain(|reload| reload.generation > selection_generation);
+        stale
+    }
+
+    /// Queues the pending open once more, after a decode that read its file
+    /// too early has ended.
+    fn decode_pending_again(&mut self) {
+        let Some(context) = self.pending_open.as_mut() else {
+            return;
+        };
+        // If the file is gone, decoding reports it.
+        if let Ok(key) = ImageKey::from_path(&context.path) {
+            context.key = key;
+        }
+        let disposition = self.decode_queue.request_demand(
+            context.path.clone(),
+            context.key.clone(),
+            context.generation,
+        );
+        tracing::debug!(
+            path = %context.path.display(),
+            purpose = "demand",
+            selection_generation = context.generation,
+            ?disposition,
+            "decoding again after a reload"
+        );
     }
 
     /// Pairs a decoded image with the pending open it completes.
@@ -720,20 +828,23 @@ impl ImageSession {
 
     pub(super) fn begin_navigation(
         &mut self,
-        direction: FolderDirection,
+        target: impl Into<FolderTarget>,
     ) -> Option<NavigationRequest> {
+        let target = target.into();
         // If the chosen file was deleted, continue from the shown image.
         let chosen_path = self.navigation_path.as_ref().filter(|path| path.is_file());
         let Some(source_path) = chosen_path.or(self.current_path.as_ref()).cloned() else {
-            self.notify(Notice::info("Open an image first"));
+            if matches!(target, FolderTarget::Adjacent(_)) {
+                self.notify(Notice::info("Open an image first"));
+            }
             return None;
         };
         self.navigation_generation = self.navigation_generation.wrapping_add(1);
         let generation = self.navigation_generation;
-        self.searching = Some(direction);
+        self.searching = Some(target);
         Some(NavigationRequest {
             generation,
-            direction,
+            target,
             source_path,
         })
     }
@@ -745,7 +856,7 @@ impl ImageSession {
     ) {
         tracing::warn!(
             path = %request.source_path.display(),
-            direction = ?request.direction,
+            target = ?request.target,
             %error,
             "failed to start folder navigation"
         );
@@ -760,7 +871,7 @@ impl ImageSession {
     pub(super) fn handle_navigation_result(
         &mut self,
         generation: u64,
-        direction: FolderDirection,
+        target: FolderTarget,
         source_path: &Path,
         result: Result<Option<FolderPosition>, FolderReadError>,
     ) -> NavigationEffect {
@@ -769,21 +880,28 @@ impl ImageSession {
         }
         self.searching = None;
         match result {
-            Ok(Some(position)) => NavigationEffect::Select {
-                position,
-                direction,
-            },
-            Ok(None) => {
+            Ok(Some(position))
+                if matches!(target, FolderTarget::Adjacent(_)) || position.path != source_path =>
+            {
+                NavigationEffect::Select {
+                    position,
+                    direction: target.direction(),
+                }
+            }
+            Ok(None) if matches!(target, FolderTarget::Adjacent(_)) => {
                 self.notify(Notice::info(format!(
                     "No {} image in this folder",
-                    direction.as_str()
+                    target.as_str()
                 )));
                 NavigationEffect::StatusChanged
             }
+            // A jump to the image that navigation is already at, or in a
+            // folder without visible images.
+            Ok(_) => NavigationEffect::StatusChanged,
             Err(error) => {
                 tracing::warn!(
                     path = %source_path.display(),
-                    ?direction,
+                    ?target,
                     %error,
                     "failed to inspect the image folder"
                 );
@@ -827,6 +945,13 @@ impl ImageSession {
             context.generation == selection_generation && context.key == completion.key
         });
         let is_current = current.is_some();
+        if self.read_before_reload(&completion.key, selection_generation) {
+            if is_current {
+                self.decode_pending_again();
+            }
+            return DecodeEffect::None;
+        }
+        let current = self.pending_open.as_ref().filter(|_| is_current);
         let direction = current.and_then(|context| context.direction);
         let rendition_swap = current.is_some_and(|context| context.rendition_swap);
         match completion.result {
@@ -1045,8 +1170,8 @@ impl ImageSession {
 
     /// What is in progress, for the window title.
     pub(super) fn status_message(&self) -> Option<String> {
-        if let Some(direction) = self.searching {
-            return Some(format!("Looking for the {} image…", direction.as_str()));
+        if let Some(target) = self.searching {
+            return Some(format!("Looking for the {} image…", target.as_str()));
         }
         self.opening_path()
             .map(|path| format!("Opening {}…", file_name(path)))

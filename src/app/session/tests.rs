@@ -3,7 +3,7 @@ use std::sync::Mutex;
 use std::time::SystemTime;
 
 use super::*;
-use crate::test_utils::fixture_path;
+use crate::test_utils::{TestTempDir, fixture_path};
 use crate::ui::NoticeLevel;
 use xl_view::decode::{DecodeLimits, decode_file};
 
@@ -931,7 +931,7 @@ fn navigation_results_ignore_stale_work_and_report_end_or_failure() {
     assert!(matches!(
         session.handle_navigation_result(
             request.generation.wrapping_sub(1),
-            request.direction,
+            request.target,
             &request.source_path,
             Ok(Some(found())),
         ),
@@ -940,7 +940,7 @@ fn navigation_results_ignore_stale_work_and_report_end_or_failure() {
     assert!(matches!(
         session.handle_navigation_result(
             request.generation,
-            request.direction,
+            request.target,
             &request.source_path,
             Ok(Some(found())),
         ),
@@ -954,7 +954,7 @@ fn navigation_results_ignore_stale_work_and_report_end_or_failure() {
     assert!(matches!(
         session.handle_navigation_result(
             request.generation,
-            request.direction,
+            request.target,
             &request.source_path,
             Ok(None),
         ),
@@ -971,7 +971,7 @@ fn navigation_results_ignore_stale_work_and_report_end_or_failure() {
     assert!(matches!(
         session.handle_navigation_result(
             request.generation,
-            request.direction,
+            request.target,
             &request.source_path,
             Err(permission_denied()),
         ),
@@ -982,6 +982,261 @@ fn navigation_results_ignore_stale_work_and_report_end_or_failure() {
         error_notice(&mut session).as_deref(),
         Some("Failed to inspect the image folder: permission denied")
     );
+}
+
+#[test]
+fn a_jump_opens_the_image_unless_navigation_is_already_there() {
+    let queue = FakeDecodeQueue::new(DecodeQueueDisposition::Queued);
+    let mut session = ImageSession::with_decode_queue(64 * 1024 * 1024, queue);
+    let shown = fixture_path("jxl/alpha.jxl");
+    let other = fixture_path("jxl/grayscale.jxl");
+    for (target, direction, title) in [
+        (
+            FolderTarget::First,
+            FolderDirection::Previous,
+            "Looking for the first image…",
+        ),
+        (
+            FolderTarget::Last,
+            FolderDirection::Next,
+            "Looking for the last image…",
+        ),
+    ] {
+        // Unlike the arrow keys, a jump without an image says nothing.
+        session.current_path = None;
+        assert!(session.begin_navigation(target).is_none());
+        assert_eq!(session.take_notice(), None);
+
+        session.current_path = Some(shown.clone());
+        let mut jump = |found: Option<&PathBuf>| {
+            let request = session.begin_navigation(target).unwrap();
+            assert_eq!(session.status_message().as_deref(), Some(title));
+            let position = found.map(|path| FolderPosition {
+                path: path.clone(),
+                index: 1,
+                count: 2,
+            });
+            let effect = session.handle_navigation_result(
+                request.generation,
+                request.target,
+                &request.source_path,
+                Ok(position),
+            );
+            assert_eq!(session.status_message(), None);
+            assert_eq!(session.take_notice(), None);
+            effect
+        };
+        assert!(matches!(
+            jump(Some(&other)),
+            NavigationEffect::Select { position, direction: way }
+                if position.path == other && way == direction
+        ));
+        assert!(matches!(
+            jump(Some(&shown)),
+            NavigationEffect::StatusChanged
+        ));
+        assert!(matches!(jump(None), NavigationEffect::StatusChanged));
+    }
+}
+
+#[test]
+fn a_reload_decodes_an_unchanged_file_again_and_keeps_its_neighbors() {
+    let (path, key, image) = decoded_fixture();
+    let queue = FakeDecodeQueue::new(DecodeQueueDisposition::Queued);
+    let queue_state = Arc::clone(&queue.state);
+    let mut session = ImageSession::with_decode_queue(64 * 1024 * 1024, queue);
+    assert_eq!(session.reload(), None);
+    show(&mut session, &queue_state, &path, &image);
+    let neighbor = ImageKey::from_path(&fixture_path("jxl/alpha.jxl")).unwrap();
+    assert!(session.decoded_cache.admit_inactive(
+        neighbor.clone(),
+        CachedDecodedImage::new(Arc::clone(&image), Duration::from_millis(5)),
+        &[],
+    ));
+
+    // The file is unchanged, and still it is not taken from the cache.
+    assert_eq!(session.reload(), Some(path));
+    assert_eq!(demand_count(&queue_state), 2);
+    assert!(session.has_loaded_image());
+    let DecodeEffect::Install(install) = complete_demand(&mut session, &queue_state, Ok(image))
+    else {
+        panic!("the reloaded image should be ready to install");
+    };
+    session.commit_install(install, false);
+    assert!(session.decoded_cache.contains(&key));
+    assert!(session.decoded_cache.contains(&neighbor));
+    assert_eq!(session.take_notice(), None);
+}
+
+/// What the coordinator answers from now on. It promotes a demand for a file
+/// that it is decoding already, whether for a demand, a preload or a swap.
+fn set_disposition(queue_state: &Mutex<FakeDecodeState>, disposition: DecodeQueueDisposition) {
+    queue_state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .demand_disposition = disposition;
+}
+
+#[test]
+fn a_decode_that_was_running_before_a_reload_is_not_its_result() {
+    use DecodeQueueDisposition::{Promoted, Queued};
+    let (path, key, sdr) = gain_map_fixture(Rendition::Sdr);
+    let (_, _, fresh) = gain_map_fixture(Rendition::Sdr);
+    // One reload during a rendition swap, and several during a reload.
+    for (swap, reloads) in [(true, 1), (false, 1), (false, 3)] {
+        for stale_result in [Ok(Arc::clone(&sdr)), Err(DecodeError::Canceled)] {
+            let queue = FakeDecodeQueue::new(Queued);
+            let queue_state = Arc::clone(&queue.state);
+            let mut session = ImageSession::with_decode_queue(256 * 1024 * 1024, queue);
+            show(&mut session, &queue_state, &path, &sdr);
+            if swap {
+                assert!(sync_queues_swap(&mut session, &queue_state, Rendition::Hdr));
+                session.sync_rendition(Rendition::Sdr);
+            } else {
+                session.reload();
+            }
+            set_disposition(&queue_state, Promoted);
+            for _ in 0..reloads {
+                session.reload();
+            }
+            set_disposition(&queue_state, Queued);
+            let demands = demand_count(&queue_state);
+
+            // The running decode carries the last reload's generation.
+            let effect = complete_demand(&mut session, &queue_state, stale_result);
+            assert!(matches!(effect, DecodeEffect::None));
+            assert!(!session.decoded_cache.contains(&key));
+            assert_eq!(session.take_notice(), None);
+            assert!(session.is_opening());
+
+            // Exactly one new decode follows, and that one is shown.
+            assert_eq!(demand_count(&queue_state), demands + 1);
+            let DecodeEffect::Install(install) =
+                complete_demand(&mut session, &queue_state, Ok(Arc::clone(&fresh)))
+            else {
+                panic!("the new decode should be ready to install");
+            };
+            assert!(Arc::ptr_eq(install.image(), &fresh));
+            session.commit_install(install, false);
+            assert_eq!(demand_count(&queue_state), demands + 1);
+            assert!(!session.is_opening());
+        }
+    }
+}
+
+#[test]
+fn a_decode_from_before_a_reload_is_not_cached_after_leaving_the_image() {
+    use DecodeQueueDisposition::{Promoted, Queued};
+    let (path, key, image) = decoded_fixture();
+    let other = fixture_path("jxl/alpha.jxl");
+    let next = Some(FolderDirection::Next);
+    for back in [false, true] {
+        let queue = FakeDecodeQueue::new(Queued);
+        let queue_state = Arc::clone(&queue.state);
+        let mut session = ImageSession::with_decode_queue(64 * 1024 * 1024, queue);
+        show(&mut session, &queue_state, &path, &image);
+        session.reload();
+        set_disposition(&queue_state, Promoted);
+        session.reload();
+        let (_, _, reload_generation) = queue_state.lock().unwrap().demands.last().unwrap().clone();
+        set_disposition(&queue_state, Queued);
+        assert!(session.select_path(other.clone(), next).is_none());
+        let mut adopted_generation = reload_generation;
+        if back {
+            // The decode is still running, so it takes over this demand too.
+            set_disposition(&queue_state, Promoted);
+            assert!(session.select_path(path.clone(), next).is_none());
+            set_disposition(&queue_state, Queued);
+            adopted_generation = session.selection_generation;
+        }
+        let demands = demand_count(&queue_state);
+        let complete = |session: &mut ImageSession, selection_generation| {
+            session.handle_decode_completion(DecodeCompletion {
+                decode_time: Duration::from_millis(10),
+                key: key.clone(),
+                path: path.clone(),
+                purpose: DecodePurpose::Demand {
+                    selection_generation,
+                },
+                result: Ok(Arc::clone(&image)),
+            })
+        };
+        // An even older one that waited in the event queue, then the adopted one.
+        for generation in [reload_generation - 1, adopted_generation] {
+            let effect = complete(&mut session, generation);
+            assert!(matches!(effect, DecodeEffect::None));
+            assert!(!session.decoded_cache.contains(&key), "{generation}");
+        }
+        assert_eq!(demand_count(&queue_state), demands + usize::from(back));
+        assert!(session.reloads.is_empty());
+
+        // Later decodes of the file are used again.
+        let effect = complete(&mut session, adopted_generation);
+        assert_eq!(matches!(effect, DecodeEffect::Install(_)), back);
+        assert_eq!(session.decoded_cache.contains(&key), !back);
+    }
+}
+
+#[test]
+fn a_failed_reload_also_outdates_earlier_decodes() {
+    use DecodeQueueDisposition::{Promoted, Queued};
+    let (fixture, _, image) = decoded_fixture();
+    let next = Some(FolderDirection::Next);
+    // The earlier decode has ended and waits in the event queue, or it is
+    // still running when the restored file is opened.
+    for running in [false, true] {
+        let folder = TestTempDir::new("candela-failed-reload");
+        let path = folder.path().join("image.jxl");
+        let away = folder.path().join("away");
+        std::fs::copy(&fixture, &path).unwrap();
+        let queue = FakeDecodeQueue::new(Queued);
+        let queue_state = Arc::clone(&queue.state);
+        let mut session = ImageSession::with_decode_queue(64 * 1024 * 1024, queue);
+        show(&mut session, &queue_state, &path, &image);
+        session.reload();
+        let (_, key, mut generation) = queue_state.lock().unwrap().demands.last().unwrap().clone();
+        if running {
+            queue_state.lock().unwrap().contained.insert(key.clone());
+        }
+
+        std::fs::rename(&path, &away).unwrap();
+        session.reload();
+        assert_eq!(
+            error_notice(&mut session).as_deref(),
+            Some("Failed to open image.jxl: not found")
+        );
+        assert!(!session.is_opening());
+
+        // A renamed file keeps its size and time, so the key is the same.
+        std::fs::rename(&away, &path).unwrap();
+        if running {
+            set_disposition(&queue_state, Promoted);
+            assert!(session.select_path(path.clone(), next).is_none());
+            set_disposition(&queue_state, Queued);
+            generation = session.selection_generation;
+        }
+        let demands = demand_count(&queue_state);
+        let effect = session.handle_decode_completion(DecodeCompletion {
+            decode_time: Duration::from_millis(10),
+            key: key.clone(),
+            path: path.clone(),
+            purpose: DecodePurpose::Demand {
+                selection_generation: generation,
+            },
+            result: Ok(Arc::clone(&image)),
+        });
+        assert!(matches!(effect, DecodeEffect::None));
+        assert!(!session.decoded_cache.contains(&key));
+        if !running {
+            assert!(session.select_path(path, next).is_none());
+        }
+        // Either way, one new decode was queued, and that one is shown.
+        assert_eq!(demand_count(&queue_state), demands + 1);
+        assert!(matches!(
+            complete_demand(&mut session, &queue_state, Ok(Arc::clone(&image))),
+            DecodeEffect::Install(_)
+        ));
+    }
 }
 
 #[test]
@@ -1000,7 +1255,7 @@ fn a_search_without_a_result_keeps_the_pending_open_in_the_title() {
     );
     session.handle_navigation_result(
         request.generation,
-        request.direction,
+        request.target,
         &request.source_path,
         Ok(None),
     );

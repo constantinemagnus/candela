@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::hash::Hash;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -77,6 +78,20 @@ where
             keep
         });
         self.resident_bytes = self.resident_bytes.saturating_sub(freed);
+    }
+
+    /// Drops every entry whose key `stale` selects, also the pinned current one.
+    fn evict_keys_where(&mut self, stale: impl Fn(&K) -> bool) {
+        let mut freed = 0_u64;
+        self.entries.retain(|key, entry| {
+            let keep = !stale(key);
+            if !keep {
+                freed = freed.saturating_add(entry.cost);
+            }
+            keep
+        });
+        self.resident_bytes = self.resident_bytes.saturating_sub(freed);
+        self.current_key.take_if(|key| stale(key));
     }
 
     fn commit_current(&mut self, key: K, value: V, cost: u64) {
@@ -216,6 +231,13 @@ impl DecodedImageCache {
         self.entries.clear();
     }
 
+    /// Drops the image at `normalized_path` in every version of its file, even
+    /// if it is the current one.
+    pub(super) fn evict_path(&mut self, normalized_path: &Path) {
+        self.entries
+            .evict_keys_where(|key| key.normalized_path == normalized_path);
+    }
+
     /// Drops inactive images whose gain map rendition differs from `rendition`.
     pub(super) fn evict_other_renditions(&mut self, rendition: Rendition) {
         self.entries
@@ -313,6 +335,20 @@ mod tests {
         assert!(!cache.contains(&"stale"));
         assert!(cache.contains(&"kept"));
         assert_eq!(cache.resident_bytes, 6);
+    }
+
+    #[test]
+    fn eviction_by_key_includes_the_current_entry_and_updates_the_total() {
+        let mut cache = PinnedLru::new(10);
+        cache.commit_current("current", 1, 4);
+        assert!(cache.admit_inactive("neighbor", 2, 3, &[]));
+
+        cache.evict_keys_where(|key| *key == "current");
+
+        assert!(!cache.contains(&"current"));
+        assert!(cache.contains(&"neighbor"));
+        assert_eq!(cache.resident_bytes, 3);
+        assert_eq!(cache.current_key, None);
     }
 
     #[test]

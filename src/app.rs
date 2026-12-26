@@ -67,7 +67,7 @@ use self::files::{
     open_failure, select_image_file,
 };
 use self::folder::{
-    FolderDirection, FolderListing, FolderPosition, FolderReadError, NeighborPaths,
+    FolderDirection, FolderListing, FolderPosition, FolderReadError, FolderTarget, NeighborPaths,
 };
 use self::input::{
     FullscreenState, KeyboardAction, PrimaryClickTracker, image_cursor, keyboard_action,
@@ -104,6 +104,9 @@ struct GalleryState {
     file_names: Vec<String>,
     /// The part of the listing whose thumbnails were last requested.
     last_visible_range: Option<Range<usize>>,
+    /// The latest folder listing that was started. Older ones may end later
+    /// and are dropped.
+    listing_generation: u64,
     cache: ThumbnailCache,
     worker: ThumbnailWorker,
 }
@@ -119,6 +122,7 @@ impl GalleryState {
             listing: None,
             file_names: Vec::new(),
             last_visible_range: None,
+            listing_generation: 0,
             cache: ThumbnailCache::default(),
             worker,
         })
@@ -135,6 +139,17 @@ impl GalleryState {
         self.listing = Some(listing);
         self.last_visible_range = None;
         self.scroll_to_active = true;
+    }
+
+    /// Whether the listing holds `file` in another version, because it was
+    /// overwritten since.
+    fn lists_old_version(&self, file: &ImageFile) -> bool {
+        self.listing.as_ref().is_some_and(|listing| {
+            listing
+                .files
+                .iter()
+                .any(|listed| listed.path == file.path && listed != file)
+        })
     }
 }
 
@@ -425,7 +440,8 @@ impl Application {
     }
 
     /// Finds the shown image's place in its folder for the toolbar. Showing
-    /// another rendition of the same file keeps the one already found.
+    /// another rendition of the same file keeps the one already found. An
+    /// overwritten file is looked up again, which updates its tile.
     fn start_folder_position_lookup(&mut self) {
         let Some(path) = self.session.current_path().map(Path::to_path_buf) else {
             return;
@@ -434,6 +450,10 @@ impl Application {
             .folder_position
             .as_ref()
             .is_some_and(|position| position.path == path)
+            && !self.session.current_key().is_some_and(|key| {
+                self.gallery
+                    .lists_old_version(&ImageFile::from_key(&path, key))
+            })
         {
             return;
         }
@@ -458,25 +478,36 @@ impl Application {
     }
 
     /// Lists the folder of `path` for the toolbar's position and the strip.
-    fn start_folder_listing(&self, path: PathBuf) {
+    fn start_folder_listing(&mut self, path: PathBuf) {
+        let generation = self.gallery.listing_generation.wrapping_add(1);
         let event_sender = self.event_sender.clone();
         let spawn = std::thread::Builder::new()
             .name("xl-view-folder-position".to_owned())
             .spawn(move || {
                 let result = folder::listing(&path);
-                event_sender.send(UserEvent::FolderListingComplete { path, result });
+                event_sender.send(UserEvent::FolderListingComplete {
+                    generation,
+                    path,
+                    result,
+                });
             });
-        if let Err(error) = spawn {
-            tracing::debug!(%error, "failed to start the folder position lookup");
+        match spawn {
+            Ok(_) => self.gallery.listing_generation = generation,
+            Err(error) => {
+                tracing::debug!(%error, "failed to start the folder position lookup");
+            }
         }
     }
 
     fn handle_folder_listing(
         &mut self,
+        generation: u64,
         path: &Path,
         result: Result<FolderListing, FolderReadError>,
     ) {
-        if self.session.current_path() != Some(path) {
+        if generation != self.gallery.listing_generation
+            || self.session.current_path() != Some(path)
+        {
             return;
         }
         match result {
@@ -505,23 +536,37 @@ impl Application {
             .map(|position| (position.index, position.count))
     }
 
-    fn navigate_folder(&mut self, direction: FolderDirection) {
-        let Some(request) = self.session.begin_navigation(direction) else {
+    /// Reads the shown image from its file again, even if that has not changed,
+    /// and lists its folder again.
+    fn reload_image(&mut self) {
+        let Some(path) = self.session.reload() else {
+            return;
+        };
+        self.open_generation = self.open_generation.wrapping_add(1);
+        self.gallery.cache.evict_path(&path);
+        self.gallery.worker.invalidate();
+        self.gallery.last_visible_range = None;
+        self.start_folder_listing(path);
+        self.sync_thumbnail_pause();
+    }
+
+    fn navigate_folder(&mut self, target: impl Into<FolderTarget>) {
+        let Some(request) = self.session.begin_navigation(target) else {
             self.update_window_title();
             return;
         };
         self.update_window_title();
         let generation = request.generation;
-        let lookup_direction = request.direction;
+        let target = request.target;
         let lookup_path = request.source_path.clone();
         let event_sender = self.event_sender.clone();
         let spawn = std::thread::Builder::new()
             .name("xl-view-folder-navigation".to_owned())
             .spawn(move || {
-                let result = folder::adjacent_image(&lookup_path, lookup_direction);
+                let result = folder::find_image(&lookup_path, target);
                 event_sender.send(UserEvent::FolderNavigationComplete {
                     generation,
-                    direction: lookup_direction,
+                    target,
                     source_path: lookup_path,
                     result,
                 });
@@ -892,6 +937,9 @@ impl Application {
     }
 
     fn handle_thumbnail_ready(&mut self, ready: ThumbnailReady) {
+        if !self.gallery.worker.is_current(&ready) {
+            return;
+        }
         let Some(ui) = self.ui.as_ref() else {
             return;
         };
@@ -1074,12 +1122,12 @@ impl Application {
             }
             UserEvent::FolderNavigationComplete {
                 generation,
-                direction,
+                target,
                 source_path,
                 result,
             } => match self.session.handle_navigation_result(
                 generation,
-                direction,
+                target,
                 &source_path,
                 result,
             ) {
@@ -1113,9 +1161,11 @@ impl Application {
                     RuntimeError::DisplayChange,
                 );
             }
-            UserEvent::FolderListingComplete { path, result } => {
-                self.handle_folder_listing(&path, result);
-            }
+            UserEvent::FolderListingComplete {
+                generation,
+                path,
+                result,
+            } => self.handle_folder_listing(generation, &path, result),
             UserEvent::ThumbnailReady(ready) => {
                 self.handle_thumbnail_ready(ready);
             }
@@ -1185,6 +1235,9 @@ impl Application {
             (KeyboardAction::LeaveFullscreen, _) => self.set_fullscreen(FullscreenState::Windowed),
             (KeyboardAction::PreviousImage, _) => self.navigate_folder(FolderDirection::Previous),
             (KeyboardAction::NextImage, _) => self.navigate_folder(FolderDirection::Next),
+            (KeyboardAction::FirstImage, _) => self.navigate_folder(FolderTarget::First),
+            (KeyboardAction::LastImage, _) => self.navigate_folder(FolderTarget::Last),
+            (KeyboardAction::Reload, _) => self.reload_image(),
             (KeyboardAction::Fit, Some(gpu)) => gpu.fit_view(),
             (KeyboardAction::OneToOne, Some(gpu)) => gpu.one_to_one(),
             (KeyboardAction::ZoomIn, Some(gpu)) => {
@@ -1258,6 +1311,7 @@ impl Application {
         }
         // The thumbnails were made for the size of a tile at the old scale.
         self.gallery.cache.clear();
+        self.gallery.worker.invalidate();
         self.gallery.last_visible_range = None;
         if let Some(window) = self.window.as_ref() {
             let size = window.surface_size();
@@ -1695,7 +1749,7 @@ enum UserEvent {
     },
     FolderNavigationComplete {
         generation: u64,
-        direction: FolderDirection,
+        target: FolderTarget,
         source_path: PathBuf,
         result: Result<Option<FolderPosition>, FolderReadError>,
     },
@@ -1705,6 +1759,7 @@ enum UserEvent {
         result: Result<NeighborPaths, FolderReadError>,
     },
     FolderListingComplete {
+        generation: u64,
         path: PathBuf,
         result: Result<FolderListing, FolderReadError>,
     },

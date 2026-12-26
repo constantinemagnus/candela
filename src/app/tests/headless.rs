@@ -98,6 +98,8 @@ struct Headless {
     paths: Vec<PathBuf>,
     /// While set, finished decodes wait in `held`, as if they were slow.
     hold_decodes: bool,
+    /// The same for finished thumbnails.
+    hold_thumbnails: bool,
     held: Vec<UserEvent>,
     /// The panels of the last pass.
     panels: Vec<gpu::BlurPanel>,
@@ -123,6 +125,7 @@ impl Headless {
             size: SIZE,
             paths,
             hold_decodes: false,
+            hold_thumbnails: false,
             held: Vec::new(),
             panels: Vec::new(),
             _folder: folder,
@@ -138,7 +141,9 @@ impl Headless {
     /// application idle. Then runs the UI pass that a window would show.
     fn step(&mut self) {
         while let Ok(event) = self.app.event_receiver.try_recv() {
-            if self.hold_decodes && matches!(event, UserEvent::DecodeComplete(_)) {
+            if self.hold_decodes && matches!(event, UserEvent::DecodeComplete(_))
+                || self.hold_thumbnails && matches!(event, UserEvent::ThumbnailReady(_))
+            {
                 self.held.push(event);
             } else {
                 self.app.handle_user_event(&HeadlessLoop, event);
@@ -255,9 +260,10 @@ impl Headless {
         });
     }
 
-    /// Ends the slow decodes.
-    fn release_decodes(&mut self) {
+    /// Ends the slow decodes and thumbnails.
+    fn release_held(&mut self) {
         self.hold_decodes = false;
+        self.hold_thumbnails = false;
         for event in std::mem::take(&mut self.held) {
             self.app.handle_user_event(&HeadlessLoop, event);
         }
@@ -414,7 +420,7 @@ fn clicking_the_shown_tile_cancels_a_slow_open() {
     assert!(!headless.app.session.is_opening());
     assert_eq!(headless.shown(), headless.paths[0]);
     // The canceled image must not take over when its decode ends.
-    headless.release_decodes();
+    headless.release_held();
     headless.run_until("decoding to end", |headless| {
         !headless.app.session.is_decode_busy()
     });
@@ -451,7 +457,7 @@ fn scrolling_and_resizing_strand_no_thumbnail() {
     assert!(!headless.thumbnails_are_ready());
     headless.run_until("the slow decode", |headless| !headless.held.is_empty());
     assert!(!headless.thumbnails_are_ready());
-    headless.release_decodes();
+    headless.release_held();
     headless.run_until("the last thumbnails", Headless::thumbnails_are_ready);
     assert_eq!(headless.shown(), headless.paths[0]);
 
@@ -467,5 +473,248 @@ fn scrolling_and_resizing_strand_no_thumbnail() {
     for _ in 0..12 {
         headless.wheel(-5.0);
         headless.run_until("the thumbnails in between", Headless::thumbnails_are_ready);
+    }
+}
+
+/// Overwrites a test image with one of another size, so that the test does
+/// not depend on the clock. Returns the new version of the file.
+fn overwrite(path: &Path) -> ImageFile {
+    let mut image = b"P6\n6 4\n255\n".to_vec();
+    image.resize(image.len() + 6 * 4 * 3, 200);
+    std::fs::write(path, image).unwrap();
+    ImageFile::inspect(path.to_path_buf()).unwrap()
+}
+
+#[test]
+fn home_and_end_jump_to_the_ends_of_the_folder() {
+    let mut headless = Headless::open_folder(5, ToolbarMode::Pinned);
+    for (key, index) in [(KeyCode::End, 4), (KeyCode::Home, 0)] {
+        headless.press_key(key, false);
+        headless.run_until("the end of the folder", |headless| {
+            headless.shown() == headless.paths[index] && !headless.app.session.is_opening()
+        });
+        let place = Some((index + 1, 5));
+        assert_eq!(headless.app.current_folder_position(), place);
+
+        // Already there, so nothing is opened again and no toast shows.
+        let opened = headless.app.open_generation;
+        headless.press_key(key, false);
+        assert!(headless.app.session.is_opening());
+        while headless.app.session.is_opening() {
+            let event = headless.app.event_receiver.recv_timeout(TIMEOUT).unwrap();
+            headless.app.handle_user_event(&HeadlessLoop, event);
+        }
+        assert_eq!(headless.app.open_generation, opened);
+        assert_eq!(headless.app.session.take_notice(), None);
+        assert_eq!(headless.shown(), headless.paths[index]);
+    }
+}
+
+#[test]
+fn home_end_and_reload_do_nothing_without_an_image() {
+    let mut app = application(ToolbarMode::Pinned);
+    for action in [
+        KeyboardAction::FirstImage,
+        KeyboardAction::LastImage,
+        KeyboardAction::Reload,
+    ] {
+        app.handle_keyboard_action(&HeadlessLoop, action);
+        assert!(!app.session.is_opening());
+        assert_eq!(app.session.take_notice(), None);
+        assert_eq!(app.open_generation, 0);
+    }
+}
+
+#[test]
+fn reload_decodes_an_unchanged_file_again_and_retries_its_thumbnail() {
+    let mut headless = Headless::open_folder(3, ToolbarMode::Pinned);
+    headless.press_key(KeyCode::KeyG, false);
+    headless.run_until("the thumbnails", |headless| {
+        headless.thumbnails_are_ready() && !headless.app.session.is_decode_busy()
+    });
+    let file = headless.files_in_view()[0].clone();
+    headless.app.gallery.cache.evict_path(&file.path);
+    headless.app.gallery.cache.insert_failed(file.clone());
+
+    headless.hold_decodes = true;
+    headless.press_key(KeyCode::F5, false);
+    assert!(headless.app.session.is_opening());
+    let missing = headless
+        .app
+        .gallery
+        .cache
+        .touch_and_find_missing(std::slice::from_ref(&file));
+    assert_eq!(missing, std::slice::from_ref(&file));
+    headless.run_until("the new decode", |headless| {
+        headless.held.iter().any(|event| {
+            matches!(event, UserEvent::DecodeComplete(done)
+                if done.path == file.path && matches!(done.purpose, DecodePurpose::Demand { .. }))
+        })
+    });
+    headless.release_held();
+    assert!(!headless.app.session.is_opening());
+    assert_eq!(headless.app.session.take_notice(), None);
+    assert_eq!(headless.shown(), file.path);
+    headless.run_until("the thumbnail", Headless::thumbnails_are_ready);
+    assert_eq!(headless.app.current_folder_position(), Some((1, 3)));
+}
+
+#[test]
+fn an_overwritten_shown_file_updates_its_tile_when_it_is_shown_again() {
+    for reload in [true, false] {
+        let mut headless = Headless::open_folder(3, ToolbarMode::Pinned);
+        headless.press_key(KeyCode::KeyG, false);
+        headless.run_until("the thumbnails", Headless::thumbnails_are_ready);
+        let path = headless.paths[0].clone();
+        let file = overwrite(&path);
+        if reload {
+            headless.press_key(KeyCode::F5, false);
+        } else {
+            headless.app.select_path(path, None);
+        }
+        headless.run_until("the new image and its tile", |headless| {
+            let image = headless.app.session.loaded_image().unwrap();
+            image.dimensions == (6, 4)
+                && headless.files_in_view().first() == Some(&file)
+                && headless.thumbnails_are_ready()
+        });
+        assert_eq!(headless.app.current_folder_position(), Some((1, 3)));
+    }
+}
+
+#[test]
+fn a_failed_reload_keeps_the_image_and_reports_the_error() {
+    let mut headless = Headless::open_folder(2, ToolbarMode::Pinned);
+    std::fs::remove_file(&headless.paths[0]).unwrap();
+    headless.press_key(KeyCode::F5, false);
+    assert_eq!(
+        headless.app.session.take_notice(),
+        Some(Notice::error("Failed to open 000.ppm: not found"))
+    );
+    assert!(headless.app.session.has_loaded_image());
+    assert_eq!(headless.shown(), headless.paths[0]);
+}
+
+#[test]
+fn a_new_scale_factor_drops_thumbnails_of_the_old_size() {
+    let mut headless = Headless::open_folder(4, ToolbarMode::Pinned);
+    headless.hold_thumbnails = true;
+    headless.press_key(KeyCode::KeyG, false);
+    headless.run_until("all old thumbnails", |headless| headless.held.len() >= 4);
+    let files = headless.files_in_view().to_vec();
+
+    headless.app.handle_scale_factor_changed(&HeadlessLoop, 2.0);
+    headless.release_held();
+
+    let missing = headless.app.gallery.cache.touch_and_find_missing(&files);
+    assert_eq!(missing, files);
+    // They are all made again.
+    headless.run_until("the new thumbnails", Headless::thumbnails_are_ready);
+}
+
+/// Makes a test image white and keeps the size and time of its file.
+fn whiten(path: &Path) {
+    let modified = path.metadata().unwrap().modified().unwrap();
+    let mut bytes = std::fs::read(path).unwrap();
+    let pixels = bytes.len() - 4 * 4 * 3;
+    bytes[pixels..].fill(255);
+    std::fs::write(path, bytes).unwrap();
+    let file = std::fs::File::options().write(true).open(path).unwrap();
+    file.set_modified(modified).unwrap();
+}
+
+/// Whether the decoded image of `file` in memory is white.
+fn is_white(headless: &Headless, file: &ImageFile) -> bool {
+    let image = headless.app.session.decoded_image(file).unwrap();
+    (image.store.coarse_pixels()[0] - 1.0).abs() < 0.01
+}
+
+#[test]
+fn a_restored_file_shows_new_pixels_after_a_failed_reload() {
+    let mut headless = Headless::open_folder(2, ToolbarMode::Pinned);
+    headless.run_until("preloading", |headless| {
+        !headless.app.session.is_decode_busy()
+    });
+    let path = headless.paths[0].clone();
+    let away = path.with_extension("away");
+    let before = ImageFile::inspect(path.clone()).unwrap();
+    // This decode reads the old pixels, and its result is slow to arrive.
+    headless.hold_decodes = true;
+    headless.press_key(KeyCode::F5, false);
+    headless.run_until("the old decode", |headless| headless.held.len() == 1);
+
+    std::fs::rename(&path, &away).unwrap();
+    headless.press_key(KeyCode::F5, false);
+    assert_eq!(
+        headless.app.session.take_notice(),
+        Some(Notice::error("Failed to open 000.ppm: not found"))
+    );
+    whiten(&away);
+    std::fs::rename(&away, &path).unwrap();
+    assert_eq!(ImageFile::inspect(path.clone()), Some(before.clone()));
+    headless.release_held();
+    assert!(headless.app.session.decoded_image(&before).is_none());
+
+    let next = Some(FolderDirection::Next);
+    headless.app.select_path(path, next);
+    assert!(headless.app.session.is_opening());
+    headless.run_until("the restored image", |headless| {
+        !headless.app.session.is_opening()
+    });
+    assert!(is_white(&headless, &before));
+}
+
+#[test]
+fn a_reload_shows_new_pixels_even_if_size_and_time_stayed_the_same() {
+    let mut headless = Headless::open_folder(2, ToolbarMode::Pinned);
+    headless.run_until("preloading", |headless| {
+        !headless.app.session.is_decode_busy()
+    });
+    let path = headless.paths[0].clone();
+    let before = ImageFile::inspect(path.clone()).unwrap();
+    // This decode reads the old pixels, and its result is slow to arrive.
+    headless.hold_decodes = true;
+    headless.press_key(KeyCode::F5, false);
+    headless.run_until("the old decode", |headless| headless.held.len() == 1);
+
+    whiten(&path);
+    assert_eq!(ImageFile::inspect(path), Some(before.clone()));
+
+    headless.press_key(KeyCode::F5, false);
+    headless.run_until("the new decode", |headless| headless.held.len() == 2);
+    let new = headless.held.pop().unwrap();
+    headless.release_held();
+    // The old result is neither shown nor kept for later.
+    assert!(headless.app.session.is_opening());
+    assert!(headless.app.session.decoded_image(&before).is_none());
+    headless.app.handle_user_event(&HeadlessLoop, new);
+    assert!(!headless.app.session.is_opening());
+    assert!(is_white(&headless, &before));
+}
+
+#[test]
+fn an_older_folder_listing_cannot_replace_a_newer_one() {
+    let mut headless = Headless::open_folder(3, ToolbarMode::Pinned);
+    headless.run_until("preloading", |headless| {
+        !headless.app.session.is_decode_busy()
+    });
+    let path = headless.paths[0].clone();
+    let list = |headless: &mut Headless| {
+        headless.app.start_folder_listing(path.clone());
+        let event = headless.app.event_receiver.recv_timeout(TIMEOUT).unwrap();
+        assert!(matches!(event, UserEvent::FolderListingComplete { .. }));
+        event
+    };
+    let older = list(&mut headless);
+    let file = overwrite(&headless.paths[0]);
+    std::fs::remove_file(&headless.paths[2]).unwrap();
+    let newer = list(&mut headless);
+    // The older scan ends last.
+    for event in [newer, older] {
+        headless.app.handle_user_event(&HeadlessLoop, event);
+        let listing = headless.app.gallery.listing.as_ref().unwrap();
+        assert_eq!(listing.files.len(), 2);
+        assert_eq!(listing.files[0], file);
+        assert_eq!(headless.app.current_folder_position(), Some((1, 2)));
     }
 }
