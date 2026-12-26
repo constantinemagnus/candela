@@ -1,6 +1,7 @@
 //! The egui UI: the info sidebar, the toolbar, the toast and the welcome
 //! screen.
 
+pub mod context_menu;
 mod input;
 mod runtime;
 pub mod strip;

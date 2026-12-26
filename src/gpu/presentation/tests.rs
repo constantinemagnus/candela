@@ -195,29 +195,67 @@ fn blur_panels_serialize_in_wgsl_layout() {
         opacity,
     };
     let panels = BlurPanels {
-        // A fourth panel is dropped, and opacity is clamped to 0..=1.
+        // A sixth panel is dropped, and opacity is clamped to 0..=1.
         panels: vec![
             panel(10.0, 2.0),
             panel(20.0, -1.0),
             panel(30.0, 0.5),
             panel(40.0, 1.0),
+            panel(50.0, 0.25),
+            panel(60.0, 1.0),
         ],
         radius: 7.0,
     };
     let words = panels.to_words();
     assert_eq!(words.len(), 4 + 8 * MAX_BLUR_PANELS);
-    assert_eq!(words[..4], [3, 7.0_f32.to_bits(), 0, 0]);
-    // The bounds of the three panels, then their shapes.
-    assert_eq!(words[4..8], [10.0_f32, 11.0, 12.0, 13.0].map(f32::to_bits));
-    assert_eq!(words[8..12], [20.0_f32, 21.0, 22.0, 23.0].map(f32::to_bits));
+    assert_eq!(words[..4], [5, 7.0_f32.to_bits(), 0, 0]);
+    // The bounds of the five panels, then their shapes.
+    let bounds = [
+        [10.0_f32, 11.0, 12.0, 13.0],
+        [20.0, 21.0, 22.0, 23.0],
+        [30.0, 31.0, 32.0, 33.0],
+        [40.0, 41.0, 42.0, 43.0],
+        [50.0, 51.0, 52.0, 53.0],
+    ];
     assert_eq!(
-        words[12..16],
-        [30.0_f32, 31.0, 32.0, 33.0].map(f32::to_bits)
+        words[4..24],
+        bounds
+            .as_flattened()
+            .iter()
+            .map(|value| value.to_bits())
+            .collect::<Vec<_>>()
     );
-    assert_eq!(words[16..20], [14.0_f32.to_bits(), 1.0_f32.to_bits(), 0, 0]);
-    assert_eq!(words[20..24], [24.0_f32.to_bits(), 0.0_f32.to_bits(), 0, 0]);
-    assert_eq!(words[24..28], [34.0_f32.to_bits(), 0.5_f32.to_bits(), 0, 0]);
-    assert_eq!(BlurPanels::default().to_words(), [0; 28]);
+    let shapes = [
+        [14.0_f32, 1.0, 0.0, 0.0],
+        [24.0, 0.0, 0.0, 0.0],
+        [34.0, 0.5, 0.0, 0.0],
+        [44.0, 1.0, 0.0, 0.0],
+        [54.0, 0.25, 0.0, 0.0],
+    ];
+    assert_eq!(
+        words[24..],
+        shapes
+            .as_flattened()
+            .iter()
+            .map(|value| value.to_bits())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(BlurPanels::default().to_words(), [0; 44]);
+}
+
+/// The shader reads every panel with an index of its own, so raising the limit
+/// also takes another read.
+#[test]
+fn the_shader_reads_every_blur_panel() {
+    let shader = include_str!("../shaders/presentation.wgsl");
+    for index in 0..MAX_BLUR_PANELS {
+        let read = format!(
+            "if count > {index}u {{\n        coverage = {}panel_coverage(point, \
+             blur_panels.bounds[{index}], blur_panels.shape[{index}])",
+            if index == 0 { "" } else { "max(coverage, " },
+        );
+        assert!(shader.contains(&read), "panel {index}");
+    }
 }
 
 #[test]

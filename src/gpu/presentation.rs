@@ -6,9 +6,9 @@ use super::tiles::TileCache;
 const PARAM_BUFFER_USAGE: wgpu::BufferUsages =
     wgpu::BufferUsages::UNIFORM.union(wgpu::BufferUsages::COPY_DST);
 const PRESENTATION_PARAM_WORD_COUNT: usize = 21;
-/// The sidebar, the toolbar and the toast. Matches `MAX_BLUR_PANELS` in
-/// presentation.wgsl.
-pub(super) const MAX_BLUR_PANELS: usize = 3;
+/// The sidebar, the toolbar, the toast, the context menu and its submenu.
+/// Matches `MAX_BLUR_PANELS` in presentation.wgsl.
+pub(super) const MAX_BLUR_PANELS: usize = 5;
 const BLUR_PANEL_WORD_COUNT: usize = 4 + 8 * MAX_BLUR_PANELS;
 
 /// What the presentation shader draws, matching the WGSL `CONTENT_*` constants.
@@ -106,7 +106,7 @@ impl BlurPanels {
     fn to_words(&self) -> [u32; BLUR_PANEL_WORD_COUNT] {
         let mut words = [0; BLUR_PANEL_WORD_COUNT];
         let panels = &self.panels[..self.panels.len().min(MAX_BLUR_PANELS)];
-        words[0] = u32::try_from(panels.len()).expect("at most three blur panels");
+        words[0] = u32::try_from(panels.len()).expect("at most five blur panels");
         words[1] = self.radius.to_bits();
         // Words 2 and 3 are padding. WGSL starts the arrays at a multiple of
         // 16 bytes.

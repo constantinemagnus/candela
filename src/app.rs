@@ -40,6 +40,7 @@ use crate::cli::{BackgroundMode, Cli, ToolbarMode};
 use crate::diagnostics;
 use crate::error::{AppError, RuntimeError};
 use crate::gpu;
+use crate::ui::context_menu::{ContextMenu, ContextMenuView};
 use crate::ui::strip::{GalleryItem, GalleryItems, GalleryView, MAX_TILE_SIZE};
 use crate::ui::view::{Action, ImageView, OutputStatusLine, Screen};
 use crate::ui::{Notice, UiRuntime};
@@ -53,6 +54,7 @@ use xl_view::units::{BYTES_PER_MIB, mib_to_bytes, milliseconds, u64_from_usize};
 
 mod animation;
 mod clipboard;
+mod context_menu;
 mod decoded_cache;
 mod files;
 mod folder;
@@ -216,6 +218,7 @@ struct Application {
     /// The cursor last set on the window.
     applied_cursor: Option<CursorIcon>,
     clipboard: Clipboard,
+    context_menu: Option<ContextMenu>,
     cursor_hide_deadline: Option<Instant>,
     cursor_position: Option<PhysicalPosition<f64>>,
     cursor_visibility: CursorVisibility,
@@ -246,6 +249,9 @@ struct Application {
     present_timeout_retries: u8,
     pinch_fit_block: Option<PinchDirection>,
     primary_click: PrimaryClickTracker,
+    /// The item that was clicked in the context menu, until the event loop is
+    /// there to run it.
+    queued_menu_action: Option<KeyboardAction>,
     revealer: Revealer,
     rotating_arrows: RotatingArrows,
     session: ImageSession,
@@ -352,6 +358,7 @@ impl Application {
         self.offer_thumbnail_source(install.file(), install.image());
         // Another rendition is still the same picture.
         if !install.preserves_view() {
+            self.leave_context_menu();
             self.clipboard.copy.cancel();
             // A pasted file is shown, so nothing else on the clipboard is needed.
             let pending_paste = &mut self.clipboard.pending_paste;
@@ -695,6 +702,7 @@ impl Application {
         }
         self.animation.stop();
         self.clear_present_retry();
+        self.leave_context_menu();
         self.clipboard.copy.cancel();
         self.session.close_image();
         if let Some(gpu) = self.gpu.as_mut() {
@@ -1077,6 +1085,7 @@ impl Application {
                 diagnostics::print_report("image-finished", &report);
             }
         }
+        self.leave_context_menu();
         self.clipboard.copy.cancel();
         self.forget_older_files();
         self.session.commit_pasted(pasted);
@@ -1223,7 +1232,9 @@ impl Application {
             self.cursor_hide_deadline = None;
             // Like the toolbar, the cursor stays while it rests on the UI.
             // This is judged now, after the UI has seen the latest input.
-            if !self.ui.as_ref().is_some_and(UiRuntime::has_pointer) {
+            // An open context menu waits for a click.
+            if self.context_menu.is_none() && !self.ui.as_ref().is_some_and(UiRuntime::has_pointer)
+            {
                 self.set_cursor_visibility(false);
             }
         }
@@ -1373,6 +1384,7 @@ impl Application {
         draw: impl FnOnce(&mut Self, Option<gpu::UiFrame>, Vec<gpu::BlurPanel>, f32) -> bool,
     ) -> bool {
         let position = self.current_folder_position();
+        let disabled_menu_actions = self.disabled_menu_actions();
         // An HDR image on an SDR output is shown in standard range. That is
         // worth a warning, unlike an SDR image there.
         let tone_mapped = self
@@ -1414,10 +1426,15 @@ impl Application {
             None if self.gpu_options.diagnostics => Screen::Blank,
             None => Screen::Welcome,
         };
+        let menu = self.context_menu.as_ref().map(|menu| ContextMenuView {
+            menu,
+            disabled: &disabled_menu_actions,
+        });
+        let with_menu = menu.as_ref().map(|menu| Screen::WithMenu(&screen, menu));
         let Some(ui) = self.ui.as_mut() else {
             return false;
         };
-        let pass = ui.run(size, &screen);
+        let pass = ui.run(size, with_menu.as_ref().unwrap_or(&screen));
         if self.gallery.visible && pass.visible_thumbnail_range.is_some() {
             self.gallery.scroll_to_active = false;
         }
@@ -1527,6 +1544,7 @@ impl Application {
                     gpu.set_background(background);
                 }
             }
+            Action::Menu(item) => self.queue_menu_action(item),
             Action::ToggleInfo => self.toggle_info(),
             Action::ToggleGallery => self.toggle_gallery(),
             Action::SelectImage(index) => {
@@ -1805,6 +1823,7 @@ impl Application {
     }
 
     fn handle_keyboard_action(&mut self, event_loop: &dyn ActiveEventLoop, action: KeyboardAction) {
+        self.close_context_menu();
         let zoom_anchor = self.zoom_anchor();
         match (action, self.gpu.as_mut()) {
             (KeyboardAction::Quit, _) => {
@@ -2586,6 +2605,9 @@ impl ApplicationHandler for Application {
     }
 
     fn proxy_wake_up(&mut self, event_loop: &dyn ActiveEventLoop) {
+        // Clicked in a pass of the last redraw. First, because the events may
+        // show another image.
+        self.run_queued_menu_action(event_loop);
         while let Ok(event) = self.event_receiver.try_recv() {
             self.handle_user_event(event_loop, event);
         }
@@ -2649,6 +2671,7 @@ impl ApplicationHandler for Application {
         if self.run_due_ui_passes(now) {
             self.request_redraw();
         }
+        self.run_queued_menu_action(event_loop);
 
         let prefetch_deadline = self.session.prefetch_deadline();
         let next_deadline = next_wake_deadline(
@@ -2695,6 +2718,9 @@ impl ApplicationHandler for Application {
         _window_id: WindowId,
         event: WindowEvent,
     ) {
+        if self.dismiss_context_menu(&event) {
+            return;
+        }
         // The UI sees pointer input first. What it consumes, such as a click
         // on a button or a wheel turn over the sidebar, does not also reach
         // the image.
@@ -2735,6 +2761,15 @@ impl ApplicationHandler for Application {
                 self.handle_pointer_departure();
             }
             WindowEvent::PointerMoved { position, .. } => self.handle_pointer_moved(position),
+            WindowEvent::PointerButton {
+                state: ElementState::Pressed,
+                position,
+                button,
+                ..
+            } if self.opens_context_menu(&button, ui_consumed) => {
+                self.open_context_menu(position);
+                self.note_pointer_activity(Instant::now());
+            }
             // A release always reaches the viewer, so that a drag that
             // started on the image ends even over the UI.
             WindowEvent::PointerButton { state, .. }
@@ -2819,6 +2854,7 @@ pub(super) fn run(cli: &Cli) -> Result<(), AppError> {
         animation,
         applied_cursor: None,
         clipboard: Clipboard::new(decode_limits),
+        context_menu: None,
         cursor_hide_deadline: None,
         cursor_position: None,
         cursor_visibility: CursorVisibility::Visible,
@@ -2854,6 +2890,7 @@ pub(super) fn run(cli: &Cli) -> Result<(), AppError> {
         present_timeout_retries: 0,
         pinch_fit_block: None,
         primary_click: PrimaryClickTracker::default(),
+        queued_menu_action: None,
         revealer: Revealer::system(),
         rotating_arrows: RotatingArrows::default(),
         // No surface exists yet, so gain map images start as their SDR image

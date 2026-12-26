@@ -138,6 +138,7 @@ Output defaults to HDR when supported by the display environment and falls back 
 | Two-finger scroll | Pan |
 | Pinch | Zoom in / out |
 | Primary double-click | Toggle fullscreen |
+| Right-click | Open a menu with the most common actions, on the image or the welcome screen |
 
 ## Troubleshooting
 

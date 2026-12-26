@@ -13,6 +13,7 @@ use egui::{
 use xl_view::color::{HDR_REFERENCE_WHITE_NITS, PQ_PEAK_NITS, SourceIntensityTarget};
 use xl_view::decode::{HISTOGRAM_BINS_PER_STOP, HISTOGRAM_REFERENCE_WHITE_BIN, Histogram};
 
+use super::context_menu::{self, ContextMenuView, MenuAction};
 use super::strip::{self, GalleryView};
 use super::theme::icons::bold as icons;
 use super::theme::{self, BadgeStyle};
@@ -84,6 +85,8 @@ pub enum Screen<'a> {
     /// No image yet: the logo, the name and how to open one.
     Welcome,
     Image(ImageView<'a>),
+    /// One of the others with the context menu open over it.
+    WithMenu(&'a Screen<'a>, &'a ContextMenuView<'a>),
 }
 
 pub struct ImageView<'a> {
@@ -135,6 +138,8 @@ pub enum Action {
     ToggleToolbarPin,
     ToggleGallery,
     SelectImage(usize),
+    /// An item of the context menu.
+    Menu(MenuAction),
 }
 
 /// A panel, in points, that the presentation shader frosts the image behind.
@@ -174,6 +179,11 @@ pub fn show(ctx: &Context, screen: &Screen<'_>, toast: Option<&Toast<'_>>) -> Vi
                 toolbar_height += strip::added_height(ctx);
             }
         }
+        Screen::WithMenu(behind, menu) => {
+            let mut out = show(ctx, behind, toast);
+            context_menu::show(ctx, behind, menu, &mut out);
+            return out;
+        }
     }
     // On every screen, so an image that fails to open before any other is
     // shown still reports it.
@@ -188,7 +198,7 @@ pub fn show(ctx: &Context, screen: &Screen<'_>, toast: Option<&Toast<'_>>) -> Vi
 /// size yet, so egui lays it out unseen first. When the size changed, this
 /// runs the pass again at once. The area then shows in this pass, at its
 /// real size and place, instead of after the next input.
-fn redo_pass_if_resized(ctx: &Context, area: &egui::Response) {
+pub(super) fn redo_pass_if_resized(ctx: &Context, area: &egui::Response) {
     let id = area.id.with("size");
     let size = area.rect.size();
     if ctx.data(|data| data.get_temp::<Vec2>(id)) != Some(size) {

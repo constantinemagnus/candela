@@ -2244,7 +2244,7 @@ impl RotationTest {
         &self,
         state: ImageState,
         viewport: (u32, u32),
-        frosted: bool,
+        blur_panels: BlurPanels,
     ) -> Vec<Vec<[f32; 4]>> {
         let WorkerContext { device, queue, .. } = &self.workers;
         let candidate = SurfaceCandidate {
@@ -2266,24 +2266,7 @@ impl RotationTest {
         let params = context.params(&image);
         let mut presentation =
             PresentationResources::new(device, candidate, false, params, &bindings);
-        if frosted {
-            // Larger than the window, so its edges are not in the frame.
-            let panel = BlurPanel {
-                left: -10.0,
-                top: -10.0,
-                right: 1_000.0,
-                bottom: 1_000.0,
-                corner_radius: 0.0,
-                opacity: 1.0,
-            };
-            presentation.set_blur_panels(
-                queue,
-                BlurPanels {
-                    panels: vec![panel],
-                    radius: 3.0,
-                },
-            );
-        }
+        presentation.set_blur_panels(queue, blur_panels);
         read_presentation_rows(device, queue, &presentation, candidate.format, viewport)
     }
 }
@@ -2357,7 +2340,7 @@ fn rotated_images_show_every_pixel_in_its_place() {
         for quarter_turns in 0..4 {
             let view = view_after_turns(view, quarter_turns);
             let state = test.image_state(image, path, view, viewport);
-            let frame = test.present(state, viewport, false);
+            let frame = test.present(state, viewport, BlurPanels::default());
 
             let (width, height) = turned_sides(quarter_turns, size);
             // The same point in the turned image.
@@ -2409,6 +2392,23 @@ fn rotated_images_are_filtered_like_upright_ones() {
         (&svg, SamplingPath::Resampled, false),
         (&strip, SamplingPath::Tiles, false),
     ] {
+        let panels = if frosted {
+            // Larger than the window, so its edges are not in the frame.
+            let panel = BlurPanel {
+                left: -10.0,
+                top: -10.0,
+                right: 1_000.0,
+                bottom: 1_000.0,
+                corner_radius: 0.0,
+                opacity: 1.0,
+            };
+            BlurPanels {
+                panels: vec![panel],
+                radius: 3.0,
+            }
+        } else {
+            BlurPanels::default()
+        };
         for quarter_turns in 0..4 {
             let sides = turned_sides(quarter_turns, VIEWPORT);
             let view = |viewport: (u32, u32)| {
@@ -2425,13 +2425,13 @@ fn rotated_images_are_filtered_like_upright_ones() {
             let upright = test.present(
                 test.image_state(image, path, view(sides), sides),
                 sides,
-                frosted,
+                panels.clone(),
             );
             let turned = view_after_turns(view(VIEWPORT), quarter_turns);
             let turned = test.present(
                 test.image_state(image, path, turned, VIEWPORT),
                 VIEWPORT,
-                frosted,
+                panels.clone(),
             );
             let colors: std::collections::HashSet<_> = upright
                 .iter()
@@ -2455,6 +2455,66 @@ fn rotated_images_are_filtered_like_upright_ones() {
             }
         }
     }
+}
+
+/// The sidebar, the toolbar, the toast, the context menu and its submenu.
+#[test]
+#[ignore = "requires a native GPU adapter for offscreen panels"]
+fn five_panels_are_blurred_at_once_and_overlaps_count_once() {
+    const VIEWPORT: (u32, u32) = (140, 32);
+    const PANEL_WIDTH: usize = 20;
+    // Black and white columns, two pixels wide.
+    let mut file = format!("P6\n{} {}\n255\n", VIEWPORT.0, VIEWPORT.1).into_bytes();
+    for _ in 0..VIEWPORT.1 {
+        for x in 0..VIEWPORT.0 {
+            file.extend([if x % 4 < 2 { 0 } else { 255 }; 3]);
+        }
+    }
+    let image = decode_memory(&file, DecodeLimits::from_memory_ceiling_mib(64)).unwrap();
+    let test = RotationTest::new();
+    let view = ViewTransform::fit(VIEWPORT.into(), VIEWPORT.into());
+    let render = |panels: Vec<BlurPanel>| {
+        let state = test.image_state(&image, SamplingPath::Coarse, view, VIEWPORT);
+        let panels = BlurPanels {
+            panels,
+            radius: 8.0,
+        };
+        test.present(state, VIEWPORT, panels).swap_remove(16)
+    };
+    #[expect(clippy::cast_precision_loss)] // A few pixels.
+    let panel = |slot: usize, opacity| BlurPanel {
+        left: (slot * PANEL_WIDTH) as f32,
+        top: 0.0,
+        right: ((slot + 1) * PANEL_WIDTH) as f32,
+        bottom: 32.0,
+        corner_radius: 0.0,
+        opacity,
+    };
+    // How much neighboring pixels differ in a slot, away from its edges.
+    let contrast = |row: &[[f32; 4]], slot: usize| {
+        let inner = &row[slot * PANEL_WIDTH + 4..(slot + 1) * PANEL_WIDTH - 4];
+        let values = inner.iter().map(|pixel| pixel[0]);
+        values.clone().fold(0.0, f32::max) - values.fold(1.0, f32::min)
+    };
+
+    // A sixth panel is one too many. The last slot has none.
+    let row = render((0..6).map(|slot| panel(slot, 1.0)).collect());
+    for slot in 0..7 {
+        let contrast = contrast(&row, slot);
+        if slot < 5 {
+            assert!(contrast < 0.05, "panel {slot} is sharp: {contrast}");
+        } else {
+            assert!(contrast > 0.95, "slot {slot} is blurred: {contrast}");
+        }
+    }
+
+    // Two half faded panels in the same place frost it like one of them.
+    let one = render(vec![panel(2, 0.5)]);
+    let mut stacked = vec![panel(0, 0.0); 3];
+    stacked.extend([panel(2, 0.5); 2]);
+    let both = render(stacked);
+    assert!((0.2..0.8).contains(&contrast(&one, 2)));
+    assert_eq!(both, one);
 }
 
 #[test]

@@ -14,7 +14,7 @@ const PNG: TypeHint = TypeHint::Image {
     extension_hint: Some("png"),
 };
 const URI_LIST: FakeType = FakeType("text/uri-list", Some(TypeHint::UriList));
-const IMAGE_PNG: FakeType = FakeType("image/png", Some(PNG));
+pub(super) const IMAGE_PNG: FakeType = FakeType("image/png", Some(PNG));
 const IMAGE_JPEG: FakeType = FakeType(
     "image/jpeg",
     Some(TypeHint::Image {
@@ -32,7 +32,7 @@ const UNNAMED_IMAGE: FakeType = FakeType(
 
 /// A MIME type that matches hints like winit's on Wayland does.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct FakeType(&'static str, Option<TypeHint>);
+pub(super) struct FakeType(&'static str, Option<TypeHint>);
 
 impl TransferType for FakeType {
     fn hint(&self) -> Option<TypeHint> {
@@ -178,7 +178,7 @@ impl FakeClipboard {
 }
 
 /// Puts `content` on the clipboard, as another program would.
-fn offer(content: &[(FakeType, &[u8])]) {
+pub(super) fn offer(content: &[(FakeType, &[u8])]) {
     FakeClipboard::with(|clipboard| {
         clipboard.id += 1;
         clipboard.content = content
@@ -191,12 +191,12 @@ fn offer(content: &[(FakeType, &[u8])]) {
     });
 }
 
-fn copied_anything() -> bool {
+pub(super) fn copied_anything() -> bool {
     FakeClipboard::with(|clipboard| clipboard.copied.is_some())
 }
 
 /// What the application has copied: its types, and the content of each.
-fn take_copied() -> Vec<(TypeHint, SendData)> {
+pub(super) fn take_copied() -> Vec<(TypeHint, SendData)> {
     let copied = FakeClipboard::with(|clipboard| clipboard.copied.take()).expect("a copy");
     let hints = copied
         .available_types()
@@ -208,7 +208,7 @@ fn take_copied() -> Vec<(TypeHint, SendData)> {
 }
 
 /// A gray PNG of the given width.
-fn gray_png(width: u32) -> Vec<u8> {
+pub(super) fn gray_png(width: u32) -> Vec<u8> {
     let mut bytes = Vec::new();
     let mut encoder = png::Encoder::new(&mut bytes, width, 2);
     encoder.set_color(png::ColorType::Rgb);
@@ -257,7 +257,7 @@ impl Headless {
     }
 
     /// Handles events, without a UI pass that would take the notice.
-    fn handle_until(&mut self, done: impl Fn(&Self) -> bool) {
+    pub(super) fn handle_until(&mut self, done: impl Fn(&Self) -> bool) {
         while !done(self) {
             let event = self.app.event_receiver.recv_timeout(TIMEOUT).unwrap();
             self.app.handle_user_event(&HeadlessLoop, event);
@@ -280,7 +280,7 @@ impl Headless {
     }
 
     /// Delivers the data that was requested, and returns its type.
-    fn deliver_fetch(&mut self) -> FakeType {
+    pub(super) fn deliver_fetch(&mut self) -> FakeType {
         let fetch = Self::take_fetch();
         let data_type = fetch.2.data_type;
         self.deliver(fetch);
@@ -294,7 +294,7 @@ impl Headless {
     }
 
     /// Waits until the paste has shown something or failed.
-    fn finish_paste(&mut self) {
+    pub(super) fn finish_paste(&mut self) {
         self.handle_until(|headless| headless.app.clipboard.pending_paste.is_none());
     }
 

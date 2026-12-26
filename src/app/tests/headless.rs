@@ -18,6 +18,7 @@ use super::super::*;
 use crate::test_utils::TestTempDir;
 
 mod clipboard;
+mod context_menu;
 
 use self::clipboard::FakeClipboard;
 
@@ -467,6 +468,7 @@ fn application(toolbar: ToolbarMode) -> Application {
         animation,
         applied_cursor: None,
         clipboard: Clipboard::new(limits),
+        context_menu: None,
         cursor_hide_deadline: None,
         cursor_position: None,
         cursor_visibility: CursorVisibility::Visible,
@@ -498,6 +500,7 @@ fn application(toolbar: ToolbarMode) -> Application {
         present_timeout_retries: 0,
         pinch_fit_block: None,
         primary_click: PrimaryClickTracker::default(),
+        queued_menu_action: None,
         rotating_arrows: RotatingArrows::default(),
         revealer: Revealer::new(|_, _| {
             let error = std::io::Error::other("no file manager in this test");

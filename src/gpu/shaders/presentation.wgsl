@@ -11,7 +11,7 @@ const BACKGROUND_MIDDLE_GRAY: u32 = 3u;
 // ui/theme.rs.
 const EMPTY_STATE_GREY: f32 = 0.012;
 // Mirrored by MAX_BLUR_PANELS in presentation.rs.
-const MAX_BLUR_PANELS: u32 = 3u;
+const MAX_BLUR_PANELS: u32 = 5u;
 // The blurred image behind a panel approaches this fraction of HDR reference
 // white, so that neither SDR white nor HDR highlights wash out panel text.
 const FROSTED_BACKDROP_PEAK: f32 = 0.6;
@@ -257,6 +257,12 @@ fn frost_coverage(position: vec2u) -> f32 {
     }
     if count > 2u {
         coverage = max(coverage, panel_coverage(point, blur_panels.bounds[2], blur_panels.shape[2]));
+    }
+    if count > 3u {
+        coverage = max(coverage, panel_coverage(point, blur_panels.bounds[3], blur_panels.shape[3]));
+    }
+    if count > 4u {
+        coverage = max(coverage, panel_coverage(point, blur_panels.bounds[4], blur_panels.shape[4]));
     }
     return coverage;
 }

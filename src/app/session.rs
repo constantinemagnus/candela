@@ -1005,6 +1005,12 @@ impl ImageSession {
         }
     }
 
+    /// Whether there is a folder to navigate in. Without looking at the disk,
+    /// so [`Self::begin_navigation`] may still find nothing.
+    pub(super) const fn can_navigate(&self) -> bool {
+        self.navigation_path.is_some() || self.current_path.is_some()
+    }
+
     pub(super) fn begin_navigation(
         &mut self,
         target: impl Into<FolderTarget>,

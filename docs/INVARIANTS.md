@@ -20,7 +20,7 @@ What must stay true across changes, and what checks it. The upstream boundary is
 - A gain map file shows its SDR rendition until the surface is HDR. A surface change swaps the rendition in place and keeps the view. Thumbnails always use `Rendition::Sdr`.
 - Rotation is part of the view only: `ViewTransform` holds one of four quarter turns, and neither the file nor decoded pixels, tiles or resampled viewports are turned. Image positions, the resampled texture and its memory reservation keep the image's own orientation. `Rotation::window_to_image` in `src/gpu/view.rs` and its copy in `presentation.wgsl` convert from the window. Change both together (`rotated_images_show_every_pixel_in_its_place`, `rotated_images_are_filtered_like_upright_ones`, `a_rotated_viewport_fits_its_own_reservation`).
 - The rotation stays while the same file is shown, also after a reload, a rendition swap or an animation frame of another size (`only_the_shown_file_keeps_its_rotation`, `a_replacement_takes_over_what_is_kept_of_the_view`, `animation_frames_keep_the_rotation`). `R`, any other image, a pasted image and the welcome screen end it.
-- `MAX_BLUR_PANELS = 3`, in Rust and WGSL: sidebar, toolbar and toast. The shader drops any more, so new UI shares a panel, as the strip shares the toolbar's.
+- `MAX_BLUR_PANELS = 5`, in Rust and WGSL: sidebar, toolbar, toast, context menu and its submenu (`the_menu_and_a_submenu_are_frosted_beside_all_other_panels`). The shader reads each with an index of its own and drops any more (`the_shader_reads_every_blur_panel`), so new UI shares a panel, as the strip shares the toolbar's. Where panels overlap, the larger coverage counts (`five_panels_are_blurred_at_once_and_overlaps_count_once`).
 
 ## Decoding, caches and thumbnails
 
@@ -48,11 +48,14 @@ What must stay true across changes, and what checks it. The upstream boundary is
 
 ## UI and the fork boundary
 
-- Files listed as frozen in `FORK.md` change only at their listed hooks. Fork UI goes in `src/ui/strip.rs`, and its tests in `src/ui/strip/tests.rs`.
+- Files listed as frozen in `FORK.md` change only at their listed hooks. Fork UI goes in `src/ui/strip.rs` and `src/ui/context_menu.rs`, each with its tests in a `tests.rs` of its own.
 - The strip and the toolbar are one panel. They fade together after `CHROME_IDLE` (2 s) in `ToolbarMode::Auto` and stay when pinned.
-- Panels never overlap in windows at least 800 points wide. In narrower ones, the toolbar and the toast lie in front of the open sidebar.
+- The sidebar, the toolbar and the toast never overlap in windows at least 800 points wide. In narrower ones, the toolbar and the toast lie in front of the open sidebar. The context menu lies in front of everything. Where it covers another panel it is opaque, because the shader blurs only the image. While that panel fades, the menu fades between frosted and opaque with it. On the welcome screen it is always opaque (`the_menu_is_opaque_over_other_ui`).
 - The button row is centered in its panel. The active tile stays in view when the window is resized.
 - `G` always leads to a visible strip when the toolbar is hidden. Clicking the shown tile cancels a pending open.
+- The application opens and closes the context menu, because presses on the canvas never reach egui. A press outside only closes it, except that the secondary button opens it again elsewhere on the canvas (`a_dismissing_click_does_nothing_else`). Escape closes it before it leaves fullscreen (`escape_closes_the_menu_before_it_leaves_fullscreen`). It also closes when the window loses focus or changes size, when the view scrolls or zooms, with any shortcut, and when another image is shown (`whatever_changes_the_view_or_the_window_closes_the_menu`).
+- An item of the context menu runs the `KeyboardAction` of its shortcut, with the same guards (`every_item_does_what_its_shortcut_says`). It runs only if the button went down and up on that item, however many events arrive before a UI pass (`a_click_counts_only_for_the_row_under_it`). A submenu that covers a part of the menu hides it from clicks and from the pointer, also where it has no item (`a_submenu_lets_no_click_through_to_the_menu_behind_it`, `a_submenu_lets_no_hover_through_to_the_menu_behind_it`). It is queued for the event loop, which the clipboard needs, and wakes it (`a_clicked_item_wakes_the_event_loop`). It acts on the image that was shown when it was clicked, or not at all (`a_clicked_item_never_acts_on_another_image`).
+- A closed context menu costs nothing, and an open one asks for passes only while the pointer moves towards its submenu (`an_open_menu_repaints_only_after_input`).
 - `Application::show_ui` is the UI pass without a window or GPU. `src/app/tests/headless.rs` drives it with winit events.
 
 ## Formats and MIME types
