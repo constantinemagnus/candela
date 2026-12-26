@@ -225,7 +225,7 @@ fn decode_pixel_buffer(
 
 pub(super) struct PngHeaderMetadata {
     pub(super) color: ColorSpec,
-    pub(super) intensity_target: SourceIntensityTarget,
+    pub(super) intensity_target: Option<SourceIntensityTarget>,
     pub(super) exif_raw: Option<Vec<u8>>,
     pub(super) xmp_raw: Option<Vec<u8>>,
 }
@@ -264,7 +264,7 @@ pub(super) fn extract_header_metadata(
     if let Some(icc) = &info.icc_profile {
         return Ok(PngHeaderMetadata {
             color: ColorSpec::Icc(icc.to_vec()),
-            intensity_target: SourceIntensityTarget::REFERENCE_WHITE,
+            intensity_target: None,
             exif_raw,
             xmp_raw,
         });
@@ -273,7 +273,7 @@ pub(super) fn extract_header_metadata(
     if info.srgb.is_some() {
         return Ok(PngHeaderMetadata {
             color: ColorSpec::srgb(),
-            intensity_target: SourceIntensityTarget::REFERENCE_WHITE,
+            intensity_target: None,
             exif_raw,
             xmp_raw,
         });
@@ -324,7 +324,7 @@ pub(super) fn extract_header_metadata(
         };
         return Ok(PngHeaderMetadata {
             color,
-            intensity_target: SourceIntensityTarget::REFERENCE_WHITE,
+            intensity_target: None,
             exif_raw,
             xmp_raw,
         });
@@ -332,13 +332,13 @@ pub(super) fn extract_header_metadata(
 
     Ok(PngHeaderMetadata {
         color: ColorSpec::srgb(),
-        intensity_target: SourceIntensityTarget::REFERENCE_WHITE,
+        intensity_target: None,
         exif_raw,
         xmp_raw,
     })
 }
 
-fn png_intensity_target(info: &png::Info<'_>, transfer: u8) -> SourceIntensityTarget {
+fn png_intensity_target(info: &png::Info<'_>, transfer: u8) -> Option<SourceIntensityTarget> {
     let mdcv_nits = info
         .mastering_display_color_volume
         .filter(|mdcv| mdcv.max_luminance > 0)

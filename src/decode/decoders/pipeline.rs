@@ -705,39 +705,51 @@ impl ColorSpec {
     }
 }
 
-/// Resolves the HDR `intensity_target` consistently across PNG, AVIF, and HEIC:
-/// - HLG (18): mastering display peak `L_W` from `mDCv` only (never `cLLi`), falling back to 1,000 nits.
-/// - PQ (16): `mDCv`, else `cLLi` above reference white, else 10,000 nits.
+/// Resolves the declared HDR `intensity_target` consistently across PNG, AVIF,
+/// and HEIC (`None` when the file declares no qualifying target):
+/// - HLG (18): mastering display peak `L_W` from `mDCv` only (never `cLLi`).
+/// - PQ (16): `mDCv`, else `cLLi` above reference white.
 pub(super) fn resolve_hdr_intensity_target(
     transfer_code: u8,
     mdcv_max_nits: Option<f64>,
     clli_max_nits: Option<f64>,
-) -> SourceIntensityTarget {
+) -> Option<SourceIntensityTarget> {
     match transfer_code {
         16 => {
             if let Some(nits) = mdcv_max_nits
                 && let Some(target) = SourceIntensityTarget::new(nits)
             {
-                return target;
+                return Some(target);
             }
             if let Some(nits) = clli_max_nits
                 && nits > f64::from(HDR_REFERENCE_WHITE_NITS)
                 && let Some(target) = SourceIntensityTarget::new(nits)
             {
-                return target;
+                return Some(target);
             }
+            None
+        }
+        18 => mdcv_max_nits.and_then(SourceIntensityTarget::new),
+        _ => None,
+    }
+}
+
+/// Effective intensity target used for HLG OOTF and HDR claims when the file
+/// declared none: 10,000 nits for PQ, 1,000 nits for HLG, and 203 nits
+/// otherwise.
+fn effective_intensity_target(
+    dynamic_range: SourceDynamicRange,
+    declared: Option<SourceIntensityTarget>,
+) -> SourceIntensityTarget {
+    declared.unwrap_or_else(|| match dynamic_range {
+        SourceDynamicRange::Pq => {
             SourceIntensityTarget::new(f64::from(PQ_PEAK_NITS)).expect("PQ peak nits is valid")
         }
-        18 => {
-            if let Some(nits) = mdcv_max_nits
-                && let Some(target) = SourceIntensityTarget::new(nits)
-            {
-                return target;
-            }
-            SourceIntensityTarget::FALLBACK
+        SourceDynamicRange::Hlg => SourceIntensityTarget::FALLBACK,
+        SourceDynamicRange::Sdr | SourceDynamicRange::Linear => {
+            SourceIntensityTarget::REFERENCE_WHITE
         }
-        _ => SourceIntensityTarget::REFERENCE_WHITE,
-    }
+    })
 }
 
 /// Format-neutral intermediate decoded image passed to [`finalize`].
@@ -750,8 +762,8 @@ pub(super) struct RawImage<'a> {
     pub(super) is_cmyk: bool,
     pub(super) orientation: Orientation,
     pub(super) color: ColorSpec,
-    /// Declared intensity target (for PQ/HLG; SDR uses `REFERENCE_WHITE`).
-    pub(super) intensity_target: SourceIntensityTarget,
+    /// Intensity target declared by the file (`None` when undeclared).
+    pub(super) intensity_target: Option<SourceIntensityTarget>,
     /// Calibration of linear value `1.0` when `SourceDynamicRange::Linear`.
     pub(super) linear_unit: Option<LinearUnit>,
     pub(super) exif: Option<ExifMetadata>,
@@ -1108,9 +1120,10 @@ pub(super) fn finalize(
         gain_map.as_ref(),
     )?;
 
+    let effective_target = effective_intensity_target(source_dynamic_range, raw.intensity_target);
     let (source_peak, hdr_source) = resolve_peak_and_hdr(
         source_dynamic_range,
-        raw.intensity_target,
+        effective_target,
         gain_map.as_ref(),
         stats.presentation_peak(),
     );
@@ -1118,12 +1131,12 @@ pub(super) fn finalize(
     let memory_cost_bytes = store.memory_cost_bytes().saturating_add(tree_bytes);
     validate_retained_bytes(u64_from_usize(memory_cost_bytes), maximum_retained_bytes)?;
     #[expect(clippy::cast_possible_truncation)] // ToneMappingMetadata stores f32 nits.
-    let tone_mapping_nits = raw.intensity_target.nits() as f32;
+    let tone_mapping = raw.intensity_target.map(|target| ToneMappingMetadata {
+        intensity_target_nits: target.nits() as f32,
+    });
     let metadata = ImageMetadata {
         color_encoding,
-        tone_mapping: ToneMappingMetadata {
-            intensity_target_nits: tone_mapping_nits,
-        },
+        tone_mapping,
         exif: raw.exif,
         xmp: raw.xmp,
     };
@@ -1178,9 +1191,11 @@ pub(super) fn finalize_preview(
     let conversion = Conversion::prepare(&mut raw, gain_map_budget, limits, &|| Rendition::Sdr)?;
 
     let (width, height, pixels, stats) = convert_preview(&raw, out_w, out_h, &conversion)?;
+    let effective_target =
+        effective_intensity_target(conversion.source_dynamic_range, raw.intensity_target);
     let (source_peak, _) = resolve_peak_and_hdr(
         conversion.source_dynamic_range,
-        raw.intensity_target,
+        effective_target,
         conversion.gain_map.as_ref(),
         stats.presentation_peak(),
     );
@@ -1297,7 +1312,6 @@ impl ColorProcessor {
         is_gray: bool,
         cms_target_override: Option<&ColorProfile>,
     ) -> Result<ResolvedColor, DecodeError> {
-        let intensity = raw.intensity_target.nits() as f32;
         let linear_scale = raw
             .linear_unit
             .map_or(1.0, |unit| unit.nits / HDR_REFERENCE_WHITE_NITS);
@@ -1312,6 +1326,8 @@ impl ColorProcessor {
                 narrow_range,
             } => {
                 let dynamic_range = transfer.dynamic_range();
+                let intensity =
+                    effective_intensity_target(dynamic_range, raw.intensity_target).nits() as f32;
                 let (scale, hlg_gamma) = match dynamic_range {
                     SourceDynamicRange::Sdr => (1.0, None),
                     SourceDynamicRange::Linear => (linear_scale, None),
@@ -2558,11 +2574,7 @@ impl BandOutput<'_> {
                     *pixel = [r, g, b, alpha];
                 }
             }
-            if self.preview.downsample == 1 && !self.premultiplied {
-                self.preview.set_straight(first, rgb, alphas);
-            } else {
-                self.preview.add_premultiplied(first, batch);
-            }
+            self.preview.add_premultiplied(first, batch);
             pack_batch(batch.as_flattened(), samples)?;
         }
         Ok(())
@@ -2972,28 +2984,11 @@ impl<'a> BandPreview<'a> {
         }
     }
 
-    /// Sets the pixels of a preview in the full size.
-    fn set_straight(&mut self, first: usize, pixels: &[[f32; 3]], alphas: &[f32]) {
-        for ((coarse, &[r, g, b]), &alpha) in
-            self.preview[first..].iter_mut().zip(pixels).zip(alphas)
-        {
-            *coarse = if alpha > 0.0 {
-                [r, g, b, alpha]
-            } else {
-                [0.0; 4]
-            };
-        }
-    }
-
-    /// Adds already-premultiplied linear pixels to the straight-alpha coarse
-    /// preview without unpremultiplying before downsampling.
-    // The uploader multiplies straight f32 by alpha before rounding to f16.
-    // Clamping the quotient to f16 here would lose energy at very small alpha.
+    /// Adds premultiplied linear pixels to the premultiplied coarse preview,
+    /// matching upstream `src/decode/pipeline.rs`.
     fn add_premultiplied(&mut self, first: usize, pixels: &[[f32; 4]]) {
         if self.downsample == 1 {
-            for (coarse, &[r, g, b, alpha]) in self.preview[first..].iter_mut().zip(pixels) {
-                *coarse = coarse_pixel_unit(&[r, g, b], alpha, false);
-            }
+            self.preview[first..first + pixels.len()].copy_from_slice(pixels);
         } else {
             self.accumulate(first, pixels, |&[r, g, b, alpha]| ([r, g, b], alpha));
         }
@@ -3064,17 +3059,12 @@ fn finish_preview_row(
 ) {
     for (x, (sum, pixel)) in sums.iter().zip(preview).enumerate() {
         let count = (width - x * downsample).min(downsample) as f64 * rows as f64;
-        let alpha = if opaque { 1.0 } else { (sum[3] / count) as f32 };
-        *pixel = if sum[3] > 0.0 {
-            [
-                (sum[0] / sum[3]) as f32,
-                (sum[1] / sum[3]) as f32,
-                (sum[2] / sum[3]) as f32,
-                alpha,
-            ]
-        } else {
-            [0.0, 0.0, 0.0, alpha]
-        };
+        *pixel = [
+            (sum[0] / count) as f32,
+            (sum[1] / count) as f32,
+            (sum[2] / count) as f32,
+            if opaque { 1.0 } else { (sum[3] / count) as f32 },
+        ];
     }
 }
 
@@ -3449,7 +3439,7 @@ pub(super) struct LinearHalfPlan {
     coarse_height: u32,
     color_encoding: SourceColorEncoding,
     linear_unit: LinearUnit,
-    intensity_target: SourceIntensityTarget,
+    intensity_target: Option<SourceIntensityTarget>,
 }
 
 impl LinearHalfPlan {
@@ -3682,21 +3672,23 @@ impl LinearHalfPlan {
             samples,
             self.stored_channels,
         );
+        let effective_target =
+            effective_intensity_target(SourceDynamicRange::Linear, self.intensity_target);
         let (source_peak, hdr_source) = resolve_peak_and_hdr(
             SourceDynamicRange::Linear,
-            self.intensity_target,
+            effective_target,
             None,
             stats.presentation_peak(),
         );
         let memory_cost_bytes = store.memory_cost_bytes();
         validate_retained_bytes(u64_from_usize(memory_cost_bytes), maximum_retained_bytes)?;
         #[expect(clippy::cast_possible_truncation)] // ToneMappingMetadata stores f32 nits.
-        let intensity_target_nits = self.intensity_target.nits() as f32;
+        let tone_mapping = self.intensity_target.map(|target| ToneMappingMetadata {
+            intensity_target_nits: target.nits() as f32,
+        });
         let metadata = ImageMetadata {
             color_encoding: self.color_encoding,
-            tone_mapping: ToneMappingMetadata {
-                intensity_target_nits,
-            },
+            tone_mapping,
             exif: None,
             xmp: None,
         };
@@ -4140,33 +4132,15 @@ fn convert_aligned_coarse_band(
 
 #[inline]
 fn coarse_pixel_unit(rgb: &[f32; 3], alpha: f32, opaque: bool) -> CoarsePixel {
-    if opaque {
-        [rgb[0], rgb[1], rgb[2], 1.0]
-    } else if alpha > 0.0 {
-        [
-            sanitize_float(rgb[0] / alpha),
-            sanitize_float(rgb[1] / alpha),
-            sanitize_float(rgb[2] / alpha),
-            alpha,
-        ]
-    } else {
-        [0.0; 4]
-    }
+    [rgb[0], rgb[1], rgb[2], if opaque { 1.0 } else { alpha }]
 }
 
 #[inline]
 fn accumulate_coarse_pixel(sum: &mut [f64; 4], rgb: &[f32; 3], alpha: f32, opaque: bool) {
-    if opaque {
-        sum[0] += f64::from(rgb[0]);
-        sum[1] += f64::from(rgb[1]);
-        sum[2] += f64::from(rgb[2]);
-        sum[3] += 1.0;
-    } else if alpha > 0.0 {
-        sum[0] += f64::from(rgb[0]);
-        sum[1] += f64::from(rgb[1]);
-        sum[2] += f64::from(rgb[2]);
-        sum[3] += f64::from(alpha);
-    }
+    sum[0] += f64::from(rgb[0]);
+    sum[1] += f64::from(rgb[1]);
+    sum[2] += f64::from(rgb[2]);
+    sum[3] += if opaque { 1.0 } else { f64::from(alpha) };
 }
 
 #[inline]
@@ -4515,7 +4489,7 @@ impl FrameColorConverter {
         color: ColorSpec,
         alpha: AlphaMode,
         orientation: Orientation,
-        intensity_target: SourceIntensityTarget,
+        intensity_target: Option<SourceIntensityTarget>,
         linear_unit: Option<LinearUnit>,
         color_channels: usize,
         clamp_to_nominal_range: bool,
@@ -5666,31 +5640,22 @@ pub(super) fn canonical_to_rgba16f_bytes(
 mod tests;
 
 #[test]
-fn coarse_associated_pixels_are_straight_until_upload() {
-    for (alpha, energy) in [(0.5, 0.25), (0.00001, 2.0)] {
+fn coarse_associated_pixels_stay_premultiplied_and_keep_additive_light() {
+    for (alpha, energy) in [(0.5, 0.25), (0.00001, 2.0), (0.0, 1.5)] {
         let mut pixel = [[0.0; 4]];
         let mut band = BandPreview::new(&mut pixel, 1, 1, false).expect("preview");
         band.add_premultiplied(0, &[[energy, energy, energy, alpha]]);
-        assert_eq!(
-            pixel[0],
-            [energy / alpha, energy / alpha, energy / alpha, alpha]
-        );
-        assert_eq!(
-            half::f16::from_f32(pixel[0][0] * pixel[0][3]).to_f32(),
-            energy
-        );
+        assert_eq!(pixel[0], [energy, energy, energy, alpha]);
     }
 }
 
 #[test]
-fn downsampled_associated_preview_applies_alpha_once() {
+fn downsampled_associated_preview_averages_premultiplied_channels() {
     let mut pixel = [[0.0; 4]];
     let mut band = BandPreview::new(&mut pixel, 2, 2, false).expect("preview");
     band.add_premultiplied(0, &[[0.5, 0.0, 0.0, 0.5], [0.0, 0.25, 0.0, 0.25]]);
     band.finish(1);
-    assert_eq!(pixel[0], [2.0 / 3.0, 1.0 / 3.0, 0.0, 0.375]);
-    assert_eq!(pixel[0][0] * pixel[0][3], 0.25);
-    assert_eq!(pixel[0][1] * pixel[0][3], 0.125);
+    assert_eq!(pixel[0], [0.25, 0.125, 0.0, 0.375]);
 }
 
 #[test]

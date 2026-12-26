@@ -305,15 +305,15 @@ fn magic_byte_dispatch_overrides_wrong_or_missing_extension_and_preserves_jxl() 
     }
 
     // Zero JXL regression: sRGB, PQ, and gain-map fixtures keep exact behavior.
-    let srgb_jxl = decode_file(&fixture_path("test_pattern-sRGB.jxl"), limits()).expect("sRGB JXL");
+    let srgb_jxl = decode_file(&fixture_path("jxl/pattern-srgb.jxl"), limits()).expect("sRGB JXL");
     assert_eq!(srgb_jxl.source_dynamic_range, SourceDynamicRange::Sdr);
     assert!(!srgb_jxl.hdr_source);
 
-    let pq_jxl = decode_file(&fixture_path("test_pattern-PQ.jxl"), limits()).expect("PQ JXL");
+    let pq_jxl = decode_file(&fixture_path("jxl/pattern-pq.jxl"), limits()).expect("PQ JXL");
     assert_eq!(pq_jxl.source_dynamic_range, SourceDynamicRange::Pq);
     assert!(pq_jxl.hdr_source);
 
-    let gm_bytes = std::fs::read(fixture_path("test_pattern-gain-map.jxl")).expect("gain map JXL");
+    let gm_bytes = std::fs::read(fixture_path("jxl/pattern-gain-map.jxl")).expect("gain map JXL");
     let hdr_rendition =
         decode_memory_with_rendition(&gm_bytes, limits(), Rendition::Hdr).expect("GM HDR");
     assert!(matches!(
@@ -458,7 +458,7 @@ fn hdr_cicp_pq_png_beats_iccp_and_produces_expected_linear_nits() {
     assert_eq!(decoded.source_dynamic_range, SourceDynamicRange::Pq);
     assert!(decoded.hdr_source);
     assert_near_f64(
-        decoded.intensity_target.nits(),
+        decoded.intensity_target.expect("intensity target").nits(),
         4_000.0,
         0.5,
         "mDCv intensity target",
@@ -524,11 +524,11 @@ fn linear_exr_handles_highlights_rec709_conversion_associated_alpha_and_nan_safe
     assert_near(p0[1], 4.0 * 0.069_097_3, 1.0e-3, "EXR Rec.709->BT.2020 G");
     assert_near(p0[2], 4.0 * 0.016_391_4, 1.0e-3, "EXR Rec.709->BT.2020 B");
 
-    // Pixel 1: EXR associated alpha -> straight coarse preview (1.0), premult canonical (0.5),
-    // NOT double-premultiplied (0.25).
+    // Pixel 1: EXR associated alpha -> premultiplied coarse preview (0.5) and
+    // premultiplied canonical (0.5), NOT double-premultiplied (0.25).
     let p1_coarse = coarse_pixel(&decoded, 1, 0);
-    assert_near(p1_coarse[0], 1.0, 1.0e-3, "EXR straight coarse R");
-    assert_near(p1_coarse[3], 0.5, 1.0e-3, "EXR straight coarse A");
+    assert_near(p1_coarse[0], 0.5, 1.0e-3, "EXR premult coarse R");
+    assert_near(p1_coarse[3], 0.5, 1.0e-3, "EXR premult coarse A");
     let p1_canonical = canonical_pixel(&decoded, 1, 0);
     assert_near(p1_canonical[0], 0.5, 2.0e-3, "EXR premult canonical R");
     assert_near(p1_canonical[3], 0.5, 2.0e-3, "EXR premult canonical A");
@@ -580,12 +580,17 @@ fn webp_decodes_lossless_rgba() {
     assert_eq!((webp.width, webp.height), (2, 1));
     let wp0_coarse = coarse_pixel(&webp, 0, 0);
     let wp0_canon = canonical_pixel(&webp, 0, 0);
-    assert_near(wp0_coarse[0], 1.0, 1.0e-3, "WebP straight coarse R");
+    assert_near(
+        wp0_coarse[0],
+        128.0 / 255.0,
+        2.0e-3,
+        "WebP premult coarse R",
+    );
     assert_near(
         wp0_coarse[3],
         128.0 / 255.0,
         2.0e-3,
-        "WebP straight coarse A",
+        "WebP premult coarse A",
     );
     assert_near(
         wp0_canon[0],
@@ -639,12 +644,12 @@ fn tiff_decodes_grayscale_and_alpha_modes() {
         .expect("decode associated-alpha TIFF");
     let tiff_straight = decode_memory(&encode_tiff_rgba(2, [255, 255, 255, 128]), limits())
         .expect("decode straight-alpha TIFF");
-    // Both represent straight white (1.0) at ~50% alpha: coarse must be ~1.0, canonical ~0.5.
+    // Both represent straight white (1.0) at ~50% alpha: premultiplied coarse and canonical are ~0.5.
     assert_near(
         coarse_pixel(&tiff_assoc, 0, 0)[0],
-        1.0,
+        0.5,
         1.0e-2,
-        "TIFF assoc coarse R",
+        "TIFF assoc premult coarse R",
     );
     assert_near(
         canonical_pixel(&tiff_assoc, 0, 0)[0],
@@ -654,9 +659,9 @@ fn tiff_decodes_grayscale_and_alpha_modes() {
     );
     assert_near(
         coarse_pixel(&tiff_straight, 0, 0)[0],
-        1.0,
+        0.5,
         1.0e-2,
-        "TIFF straight coarse R",
+        "TIFF straight premult coarse R",
     );
     assert_near(
         canonical_pixel(&tiff_straight, 0, 0)[0],
@@ -693,9 +698,9 @@ fn qoi_distinguishes_srgb_and_linear() {
     assert!(!qoi_linear.hdr_source);
     assert_near(
         coarse_pixel(&qoi_linear, 0, 0)[0],
-        128.0 / 255.0,
+        (128.0 / 255.0) * (128.0 / 255.0),
         2.0e-3,
-        "QOI linear coarse R",
+        "QOI linear premult coarse R",
     );
     assert_near(
         canonical_pixel(&qoi_linear, 0, 0)[0],
@@ -1562,9 +1567,9 @@ fn avif_alpha_straight_and_premultiplied() {
     let straight = build_with_alpha(false);
     assert_near(
         coarse_pixel(&straight, 0, 0)[0],
-        0.2159,
+        0.1084,
         0.02,
-        "AVIF straight coarse Y",
+        "AVIF straight premult coarse Y",
     );
     assert_near(
         coarse_pixel(&straight, 0, 0)[3],
@@ -1582,7 +1587,7 @@ fn avif_alpha_straight_and_premultiplied() {
     let premult = build_with_alpha(true);
     let p_coarse = coarse_pixel(&premult, 0, 0);
     let p_canon = canonical_pixel(&premult, 0, 0);
-    assert_near(p_coarse[0], 1.0, 0.02, "AVIF prem coarse unpremultiplied Y");
+    assert_near(p_coarse[0], 0.5020, 0.02, "AVIF prem coarse premult Y");
     assert_near(p_coarse[3], 0.5020, 0.02, "AVIF prem alpha");
     assert_near(p_canon[0], 0.5020, 0.02, "AVIF prem canonical Y");
 }
@@ -1851,7 +1856,7 @@ fn apple_hdr_linear_gain_map_equation_applies_in_linear_space() {
         is_cmyk: false,
         orientation: super::pipeline::Orientation::Identity,
         color: super::pipeline::ColorSpec::srgb(),
-        intensity_target: crate::color::SourceIntensityTarget::REFERENCE_WHITE,
+        intensity_target: None,
         linear_unit: None,
         exif: None,
         xmp: None,
@@ -1919,7 +1924,7 @@ fn detaching_from_the_file_never_drops_a_gain_map() {
         is_cmyk: false,
         orientation: Orientation::Identity,
         color: ColorSpec::srgb(),
-        intensity_target: crate::color::SourceIntensityTarget::REFERENCE_WHITE,
+        intensity_target: None,
         linear_unit: None,
         exif: None,
         xmp: None,
@@ -2266,12 +2271,9 @@ fn png_16bit_narrow_range_cicp_pq_maps_legal_bounds_accurately() {
     );
     let decoded = decode_memory(&png_bytes, limits()).expect("decode 16-bit narrow PQ PNG");
     assert_eq!(decoded.source_dynamic_range, SourceDynamicRange::Pq);
-    assert_near_f64(
-        decoded.intensity_target.nits(),
-        10_000.0,
-        1.0,
-        "unified PQ fallback",
-    );
+    assert!(decoded.hdr_source);
+    assert_eq!(decoded.intensity_target, None);
+    assert_eq!(decoded.metadata.tone_mapping, None);
     let peak_px = coarse_pixel(&decoded, 0, 0);
     let black_px = coarse_pixel(&decoded, 1, 0);
     assert_near(
@@ -2313,7 +2315,7 @@ fn hlg_uses_mdcv_not_clli_for_ootf_display_peak() {
     assert_eq!(avif.source_dynamic_range, SourceDynamicRange::Hlg);
     assert!(avif.hdr_source);
     assert_near_f64(
-        avif.intensity_target.nits(),
+        avif.intensity_target.expect("intensity target").nits(),
         1_000.0,
         0.5,
         "HLG AVIF uses mDCv",
@@ -2345,12 +2347,8 @@ fn hlg_uses_mdcv_not_clli_for_ootf_display_peak() {
     let png = decode_memory(&png_bytes, limits()).expect("decode HLG PNG with low cLLi");
     assert_eq!(png.source_dynamic_range, SourceDynamicRange::Hlg);
     assert!(png.hdr_source);
-    assert_near_f64(
-        png.intensity_target.nits(),
-        1_000.0,
-        0.5,
-        "HLG PNG ignores cLLi",
-    );
+    assert_eq!(png.intensity_target, None);
+    assert_eq!(png.metadata.tone_mapping, None);
     assert_near(
         coarse_pixel(&png, 0, 0)[0],
         1.0052,
@@ -2380,7 +2378,9 @@ fn gain_map_hdr_base_to_lower_hdr_alternate_and_f16_clamp() {
         is_cmyk: false,
         orientation: Orientation::Identity,
         color: ColorSpec::linear_primaries(super::pipeline::Primaries::BT2020),
-        intensity_target: crate::color::SourceIntensityTarget::new(2_000.0).expect("valid nits"),
+        intensity_target: Some(
+            crate::color::SourceIntensityTarget::new(2_000.0).expect("valid nits"),
+        ),
         linear_unit: None,
         exif: None,
         xmp: None,
@@ -2432,7 +2432,7 @@ fn gain_map_hdr_base_to_lower_hdr_alternate_and_f16_clamp() {
         is_cmyk: false,
         orientation: Orientation::Identity,
         color: ColorSpec::srgb(),
-        intensity_target: crate::color::SourceIntensityTarget::REFERENCE_WHITE,
+        intensity_target: None,
         linear_unit: None,
         exif: None,
         xmp: None,
@@ -2486,7 +2486,7 @@ fn gain_map_icc_linear_twin_preserves_negative_and_custom_xmp_prefix() {
         is_cmyk: false,
         orientation: Orientation::Identity,
         color: ColorSpec::Icc(p3_icc),
-        intensity_target: crate::color::SourceIntensityTarget::REFERENCE_WHITE,
+        intensity_target: None,
         linear_unit: None,
         exif: None,
         xmp: None,
@@ -2565,7 +2565,7 @@ fn exif_orientations_2_3_4_5_7_place_corners_correctly() {
         is_cmyk: false,
         orientation,
         color: ColorSpec::linear_primaries(super::pipeline::Primaries::BT2020),
-        intensity_target: crate::color::SourceIntensityTarget::REFERENCE_WHITE,
+        intensity_target: None,
         linear_unit: None,
         exif: None,
         xmp: None,
@@ -2849,7 +2849,7 @@ fn jxr_scrgb_f32_overflow_and_non_finite_safety() {
         is_cmyk: false,
         orientation: super::pipeline::Orientation::Identity,
         color: super::pipeline::ColorSpec::linear_rec709(),
-        intensity_target: crate::color::SourceIntensityTarget::REFERENCE_WHITE,
+        intensity_target: None,
         linear_unit: Some(LinearUnit {
             nits: 80.0,
             assumed: true,
@@ -3025,8 +3025,8 @@ fn bmp_handles_bottom_up_top_down_alpha_and_rle8() {
     let bmp_td = build_bmp(2, -1, 32, 0, &[], &pixels_32);
     let dec_td = decode_memory(&bmp_td, limits()).expect("decode top-down 32-bit BMP");
     let semi = coarse_pixel(&dec_td, 0, 0);
-    assert_near(semi[0], 1.0, 0.005, "BMP straight-alpha white R");
-    assert_near(semi[3], 0.501_96, 0.003, "BMP straight-alpha A");
+    assert_near(semi[0], 0.501_96, 0.005, "BMP premultiplied coarse white R");
+    assert_near(semi[3], 0.501_96, 0.003, "BMP premultiplied coarse A");
     let canon = canonical_pixel(&dec_td, 0, 0);
     assert_near(canon[0], 0.501_96, 0.005, "BMP premultiplied canonical R");
     assert_eq!(coarse_pixel(&dec_td, 1, 0), [0.0, 0.0, 0.0, 0.0]);
@@ -3912,7 +3912,7 @@ fn svg_and_svgz_decode_straight_alpha_and_reject_zip_bombs() {
     assert_near(green[3], 1.0, 1.0e-4, "SVG green A");
 
     let semi = coarse_pixel(&dec_svg, w * 5 / 8, h / 2);
-    assert_near(semi[0], 1.0, 0.02, "SVG straight-alpha white R");
+    assert_near(semi[0], 0.502, 0.02, "SVG premultiplied white R");
     assert_near(semi[3], 0.502, 0.01, "SVG half-alpha A");
     assert_eq!(
         coarse_pixel(&dec_svg, w * 7 / 8, h / 2),
@@ -4336,9 +4336,9 @@ fn review_regressions_jxr_output_clr_fmt_rgbe_i16_and_bgra() {
     let p_bgra = coarse_pixel(&dec_bgra, 0, 0);
     assert_near(
         p_bgra[0],
-        0.6274,
+        0.6274 * (128.0 / 255.0),
         0.005,
-        "BGRA JXR red R (not swapped to blue)",
+        "BGRA JXR premultiplied red R (not swapped to blue)",
     );
     assert_near(p_bgra[3], 0.501_96, 0.005, "BGRA JXR alpha");
 }
@@ -4746,7 +4746,12 @@ fn heic_mastering_and_content_light() {
     let clli = mp4_box(*b"clli", &[4, 176, 0, 80]);
     let file = white_heic(18, 9, vec![clli.clone(), mp4_box(*b"mdcv", &mdcv)], false);
     let img = decode_memory(&file, limits()).expect("HLG mastering");
-    assert_near_f64(img.intensity_target.nits(), 2000.0, 0.0, "mdcv");
+    assert_near_f64(
+        img.intensity_target.expect("intensity target").nits(),
+        2000.0,
+        0.0,
+        "mdcv",
+    );
     assert_near(
         coarse_pixel(&img, 0, 0)[0],
         2000.0 / 203.0,
@@ -4755,7 +4760,12 @@ fn heic_mastering_and_content_light() {
     );
     let pq =
         decode_memory(&white_heic(16, 9, vec![clli], false), limits()).expect("PQ content light");
-    assert_near_f64(pq.intensity_target.nits(), 1200.0, 0.0, "clli");
+    assert_near_f64(
+        pq.intensity_target.expect("intensity target").nits(),
+        1200.0,
+        0.0,
+        "clli",
+    );
 }
 
 #[cfg(feature = "heic")]
@@ -6129,9 +6139,9 @@ fn assert_same_preview(preview: &DecodedPreview, full: &DecodedImage, name: &str
 #[test]
 fn previews_of_jxl_files_match_their_sdr_image() {
     for name in [
-        "test_pattern-gain-map.jxl",
-        "test_pattern-PQ.jxl",
-        "alpha.jxl",
+        "jxl/pattern-gain-map.jxl",
+        "jxl/pattern-pq.jxl",
+        "jxl/alpha.jxl",
     ] {
         let path = fixture_path(name);
         let full = decode_file_with_rendition(&path, limits(), Rendition::Sdr).expect(name);
@@ -6195,7 +6205,9 @@ fn previews_match_the_full_conversion_bit_for_bit() {
         is_cmyk: false,
         orientation: Orientation::Identity,
         color,
-        intensity_target: crate::color::SourceIntensityTarget::new(1_000.0).expect("valid nits"),
+        intensity_target: Some(
+            crate::color::SourceIntensityTarget::new(1_000.0).expect("valid nits"),
+        ),
         linear_unit: None,
         exif: None,
         xmp: None,

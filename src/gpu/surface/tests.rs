@@ -88,8 +88,11 @@ fn forced_pq_bootstraps_until_wayland_identifies_the_window_output() {
 }
 
 #[test]
-fn device_prefers_memory_usage_over_allocator_throughput() {
-    let descriptor = viewer_device_descriptor();
+fn device_prefers_low_memory_usage_and_allows_the_largest_window() {
+    let descriptor = viewer_device_descriptor(wgpu::Limits {
+        max_texture_dimension_2d: 16_384,
+        ..Default::default()
+    });
 
     assert!(
         descriptor
@@ -100,6 +103,7 @@ fn device_prefers_memory_usage_over_allocator_throughput() {
         descriptor.memory_hints,
         wgpu::MemoryHints::MemoryUsage
     ));
+    assert_eq!(descriptor.required_limits.max_texture_dimension_2d, 16_384);
 }
 
 #[test]
@@ -372,7 +376,10 @@ fn diagnostics_pattern_requires_the_explicit_startup_option() {
     let parameters = |image_dimensions, diagnostics_pattern| {
         shader_parameters(
             test_surface_selection(candidate, HDR_REFERENCE_WHITE_NITS),
-            RENDERING_OPTIONS,
+            RenderingOptions {
+                exposure_stops: 1.0,
+                ..RENDERING_OPTIONS
+            },
             image_dimensions,
             HLG_PATTERN_SOURCE_PEAK_NITS,
             (1_920, 1_080),
@@ -384,6 +391,11 @@ fn diagnostics_pattern_requires_the_explicit_startup_option() {
     assert_eq!(
         parameters(None, false).content_mode,
         ContentMode::EmptyState
+    );
+    // The welcome screen has no image to expose.
+    assert_eq!(
+        parameters(None, false).exposure_scale.to_bits(),
+        1.0_f32.to_bits()
     );
     assert_eq!(
         parameters(None, true).content_mode,
@@ -1340,7 +1352,7 @@ fn assert_alpha_compositing_matches_reference(gpu: &OffscreenTestGpu) {
     for row in 0..usize::try_from(OFFSCREEN_HEIGHT).unwrap() {
         for (x, alpha) in [0.0, 0.5, 1.0].into_iter().enumerate() {
             let offset = (row * usize::try_from(OFFSCREEN_WIDTH).unwrap() + x) * 4;
-            fixture[offset..offset + 4].copy_from_slice(&[1.0, 0.0, 0.0, alpha]);
+            fixture[offset..offset + 4].copy_from_slice(&[alpha, 0.0, 0.0, alpha]);
         }
     }
     let actual = gpu.render(OffscreenRenderRequest {
@@ -1381,7 +1393,7 @@ fn assert_exposure_leaves_the_background_unexposed(gpu: &OffscreenTestGpu) {
     for row in 0..usize::try_from(OFFSCREEN_HEIGHT).unwrap() {
         for (x, alpha) in [0.0, 0.5, 1.0].into_iter().enumerate() {
             let offset = (row * usize::try_from(OFFSCREEN_WIDTH).unwrap() + x) * 4;
-            fixture[offset..offset + 4].copy_from_slice(&[1.0, 0.0, 0.0, alpha]);
+            fixture[offset..offset + 4].copy_from_slice(&[alpha, 0.0, 0.0, alpha]);
         }
     }
     let case = OffscreenOutputCase {
@@ -1423,10 +1435,7 @@ fn assert_exposure_leaves_the_background_unexposed(gpu: &OffscreenTestGpu) {
 }
 
 fn assert_transparent_pixels_use_background(gpu: &OffscreenTestGpu) {
-    let fixture = vec![1.0_f32; usize::try_from(OFFSCREEN_WIDTH * OFFSCREEN_HEIGHT * 4).unwrap()]
-        .chunks_exact(4)
-        .flat_map(|_| [1.0, 1.0, 1.0, 0.0])
-        .collect::<Vec<_>>();
+    let fixture = vec![0.0_f32; usize::try_from(OFFSCREEN_WIDTH * OFFSCREEN_HEIGHT * 4).unwrap()];
     let case = OffscreenOutputCase {
         color_space: SurfaceColorSpace::Srgb,
         format: TextureFormat::Rgba8UnormSrgb,
@@ -1467,15 +1476,6 @@ fn assert_ui_composition_matches_reference(gpu: &OffscreenTestGpu, fixture: &[f3
             format: TextureFormat::Rgb10a2Unorm,
             encoding: OutputEncoding::Pq,
             peak_nits: 600.0,
-            tolerance: 2.0,
-        },
-        // A macOS PQ target can lie below reference white. UI white then
-        // sits at the output peak, like the white of an SDR image.
-        OffscreenOutputCase {
-            color_space: SurfaceColorSpace::Bt2100Pq,
-            format: TextureFormat::Rgb10a2Unorm,
-            encoding: OutputEncoding::Pq,
-            peak_nits: 100.0,
             tolerance: 2.0,
         },
         OffscreenOutputCase {
@@ -1596,14 +1596,15 @@ fn assert_sdr_white_matches_reference(gpu: &OffscreenTestGpu) {
 /// working-space white, HDR highlights and UI white all follow that white.
 fn assert_presentation_white_matches_reference(gpu: &OffscreenTestGpu, fixture: &[f32]) {
     // White, display peak, source peak and exposure. At +1 EV the patches
-    // land in the middle of the tone curve. The last case is an SDR image on
-    // a dim Windows display with 80-nit white and a 200-nit peak, which used
-    // to fall back to sRGB.
+    // land in the middle of the tone curve. The last two cases are SDR images:
+    // on a dim Windows display with 80-nit white and a 200-nit peak, which used
+    // to fall back to sRGB, and on macOS without EDR headroom.
     for (white_nits, peak_nits, source_peak_nits, exposure_stops) in [
         (120.0, 600.0, 1_000.0, 0.0),
         (300.0, 600.0, 1_000.0, 0.0),
         (300.0, 600.0, 1_000.0, 1.0),
         (80.0, 200.0, HDR_REFERENCE_WHITE_NITS, 0.0),
+        (100.0, 100.0, HDR_REFERENCE_WHITE_NITS, 0.0),
     ] {
         let case = OffscreenOutputCase {
             color_space: SurfaceColorSpace::Bt2100Pq,
@@ -1709,7 +1710,14 @@ fn assert_negative_pixels_match_reference(gpu: &OffscreenTestGpu) {
         [-0.25, 0.5, 0.5, 0.0],
         [1.0, 1.0, 1.0, 1.0],
     ];
-    let fixture: Vec<f32> = patches.iter().flatten().copied().cycle().take(56).collect();
+    let premultiplied =
+        patches.map(|[red, green, blue, alpha]| [red * alpha, green * alpha, blue * alpha, alpha]);
+    let fixture: Vec<f32> = premultiplied
+        .into_iter()
+        .flatten()
+        .cycle()
+        .take(56)
+        .collect();
     for (color_space, format, encoding) in [
         (
             SurfaceColorSpace::Srgb,
@@ -1755,7 +1763,7 @@ fn assert_negative_pixels_match_reference(gpu: &OffscreenTestGpu) {
 fn assert_measured_linear_peak_reaches_presentation(gpu: &OffscreenTestGpu) {
     const MEASURED_PEAK_NITS: f32 = 812.0;
     let image = decode_file(
-        &fixture_path("linear-highlights.jxl"),
+        &fixture_path("jxl/linear-highlights.jxl"),
         DecodeLimits::from_memory_ceiling_mib(4),
     )
     .unwrap();

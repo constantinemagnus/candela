@@ -115,7 +115,8 @@ pub(super) fn detect_format(header: &[u8], path_hint: Option<&Path>) -> Option<I
 
 fn probe_magic(bytes: &[u8], has_more: bool) -> MagicProbe {
     // JPEG XL: bare codestream (FF 0A) or ISOBMFF container signature box.
-    if bytes.starts_with(&[0xFF, 0x0A]) || bytes.starts_with(b"\0\0\0\x0cJXL \r\n\x87\n") {
+    // Eight bytes keep a truncated container a JPEG XL decoding error.
+    if bytes.starts_with(&[0xFF, 0x0A]) || bytes.starts_with(b"\0\0\0\x0cJXL ") {
         return MagicProbe::Matched(ImageFormat::Jxl);
     }
     // PNG: 8-byte signature.
@@ -256,10 +257,10 @@ pub fn decode_file(path: &Path, limits: DecodeLimits) -> DecodeResult {
     let mut file = open_file(path)?;
     let (header, format) =
         probe_file_and_detect(&mut file, path, limits.memory_ceiling_bytes, true)?;
-    let format = format.ok_or_else(unsupported_format_error)?;
+    let format = format.ok_or(DecodeError::UnsupportedFormat)?;
     if format == ImageFormat::Jxl {
         drop(file);
-        return super::jxl::decode_file(path, limits);
+        return super::decode_jxl_file(path, limits, &|| Rendition::Hdr);
     }
     let bytes = read_remaining_bounded(file, header, path, limits)?;
     decode_non_jxl(format, bytes, limits, None, &|| Rendition::Hdr)
@@ -278,11 +279,10 @@ pub fn decode_file_with_rendition(
     let mut file = open_file(path)?;
     let (header, format) =
         probe_file_and_detect(&mut file, path, limits.memory_ceiling_bytes, true)?;
-    let format = format.ok_or_else(unsupported_format_error)?;
+    let format = format.ok_or(DecodeError::UnsupportedFormat)?;
     if format == ImageFormat::Jxl {
         drop(file);
-        let key = ImageKey::from_path(path)?;
-        return super::jxl::decode_file_for_key(&key, limits, None, &|| rendition);
+        return super::decode_jxl_file(path, limits, &|| rendition);
     }
     let bytes = read_remaining_bounded(file, header, path, limits)?;
     decode_non_jxl(format, bytes, limits, None, &|| rendition)
@@ -306,7 +306,7 @@ pub fn decode_file_preview(
     let mut file = open_file(path)?;
     let (header, format) =
         probe_file_and_detect(&mut file, path, limits.memory_ceiling_bytes, true)?;
-    let format = format.ok_or_else(unsupported_format_error)?;
+    let format = format.ok_or(DecodeError::UnsupportedFormat)?;
     if matches!(format, ImageFormat::Jxl | ImageFormat::OpenExr) {
         drop(file);
         return decode_file_with_rendition(path, limits, Rendition::Sdr)
@@ -340,9 +340,9 @@ pub fn fit_dimensions(width: u32, height: u32, (max_w, max_h): (u32, u32)) -> (u
 /// Returns a typed error for malformed input, unsupported content, or a
 /// configured resource limit.
 pub fn decode_memory(bytes: &[u8], limits: DecodeLimits) -> DecodeResult {
-    let format = detect_format(bytes, None).ok_or_else(unsupported_format_error)?;
+    let format = detect_format(bytes, None).ok_or(DecodeError::UnsupportedFormat)?;
     if format == ImageFormat::Jxl {
-        return super::jxl::decode_memory(bytes, limits);
+        return super::decode_jxl_memory(bytes, limits, &|| Rendition::Hdr);
     }
     decode_non_jxl(format, bytes, limits, None, &|| Rendition::Hdr)
 }
@@ -357,9 +357,9 @@ pub fn decode_memory_with_rendition(
     limits: DecodeLimits,
     rendition: Rendition,
 ) -> DecodeResult {
-    let format = detect_format(bytes, None).ok_or_else(unsupported_format_error)?;
+    let format = detect_format(bytes, None).ok_or(DecodeError::UnsupportedFormat)?;
     if format == ImageFormat::Jxl {
-        return super::jxl::decode_memory_with_rendition(bytes, limits, rendition);
+        return super::decode_jxl_memory(bytes, limits, &|| rendition);
     }
     decode_non_jxl(format, bytes, limits, None, &|| rendition)
 }
@@ -382,11 +382,11 @@ pub(super) fn decode_file_for_key(
         limits.memory_ceiling_bytes,
         true,
     )?;
-    let format = format.ok_or_else(unsupported_format_error)?;
+    let format = format.ok_or(DecodeError::UnsupportedFormat)?;
     if format == ImageFormat::Jxl {
         record_animatable_format(key, true);
         drop(file);
-        return super::jxl::decode_file_for_key(key, limits, maximum_retained_bytes, rendition);
+        return super::decode_jxl_file_for_key(key, limits, maximum_retained_bytes, rendition);
     }
     let bytes = read_remaining_bounded(file, header, &key.normalized_path, limits)?;
     let after = fs::metadata(&key.normalized_path).map_err(metadata_error)?;
@@ -466,7 +466,7 @@ fn decode_raw<T>(
 fn probe_file_format(path: &Path) -> Result<ImageFormat, DecodeError> {
     let mut file = open_file(path)?;
     let (_, format) = probe_file_and_detect(&mut file, path, MAX_FTYP_EXTENDED_PROBE_BYTES, false)?;
-    format.ok_or_else(unsupported_format_error)
+    format.ok_or(DecodeError::UnsupportedFormat)
 }
 
 /// Returns whether `path` is a readable regular file whose leading magic bytes
@@ -669,13 +669,6 @@ fn verify_source_identity(key: &ImageKey, metadata: &Metadata) -> Result<(), Dec
             path: key.normalized_path.clone(),
         })
     }
-}
-
-fn unsupported_format_error() -> DecodeError {
-    DecodeError::Decoder(Box::new(io::Error::new(
-        io::ErrorKind::InvalidData,
-        "unrecognized or unsupported image format",
-    )))
 }
 
 #[cfg(not(feature = "heic"))]

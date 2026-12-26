@@ -885,11 +885,11 @@ fn static_webp_skips_the_animation_worker_and_animated_webp_does_not() {
 
 #[test]
 fn jxl_animation_multi_frame_decodes_and_rewinds() {
-    let path = fixture_path("animation-multi-frame.jxl");
+    let path = fixture_path("jxl/animation.jxl");
     let limits = DecodeLimits::from_memory_ceiling_mib(64);
     let mut stream = AnimationStream::open_file(&path, limits)
         .unwrap()
-        .expect("animation-multi-frame.jxl must open as animation");
+        .expect("jxl/animation.jxl must open as animation");
     assert_eq!(stream.info().source_width, 2);
     assert_eq!(stream.info().source_height, 2);
     assert_eq!(stream.info().loop_policy, LoopPolicy::Infinite);
@@ -915,11 +915,11 @@ fn jxl_animation_multi_frame_decodes_and_rewinds() {
 
 #[test]
 fn jxl_single_visible_frame_animation_reports_frame_count_one() {
-    let path = fixture_path("animation.jxl");
+    let path = fixture_path("jxl/animation-hidden-frame.jxl");
     let limits = DecodeLimits::from_memory_ceiling_mib(64);
     let mut stream = AnimationStream::open_file(&path, limits)
         .unwrap()
-        .expect("animation.jxl has an animation header");
+        .expect("jxl/animation-hidden-frame.jxl has an animation header");
     let fr0 = stream.next_frame().unwrap().unwrap();
     assert_eq!(fr0.index, 0);
     assert!(stream.next_frame().unwrap().is_none());

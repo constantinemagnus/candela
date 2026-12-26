@@ -22,7 +22,6 @@ use super::pipeline::{
 use super::yuv::{
     AlphaPlane, PlaneRef, YuvFrame, YuvLayout, YuvMatrix, validate_plane_bounds, yuv_to_pixel_data,
 };
-use crate::color::SourceIntensityTarget;
 use crate::decode::{DecodeError, DecodeLimits, GainMapSkipReason};
 use crate::metadata::{MAX_METADATA_BYTES, parse_exif, parse_xmp};
 use crate::units::{u64_from_usize, usize_from_u32};
@@ -136,7 +135,7 @@ pub(super) fn decode(
     };
 
     let (color, transfer_code) = resolve_heif_color(raw_icc.map(|p| p.data), nclx.as_ref())?;
-    let intensity_target = transfer_code.map_or(SourceIntensityTarget::REFERENCE_WHITE, |code| {
+    let intensity_target = transfer_code.and_then(|code| {
         container_hdr_target(
             code,
             container.as_ref().and_then(|c| c.item_mdcv(id)),

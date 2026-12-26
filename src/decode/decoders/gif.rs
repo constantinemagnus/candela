@@ -12,7 +12,6 @@ use super::pipeline::{
     AlphaMode, ColorSpec, Orientation, PixelData, RawImage, allocate_vec, rgba_byte_len,
     validate_image_memory,
 };
-use crate::color::SourceIntensityTarget;
 use crate::decode::{DecodeError, DecodeLimits};
 use crate::units::{u64_from_usize, usize_from_u32};
 
@@ -89,7 +88,7 @@ pub(super) fn decode(
         color: decoder
             .icc_profile()
             .map_or_else(ColorSpec::srgb, |icc| ColorSpec::Icc(icc.to_vec())),
-        intensity_target: SourceIntensityTarget::REFERENCE_WHITE,
+        intensity_target: None,
         linear_unit: None,
         exif: None,
         xmp: None,

@@ -1,9 +1,9 @@
 #!/bin/sh
 set -eu
 
-root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
-fixtures="$root/tests/fixtures"
-sources="$fixtures/sources"
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)
+fixtures="$root/tests/fixtures/jxl"
+sources="$root/tests/fixtures/sources"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' 0
 trap 'exit 1' HUP INT TERM
@@ -48,13 +48,13 @@ magick -size 1024x1024 xc:black \
     "$work/test-pattern.ppm"
 
 # Encode the testpattern with each transfer function and color space.
-cjxl "$work/test-pattern.ppm" "$fixtures/test_pattern-sRGB.jxl" \
+cjxl "$work/test-pattern.ppm" "$fixtures/pattern-srgb.jxl" \
     --distance=0 --modular=1 --effort=3 --num_threads=1 \
     -x color_space=sRGB --quiet
-cjxl "$work/test-pattern.ppm" "$fixtures/test_pattern-HLG.jxl" \
+cjxl "$work/test-pattern.ppm" "$fixtures/pattern-hlg.jxl" \
     --distance=0 --modular=1 --effort=3 --num_threads=1 \
     --intensity_target=1000 -x color_space=Rec2100HLG --quiet
-cjxl "$work/test-pattern.ppm" "$fixtures/test_pattern-PQ.jxl" \
+cjxl "$work/test-pattern.ppm" "$fixtures/pattern-pq.jxl" \
     --distance=0 --modular=1 --effort=3 --num_threads=1 \
     --intensity_target=10000 -x color_space=Rec2100PQ --quiet
 
@@ -67,22 +67,22 @@ bt2020_chromaticities='0.708 0.292 0.170 0.797 0.131 0.046 0.3127 0.3290'
 # Unlike HLG, scRGB stores linear light and PPM cannot hold its extended-range
 # floats. Decode HLG to linear sRGB, then scale 1,000 nits to scRGB's 80-nit
 # reference before writing an FP16 source.
-djxl "$fixtures/test_pattern-HLG.jxl" "$work/test-pattern-HLG-linear-sRGB.pfm" \
+djxl "$fixtures/pattern-hlg.jxl" "$work/test-pattern-HLG-linear-sRGB.pfm" \
     --output_format=pfm --color_space=RGB_D65_SRG_Rel_Lin \
     --display_nits=1000 --num_threads=1 --quiet
 magick "$work/test-pattern-HLG-linear-sRGB.pfm" -set colorspace RGB \
     -channel RGB -evaluate Multiply 12.5 +channel \
     -define quantum:format=floating-point -depth 16 \
     "$work/test-pattern-scRGB.exr"
-cjxl "$work/test-pattern-scRGB.exr" "$fixtures/test_pattern-scRGB.jxl" \
+cjxl "$work/test-pattern-scRGB.exr" "$fixtures/pattern-scrgb.jxl" \
     --distance=0 --modular=1 --effort=3 --num_threads=1 \
     --intensity_target=1000 --quiet
 # XYB: same scRGB samples. The XYB transform makes T the unit.
-cjxl "$work/test-pattern-scRGB.exr" "$fixtures/test_pattern-scRGB-xyb.jxl" \
+cjxl "$work/test-pattern-scRGB.exr" "$fixtures/pattern-scrgb-xyb.jxl" \
     --distance=1 --effort=3 --num_threads=1 \
     --intensity_target=80 --quiet
 # Normalized linear BT.2020: 1.0 = 1,000 nits, samples within [0, 1].
-djxl "$fixtures/test_pattern-HLG.jxl" "$work/test-pattern-HLG-linear-2020.pfm" \
+djxl "$fixtures/pattern-hlg.jxl" "$work/test-pattern-HLG-linear-2020.pfm" \
     --output_format=pfm --color_space=RGB_D65_202_Rel_Lin \
     --display_nits=1000 --num_threads=1 --quiet
 magick "$work/test-pattern-HLG-linear-2020.pfm" -set colorspace RGB \
@@ -91,7 +91,7 @@ magick "$work/test-pattern-HLG-linear-2020.pfm" -set colorspace RGB \
 # shellcheck disable=SC2086 # The chromaticities are separate arguments.
 exrstdattr -chromaticities $bt2020_chromaticities \
     "$work/test-pattern-linear-untagged.exr" "$work/test-pattern-linear.exr"
-cjxl "$work/test-pattern-linear.exr" "$fixtures/test_pattern-linear.jxl" \
+cjxl "$work/test-pattern-linear.exr" "$fixtures/pattern-linear.jxl" \
     --distance=0 --modular=1 --effort=3 --num_threads=1 \
     --intensity_target=1000 --quiet
 
@@ -167,7 +167,7 @@ be32() {
     cat "$work/test-pattern-gain-map-codestream.jxl"
 } >> "$work/test-pattern-gain-map-base.jxl"
 
-cjxl "$work/test-pattern-gain-map-base.jxl" "$fixtures/test_pattern-gain-map.jxl" \
+cjxl "$work/test-pattern-gain-map-base.jxl" "$fixtures/pattern-gain-map.jxl" \
     --compress_boxes=0 --distance=0 --modular=1 --effort=3 --num_threads=1 --quiet
 
 # Default-target linear BT.2020 patches, sized like the 7x2 offscreen render
@@ -194,7 +194,7 @@ cjxl "$work/linear-highlights.exr" "$fixtures/linear-highlights.jxl" \
 # columns never exceed 1.0, but VarDCT overshoot lifts the decoded peak above it.
 magick -size 64x64 pattern:VERTICAL2 -set colorspace RGB -type TrueColor \
     -define quantum:format=floating-point "$work/linear-stripes.pfm"
-cjxl "$work/linear-stripes.pfm" "$fixtures/linear-xyb-sdr.jxl" \
+cjxl "$work/linear-stripes.pfm" "$fixtures/linear-stripes-xyb.jxl" \
     --distance=1 --effort=3 --num_threads=1 \
     -x color_space=RGB_D65_SRG_Rel_Lin --quiet
 
@@ -227,32 +227,17 @@ cjxl "$work/ramp-pq-10000.ppm" "$fixtures/ramp-pq-10000.jxl" \
     --distance=0 --modular=1 --effort=3 --num_threads=1 \
     --intensity_target=10000 -x color_space=Rec2100PQ --quiet
 
-# Check libjxl's transfer-function-specific intensity defaults by omitting
-# --intensity_target entirely: 1,000 nits for HLG and 10,000 nits for PQ.
-cjxl "$work/ramp-hlg-1000.ppm" "$fixtures/ramp-hlg-no-intensity.jxl" \
-    --distance=0 --modular=1 --effort=3 --num_threads=1 \
-    -x color_space=Rec2100HLG --quiet
-cjxl "$work/ramp-pq-10000.ppm" "$fixtures/ramp-pq-no-intensity.jxl" \
-    --distance=0 --modular=1 --effort=3 --num_threads=1 \
-    -x color_space=Rec2100PQ --quiet
-
 # Plain single-channel grayscale, no color transform or ICC profile involved.
 magick "$sources/grayscale.pgm" "$work/grayscale.png"
 cjxl "$work/grayscale.png" "$fixtures/grayscale.jxl" \
     --distance=0 --modular=1 --effort=3 --num_threads=1 --quiet
 
-# Same source image encoded three ways: linear BT.2020 primaries, then PQ and
-# HLG, to check color-space tagging independent of the transfer function.
+# The RGB source tagged as linear BT.2020. Its bare codestream is small enough
+# for container tests to wrap in boxes.
 magick "$sources/rgb.ppm" "$work/rgb.ppm"
 cjxl "$work/rgb.ppm" "$fixtures/linear-bt2020.jxl" \
     --distance=0 --modular=1 --effort=3 --num_threads=1 \
     -x color_space=RGB_D65_202_Rel_Lin --quiet
-cjxl "$work/rgb.ppm" "$fixtures/reference-pq.jxl" \
-    --distance=0 --modular=1 --effort=3 --num_threads=1 \
-    --intensity_target=10000 -x color_space=Rec2100PQ --quiet
-cjxl "$work/rgb.ppm" "$fixtures/reference-hlg.jxl" \
-    --distance=0 --modular=1 --effort=3 --num_threads=1 \
-    --intensity_target=1000 -x color_space=Rec2100HLG --quiet
 
 # A JPEG with an EXIF Orientation tag, transcoded (not lossless-JPEG-recoded)
 # so the pixel data is re-encoded in the requested orientation.
@@ -260,7 +245,7 @@ cjpeg -lossless 1 -rgb -optimize \
     -outfile "$work/oriented-base.jpg" "$work/rgb.ppm"
 exif --create-exif --output="$work/oriented.jpg" --ifd=0 --tag=Orientation \
     --set-value=6 --no-fixup "$work/oriented-base.jpg"
-cjxl "$work/oriented.jpg" "$fixtures/oriented.jxl" \
+cjxl "$work/oriented.jpg" "$fixtures/orientation-6.jxl" \
     --lossless_jpeg=0 --distance=0 --modular=1 --effort=3 \
     --num_threads=1 --quiet
 
@@ -287,7 +272,7 @@ magick -size 3x2 xc:none \
     -fill 'rgba(64,64,64,0.5)' -draw 'point 1,1' \
     -fill 'rgba(0,0,0,0)' -draw 'point 2,1' \
     "$work/alpha-associated.png"
-cjxl "$work/alpha-associated.png" "$fixtures/associated-alpha.jxl" \
+cjxl "$work/alpha-associated.png" "$fixtures/alpha-associated.jxl" \
     --distance=0 --modular=1 --premultiply=1 --effort=3 --num_threads=1 --quiet
 
 # Non-standard embedded ICC profile, to test that we preserve/read a profile
@@ -299,131 +284,79 @@ cjxl "$work/rgb-adobe.png" "$fixtures/icc.jxl" \
     --distance=0 --modular=1 --effort=3 --num_threads=1 --quiet
 
 # XYB VarDCT reports a different output profile from the embedded source ICC.
-cjxl "$work/rgb.ppm" "$fixtures/icc-vardct.jxl" \
+cjxl "$work/rgb.ppm" "$fixtures/icc-xyb.jxl" \
     --distance=0.1 --modular=0 --effort=3 --num_threads=1 \
     -x icc_pathname="$adobe_rgb" --quiet
 
+# CMYK keeps black as an extra channel after the color channels, and 0 is full
+# ink, the inverse of ImageMagick. The profile is the bundled one under another
+# name, which tells it from the default.
+sed 's/uCMY/test/' "$root/assets/icc/CGATS001Compat-v2-micro.icc" \
+    > "$work/cmyk.icc"
+{
+    printf 'P7\nWIDTH 3\nHEIGHT 2\nDEPTH 4\nMAXVAL 255\n'
+    printf 'TUPLTYPE RGB\nTUPLTYPE Black\nENDHDR\n'
+    magick "$sources/rgb.ppm" -colorspace CMYK -channel CMYK -negate \
+        -depth 8 cmyk:-
+} > "$work/cmyk.pam"
+cjxl "$work/cmyk.pam" "$fixtures/cmyk.jxl" \
+    --distance=0 --modular=1 --effort=3 --num_threads=1 \
+    -x icc_pathname="$work/cmyk.icc" --quiet
+
 # Float inputs force HDR gamut conversion and exercise above-white headroom.
-for primaries in sRGB P3
-do
-    encoder_primaries=SRG
-    if [ "$primaries" = P3 ]; then encoder_primaries=DCI; fi
-    for transfer in PQ HLG
-    do
-        encoder_transfer=$transfer
-        if [ "$transfer" = PQ ]; then encoder_transfer=PeQ; fi
-        cjxl "$sources/hdr.pfm" "$fixtures/hdr-$primaries-$transfer.jxl" \
-            --distance=0 --modular=1 --effort=3 --num_threads=1 \
-            --intensity_target=1000 -x "color_space=RGB_D65_${encoder_primaries}_Rel_${encoder_transfer}" --quiet
-    done
-done
+# sRGB with HLG and P3 with PQ cover each set of primaries and each transfer
+# function once.
+cjxl "$sources/hdr.pfm" "$fixtures/hdr-srgb-hlg.jxl" \
+    --distance=0 --modular=1 --effort=3 --num_threads=1 \
+    --intensity_target=1000 -x color_space=RGB_D65_SRG_Rel_HLG --quiet
+cjxl "$sources/hdr.pfm" "$fixtures/hdr-p3-pq.jxl" \
+    --distance=0 --modular=1 --effort=3 --num_threads=1 \
+    --intensity_target=1000 -x color_space=RGB_D65_DCI_Rel_PeQ --quiet
 cjxl "$sources/hlg-extended.pfm" "$fixtures/hlg-extended.jxl" \
     --distance=0 --modular=1 --effort=3 --num_threads=1 \
     --intensity_target=1000 -x color_space=Rec2100HLG --quiet
-cjxl "$sources/hdr.pfm" "$fixtures/hdr-vardct-PQ.jxl" \
+cjxl "$sources/hdr.pfm" "$fixtures/hdr-p3-pq-xyb.jxl" \
     --distance=0.1 --modular=0 --effort=3 --num_threads=1 \
     --intensity_target=1000 -x color_space=RGB_D65_DCI_Rel_PeQ --quiet
-for transfer in PQ HLG
+for transfer in pq hlg
 do
-    encoder_transfer=$transfer
-    if [ "$transfer" = PQ ]; then encoder_transfer=PeQ; fi
-    cjxl "$sources/gray-hdr.pfm" "$fixtures/gray-hdr-vardct-$transfer.jxl" \
+    encoder_transfer=HLG
+    if [ "$transfer" = pq ]; then encoder_transfer=PeQ; fi
+    cjxl "$sources/gray-hdr.pfm" "$fixtures/gray-d50-$transfer-xyb.jxl" \
         --distance=0.1 --modular=0 --effort=3 --num_threads=1 \
         --intensity_target=1000 -x "color_space=Gra_D50_Rel_$encoder_transfer" --quiet
 done
 
-# Two-frame animation, to exercise the animated/multi-frame decode path.
-magick -size 2x2 xc:red -delay 10 -size 2x2 xc:blue -loop 0 "$work/animation.gif"
+# Two displayable frames with 100 ms durations, to exercise the animated
+# decode path.
+magick -delay 10 -size 2x2 xc:red xc:blue -loop 0 "$work/animation.gif"
 cjxl "$work/animation.gif" "$fixtures/animation.jxl" \
     --distance=0 --modular=1 --effort=3 --num_threads=1 --quiet
 
-# Put the delay before both frames: animation.jxl has a hidden first frame,
-# whereas this fixture has two displayable frames with 100 ms durations.
-magick -delay 10 -size 2x2 xc:red xc:blue -loop 0 "$work/animation-multi-frame.gif"
-cjxl "$work/animation-multi-frame.gif" "$fixtures/animation-multi-frame.jxl" \
+# With the delay only before the blue frame, the red frame gets no duration
+# and becomes a hidden layer. This file has one displayable frame.
+magick -size 2x2 xc:red -delay 10 -size 2x2 xc:blue -loop 0 \
+    "$work/animation-hidden-frame.gif"
+cjxl "$work/animation-hidden-frame.gif" "$fixtures/animation-hidden-frame.jxl" \
     --distance=0 --modular=1 --effort=3 --num_threads=1 --quiet
 
-# Helper: apply one EXIF tag to exif-current.jpg and replace it in place, so
-# the calls below read as a flat list of tags rather than a pipeline.
-set_exif_tag() {
-    exif --output="$work/exif-next.jpg" --ifd="$1" --tag="$2" \
-        --set-value="$3" --no-fixup "$work/exif-current.jpg"
-    mv "$work/exif-next.jpg" "$work/exif-current.jpg"
-}
-
-# JPEG carrying a broad set of common EXIF tags (camera info, exposure, lens,
-# free-text fields), lossless-JPEG-recoded into JXL.
-magick "$sources/rgb.ppm" -quality 95 "$work/exif-base.jpg"
-exif --create-exif --output="$work/exif-current.jpg" --ifd=0 --tag=Make \
-    --set-value=ACME --no-fixup "$work/exif-base.jpg"
-set_exif_tag 0 Model 'Photon 1'
-set_exif_tag 0 Software 'Fixture Maker 1.0'
-set_exif_tag 0 Artist 'Ada Example'
-set_exif_tag 0 Copyright 'CC0 fixture'
-set_exif_tag EXIF ExposureTime '1 125'
-set_exif_tag EXIF FNumber '28 10'
-set_exif_tag EXIF ISOSpeedRatings 200
-set_exif_tag EXIF DateTimeOriginal '2026:07:13 12:34:56'
-set_exif_tag EXIF ExposureBiasValue '-1 3'
-set_exif_tag EXIF FocalLength '50 1'
-set_exif_tag EXIF LensMake 'ACME Optics'
-set_exif_tag EXIF LensModel 'Prime 50'
-set_exif_tag EXIF UserComment 'retained unparsed field'
-cjxl "$work/exif-current.jpg" "$fixtures/exif-common.jxl" \
+# A JPEG with the shared EXIF fields and an XMP Rating, losslessly transcoded
+# to JPEG XL.
+magick "$sources/rgb.ppm" -quality 95 "$work/exif.jpg"
+exiv2 \
+    -m "$root/scripts/fixtures/metadata.exiv2" \
+    -M 'set Xmp.xmp.Rating 4' \
+    "$work/exif.jpg"
+cjxl "$work/exif.jpg" "$fixtures/metadata.jxl" \
     --lossless_jpeg=1 --effort=3 --num_threads=1 --quiet
-
-# JPEG carrying only an XMP Rating, to test XMP extraction independent of
-# the EXIF-heavy fixtures above.
-cp "$work/exif-base.jpg" "$work/xmp-rating.jpg"
-exiv2 -M 'set Xmp.xmp.Rating 4' "$work/xmp-rating.jpg"
-cjxl "$work/xmp-rating.jpg" "$fixtures/xmp-rating.jxl" \
-    --lossless_jpeg=1 --effort=3 --num_threads=1 --quiet
-
-generated_fixtures='test_pattern-sRGB.jxl
-test_pattern-HLG.jxl
-test_pattern-PQ.jxl
-test_pattern-scRGB.jxl
-test_pattern-scRGB-xyb.jxl
-test_pattern-linear.jxl
-test_pattern-gain-map.jxl
-linear-highlights.jxl
-linear-xyb-sdr.jxl
-ramp-hlg-1000.jxl
-ramp-hlg-2000.jxl
-ramp-pq-1000.jxl
-ramp-pq-10000.jxl
-ramp-hlg-no-intensity.jxl
-ramp-pq-no-intensity.jxl
-grayscale.jxl
-linear-bt2020.jxl
-reference-pq.jxl
-reference-hlg.jxl
-oriented.jxl
-alpha.jxl
-associated-alpha.jxl
-icc.jxl
-icc-vardct.jxl
-hdr-sRGB-PQ.jxl
-hdr-sRGB-HLG.jxl
-hdr-P3-PQ.jxl
-hdr-P3-HLG.jxl
-hlg-extended.jxl
-hdr-vardct-PQ.jxl
-gray-hdr-vardct-PQ.jxl
-gray-hdr-vardct-HLG.jxl
-animation.jxl
-animation-multi-frame.jxl
-exif-common.jxl
-xmp-rating.jxl'
 
 # Print each fixture's metadata for manual review before committing bytes.
-for fixture in $generated_fixtures
+# The glob also lists a .jxl file that the script no longer writes, so a stale
+# fixture shows up here.
+for fixture in "$fixtures"/*.jxl
 do
-    jxlinfo "$fixtures/$fixture"
+    jxlinfo "$fixture"
 done
 
 # Print checksums so reviewers can confirm byte-for-byte reproducibility.
-for fixture in $generated_fixtures
-do
-    sha256sum "$fixtures/$fixture"
-done
+sha256sum "$fixtures"/*.jxl

@@ -6,6 +6,7 @@
 use std::collections::VecDeque;
 use std::io;
 use std::ops::Deref;
+use std::panic::{self, AssertUnwindSafe};
 #[cfg(test)]
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -13,8 +14,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use xl_view::decode::{
-    AnimationFrame, AnimationInfo, AnimationStream, CANONICAL_BYTES_PER_PIXEL, DecodeLimits,
-    ImageKey, LoopPolicy, can_image_animate,
+    AnimationFrame, AnimationInfo, AnimationStream, CANONICAL_BYTES_PER_PIXEL, DecodeError,
+    DecodeLimits, ImageKey, LoopPolicy, can_image_animate,
 };
 use xl_view::units::mib_to_usize_bytes;
 
@@ -1162,24 +1163,49 @@ fn wait_unpoisoned<'a, T>(wake: &Condvar, guard: MutexGuard<'a, T>) -> MutexGuar
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// The error of a codec call that panicked. The panic hook logs the panic.
+fn crash_error() -> DecodeError {
+    DecodeError::Decoder("the decoder crashed".into())
+}
+
+/// INVARIANT: a panic in a codec must not end the only animation thread, so
+/// every call into one is caught
+/// (`a_panicking_codec_fails_only_its_own_animation`).
 enum WorkerStream {
     Real(Box<AnimationStream>),
+    /// A codec call panicked, which may have left the codec in any state. It is
+    /// dropped, and every further call fails, so that seeks still get an answer.
+    Crashed,
     #[cfg(test)]
     Custom(TestCustomStream),
 }
 
 impl WorkerStream {
+    fn catch_crash<T>(
+        &mut self,
+        call: impl FnOnce(&mut Self) -> Result<T, DecodeError>,
+    ) -> Result<T, DecodeError> {
+        panic::catch_unwind(AssertUnwindSafe(|| call(self))).unwrap_or_else(|_| {
+            let crashed = std::mem::replace(self, Self::Crashed);
+            // Dropping a broken codec may panic as well.
+            let _ = panic::catch_unwind(AssertUnwindSafe(|| drop(crashed)));
+            Err(crash_error())
+        })
+    }
+
     fn set_target_dimensions(&mut self, width: u32, height: u32) {
         match self {
             Self::Real(stream) => stream.set_target_dimensions(width, height),
+            Self::Crashed => {}
             #[cfg(test)]
             Self::Custom(_) => {}
         }
     }
 
-    fn next_frame(&mut self) -> Result<Option<AnimationFrame>, xl_view::decode::DecodeError> {
-        match self {
+    fn next_frame(&mut self) -> Result<Option<AnimationFrame>, DecodeError> {
+        self.catch_crash(|stream| match stream {
             Self::Real(stream) => stream.next_frame(),
+            Self::Crashed => Err(crash_error()),
             #[cfg(test)]
             Self::Custom(stream) => {
                 if let Some(hook) = stream.on_next_frame.as_mut() {
@@ -1191,23 +1217,26 @@ impl WorkerStream {
                 }
                 Ok(frame)
             }
-        }
+        })
     }
 
-    fn rewind(&mut self) -> Result<(), xl_view::decode::DecodeError> {
-        match self {
+    fn rewind(&mut self) -> Result<(), DecodeError> {
+        self.catch_crash(|stream| match stream {
             Self::Real(stream) => stream.rewind(),
+            Self::Crashed => Err(crash_error()),
             #[cfg(test)]
             Self::Custom(stream) => {
                 stream.index = 0;
                 Ok(())
             }
-        }
+        })
     }
 
     fn discovered_frame_count(&self) -> Option<u32> {
         match self {
             Self::Real(stream) => stream.discovered_frame_count(),
+            // The shared state keeps a count that was found before.
+            Self::Crashed => None,
             #[cfg(test)]
             Self::Custom(stream) => u32::try_from(stream.frames.len()).ok(),
         }
@@ -1220,7 +1249,7 @@ fn run_worker(shared: &Shared, limits: DecodeLimits, notify_ready: &ReadyCallbac
             return;
         };
 
-        let opened = match source {
+        let opened = panic::catch_unwind(AssertUnwindSafe(|| match source {
             AnimationSource::Key(key) => AnimationStream::open_for_key(&key, limits)
                 .map(|opt| opt.map(|s| (s.info(), WorkerStream::Real(Box::new(s))))),
             #[cfg(test)]
@@ -1233,7 +1262,8 @@ fn run_worker(shared: &Shared, limits: DecodeLimits, notify_ready: &ReadyCallbac
             AnimationSource::Custom(factory) => {
                 Ok(factory().map(|(info, s)| (info, WorkerStream::Custom(s))))
             }
-        };
+        }))
+        .unwrap_or_else(|_| Err(crash_error()));
 
         let (info, mut stream) = match opened {
             Ok(Some(pair)) => pair,
@@ -1877,7 +1907,7 @@ mod tests {
         .unwrap();
 
         // 1. Static JXL file -> worker probes, gets Ok(None), returns to sleeping idle.
-        controller.start_for_path(&fixture_path("test_pattern-sRGB.jxl"));
+        controller.start_for_path(&fixture_path("jxl/pattern-srgb.jxl"));
         wait_for_worker_sleep(&controller);
         assert!(!controller.is_active());
         assert_eq!(controller.deadline(), None);
@@ -1895,6 +1925,83 @@ mod tests {
             ctrl.current_frame().is_some_and(|frame| frame.index == 0)
         });
         assert_eq!(controller.playback_state(), PlaybackState::Playing);
+    }
+
+    #[test]
+    fn a_panicking_codec_fails_only_its_own_animation() {
+        let (tx, rx) = mpsc::channel();
+        let limits = DecodeLimits::from_memory_ceiling_mib(64);
+        let mut controller = AnimationController::spawn(limits, move |generation| {
+            let _ = tx.send(generation);
+        })
+        .unwrap();
+        let play_another = |controller: &mut AnimationController| {
+            controller.start_for_memory(make_solid_gif(2, 4, Repeat::Infinite));
+            let now = Instant::now();
+            let _ = wait_for_probe_and_confirm(controller, &rx, now);
+            wait_until_condition(controller, &rx, now, |ctrl, _| {
+                ctrl.current_frame().is_some_and(|frame| frame.index == 0)
+            });
+            assert_eq!(controller.playback_state(), PlaybackState::Playing);
+        };
+
+        // 1. Opening the stream panics, and the static image stays.
+        controller.start_for_custom(|| panic!("a codec bug"));
+        wait_for_worker_sleep(&controller);
+        assert!(!controller.is_active());
+        play_another(&mut controller);
+
+        // 2. Decoding the second of three frames panics.
+        let (decoded_tx, decoded) = mpsc::channel();
+        controller.start_for_custom(move || {
+            let frames = (0..3_u32)
+                .map(|index| AnimationFrame {
+                    index,
+                    width: 2,
+                    height: 2,
+                    delay: Duration::from_millis(20),
+                    source_peak_nits: 203.0,
+                    pixels: vec![0; 32],
+                })
+                .collect();
+            let mut stream = TestCustomStream::new(frames);
+            stream.on_next_frame = Some(Box::new(move |index| {
+                let _ = decoded_tx.send(index);
+                assert_ne!(index, 1, "a codec bug");
+            }));
+            Some((
+                AnimationInfo {
+                    source_width: 2,
+                    source_height: 2,
+                    frame_count: Some(3),
+                    loop_policy: LoopPolicy::Infinite,
+                    first_frame_differs_from_static: false,
+                },
+                stream,
+            ))
+        });
+        let mut now = Instant::now();
+        let _ = wait_for_probe_and_confirm(&mut controller, &rx, now);
+        wait_until_condition(&mut controller, &rx, now, |ctrl, _| {
+            ctrl.current_frame().is_some_and(|frame| frame.index == 0)
+        });
+        now += Duration::from_millis(25);
+        wait_until_condition(&mut controller, &rx, now, |ctrl, _| {
+            ctrl.playback_state() == PlaybackState::FinishedAtEnd
+        });
+        assert_eq!(decoded.try_iter().collect::<Vec<_>>(), [0, 1]);
+        // The broken codec is dropped at once, and with it the hook's sender.
+        assert_eq!(decoded.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+
+        // Playing it again asks the dropped codec to rewind, which only fails.
+        let _ = controller.toggle_playback(now);
+        assert!(controller.is_waiting_for_step());
+        wait_until_condition(&mut controller, &rx, now, |ctrl, _| {
+            ctrl.playback_state() == PlaybackState::FinishedAtEnd
+        });
+        assert!(!controller.is_waiting_for_step());
+        assert_eq!(controller.deadline(), None);
+        play_another(&mut controller);
     }
 
     #[test]
@@ -2058,7 +2165,7 @@ mod tests {
         })
         .unwrap();
 
-        controller.start_for_path(&fixture_path("animation.jxl"));
+        controller.start_for_path(&fixture_path("jxl/animation-hidden-frame.jxl"));
         let now = Instant::now();
         let _ = wait_for_probe_and_confirm(&mut controller, &rx, now);
 

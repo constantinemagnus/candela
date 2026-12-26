@@ -349,7 +349,7 @@ pub(super) fn initialize(
         monitor_name.as_deref(),
     )?;
     let candidate = selection.candidate();
-    let device_descriptor = viewer_device_descriptor();
+    let device_descriptor = viewer_device_descriptor(adapter.limits());
     let (device, queue, mut surface) = pollster::block_on(hdr_metadata::request_device(
         &adapter,
         &device_descriptor,
@@ -462,8 +462,10 @@ fn current_monitor_name(window: &dyn Window) -> Option<String> {
         .and_then(|monitor| monitor.name().map(Into::into))
 }
 
-fn viewer_device_descriptor() -> wgpu::DeviceDescriptor<'static> {
+fn viewer_device_descriptor(adapter_limits: wgpu::Limits) -> wgpu::DeviceDescriptor<'static> {
     let mut descriptor = wgpu::DeviceDescriptor::default();
+    // The default limit of 8,192 pixels is smaller than some windows.
+    descriptor.required_limits = descriptor.required_limits.using_resolution(adapter_limits);
     descriptor.required_features |= wgpu::Features::CLEAR_TEXTURE;
     descriptor.memory_hints = wgpu::MemoryHints::MemoryUsage;
     descriptor
@@ -835,7 +837,14 @@ impl GpuState {
         Ok(dimensions_changed)
     }
 
-    pub fn resize(&mut self, size: PhysicalSize<u32>) -> Result<(), GpuOperationError> {
+    /// Handles a new window size or scale factor. The view ignores the scale
+    /// factor, which upstream needs, because 1:1 means physical pixels here
+    /// (`one_to_one_keeps_physical_scale_across_monitors`).
+    pub fn resize(
+        &mut self,
+        size: PhysicalSize<u32>,
+        _scale_factor: f64,
+    ) -> Result<(), GpuOperationError> {
         if size.width == 0 || size.height == 0 {
             return Ok(());
         }
@@ -934,7 +943,7 @@ impl GpuState {
         let Some(image) = self.image.loaded_mut() else {
             return Ok(());
         };
-        let mut visual_change = image.bindings.tile_cache.process_completions(&self.queue)?;
+        image.bindings.tile_cache.process_completions(&self.queue)?;
         let resampled_view_changed = image
             .bindings
             .viewport_resampler
@@ -943,10 +952,6 @@ impl GpuState {
             self.rebuild_image_bind_group();
             debug_assert!(self.image_gpu_budget_bytes() <= self.gpu_memory_limit_bytes);
             self.update_params();
-            visual_change = true;
-        }
-        if visual_change {
-            self.window.request_redraw();
         }
         Ok(())
     }
@@ -1539,13 +1544,16 @@ fn create_image_state(
             bytes_to_mib(coarse_gpu_bytes),
         )));
     }
-    let coarse_texture = create_coarse_texture(
-        device,
-        queue,
-        store.coarse_pixels(),
-        coarse_width,
-        coarse_height,
-    )?;
+    let coarse_texture = {
+        let _submission_guard = lock_unpoisoned(&workers.submission_lock);
+        create_coarse_texture(
+            device,
+            queue,
+            store.coarse_pixels(),
+            coarse_width,
+            coarse_height,
+        )?
+    };
     let is_svg = image.svg.is_some();
     let resampling_reservation = resampling_reservation(
         viewport_dimensions,
@@ -1710,16 +1718,21 @@ fn shader_parameters(
     // describe the pixels the tone mapper sees. At 203 nits the factor is
     // exactly 1.
     let white_scale = white_nits / HDR_REFERENCE_WHITE_NITS;
-    let exposure = rendering_options.exposure_stops.exp2();
+    let content_mode = if image_dimensions.is_some() {
+        ContentMode::DecodedImage
+    } else if diagnostics_pattern {
+        ContentMode::DiagnosticsPattern
+    } else {
+        ContentMode::EmptyState
+    };
+    let exposure = if content_mode == ContentMode::EmptyState {
+        1.0
+    } else {
+        rendering_options.exposure_stops.exp2()
+    };
     let effective_source_peak_nits = white_nits.max(source_peak_nits * white_scale * exposure);
     PresentationParams {
-        content_mode: if image_dimensions.is_some() {
-            ContentMode::DecodedImage
-        } else if diagnostics_pattern {
-            ContentMode::DiagnosticsPattern
-        } else {
-            ContentMode::EmptyState
-        },
+        content_mode,
         background_mode: background_shader_mode(rendering_options.background),
         presentation_white_nits: white_nits,
         effective_source_peak_nits,

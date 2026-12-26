@@ -1563,12 +1563,9 @@ pub(super) fn resolve_color_and_target(
     resolved_cicp: BitstreamCicp,
     bitstream_clli: Option<ContentLightLevel>,
     bitstream_mdcv: Option<MasteringDisplay>,
-) -> Result<(ColorSpec, SourceIntensityTarget), DecodeError> {
+) -> Result<(ColorSpec, Option<SourceIntensityTarget>), DecodeError> {
     if let Some(icc_bytes) = container_icc {
-        return Ok((
-            ColorSpec::Icc(icc_bytes.to_vec()),
-            SourceIntensityTarget::REFERENCE_WHITE,
-        ));
+        return Ok((ColorSpec::Icc(icc_bytes.to_vec()), None));
     }
     // YUV -> RGB already expanded limited range to full-range [0, 1].
     let spec = ColorSpec::from_cicp(resolved_cicp.primaries, resolved_cicp.transfer, 0, true)?;
@@ -1584,7 +1581,7 @@ pub(super) fn container_hdr_target(
     transfer: u8,
     mastering: Option<MasteringDisplay>,
     content: Option<ContentLightLevel>,
-) -> SourceIntensityTarget {
+) -> Option<SourceIntensityTarget> {
     let mdcv_nits = mastering
         .filter(|m| m.max_luminance > 0)
         .map(|m| f64::from(m.max_luminance) / 10_000.0);
@@ -1606,7 +1603,7 @@ mod tests {
     use super::super::pipeline::finalize;
     use super::{
         AlphaMode, BitstreamCicp, ColorSpec, Crop, DecodeLimits, DecodedPlanes, Orientation,
-        PixelData, PlanarRgb16, PlaneStorage, RawImage, SourceIntensityTarget, YuvLayout,
+        PixelData, PlanarRgb16, PlaneStorage, RawImage, YuvLayout,
     };
     use crate::decode::Rendition;
 
@@ -1655,7 +1652,7 @@ mod tests {
                     pixels,
                     orientation,
                     color: ColorSpec::from_cicp(9, transfer, 0, true).expect("supported transfer"),
-                    intensity_target: SourceIntensityTarget::REFERENCE_WHITE,
+                    intensity_target: None,
                     alpha: AlphaMode::Opaque,
                     is_cmyk: false,
                     linear_unit: None,

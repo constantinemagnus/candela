@@ -11,7 +11,6 @@ use image_webp::{DecodingError, LoopCount, WebPDecoder};
 
 use super::super::webp::{checked_webp_canvas_bytes, read_metadata, webp_error};
 use super::{AnimationFrame, AnimationInfo, LoopPolicy, check_memory_budget, clamp_webp_delay_ms};
-use crate::color::SourceIntensityTarget;
 use crate::decode::decoders::pipeline::{
     AlphaMode, ColorSpec, FrameColorConverter, PixelSlice, allocate_vec, checked_pixel_count,
     extract_exif_orientation, validate_dimensions,
@@ -63,15 +62,7 @@ impl WebpAnimation {
             (3, AlphaMode::Opaque)
         };
         let color = icc.map_or_else(ColorSpec::srgb, ColorSpec::Icc);
-        let converter = FrameColorConverter::new(
-            color,
-            alpha,
-            orientation,
-            SourceIntensityTarget::REFERENCE_WHITE,
-            None,
-            3,
-            true,
-        )?;
+        let converter = FrameColorConverter::new(color, alpha, orientation, None, None, 3, true)?;
         let (out_w, out_h) = converter.oriented_dimensions(width, height);
         validate_dimensions(out_w, out_h)?;
 

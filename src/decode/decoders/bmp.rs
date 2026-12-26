@@ -12,7 +12,6 @@ use super::pipeline::{
     AlphaMode, ColorSpec, Orientation, PixelData, RawImage, allocate_vec, rgba_byte_len,
     stored_channels, validate_image_memory,
 };
-use crate::color::SourceIntensityTarget;
 use crate::decode::{DecodeError, DecodeLimits};
 use crate::units::{u64_from_usize, usize_from_u32};
 
@@ -151,7 +150,7 @@ pub(super) fn decode(
         is_cmyk: false,
         orientation: Orientation::Identity,
         color,
-        intensity_target: SourceIntensityTarget::REFERENCE_WHITE,
+        intensity_target: None,
         linear_unit: None,
         exif: None,
         xmp: None,
@@ -254,7 +253,7 @@ pub(super) fn decode_ico_dib(
         is_cmyk: false,
         orientation: Orientation::Identity,
         color: ColorSpec::srgb(),
-        intensity_target: SourceIntensityTarget::REFERENCE_WHITE,
+        intensity_target: None,
         linear_unit: None,
         exif: None,
         xmp: None,

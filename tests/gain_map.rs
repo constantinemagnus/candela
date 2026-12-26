@@ -70,7 +70,7 @@ struct Fixture {
 
 impl Fixture {
     fn load() -> Self {
-        let container = fixture_bytes("test_pattern-gain-map.jxl");
+        let container = fixture_bytes("jxl/pattern-gain-map.jxl");
         let boxes = boxes(&container);
         let bundle = boxes
             .iter()
@@ -218,7 +218,7 @@ fn hdr_rendition_reconstructs_the_hlg_pattern() {
     assert!((peak - 1_000.0).abs() < 10.0, "measured peak {peak}");
 
     // The 8-bit gain map spans four stops, so one code is 0.016 stops.
-    let reference = decode_memory(&fixture_bytes("test_pattern-HLG.jxl"), limits()).unwrap();
+    let reference = decode_memory(&fixture_bytes("jxl/pattern-hlg.jxl"), limits()).unwrap();
     let error = max_stops_between(&hdr, &reference);
     assert!(error < 0.03, "{error} stops from the HLG pattern");
 }
@@ -248,7 +248,7 @@ fn hdr_base_images_reconstruct_their_sdr_image() {
     let mut bundle = fixture.bundle.clone();
     Fixture::swap_headrooms(&mut bundle);
     let gain_map = boxed(*b"jhgm", &bundle);
-    for name in ["test_pattern-HLG.jxl", "test_pattern-linear.jxl"] {
+    for name in ["jxl/pattern-hlg.jxl", "jxl/pattern-linear.jxl"] {
         let image = fixture_bytes(name);
         let hdr_base = decode_memory(&image, limits()).unwrap();
         let bytes = with_trailing_box(&image, &gain_map);
@@ -306,7 +306,7 @@ fn pq_base_images_divide_by_a_constant_gain() {
     }
     let gain_map = boxed(*b"jhgm", &bundle);
     let divisor = 2.3_f32.exp2();
-    for name in ["ramp-pq-1000.jxl", "hdr-vardct-PQ.jxl"] {
+    for name in ["jxl/ramp-pq-1000.jxl", "jxl/hdr-p3-pq-xyb.jxl"] {
         let image = fixture_bytes(name);
         let hdr_base = decode_memory(&image, limits()).unwrap();
         let bytes = with_trailing_box(&image, &gain_map);
@@ -460,22 +460,22 @@ fn unusable_gain_map_images_and_boxes_fall_back_to_the_base_image() {
         ),
         (
             "rotated gain map image",
-            with_codestream(&fixture_bytes("oriented.jxl")),
+            with_codestream(&fixture_bytes("jxl/orientation-6.jxl")),
             GainMapSkipReason::Unsupported,
         ),
         (
             "gain map image with alpha",
-            with_codestream(&fixture_bytes("alpha.jxl")),
+            with_codestream(&fixture_bytes("jxl/alpha.jxl")),
             GainMapSkipReason::Unsupported,
         ),
         (
             "animated gain map image",
-            with_codestream(&fixture_bytes("animation.jxl")),
+            with_codestream(&fixture_bytes("jxl/animation-hidden-frame.jxl")),
             GainMapSkipReason::Unsupported,
         ),
         (
             "gain map image decoded to another profile",
-            with_codestream(&fixture_bytes("icc-vardct.jxl")),
+            with_codestream(&fixture_bytes("jxl/icc-xyb.jxl")),
             GainMapSkipReason::UnsupportedProfile,
         ),
         (
@@ -533,13 +533,12 @@ fn broken_container_framing_still_fails_the_decode() {
 fn unsupported_base_images_keep_their_own_pixels() {
     let gain_map = boxed(*b"jhgm", &Fixture::load().bundle);
     for (name, reason) in [
-        ("test_pattern-PQ.jxl", GainMapSkipReason::Unsupported),
-        ("test_pattern-HLG.jxl", GainMapSkipReason::Unsupported),
-        ("linear-bt2020.jxl", GainMapSkipReason::Unsupported),
-        ("oriented.jxl", GainMapSkipReason::Unsupported),
-        ("grayscale.jxl", GainMapSkipReason::UnsupportedProfile),
-        ("icc.jxl", GainMapSkipReason::UnsupportedProfile),
-        ("icc-vardct.jxl", GainMapSkipReason::UnsupportedProfile),
+        ("jxl/pattern-pq.jxl", GainMapSkipReason::Unsupported),
+        ("jxl/pattern-hlg.jxl", GainMapSkipReason::Unsupported),
+        ("jxl/linear-bt2020.jxl", GainMapSkipReason::Unsupported),
+        ("jxl/orientation-6.jxl", GainMapSkipReason::Unsupported),
+        ("jxl/grayscale.jxl", GainMapSkipReason::UnsupportedProfile),
+        ("jxl/icc-xyb.jxl", GainMapSkipReason::UnsupportedProfile),
     ] {
         let image = fixture_bytes(name);
         let base = decode_memory(&image, limits()).unwrap();
@@ -550,7 +549,7 @@ fn unsupported_base_images_keep_their_own_pixels() {
 #[test]
 fn animations_keep_their_first_frame() {
     let gain_map = boxed(*b"jhgm", &Fixture::load().bundle);
-    let animation = fixture_bytes("animation-multi-frame.jxl");
+    let animation = fixture_bytes("jxl/animation.jxl");
     let base = decode_memory(&animation, limits()).unwrap();
 
     let mut early = SIGNATURE.to_vec();
@@ -627,7 +626,7 @@ fn assert_gains_applied_in_srgb(actual: &DecodedImage, base: &DecodedImage, case
 #[test]
 fn gains_apply_in_the_base_images_color_space() {
     let fixture = Fixture::load();
-    let image = fixture_bytes("test_pattern-sRGB.jxl");
+    let image = fixture_bytes("jxl/pattern-srgb.jxl");
     let base = decode_memory(&image, limits()).unwrap();
     let decoded = decode_memory(
         &with_trailing_box(&image, &boxed(*b"jhgm", &fixture.bundle)),
@@ -640,6 +639,18 @@ fn gains_apply_in_the_base_images_color_space() {
     ));
     assert!(decoded.hdr_source);
     assert_gains_applied_in_srgb(&decoded, &base, "sRGB base image");
+
+    // A base image with a matrix ICC profile, here Adobe RGB, applies it too.
+    let image = fixture_bytes("jxl/icc.jxl");
+    let decoded = decode_memory(
+        &with_trailing_box(&image, &boxed(*b"jhgm", &fixture.bundle)),
+        limits(),
+    )
+    .unwrap();
+    assert!(matches!(
+        decoded.gain_map,
+        Some(GainMapStatus::Applied { .. })
+    ));
 }
 
 #[test]
@@ -678,7 +689,7 @@ fn gains_apply_in_the_alternate_color_space_when_requested() {
 fn smaller_and_single_channel_gain_map_images_are_resampled() {
     let fixture = Fixture::load();
     let base = decode_memory(&fixture.base, limits()).unwrap();
-    for name in ["grayscale.jxl", "linear-bt2020.jxl", "icc.jxl"] {
+    for name in ["jxl/grayscale.jxl", "jxl/linear-bt2020.jxl", "jxl/icc.jxl"] {
         let bundle = fixture.bundle_with_codestream(&fixture_bytes(name));
         let decoded = decode_memory(&fixture.with(&[boxed(*b"jhgm", &bundle)]), limits()).unwrap();
         assert!(

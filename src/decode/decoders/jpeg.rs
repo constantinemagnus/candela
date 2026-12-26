@@ -19,7 +19,6 @@ use super::pipeline::{
     AlphaMode, ColorSpec, DecodeTarget, PREVIEW_OVERSAMPLING, PixelData, RawImage, allocate_vec,
     coarse_dimensions, extract_exif_orientation, strip_exif_prefix, validate_image_memory,
 };
-use crate::color::SourceIntensityTarget;
 use crate::decode::{DecodeError, DecodeLimits, GainMapSkipReason};
 use crate::metadata::{parse_exif, parse_xmp};
 use crate::units::{u64_from_usize, usize_from_u32};
@@ -155,7 +154,7 @@ pub(super) fn decode(
         is_cmyk,
         orientation,
         color,
-        intensity_target: SourceIntensityTarget::REFERENCE_WHITE,
+        intensity_target: None,
         linear_unit: None,
         exif,
         xmp,

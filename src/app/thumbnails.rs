@@ -7,6 +7,7 @@
 //! a thumbnail never depends on where its image was decoded.
 
 use std::collections::{HashMap, VecDeque};
+use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
@@ -191,6 +192,17 @@ impl Drop for ThumbnailWorker {
     }
 }
 
+/// Turns a panic into an error of the one image, like the decode coordinator.
+/// INVARIANT: a panic must not end the only thumbnail thread, which would leave
+/// `active` set and every later thumbnail loading
+/// (`a_panicking_decode_fails_only_its_own_thumbnail`). The panic hook logs it.
+fn catch_crash(
+    make: impl FnOnce() -> Result<ThumbnailImage, DecodeError>,
+) -> Result<ThumbnailImage, DecodeError> {
+    panic::catch_unwind(AssertUnwindSafe(make))
+        .unwrap_or_else(|_| Err(DecodeError::Decoder("the decoder crashed".into())))
+}
+
 fn run_worker(
     shared: &Shared,
     decode: &dyn Fn(&Path, (u32, u32)) -> PreviewResult,
@@ -209,20 +221,24 @@ fn run_worker(
                 state = shared.1.wait(state).unwrap_or_else(PoisonError::into_inner);
             }
         };
-        let (file, image) = match job {
-            Job::Convert(file, image) => (file, Some(thumbnail_from_decoded(&image, bounds))),
+        let (file, result) = match job {
+            Job::Convert(file, image) => (
+                file,
+                catch_crash(|| Ok(thumbnail_from_decoded(&image, bounds))),
+            ),
             Job::Decode(file) => {
-                let preview = decode(&file.path, bounds)
-                    .inspect_err(|error| {
-                        tracing::debug!(path = %file.path.display(), %error, "failed to decode a thumbnail");
-                    })
-                    .ok();
-                (
-                    file,
-                    preview.map(|preview| thumbnail_from_preview(&preview, bounds)),
-                )
+                let result = catch_crash(|| {
+                    decode(&file.path, bounds)
+                        .map(|preview| thumbnail_from_preview(&preview, bounds))
+                });
+                (file, result)
             }
         };
+        let image = result
+            .inspect_err(|error| {
+                tracing::debug!(path = %file.path.display(), %error, "failed to make a thumbnail");
+            })
+            .ok();
         let mut state = lock(shared);
         state.active = None;
         if state.shutdown {
@@ -357,16 +373,18 @@ fn shrink(
             let x0 = (dx * src_w) / dst_w;
             let x1 = (((dx + 1) * src_w) / dst_w).max(x0 + 1).min(src_w);
 
-            // Weighted by alpha, so transparent pixels do not darken edges.
+            // Coarse previews are premultiplied linear BT.2020: sum premultiplied
+            // RGB directly, then unpremultiply once by accumulated alpha so
+            // transparent neighbors do not darken edges and alpha is applied once.
             let mut sum = [0.0_f64; 4];
             for sy in y0..y1 {
                 let start = ((sy * src_w + x0) as usize) * 4;
                 let end = ((sy * src_w + x1) as usize) * 4;
                 for pixel in src[start..end].as_chunks::<4>().0 {
                     let alpha = f64::from(pixel[3]).clamp(0.0, 1.0);
-                    sum[0] += f64::from(pixel[0]) * alpha;
-                    sum[1] += f64::from(pixel[1]) * alpha;
-                    sum[2] += f64::from(pixel[2]) * alpha;
+                    sum[0] += f64::from(pixel[0]);
+                    sum[1] += f64::from(pixel[1]);
+                    sum[2] += f64::from(pixel[2]);
                     sum[3] += alpha;
                 }
             }
@@ -483,7 +501,7 @@ mod tests {
     fn a_paused_worker_converts_decoded_images_but_decodes_nothing() {
         let (worker, started, release, ready) = blocking_worker();
         worker.set_paused(true);
-        let image = decode_file(&fixture_path("alpha.jxl"), limits()).unwrap();
+        let image = decode_file(&fixture_path("jxl/alpha.jxl"), limits()).unwrap();
         let [shown, neighbor, other] = ["shown", "neighbor", "other"].map(|name| {
             // Neither exists, so only the decoded image can give a thumbnail.
             ImageFile::for_test(name, 1)
@@ -514,8 +532,41 @@ mod tests {
     }
 
     #[test]
+    fn a_panicking_decode_fails_only_its_own_thumbnail() {
+        let (ready_sender, ready) = mpsc::channel();
+        let worker = ThumbnailWorker::spawn_with_decode(
+            |path, bounds| {
+                assert_ne!(path, Path::new("bad"), "a codec bug");
+                decode_file_preview(&fixture_path("jxl/alpha.jxl"), limits(), bounds)
+            },
+            move |thumbnail| {
+                let _ = ready_sender.send(thumbnail);
+            },
+        )
+        .unwrap();
+        let [bad, good, later] = ["bad", "good", "later"].map(|name| ImageFile::for_test(name, 1));
+        let expect = |file: &ImageFile, made: bool| {
+            let thumbnail = ready.recv_timeout(TIMEOUT).unwrap();
+            assert_eq!(thumbnail.file, *file);
+            assert_eq!(thumbnail.image.is_some(), made);
+        };
+        // One that is already queued, and one that is requested afterwards.
+        worker.set_requests(vec![bad.clone(), good.clone()], Vec::new(), BOUNDS);
+        expect(&bad, false);
+        expect(&good, true);
+        worker.set_requests(vec![later.clone()], Vec::new(), BOUNDS);
+        expect(&later, true);
+        // The crashed file is not left as the running job, so it can be retried.
+        worker.set_requests(vec![bad.clone()], Vec::new(), BOUNDS);
+        expect(&bad, false);
+        let state = lock(&worker.shared);
+        assert_eq!(state.active, None);
+        assert!(state.pending.is_empty());
+    }
+
+    #[test]
     fn few_decoded_images_wait_and_a_dropped_one_stays_queued() {
-        let image = decode_file(&fixture_path("alpha.jxl"), limits()).unwrap();
+        let image = decode_file(&fixture_path("jxl/alpha.jxl"), limits()).unwrap();
         let (worker, started, _release, _ready) = blocking_worker();
         worker.set_requests(files(9..10), Vec::new(), BOUNDS);
         started.recv_timeout(TIMEOUT).unwrap();
@@ -607,7 +658,7 @@ mod tests {
 
     #[test]
     fn gain_map_files_decode_as_their_sdr_image() {
-        let path = fixture_path("test_pattern-gain-map.jxl");
+        let path = fixture_path("jxl/pattern-gain-map.jxl");
         let decode = |rendition| decode_file_with_rendition(&path, limits(), rendition).unwrap();
         assert!(!decode(Rendition::Sdr).hdr_source);
         assert!(decode(Rendition::Hdr).hdr_source);
@@ -671,7 +722,7 @@ mod tests {
 
     #[test]
     fn hdr_and_transparent_images_give_thumbnails_within_the_bounds() {
-        for name in ["test_pattern-PQ.jxl", "alpha.jxl"] {
+        for name in ["jxl/pattern-pq.jxl", "jxl/alpha.jxl"] {
             let decoded = decode_file(&fixture_path(name), limits()).unwrap();
             let thumbnail = thumbnail_from_decoded(&decoded, BOUNDS);
             assert!((1..=BOUNDS.0).contains(&thumbnail.width));
@@ -679,7 +730,76 @@ mod tests {
             let pixels = (thumbnail.width as usize) * (thumbnail.height as usize);
             assert_eq!(thumbnail.rgba.len(), pixels * 4);
             let has_transparency = thumbnail.rgba.as_chunks::<4>().0.iter().any(|p| p[3] < 255);
-            assert_eq!(has_transparency, name == "alpha.jxl");
+            assert_eq!(has_transparency, name == "jxl/alpha.jxl");
         }
+    }
+
+    #[test]
+    fn translucent_thumbnails_do_not_double_premultiply_jxl_or_png() {
+        // `jxl/alpha.jxl` is 3x2: row 0 has opaque red (a=1), ~50% translucent
+        // pure green (a=128/255), and transparent blue (a=0). Straight-alpha
+        // green on pixel 1 must stay near 255, not ~188 (double alpha).
+        let jxl_path = fixture_path("jxl/alpha.jxl");
+        let jxl_decoded = decode_file(&jxl_path, limits()).unwrap();
+        let jxl_from_decoded = thumbnail_from_decoded(&jxl_decoded, BOUNDS);
+        let jxl_preview = decode_file_preview(&jxl_path, limits(), BOUNDS).unwrap();
+        let jxl_from_preview = thumbnail_from_preview(&jxl_preview, BOUNDS);
+        assert_eq!(
+            (
+                jxl_from_decoded.width,
+                jxl_from_decoded.height,
+                &jxl_from_decoded.rgba
+            ),
+            (
+                jxl_from_preview.width,
+                jxl_from_preview.height,
+                &jxl_from_preview.rgba
+            )
+        );
+        assert_eq!((jxl_from_decoded.width, jxl_from_decoded.height), (3, 2));
+        let p0 = &jxl_from_decoded.rgba[0..4];
+        let p1 = &jxl_from_decoded.rgba[4..8];
+        let p2 = &jxl_from_decoded.rgba[8..12];
+        assert_eq!(p0, &[255, 0, 0, 255]);
+        assert!((126..=130).contains(&p1[3]), "half alpha: {p1:?}");
+        assert!(
+            p1[1] >= 253 && p1[0] <= 2 && p1[2] <= 2,
+            "translucent JXL green was double-premultiplied: {p1:?}"
+        );
+        assert_eq!(p2, &[0, 0, 0, 0]);
+
+        // Matching 3x1 translucent PNG through both cached and preview paths.
+        let mut png_bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut png_bytes, 3, 1);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().unwrap();
+            writer
+                .write_image_data(&[255, 255, 255, 255, 255, 255, 255, 128, 255, 255, 255, 0])
+                .unwrap();
+        }
+        let dir = crate::test_utils::TestTempDir::new("candela-thumb-alpha");
+        let png_path = dir.path().join("alpha.png");
+        std::fs::write(&png_path, &png_bytes).unwrap();
+        let png_decoded = decode_file(&png_path, limits()).unwrap();
+        let png_from_decoded = thumbnail_from_decoded(&png_decoded, BOUNDS);
+        let png_preview = decode_file_preview(&png_path, limits(), BOUNDS).unwrap();
+        let png_from_preview = thumbnail_from_preview(&png_preview, BOUNDS);
+        assert_eq!(
+            (
+                png_from_decoded.width,
+                png_from_decoded.height,
+                &png_from_decoded.rgba
+            ),
+            (
+                png_from_preview.width,
+                png_from_preview.height,
+                &png_from_preview.rgba
+            )
+        );
+        assert_eq!(&png_from_decoded.rgba[0..4], &[255, 255, 255, 255]);
+        assert_eq!(&png_from_decoded.rgba[4..8], &[255, 255, 255, 128]);
+        assert_eq!(&png_from_decoded.rgba[8..12], &[0, 0, 0, 0]);
     }
 }

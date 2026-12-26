@@ -15,7 +15,6 @@
 use std::collections::VecDeque;
 use std::io;
 
-use half::prelude::{HalfBitsSliceExt, HalfFloatSliceExt};
 use rayon::prelude::*;
 use xl_view::decode::{
     CANONICAL_BYTES_PER_PIXEL, DecodedTileStore, HALF_CONVERSION_CHUNK_SAMPLES, MAX_FINITE_F16,
@@ -23,6 +22,7 @@ use xl_view::decode::{
 use xl_view::units::{mib_to_usize_bytes, usize_from_u32};
 
 use super::ViewportRequest;
+use crate::gpu::mip::encode_rgba16f_row;
 
 // Small batches expose row-independent work without delaying cancellation.
 // The byte cap prevents unusually wide images from multiplying scratch use.
@@ -941,7 +941,6 @@ fn encode_resampled_row_span(
     }
     let destination = &mut dst_row[x0..x1];
     debug_assert_eq!(samples.len(), active_col_end - active_col_start);
-    let mut bits = [0_u16; HALF_CONVERSION_CHUNK_SAMPLES];
     for (pixels, encoded) in samples
         .chunks_mut(HALF_CONVERSION_CHUNK_SAMPLES / 4)
         .zip(destination.chunks_mut(HALF_CONVERSION_CHUNK_SAMPLES * std::mem::size_of::<u16>()))
@@ -955,16 +954,14 @@ fn encode_resampled_row_span(
             } else {
                 0.0
             };
-            // INVARIANT: matches `rgba[c] / raw_alpha.max(1.0)` bit-for-bit:
-            // - when `alpha == 0.0` (including `-0.0`, `NaN`, `±Inf`), color
-            //   becomes `+0.0` while preserving `alpha`'s sign bit (`-0.0`);
-            // - when `0.0 < raw_alpha <= 1.0`, dividing by `1.0` is an exact
-            //   IEEE-754 identity;
-            // - when `raw_alpha > 1.0` (finite), divide premultiplied color by
-            //   the overshoot so translucent edges keep their straight color.
-            if alpha == 0.0 {
-                *rgba = [0.0, 0.0, 0.0, alpha];
-            } else if raw_alpha > 1.0 {
+            // INVARIANT: matches `rgba[c] / raw_alpha.max(1.0)` bit-for-bit
+            // (`encode_resampled_row_preserves_negative_zero_and_overshoot_edge_cases`):
+            // - up to a `raw_alpha` of 1.0, and for `NaN`, that divides by
+            //   `1.0`, which is an exact IEEE-754 identity;
+            // - above it, dividing the premultiplied color by the overshoot
+            //   keeps the straight color of translucent edges.
+            // Positive color under an alpha of 0 is added light and stays.
+            if raw_alpha > 1.0 {
                 rgba[0] = sanitize_resampled_color(rgba[0] / raw_alpha, alpha);
                 rgba[1] = sanitize_resampled_color(rgba[1] / raw_alpha, alpha);
                 rgba[2] = sanitize_resampled_color(rgba[2] / raw_alpha, alpha);
@@ -976,27 +973,19 @@ fn encode_resampled_row_span(
                 rgba[3] = alpha;
             }
         }
-
-        let samples = pixels.as_flattened_mut();
-        let bits = &mut bits[..samples.len()];
-        bits.reinterpret_cast_mut::<half::f16>()
-            .convert_from_f32_slice(samples);
-        if cfg!(target_endian = "little") {
-            encoded.copy_from_slice(bytemuck::cast_slice(bits));
-        } else {
-            for (&bits, encoded) in bits.iter().zip(encoded.as_chunks_mut::<2>().0) {
-                *encoded = bits.to_le_bytes();
-            }
-        }
+        encode_rgba16f_row(pixels.as_flattened(), encoded);
     }
 }
 
 #[inline]
 fn sanitize_resampled_color(value: f32, alpha: f32) -> f32 {
-    if alpha == 0.0 || !value.is_finite() {
-        0.0
+    // Where nothing covers the background, only added light shows. Values
+    // below 0 are undershoot of the filter there.
+    let minimum = if alpha == 0.0 { 0.0 } else { -MAX_FINITE_F16 };
+    if value.is_finite() {
+        value.clamp(minimum, MAX_FINITE_F16)
     } else {
-        value.clamp(-MAX_FINITE_F16, MAX_FINITE_F16)
+        0.0
     }
 }
 
@@ -1449,7 +1438,8 @@ mod tests {
     #[test]
     fn output_policy_clamps_alpha_and_keeps_rgba16f_finite() {
         let mut samples = [
-            [1.0, 2.0, 3.0, -1.0],
+            // Without coverage only added light is left.
+            [1.0, -2.0, 3.0, -1.0],
             [f32::INFINITY, -140_000.0, 140_000.0, 2.0],
             [f32::NAN, -0.0, f32::MIN_POSITIVE, 0.5],
             [0.333_251_95, -MAX_FINITE_F16, MAX_FINITE_F16, f32::NAN],
@@ -1466,7 +1456,7 @@ mod tests {
             .iter()
             .map(|value| half::f16::from_le_bytes(*value).to_f32())
             .collect();
-        assert_eq!(&output[..4], &[0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(&output[..4], &[1.0, 0.0, 3.0, 0.0]);
         assert_eq!(&output[4..8], &[0.0, -MAX_FINITE_F16, MAX_FINITE_F16, 1.0]);
         assert_eq!(&output[16..20], &[0.5, 0.0, 0.0, 1.0]);
         assert!(output.iter().all(|value| value.is_finite()));

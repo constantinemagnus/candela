@@ -52,7 +52,7 @@ egui_phosphor::subset! {
     /// The Phosphor icons the UI uses. Only these are embedded in the binary.
     pub mod icons {
         use bold::{
-            CAMERA, CARET_LEFT, CARET_RIGHT, CHART_BAR, FILM_STRIP, IMAGE, INFO, MONITOR,
+            CAMERA, CARET_LEFT, CARET_RIGHT, CHART_BAR, FILM_STRIP, IMAGE, INFO, MAP_PIN, MONITOR,
             PUSH_PIN_SIMPLE, USER, WARNING,
         };
     }

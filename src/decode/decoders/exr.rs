@@ -14,12 +14,13 @@ use exr::meta::attribute::SampleType;
 use exr::meta::header::Header;
 use exr::meta::{BlockDescription, MetaData};
 use exr::prelude::{ReadChannels, ReadLayers, ReadSpecificChannel, Vec2, read};
+use rayon::prelude::*;
 
 use super::pipeline::{
     self, AlphaMode, ColorSpec, LinearHalfLineOffsets, LinearHalfPlan, Orientation, PixelData,
     Primaries, RawImage, allocate_vec, validate_image_memory,
 };
-use crate::color::{HDR_REFERENCE_WHITE_NITS, SourceIntensityTarget};
+use crate::color::HDR_REFERENCE_WHITE_NITS;
 use crate::decode::{DecodeError, DecodeLimits, DecodeResult, LinearUnit, Rendition};
 use crate::units::{u64_from_usize, usize_from_u32};
 
@@ -204,15 +205,21 @@ fn decode_half_scanline_layer(
         extra_used_bytes,
         limits,
     )?;
-    decode_half_blocks(bytes, selected_layer, layout, parallel, &mut sink)?;
+    let batch_size = if parallel {
+        usize::try_from(concurrency).unwrap_or(1)
+    } else {
+        1
+    };
+    decode_half_blocks(bytes, meta, selected_layer, layout, batch_size, &mut sink)?;
     sink.finish(maximum_retained_bytes)
 }
 
 fn decode_half_blocks(
     bytes: &[u8],
+    meta: &MetaData,
     selected_layer: usize,
     layout: &HalfLayout,
-    use_parallel: bool,
+    batch_size: usize,
     sink: &mut pipeline::LinearHalfBlockSink,
 ) -> Result<(), DecodeError> {
     let reader = exr::block::read(Cursor::new(bytes), false)
@@ -241,21 +248,52 @@ fn decode_half_blocks(
             )
         };
 
-    if use_parallel {
-        match chunks.parallel_decompressor(false) {
-            Ok(decompressor) => {
-                for block in decompressor {
-                    consume(block)?;
-                }
-            }
-            Err(chunks) => {
-                for block in chunks.sequential_decompressor(false) {
-                    consume(block)?;
-                }
-            }
-        }
+    if batch_size > 1 {
+        decompress_chunk_batches(
+            chunks,
+            batch_size,
+            |chunk| UncompressedBlock::decompress_chunk(chunk, meta, false),
+            consume,
+        )?;
     } else {
         for block in chunks.sequential_decompressor(false) {
+            consume(block)?;
+        }
+    }
+    Ok(())
+}
+
+/// Reads and decompresses EXR chunks in bounded batches of at most `batch_size`
+/// on Candela's global rayon pool so memory stays bounded by `concurrency`
+/// without creating a per-image thread pool.
+///
+/// INVARIANT: never collects more than `batch_size` chunks before consuming
+/// (`half_block_batches_stay_bounded_under_fixed_pool`).
+fn decompress_chunk_batches<T, U, E, I, D, C>(
+    mut chunks: I,
+    batch_size: usize,
+    decompress: D,
+    mut consume: C,
+) -> Result<(), DecodeError>
+where
+    T: Send,
+    U: Send,
+    E: std::error::Error + Send + Sync + 'static,
+    I: Iterator<Item = Result<T, E>>,
+    D: Fn(T) -> U + Sync,
+    C: FnMut(U) -> Result<(), DecodeError>,
+{
+    loop {
+        let round = chunks
+            .by_ref()
+            .take(batch_size)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| DecodeError::Decoder(Box::new(error)))?;
+        if round.is_empty() {
+            break;
+        }
+        let blocks: Vec<_> = round.into_par_iter().map(&decompress).collect();
+        for block in blocks {
             consume(block)?;
         }
     }
@@ -288,16 +326,18 @@ fn decode_f32_layer(
         .checked_add(chunk_table_working_bytes(meta)?)
         .ok_or(DecodeError::SizeOverflow)?;
 
-    let (parallel, concurrency) = select_decode_concurrency(
+    let extra = base_decode_bytes
+        .checked_add(single_block_working)
+        .ok_or(DecodeError::SizeOverflow)?;
+    validate_image_memory(
         width,
         height,
         alpha.stored_channels(),
-        base_decode_bytes,
-        single_block_working,
+        extra,
         limits,
         maximum_retained_bytes,
     )?;
-    let (parallel, _, _) = validate_reachable_chunks(
+    let _ = validate_reachable_chunks(
         bytes,
         meta,
         selected_layer,
@@ -306,22 +346,14 @@ fn decode_f32_layer(
         alpha.stored_channels(),
         base_decode_bytes,
         single_block_working,
-        parallel,
-        concurrency,
+        false,
+        1,
         limits,
         maximum_retained_bytes,
     )?;
 
-    // Pass 2: decode the selected layer into the pre-allocated f32 buffer.
-    let samples = read_layer_samples(
-        bytes,
-        layer_kind,
-        width,
-        height,
-        channels,
-        sample_count,
-        parallel,
-    )?;
+    // Pass 2: decode the selected layer sequentially into the pre-allocated f32 buffer.
+    let samples = read_layer_samples(bytes, layer_kind, width, height, channels, sample_count)?;
     Ok(layer_raw_image(
         header,
         width,
@@ -413,15 +445,10 @@ fn select_decode_concurrency(
     limits: DecodeLimits,
     maximum_retained_bytes: Option<u64>,
 ) -> Result<(bool, u64), DecodeError> {
-    // `exr`'s parallel decompressor uses its own thread pool plus up to
-    // two queued in-flight blocks (`exr/src/block/reader.rs`).
-    let threads = u64_from_usize(
-        std::thread::available_parallelism()
-            .map_or(1, std::num::NonZeroUsize::get)
-            .max(rayon::current_num_threads()),
-    );
-    let in_flight = threads.saturating_add(2);
-    if threads > 1
+    // Parallel HALF block decompression runs bounded batches of at most
+    // `rayon::current_num_threads()` blocks on the global rayon pool.
+    let in_flight = u64_from_usize(rayon::current_num_threads().max(1));
+    if in_flight > 1
         && let Some(parallel_working) = single_block_working.checked_mul(in_flight)
         && let Some(extra) = decode_bytes.checked_add(parallel_working)
         && validate_image_memory(
@@ -740,7 +767,7 @@ fn layer_raw_image(
         is_cmyk: false,
         orientation: Orientation::Identity,
         color,
-        intensity_target: SourceIntensityTarget::REFERENCE_WHITE,
+        intensity_target: None,
         linear_unit: Some(linear_unit),
         exif: None,
         xmp: None,
@@ -908,7 +935,6 @@ fn read_layer_samples(
     height: u32,
     channels: usize,
     sample_count: usize,
-    parallel: bool,
 ) -> Result<Vec<f32>, DecodeError> {
     let preallocated = Cell::new(allocate_vec::<f32>(sample_count, false)?);
     let width_usize = usize_from_u32(width);
@@ -934,12 +960,9 @@ fn read_layer_samples(
                 )
                 .first_valid_layer()
                 .all_attributes();
-            let image = if parallel {
-                reader.from_buffered(Cursor::new(bytes))
-            } else {
-                reader.non_parallel().from_buffered(Cursor::new(bytes))
-            }
-            .map_err(|error| DecodeError::Decoder(Box::new(error)))?;
+            let image = reader
+                .from_buffered(Cursor::new(bytes))
+                .map_err(|error| DecodeError::Decoder(Box::new(error)))?;
             Ok(image.layer_data.channel_data.pixels)
         }
         ExrLayerChannels::Gray { has_alpha } => {
@@ -963,12 +986,9 @@ fn read_layer_samples(
                 )
                 .first_valid_layer()
                 .all_attributes();
-            let image = if parallel {
-                reader.from_buffered(Cursor::new(bytes))
-            } else {
-                reader.non_parallel().from_buffered(Cursor::new(bytes))
-            }
-            .map_err(|error| DecodeError::Decoder(Box::new(error)))?;
+            let image = reader
+                .from_buffered(Cursor::new(bytes))
+                .map_err(|error| DecodeError::Decoder(Box::new(error)))?;
             Ok(image.layer_data.channel_data.pixels)
         }
     }
@@ -1709,5 +1729,132 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn half_block_batches_stay_bounded_under_fixed_pool() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let live = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let consumed = AtomicUsize::new(0);
+        let batch_size = 2_usize;
+        let total_chunks = 11_usize;
+
+        let chunks = (0..total_chunks).map(|index| {
+            let now = live.fetch_add(1, Ordering::SeqCst) + 1;
+            peak.fetch_max(now, Ordering::SeqCst);
+            Ok::<usize, std::io::Error>(index)
+        });
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(batch_size)
+            .build()
+            .expect("2-thread pool");
+        pool.install(|| {
+            decompress_chunk_batches(
+                chunks,
+                batch_size,
+                |chunk| chunk * 2,
+                |block| {
+                    let index = consumed.fetch_add(1, Ordering::SeqCst);
+                    assert_eq!(block, index * 2);
+                    live.fetch_sub(1, Ordering::SeqCst);
+                    Ok(())
+                },
+            )
+            .expect("bounded batch decompression");
+        });
+        assert_eq!(consumed.load(Ordering::SeqCst), total_chunks);
+        assert_eq!(live.load(Ordering::SeqCst), 0);
+        assert!(
+            peak.load(Ordering::SeqCst) <= batch_size,
+            "peak in-flight chunks {} exceeded batch_size {batch_size}",
+            peak.load(Ordering::SeqCst)
+        );
+    }
+
+    #[test]
+    fn dwa_preflight_downgrades_to_sequential_when_only_one_block_fits() {
+        use exr::prelude::{
+            Encoding, Image, Layer, LayerAttributes, SpecificChannels, WritableImage,
+        };
+
+        let (width, height) = (64_usize, 64_usize);
+        let sample = |value: usize| {
+            half::f16::from_f32(f32::from(u8::try_from(value % 256).unwrap()) / 255.0)
+        };
+        let mut exr_bytes = Vec::new();
+        let layer = Layer::new(
+            (width, height),
+            LayerAttributes::default(),
+            Encoding {
+                compression: Compression::DWAA(Some(45.0)),
+                ..Encoding::default()
+            },
+            SpecificChannels::rgb(|Vec2(x, y)| {
+                (
+                    sample(x * 7 + y * 13),
+                    sample(x * 11 + y * 5),
+                    sample(x * 3 + y * 17),
+                )
+            }),
+        );
+        Image::from_layer(layer)
+            .write()
+            .to_buffered(Cursor::new(&mut exr_bytes))
+            .expect("encode DWAA EXR");
+
+        let meta = MetaData::read_from_buffered(Cursor::new(&exr_bytes), false).unwrap();
+        let single_block = max_block_working_bytes(&meta).unwrap();
+        let base_decode = u64_from_usize(height) + chunk_table_working_bytes(&meta).unwrap();
+        let check = |parallel: bool, concurrency: u64, ceiling: u64| {
+            validate_reachable_chunks(
+                &exr_bytes,
+                &meta,
+                0,
+                64,
+                64,
+                3,
+                base_decode,
+                single_block,
+                parallel,
+                concurrency,
+                DecodeLimits {
+                    memory_ceiling_bytes: usize::try_from(ceiling).unwrap(),
+                },
+                None,
+            )
+        };
+        let (_, _, max_dwa) = check(true, 4, 64 * 1024 * 1024).unwrap();
+        assert!(
+            max_dwa > 0,
+            "DWAA test image should use compressed DWA chunks"
+        );
+
+        let per_block = single_block + max_dwa;
+        let mut lo = 0_u64;
+        let mut hi = base_decode + per_block * 8 + 4 * 1024 * 1024;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if check(false, 1, mid).is_ok() {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        let base_cost = lo;
+
+        // At exact 1-block ceiling, parallel request (concurrency=4) must downgrade
+        // to `(false, 1)` rather than rejecting or exceeding the ceiling.
+        let (parallel, concurrency, _) =
+            check(true, 4, base_cost).expect("1-block ceiling should downgrade to sequential");
+        assert!(!parallel);
+        assert_eq!(concurrency, 1);
+
+        // One byte below the 1-block ceiling must fail.
+        assert!(matches!(
+            check(true, 4, base_cost - 1),
+            Err(DecodeError::OutputMemoryLimit { .. })
+        ));
     }
 }

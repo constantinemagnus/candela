@@ -8,7 +8,6 @@ use super::pipeline::{
     AlphaMode, ColorSpec, DecodeTarget, PixelData, RawImage, allocate_vec,
     extract_exif_orientation, stored_channels, strip_exif_prefix,
 };
-use crate::color::SourceIntensityTarget;
 use crate::decode::{DecodeError, DecodeLimits};
 use crate::metadata::{MAX_METADATA_BYTES, parse_exif, parse_xmp};
 use crate::units::u64_from_usize;
@@ -77,7 +76,7 @@ pub(super) fn decode(
         is_cmyk: false,
         orientation,
         color,
-        intensity_target: SourceIntensityTarget::REFERENCE_WHITE,
+        intensity_target: None,
         linear_unit: None,
         exif,
         xmp,

@@ -4,8 +4,8 @@
 //! and `src/decode/gain_map.rs` remain completely untouched. Uses
 //! `coalescing: true` and `adjust_orientation: true` so `jxl-rs` handles all
 //! JXL frame blending, cropping, patch references, and orientation internally,
-//! while matching `src/decode/jxl.rs`'s HDR PQ/HLG/Linear/ICC/XYB color
-//! conversion and alpha semantics.
+//! while matching `src/decode/jxl.rs` and `src/decode/pipeline.rs`'s HDR
+//! PQ/HLG/Linear/ICC/XYB color conversion and alpha semantics.
 
 use std::io;
 use std::ops::RangeInclusive;
@@ -17,7 +17,10 @@ use jxl::api::{
     JxlDecoderOptions, JxlOutputBuffer, JxlParallelRunner, JxlParallelRunnerFun, JxlPixelFormat,
     JxlPrimaries, JxlTransferFunction, JxlWhitePoint, RenderingIntent,
 };
-use moxcms::{ColorProfile, DataColorSpace, Layout, TransformF32Executor, TransformOptions};
+use moxcms::{
+    BarycentricWeightScale, ColorProfile, DataColorSpace, Layout, TransformF32Executor,
+    TransformOptions,
+};
 use rayon::prelude::*;
 
 use super::{AnimationFrame, AnimationInfo, LoopPolicy, check_memory_budget, clamp_jxl_delay_ms};
@@ -31,14 +34,16 @@ use crate::decode::decoders::pipeline::{
     premultiply, profile_error, profile_intent, supported_input_range, validate_dimensions,
     write_rgba16f_le_bytes,
 };
-use crate::decode::{CANONICAL_BYTES_PER_PIXEL, CanonicalPixel, DecodeError, DecodeLimits};
+use crate::decode::{
+    CANONICAL_BYTES_PER_PIXEL, CanonicalPixel, DecodeError, DecodeLimits, MAX_FINITE_F16,
+};
 use crate::units::usize_from_u32;
 
 const CHUNK_PIXELS: usize = 65_536;
 const HLG_SIGNAL_MIN: f32 = half::f16::from_f32_const(-0.074).to_f32_const();
 const HLG_SIGNAL_MAX: f32 = half::f16::from_f32_const(1.1).to_f32_const();
 // Up to this alpha, lossy linear XYB pixels count toward the peak with their
-// premultiplied color, matching `NOISY_XYB_ALPHA` in `src/decode/jxl.rs`.
+// premultiplied color, matching `NOISY_XYB_ALPHA` in `src/decode/pipeline.rs`.
 const NOISY_XYB_ALPHA: f32 = 0.1;
 
 struct RayonRunner;
@@ -54,7 +59,7 @@ impl JxlParallelRunner for RayonRunner {
 }
 
 /// How decoded color relates to alpha, matching `AlphaMode` in
-/// `src/decode/jxl.rs`.
+/// `src/decode/pipeline.rs`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum JxlAlphaMode {
     /// Opaque or straight alpha.
@@ -68,7 +73,8 @@ enum JxlAlphaMode {
 }
 
 /// The associated alpha support of `alpha_mode` in `src/decode/jxl.rs`, so
-/// animation frames decode wherever their static poster does. Associated
+/// RGB/grayscale animation frames decode wherever their static poster does
+/// (CMYK animations fall back to their static first frame). Associated
 /// alpha premultiplies color in the embedded encoding, so only output in that
 /// encoding can be unpremultiplied. XYB with an ICC profile or non-D65
 /// grayscale decodes to a linear fallback instead. In lossy XYB PQ and HLG,
@@ -257,6 +263,8 @@ impl JxlColorConverter {
                             rendering_intent: profile_intent(&source_icc),
                             prefer_fixed_point: false,
                             allow_extended_range_rgb_xyz: true,
+                            // Keep 16-bit LUT precision, matching `src/decode/pipeline.rs`.
+                            barycentric_weight_scale: BarycentricWeightScale::High,
                             ..Default::default()
                         },
                     )
@@ -509,11 +517,21 @@ impl JxlColorConverter {
             let premul = &mut premultiplied[..count];
             if opaque {
                 for (out, pixel) in premul.iter_mut().zip(rgb_batch) {
-                    *out = [pixel[0], pixel[1], pixel[2], 1.0];
+                    if pixel.iter().any(|value| !value.is_finite()) {
+                        return Err(DecodeError::NonFiniteOutput);
+                    }
+                    // Match `src/decode/pipeline.rs`: clamp finite f16 overflow.
+                    let [r, g, b] = pixel.map(|value| value.clamp(-MAX_FINITE_F16, MAX_FINITE_F16));
+                    *out = [r, g, b, 1.0];
                 }
             } else {
                 for ((out, pixel), &alpha) in premul.iter_mut().zip(rgb_batch).zip(alpha_batch) {
-                    let [r, g, b] = premultiply(pixel, alpha);
+                    let color = premultiply(pixel, alpha);
+                    if color.iter().any(|value| !value.is_finite()) {
+                        return Err(DecodeError::NonFiniteOutput);
+                    }
+                    // Match `src/decode/pipeline.rs`: clamp finite f16 overflow.
+                    let [r, g, b] = color.map(|value| value.clamp(-MAX_FINITE_F16, MAX_FINITE_F16));
                     *out = [r, g, b, alpha];
                 }
             }
@@ -698,7 +716,7 @@ impl JxlAnimationStream {
             width,
             height,
             converter.input_channels(),
-            extra_count > 0,
+            header_alpha != AlphaMode::Opaque,
         )?;
         check_memory_budget(required, limits.memory_ceiling_bytes)?;
 
@@ -749,7 +767,7 @@ impl JxlAnimationStream {
             target_w,
             target_h,
             self.converter.input_channels(),
-            self.extra_count > 0,
+            self.converter.header_alpha != AlphaMode::Opaque,
         )?;
         check_memory_budget(required, self.limits.memory_ceiling_bytes)?;
 
@@ -875,18 +893,24 @@ fn validate_jxl_header(
     let width = u32::try_from(info.size.0).map_err(|_| DecodeError::SizeOverflow)?;
     let height = u32::try_from(info.size.1).map_err(|_| DecodeError::SizeOverflow)?;
     validate_dimensions(width, height)?;
+    let mut associated_alpha = None;
     for channel in &info.extra_channels {
-        if channel.ec_type != ExtraChannel::Alpha {
-            return Err(DecodeError::UnsupportedExtraChannel(format!(
-                "{:?}",
-                channel.ec_type
-            )));
+        match channel.ec_type {
+            ExtraChannel::Alpha => {
+                associated_alpha.get_or_insert(channel.alpha_associated);
+            }
+            // Match `src/decode/jxl.rs`: `jxl` mixes spot colors into RGB for
+            // original-profile images. CMYK animations stay on their static poster.
+            ExtraChannel::SpotColor if info.uses_original_profile => {}
+            kind => {
+                return Err(DecodeError::UnsupportedExtraChannel(format!("{kind:?}")));
+            }
         }
     }
-    let alpha_mode = match info.extra_channels.first() {
+    let alpha_mode = match associated_alpha {
         None => AlphaMode::Opaque,
-        Some(ch) if ch.alpha_associated => AlphaMode::Associated,
-        Some(_) => AlphaMode::Straight,
+        Some(true) => AlphaMode::Associated,
+        Some(false) => AlphaMode::Straight,
     };
     // Associated alpha support also depends on the output profile, which
     // `jxl_alpha_mode` checks once the pixel format is set.

@@ -104,7 +104,7 @@ impl GifAnimation {
                 ColorSpec::Icc(icc.to_vec()),
                 AlphaMode::Straight,
                 Orientation::Identity,
-                crate::color::SourceIntensityTarget::REFERENCE_WHITE,
+                None,
                 None,
                 3,
                 true,

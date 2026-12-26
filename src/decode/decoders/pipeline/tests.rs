@@ -24,7 +24,7 @@ fn raw_image(
         is_cmyk: false,
         orientation: Orientation::Identity,
         color,
-        intensity_target: SourceIntensityTarget::FALLBACK,
+        intensity_target: Some(SourceIntensityTarget::FALLBACK),
         linear_unit: None,
         exif: None,
         xmp: None,
@@ -200,10 +200,8 @@ fn scalar_band(raw: &RawImage<'_>, conversion: &Conversion, downsample: u32) -> 
         if downsample > 1 {
             let cell = pixel / width / downsample * coarse_width + pixel % width / downsample;
             accumulate_coarse_pixel(&mut sums[cell], &stored, alpha, opaque);
-        } else if premultiplied {
-            preview[pixel] = coarse_pixel_unit(rgb, alpha, false);
-        } else if alpha > 0.0 {
-            preview[pixel] = [rgb[0], rgb[1], rgb[2], alpha];
+        } else {
+            preview[pixel] = coarse_pixel_unit(&stored, alpha, opaque);
         }
     }
     if downsample > 1 {
@@ -657,7 +655,7 @@ fn frames_convert_the_same_in_little_memory() {
                 color.clone(),
                 AlphaMode::Straight,
                 orientation,
-                SourceIntensityTarget::REFERENCE_WHITE,
+                None,
                 None,
                 3,
                 true,
@@ -1115,7 +1113,7 @@ fn frame_color_converter_matches_scalar_bit_for_bit() {
                 case.color.clone(),
                 case.alpha,
                 orientation,
-                SourceIntensityTarget::FALLBACK,
+                Some(SourceIntensityTarget::FALLBACK),
                 None,
                 case.color_channels,
                 true,
@@ -1148,7 +1146,7 @@ fn frame_color_converter_matches_scalar_bit_for_bit() {
         cicp(9, 16, true),
         AlphaMode::Opaque,
         Orientation::Rotate90,
-        SourceIntensityTarget::FALLBACK,
+        Some(SourceIntensityTarget::FALLBACK),
         None,
         3,
         true,

@@ -57,6 +57,7 @@ pub enum InfoSectionKind {
     Image,
     Source,
     Capture,
+    Location,
     Attribution,
 }
 

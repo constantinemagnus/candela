@@ -14,8 +14,8 @@ What must stay true across changes, and what checks it. The upstream boundary is
 
 ## Color and GPU
 
-- Every decoder ends in the same `DecodedImage`: linear BT.2020, premultiplied RGBA16F (RGB16F when opaque), plus a straight-alpha coarse preview. Working `1.0` is `HDR_REFERENCE_WHITE_NITS` (203).
-- `pipeline.rs` converts still images in batches, with the same bits as its scalar functions (`bands_match_the_scalar_functions_bit_for_bit`). Sums of the coarse preview add pixels in output order, because float sums depend on it. A CMS gets them in output order. How they are sliced makes no difference (`cms_results_do_not_depend_on_the_slices`), so previews may slice them differently. Its lookup tables hold results of the scalar functions, and fit into the scratch memory that the checks before decoding count (`conversion_buffers_fit_the_memory_estimate`). 8-bit images with an ICC matrix profile add up three tables instead of calling the CMS, but only where it does not fuse multiplications and additions, as it does on ARM, only when every curve starts at 0, and only when a sample of colors gives its exact bits (`channel_tables_match_the_cms_bit_for_bit`).
+- Every decoder ends in the same `DecodedImage`: linear BT.2020, premultiplied RGBA16F (RGB16F when opaque), plus a premultiplied coarse preview. Working `1.0` is `HDR_REFERENCE_WHITE_NITS` (203).
+- `decoders/pipeline.rs` converts still images in batches, with the same bits as its scalar functions (`bands_match_the_scalar_functions_bit_for_bit`). Sums of the coarse preview add pixels in output order, because float sums depend on it. A CMS gets them in output order. How they are sliced makes no difference (`cms_results_do_not_depend_on_the_slices`), so previews may slice them differently. Its lookup tables hold results of the scalar functions, and fit into the scratch memory that the checks before decoding count (`conversion_buffers_fit_the_memory_estimate`). 8-bit images with an ICC matrix profile add up three tables instead of calling the CMS, but only where it does not fuse multiplications and additions, as it does on ARM, only when every curve starts at 0, and only when a sample of colors gives its exact bits (`channel_tables_match_the_cms_bit_for_bit`).
 - `OutputTransform` in `src/color.rs` is the CPU reference for the WGSL shaders. Change both together. The offscreen GPU tests compare them.
 - A gain map file shows its SDR rendition until the surface is HDR. A surface change swaps the rendition in place and keeps the view. Thumbnails always use `Rendition::Sdr`.
 - `MAX_BLUR_PANELS = 3`, in Rust and WGSL: sidebar, toolbar and toast. The shader drops any more, so new UI shares a panel, as the strip shares the toolbar's.
@@ -23,6 +23,7 @@ What must stay true across changes, and what checks it. The upstream boundary is
 ## Decoding, caches and thumbnails
 
 - One coordinator thread decodes images, and demand goes before prefetch. Selection and prefetch generations reject stale results, so a canceled open never replaces the shown image.
+- Codec calls on the decode coordinator, thumbnail worker, and animation worker run inside `catch_unwind` so a panicking codec fails only its own image or animation (`a_panicking_decode_fails_only_its_own_image`, `a_panicking_decode_fails_only_its_own_thumbnail`, `a_panicking_codec_fails_only_its_own_animation`).
 - `ImageKey` and `ImageFile` include size and modification time. An overwritten file is a new image.
 - Opening an image from the shown folder, also with a click in the strip, passes a `FolderDirection`. Without one, `commit_install` treats it as a new folder and clears `decoded_cache`.
 - All frames an animation keeps in memory share one 64 MiB budget (`RING_MAX_BYTES`). A larger frame stops playback instead of exceeding it.
@@ -47,7 +48,7 @@ A format change updates all of these in one commit:
 - `SUPPORTED_EXTENSIONS` (both `heic` variants), `ImageFormat`, `probe_magic` and `detect_extension` in `src/decode/decoders/mod.rs`
 - `.desktop` and `.metainfo.xml` of `io.github.constantinemagnus.candela`, including the format count
 - `packaging/linux/install-default-metadata.sh`, which removes HEIC for default builds, and `tests/packaging_metadata.rs`
-- `Packager.candela.toml` for Linux, macOS and Windows
+- `Packager.candela.toml` for Linux, macOS and Windows, verified by `tests/packaging.rs`
 - The format table in `FORK.md`
 
 ## Releases and licenses

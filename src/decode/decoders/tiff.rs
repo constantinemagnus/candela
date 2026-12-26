@@ -16,7 +16,7 @@ use super::pipeline::{
     AlphaMode, ColorSpec, Orientation, PixelData, RawImage, SERIAL_CLEAR_BYTES, allocate_vec,
     validate_image_memory,
 };
-use crate::color::{HDR_REFERENCE_WHITE_NITS, SourceIntensityTarget};
+use crate::color::HDR_REFERENCE_WHITE_NITS;
 use crate::decode::{DecodeError, DecodeLimits, LinearUnit};
 use crate::metadata::{MAX_METADATA_BYTES, parse_exif, parse_xmp};
 use crate::units::{u64_from_usize, usize_from_u32};
@@ -228,7 +228,7 @@ pub(super) fn decode(
         is_cmyk,
         orientation,
         color,
-        intensity_target: SourceIntensityTarget::REFERENCE_WHITE,
+        intensity_target: None,
         linear_unit,
         exif,
         xmp,

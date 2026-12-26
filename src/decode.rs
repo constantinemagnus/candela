@@ -1,13 +1,13 @@
-//! Memory-limited, asynchronous JPEG XL decoding.
+//! Memory-limited, asynchronous image decoding.
 //!
 //! The module boundary is one oriented canonical tile store in linear-light
 //! BT.2020. Every image is decoded to one contiguous in-memory row-major
-//! premultiplied RGBA16F buffer plus a bounded straight-alpha whole-image
+//! premultiplied RGBA16F buffer plus a bounded premultiplied whole-image
 //! preview. Images without an alpha channel store RGB16F instead, and readers
 //! add the alpha of 1.
-//! `jxl` applies orientation and writes directly into that allocation.
-//! Bounded worker-local scratch converts its actual output profile through
-//! `moxcms`, samples the straight-alpha preview, and overwrites the allocation.
+//! Each codec writes its oriented samples directly into that allocation.
+//! Bounded worker-local scratch converts their profile through `moxcms`,
+//! samples the preview, and overwrites the allocation.
 //! PQ and HLG are linearized before gamut conversion. PQ becomes absolute
 //! luminance and HLG receives the source OOTF driven by its intensity target.
 //! Linear sources resolve their nits per unit from the intensity target,
@@ -16,34 +16,27 @@
 //! 203-nit HDR reference white. SDR remains relative, with encoded white mapped to
 //! working-space `1.0`.
 //!
-//! Associated (premultiplied) alpha premultiplies color in the embedded
-//! encoding. Color is unpremultiplied in that encoding, before linearization
-//! and conversion with `moxcms`, with transparent pixels becoming black.
-//! XYB with an ICC profile or non-D65 grayscale is unsupported, because `jxl`
-//! outputs it in a linear fallback encoding. XYB PQ and HLG are unsupported
-//! too, because amplified codec noise would fringe their soft edges. Opaque
-//! and straight-alpha images support all of these. XYB with an SDR transfer
-//! clamps color to its alpha against that noise, which also drops the
-//! extended range of float samples.
-//!
-//! Multi-frame animations stop after the first displayable frame. Complete
-//! EXIF/XMP collected by that point is retained, so later metadata may be absent.
-//!
-//! An ISO 21496-1 gain map in a `jhgm` box reconstructs the HDR image from an
-//! SDR base image, or the SDR image from an HDR base image. A [`Rendition`]
-//! selects which of the two a decode produces.
+//! A file's signature selects its codec, whatever its extension.
 
-use std::io;
+use std::fs::{self, File, Metadata};
+use std::io::{self, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
 use half::prelude::{HalfBitsSliceExt, HalfFloatSliceExt};
 
+#[allow(dead_code)] // Upstream JXL CMYK helper; non-JXL formats use `decoders/`.
+mod cmyk;
 mod coordinator;
 mod decoders;
+#[allow(dead_code)] // Upstream JXL gain-map helpers; JPEG gain maps live in `decoders/`.
 mod gain_map;
 mod jxl;
+#[allow(dead_code)] // Upstream JXL conversion pipeline; non-JXL formats use `decoders/`.
+mod pipeline;
+#[allow(dead_code)] // Upstream JXL row/orientation helpers; non-JXL formats use `decoders/`.
+mod rows;
 
 use crate::metadata::{ExifMetadata, XmpMetadata};
 use crate::units::{mib_to_bytes, usize_from_u32};
@@ -185,7 +178,8 @@ pub enum SourceColorEncoding {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ImageMetadata {
     pub color_encoding: SourceColorEncoding,
-    pub tone_mapping: ToneMappingMetadata,
+    /// The intensity target as the file declares it. `None` when it declares none.
+    pub tone_mapping: Option<ToneMappingMetadata>,
     pub exif: Option<ExifMetadata>,
     pub xmp: Option<XmpMetadata>,
 }
@@ -253,30 +247,17 @@ impl DecodedTileStore {
                 "canonical row range needs four destination samples per pixel",
             ));
         }
-        let range_width = u32::try_from(destination.len() / 4)
-            .map_err(|_| io::Error::other("canonical row range width is not representable"))?;
-        let end_column = start_column
-            .checked_add(range_width)
-            .ok_or_else(|| io::Error::other("canonical row range overflowed"))?;
-        if end_column > self.width {
+        let width = usize_from_u32(self.width);
+        let start_column = usize_from_u32(start_column);
+        let end_column = start_column.saturating_add(destination.len() / 4);
+        if end_column > width {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "canonical row range is outside the decoded image",
             ));
         }
-        let row_start = usize_from_u32(row)
-            .checked_mul(usize_from_u32(self.width))
-            .ok_or_else(|| io::Error::other("canonical row offset overflowed"))?;
-        let range_start = usize_from_u32(start_column)
-            .checked_add(row_start)
-            .ok_or_else(|| io::Error::other("canonical row range offset overflowed"))?;
-        let range_end = range_start
-            .checked_add(usize_from_u32(range_width))
-            .ok_or_else(|| io::Error::other("canonical row end overflowed"))?;
-        let source = self
-            .samples
-            .get(range_start * self.channels..range_end * self.channels)
-            .ok_or_else(|| io::Error::other("canonical row storage is incomplete"))?;
+        let row = &self.samples[usize_from_u32(row) * width * self.channels..];
+        let source = &row[start_column * self.channels..end_column * self.channels];
         let mut scratch = [0.0; HALF_CONVERSION_CHUNK_SAMPLES];
         for (encoded, rgba) in source
             .chunks(HALF_CONVERSION_CHUNK_SAMPLES / 4 * self.channels)
@@ -328,8 +309,7 @@ impl DecodedTileStore {
     ///
     /// # Errors
     ///
-    /// Returns an error if the requested coordinate is outside the image or
-    /// the tile allocation size overflows.
+    /// Returns an error if the requested coordinate is outside the image.
     ///
     /// # Panics
     ///
@@ -357,7 +337,6 @@ impl DecodedTileStore {
         output
             .try_reserve_exact(total_bytes)
             .map_err(io::Error::other)?;
-
         let origin_x = tile_x * TILE_SIZE;
         let origin_y = tile_y * TILE_SIZE;
         let row_samples = usize_from_u32(self.width) * self.channels;
@@ -584,18 +563,21 @@ pub struct DecodedImage {
     pub source_peak: crate::color::SourceIntensityTarget,
     /// Measured for every source, also for SDR ones.
     pub histogram: Histogram,
-    /// Header intensity target after the invalid-value fallback. PQ and HLG
-    /// decode relative to it, but it only bounds their content.
-    pub intensity_target: crate::color::SourceIntensityTarget,
+    /// The intensity target the file declares, after the invalid-value
+    /// fallback of JPEG XL. HLG decodes relative to it. PQ is absolute, so
+    /// there it only bounds the content. `None` when the file declares none, as
+    /// in an HLG PNG, which decodes for an assumed 1,000-nit display.
+    pub intensity_target: Option<crate::color::SourceIntensityTarget>,
     /// Calibration of linear source samples.
     pub linear_unit: Option<LinearUnit>,
     /// Whether the source supports an HDR claim. PQ and HLG need a target above
-    /// HDR reference white. Linear sources need a measured peak above it, and
-    /// not XYB with the default target, where codec overshoot alone can produce
-    /// such a peak. An image that a gain map reconstructs needs a reconstructed
-    /// peak above it, whatever the base transfer, and the SDR image of an HDR
-    /// base never makes one. Both peaks are the source peak, so the brightest
-    /// 0.01% of the pixels alone do not make an HDR claim.
+    /// HDR reference white, which PQ without a target is assumed to have.
+    /// Linear sources need a measured peak above it, and not XYB with the
+    /// default target, where codec overshoot alone can produce such a peak. An
+    /// image that a gain map reconstructs needs a reconstructed peak above it,
+    /// whatever the base transfer, and the SDR image of an HDR base never makes
+    /// one. Both peaks are the source peak, so the brightest 0.01% of the
+    /// pixels alone do not make an HDR claim.
     pub hdr_source: bool,
     /// `None` when the file has no gain map.
     pub gain_map: Option<GainMapStatus>,
@@ -608,7 +590,7 @@ pub struct DecodedImage {
 pub struct DecodedPreview {
     pub width: u32,
     pub height: u32,
-    /// Row-major straight-alpha linear BT.2020, like
+    /// Row-major premultiplied linear BT.2020, like
     /// [`DecodedTileStore::coarse_pixels`].
     pub pixels: Vec<[f32; 4]>,
     /// See [`DecodedImage::source_peak`].
@@ -654,7 +636,7 @@ pub enum DecodeError {
     SourceChanged { path: PathBuf },
     #[error("invalid or unsupported image data: {0}")]
     Decoder(#[from] Box<dyn std::error::Error + Send + Sync + 'static>),
-    #[error("image decoder sample or allocation limit exceeded ({limit} byte budget)")]
+    #[error("decoder sample or allocation limit exceeded ({limit} byte budget)")]
     DecoderMemoryLimit { limit: usize },
     #[error("invalid image dimensions {width}x{height}")]
     InvalidDimensions { width: u32, height: u32 },
@@ -683,18 +665,116 @@ pub enum DecodeError {
     #[error("unsupported JPEG XL extra channel: {0}")]
     UnsupportedExtraChannel(String),
     #[error(
-        "associated alpha is unsupported for XYB with an ICC profile, non-D65 grayscale, or PQ/HLG"
+        "associated alpha is unsupported for CMYK, XYB with an ICC profile, non-D65 grayscale, or PQ/HLG in XYB"
     )]
     UnsupportedAssociatedAlphaEncoding,
     #[error("color conversion produced a non-finite 16-bit float sample")]
     NonFiniteOutput,
     #[error("unsupported color profile: {0}")]
     UnsupportedColorProfile(String),
+    #[error("unsupported image format")]
+    UnsupportedFormat,
     #[error("decode coordinator stopped before completing the request")]
     Canceled,
 }
 
 pub type DecodeResult = Result<Arc<DecodedImage>, DecodeError>;
+
+/// What a decode may use, and which rendition of a gain map file it produces.
+struct DecodeRequest<'a> {
+    limits: DecodeLimits,
+    maximum_retained_bytes: Option<u64>,
+    /// Called once, when the decoded base image is ready for its gain map, so
+    /// a decode started before the display is known can still follow it.
+    rendition: &'a dyn Fn() -> Rendition,
+}
+
+/// `rendition` is called once, when the decoded base image is ready for its
+/// gain map, so a decode started before the display is known can still follow it.
+pub(super) fn decode_file_for_key(
+    key: &ImageKey,
+    limits: DecodeLimits,
+    maximum_retained_bytes: Option<u64>,
+    rendition: &dyn Fn() -> Rendition,
+) -> DecodeResult {
+    decoders::decode_file_for_key(key, limits, maximum_retained_bytes, rendition)
+}
+
+pub(super) fn decode_jxl_file(
+    path: &Path,
+    limits: DecodeLimits,
+    rendition: &dyn Fn() -> Rendition,
+) -> DecodeResult {
+    let mut reader = BufReader::new(open_file(path)?);
+    let request = DecodeRequest {
+        limits,
+        maximum_retained_bytes: None,
+        rendition,
+    };
+    jxl::decode(&mut reader, &request)
+}
+
+pub(super) fn decode_jxl_file_for_key(
+    key: &ImageKey,
+    limits: DecodeLimits,
+    maximum_retained_bytes: Option<u64>,
+    rendition: &dyn Fn() -> Rendition,
+) -> DecodeResult {
+    let file = open_file(&key.normalized_path)?;
+    let metadata_error = |source| DecodeError::SourceMetadata {
+        path: key.normalized_path.clone(),
+        source,
+    };
+    verify_source_identity(key, &file.metadata().map_err(metadata_error)?)?;
+    let mut reader = BufReader::new(file);
+    let request = DecodeRequest {
+        limits,
+        maximum_retained_bytes,
+        rendition,
+    };
+    let decoded = jxl::decode(&mut reader, &request);
+    let after = reader.get_ref().metadata().map_err(metadata_error)?;
+    let path_after = fs::metadata(&key.normalized_path).map_err(metadata_error)?;
+    verify_source_identity(key, &after)?;
+    verify_source_identity(key, &path_after)?;
+    decoded
+}
+
+pub(super) fn decode_jxl_memory(
+    bytes: &[u8],
+    limits: DecodeLimits,
+    rendition: &dyn Fn() -> Rendition,
+) -> DecodeResult {
+    let request = DecodeRequest {
+        limits,
+        maximum_retained_bytes: None,
+        rendition,
+    };
+    jxl::decode(&mut BufReader::new(io::Cursor::new(bytes)), &request)
+}
+
+fn open_file(path: &Path) -> Result<File, DecodeError> {
+    File::open(path).map_err(|source| DecodeError::Read {
+        path: path.to_owned(),
+        source,
+    })
+}
+
+fn verify_source_identity(key: &ImageKey, metadata: &Metadata) -> Result<(), DecodeError> {
+    let modified = metadata
+        .modified()
+        .map_err(|source| DecodeError::SourceMetadata {
+            path: key.normalized_path.clone(),
+            source,
+        })?;
+    if metadata.len() == key.source_len && modified == key.source_modified {
+        Ok(())
+    } else {
+        Err(DecodeError::SourceChanged {
+            path: key.normalized_path.clone(),
+        })
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -881,7 +961,7 @@ mod tests {
 
     #[test]
     fn image_key_includes_file_identity() {
-        let mut bytes = std::fs::read(fixture_path("test_pattern-sRGB.jxl")).unwrap();
+        let mut bytes = std::fs::read(fixture_path("jxl/pattern-srgb.jxl")).unwrap();
         let directory = TestTempDir::new("xl-view-image-key");
         let path = directory.path().join("image.jxl");
         std::fs::write(&path, &bytes).unwrap();
@@ -891,7 +971,7 @@ mod tests {
         bytes.push(0);
         std::fs::write(&path, bytes).unwrap();
         assert!(matches!(
-            jxl::decode_file_for_key(
+            decode_file_for_key(
                 &original,
                 DecodeLimits::from_memory_ceiling_mib(64),
                 None,

@@ -40,7 +40,7 @@ heic = ["dep:libheif-rs"]
 
 [dependencies]
 # Already part of jxl's "brotli" feature. Used directly to decompress gain map
-# boxes within a byte limit.
+# and metadata boxes within a byte limit.
 brotli-decompressor = "6.4.2"
 bytemuck = "1.25.2"
 clap = { version = "4.6.10", features = ["derive"] }
@@ -52,7 +52,8 @@ egui-wgpu = { version = "0.38.0", default-features = false }
 egui-phosphor = { version = "0.15.0", default-features = false, features = [
     "subset",
 ] }
-exr = "1.74"
+# Without the default "rayon", which creates a thread pool for every image.
+exr = { version = "1.74.3", default-features = false }
 flate2 = "1.1.11"
 gif = { version = "0.14.2", default-features = false, features = [
     "raii_no_panic",
@@ -64,8 +65,9 @@ jxl = { version = "=0.8.0", features = ["brotli"] }
 jxr = "0.5.3"
 kamadak-exif = "0.6.2"
 libheif-rs = { version = "3.0", optional = true, default-features = false, features = ["v1_23"] }
-moxcms = { version = "=0.9.3", features = ["extended_range"] }
-png = "0.18"
+# "options" lets CMYK keep the precision of 16-bit inks.
+moxcms = { version = "=0.9.3", features = ["extended_range", "options"] }
+png = "0.18.1"
 pollster = "1.0.3"
 qoi = "0.4"
 quick-xml = "0.42.0"
@@ -77,7 +79,7 @@ rfd = { version = "0.18.0", default-features = false, features = [
 ] }
 sysinfo = { version = "0.40.5", default-features = false, features = ["system"] }
 thiserror = "2.0.21"
-tiff = "0.11"
+tiff = "0.11.3"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 # Converts the `file:` URIs of dropped files to paths.
@@ -90,7 +92,7 @@ winit = { version = "=0.31.0-beta.5", default-features = false, features = [
     "wayland-dlopen",
 ] }
 zune-core = "0.5"
-zune-jpeg = "0.5"
+zune-jpeg = "0.5.17"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 wgpu = { version = "30.0.2", default-features = false, features = [

@@ -37,7 +37,7 @@
 - **Still:** JPEG, TIFF, QOI, OpenEXR, Radiance HDR, JPEG XR, BMP, ICO, SVG / SVGZ, Netpbm, PFM
 - **Optional (still):** HEIC / HEIF (enabled with `--features heic`)
 
-Supported source encodings include SDR, PQ, HLG, gain maps, and linear RGB (including scRGB), all playable and viewable on either HDR or SDR displays. See [FORK.md](FORK.md#supported-formats) for the full capability matrix.
+Supported source encodings include SDR, PQ, HLG, CMYK, gain maps, and linear RGB (including scRGB), all playable and viewable on either HDR or SDR displays. See [FORK.md](FORK.md#supported-formats) for the full capability matrix.
 
 ## Requirements
 
