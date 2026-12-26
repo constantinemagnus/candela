@@ -639,6 +639,54 @@ fn home_and_end_jump_to_the_ends_of_the_folder() {
 }
 
 #[test]
+fn a_held_arrow_key_steps_even_if_folder_searches_are_slower_than_its_repeats() {
+    for (key, opposite, start, stops) in [
+        (KeyCode::ArrowRight, KeyCode::ArrowLeft, 0, [1, 2, 3, 4]),
+        (KeyCode::ArrowLeft, KeyCode::ArrowRight, 4, [3, 2, 1, 0]),
+    ] {
+        // A new one each time, because the search that is replaced at the end
+        // may report its result late.
+        let mut headless = Headless::open_folder(6, ToolbarMode::Pinned);
+        headless.show(start);
+        for (step, index) in stops.into_iter().enumerate() {
+            headless.press_key(key, step > 0);
+            assert!(headless.app.session.search_target().is_some());
+            loop {
+                let event = headless.app.event_receiver.recv_timeout(TIMEOUT).unwrap();
+                let found = matches!(event, UserEvent::FolderNavigationComplete { .. });
+                if found {
+                    // The next repeats come before the result is handled.
+                    headless.press_key(key, true);
+                    headless.press_key(key, true);
+                }
+                headless.app.handle_user_event(&HeadlessLoop, event);
+                if found {
+                    break;
+                }
+            }
+            // The result was used, not discarded for another search.
+            assert_eq!(headless.app.session.search_target(), None);
+            // An image that is still being decoded does not stop the steps.
+            let position = headless.app.navigation_position.as_ref();
+            let position = position.or(headless.app.folder_position.as_ref());
+            assert_eq!(position.unwrap().path, headless.paths[index]);
+        }
+        let last = headless.paths[stops[3]].clone();
+        headless.settle(&last);
+
+        // Unlike a repeat, a new press goes before a running search.
+        headless.press_key(key, false);
+        let running = headless.app.session.search_target();
+        headless.press_key(opposite, true);
+        assert_eq!(headless.app.session.search_target(), running);
+        headless.press_key(opposite, false);
+        assert_ne!(headless.app.session.search_target(), running);
+        let back = headless.paths[stops[2]].clone();
+        headless.settle(&back);
+    }
+}
+
+#[test]
 fn home_end_and_reload_do_nothing_without_an_image() {
     let mut app = application(ToolbarMode::Pinned);
     for action in [

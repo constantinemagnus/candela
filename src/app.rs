@@ -2117,6 +2117,19 @@ impl Application {
             if event.repeat && !action.allows_key_repeat() {
                 return;
             }
+            // INVARIANT: a repeat never restarts a running folder search. In a
+            // folder that is slow to read, every result would come too late,
+            // and holding the key would lead nowhere
+            // (`a_held_arrow_key_steps_even_if_folder_searches_are_slower_than_its_repeats`).
+            if event.repeat
+                && matches!(
+                    action,
+                    KeyboardAction::PreviousImage | KeyboardAction::NextImage
+                )
+                && self.session.search_target().is_some()
+            {
+                return;
+            }
             // Winit reports a key that is already held when the window gets
             // the focus.
             if is_synthetic && !action.allows_synthetic_press() {

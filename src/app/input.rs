@@ -213,7 +213,13 @@ pub(super) enum KeyboardAction {
 
 impl KeyboardAction {
     pub(super) const fn allows_key_repeat(self) -> bool {
-        matches!(self, Self::StepFrameBackward | Self::StepFrameForward)
+        matches!(
+            self,
+            Self::StepFrameBackward
+                | Self::StepFrameForward
+                | Self::PreviousImage
+                | Self::NextImage
+        )
     }
 
     /// Whether a key that was already held when the window got the focus acts
@@ -300,11 +306,6 @@ mod tests {
             );
         }
 
-        assert!(!KeyboardAction::TogglePlayback.allows_key_repeat());
-        assert!(KeyboardAction::StepFrameBackward.allows_key_repeat());
-        assert!(KeyboardAction::StepFrameForward.allows_key_repeat());
-        assert!(!KeyboardAction::NextImage.allows_key_repeat());
-
         assert_eq!(
             keyboard_action(
                 PhysicalKey::Code(KeyCode::KeyO),
@@ -337,6 +338,50 @@ mod tests {
             ),
             None,
         );
+    }
+
+    #[test]
+    fn only_steps_through_images_and_frames_repeat_while_a_key_is_held() {
+        let primary = if cfg!(target_os = "macos") {
+            ModifiersState::META
+        } else {
+            ModifiersState::CONTROL
+        };
+        let plain = ModifiersState::empty();
+        for (key, modifiers, expected, repeats) in [
+            (
+                KeyCode::ArrowLeft,
+                plain,
+                KeyboardAction::PreviousImage,
+                true,
+            ),
+            (KeyCode::ArrowRight, plain, KeyboardAction::NextImage, true),
+            (
+                KeyCode::Comma,
+                plain,
+                KeyboardAction::StepFrameBackward,
+                true,
+            ),
+            (
+                KeyCode::Period,
+                plain,
+                KeyboardAction::StepFrameForward,
+                true,
+            ),
+            (KeyCode::Home, plain, KeyboardAction::FirstImage, false),
+            (KeyCode::End, plain, KeyboardAction::LastImage, false),
+            (KeyCode::F5, plain, KeyboardAction::Reload, false),
+            (KeyCode::Delete, plain, KeyboardAction::Delete, false),
+            (KeyCode::KeyC, primary, KeyboardAction::CopyImage, false),
+            (KeyCode::KeyV, primary, KeyboardAction::Paste, false),
+            (KeyCode::F11, plain, KeyboardAction::ToggleFullscreen, false),
+            (KeyCode::Space, plain, KeyboardAction::TogglePlayback, false),
+        ] {
+            let action =
+                keyboard_action(PhysicalKey::Code(key), modifiers, FullscreenState::Windowed);
+            assert_eq!(action, Some(expected), "{key:?}");
+            assert_eq!(expected.allows_key_repeat(), repeats, "{expected:?}");
+        }
     }
 
     #[test]
