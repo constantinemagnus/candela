@@ -38,7 +38,30 @@ impl LoadedImageSummary {
         image: &DecodedImage,
         decode_timing: DecodeTiming,
     ) -> Self {
-        let file_name = file_name(path);
+        Self::new(file_name(path), file_bytes, image, decode_timing)
+    }
+
+    /// An image from the clipboard, which has no file. `encoded_bytes` is its
+    /// size there.
+    pub(super) fn from_pasted(
+        encoded_bytes: u64,
+        image: &DecodedImage,
+        decode_time: Duration,
+    ) -> Self {
+        Self::new(
+            "Pasted image".to_owned(),
+            encoded_bytes,
+            image,
+            DecodeTiming::Measured(decode_time),
+        )
+    }
+
+    fn new(
+        file_name: String,
+        file_bytes: u64,
+        image: &DecodedImage,
+        decode_timing: DecodeTiming,
+    ) -> Self {
         Self {
             dimensions: (image.width, image.height),
             gain_map: image.gain_map,

@@ -26,11 +26,23 @@ What must stay true across changes, and what checks it. The upstream boundary is
 - Codec calls on the decode coordinator, thumbnail worker, and animation worker run inside `catch_unwind` so a panicking codec fails only its own image or animation (`a_panicking_decode_fails_only_its_own_image`, `a_panicking_decode_fails_only_its_own_thumbnail`, `a_panicking_codec_fails_only_its_own_animation`).
 - `ImageKey` and `ImageFile` include size and modification time. An overwritten file is a new image.
 - Opening an image from the shown folder, also with a click in the strip, passes a `FolderDirection`. Without one, `commit_install` treats it as a new folder and clears `decoded_cache`.
-- All frames an animation keeps in memory share one 64 MiB budget (`RING_MAX_BYTES`). A larger frame stops playback instead of exceeding it.
+- All frames an animation keeps in memory share one 64 MiB budget (`RING_MAX_BYTES`). A larger frame stops playback instead of exceeding it. Only a copy to the clipboard may hold one of them longer.
 - The thumbnail worker pauses while an image is opened or preloaded, but still converts images that are already decoded. `set_requests` replaces its queue with every missing thumbnail in view, so scrolling, resizing and pausing strand none.
 - Thumbnails are limited to 512 MiB per decode, 128 textures, and 3 decoded images waiting for conversion.
 - `decode_file_preview` gives exactly the coarse preview and peak of a full SDR decode, without the canonical image. Only previews of JPEGs and SVGs may have fewer pixels, but at least 4 per thumbnail pixel in each direction if the full decode has them. The memory check of a JPEG still counts the full size, and a pattern that would vanish keeps an SVG at its full size. A preview is always allowed where the whole image is. Beyond that, a decoder that takes a `DecodeTarget` must charge every buffer its codec holds, because no canonical storage in the check covers them.
 - Shutdown never waits for a running decode or thumbnail.
+
+## Clipboard and pasted images
+
+- Files are read, PNGs encoded and pasted images decoded off the UI thread, by a `BackgroundTask` for copying and one for pasting. Each runs one job at a time and keeps only the latest one waiting (`only_the_latest_work_runs_and_delivers`). A result that comes too late is dropped (`a_copy_that_is_ready_too_late_is_dropped`, `whatever_the_user_opens_later_replaces_a_paste`).
+- A paste tries the files on the clipboard one after the other and then the image there. The reason why the files failed shows only if the image fails too (`a_picture_is_pasted_if_the_files_fail_to_open`). All of these steps, also the search for an image among the files, belong to the paste and are canceled with it, as is a file that is being opened (`a_search_among_pasted_files_ends_with_its_paste`, `a_pasted_file_that_opens_too_late_is_not_shown`).
+- A copied or pasted image has at most 256 MiB encoded (`pasted_data_is_read_only_up_to_its_limit`). Of a list of files, only the first 1 MiB and 1,024 entries are read (`an_endless_list_of_files_is_read_only_up_to_its_limit`, `a_long_list_of_files_is_cut_after_a_whole_entry`).
+- These limits do not cover what winit 0.31.0-beta.5 holds itself. On Wayland, it collects everything the other program sends before it reports the data. On Windows, it reads every format it knows, and on Windows and macOS it makes the whole list of files. Its `try_read` copies the data once on all systems. In the other direction, `SendData` takes an owned `Vec<u8>`, so each program that reads a copied PNG gets a copy of its own, which on Wayland lives until that program has read it (`each_request_for_a_copied_png_makes_one_exact_copy`).
+- Encoding holds one band and three rows besides the PNG, all of bounded size (`an_image_that_is_too_large_is_not_copied`).
+- A copy shows what an SDR display shows, without exposure. The file itself is copied only if it is a still sRGB PNG without a color profile, HDR signaling, EXIF or a wrong checksum, and unchanged since it was decoded. Its `sRGB` chunk counts only if `png` accepts it (`only_plain_srgb_files_are_copied_as_they_are`, `a_file_is_encoded_again_if_the_decoder_ignored_its_srgb_chunk`).
+- On Wayland, an image is requested by the type that was offered, because a hint also matches types without a name (`a_png_is_requested_by_its_own_type`).
+- A pasted image has no path and no key, so whatever needs its file or folder does nothing (`a_pasted_image_has_no_file_and_no_folder`). It keeps the rendition it was decoded for.
+- `has_incoming_files` includes a paste until its image is shown, so nothing is deleted meanwhile (`nothing_is_deleted_while_an_image_is_being_pasted`).
 
 ## UI and the fork boundary
 

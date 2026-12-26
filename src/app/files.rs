@@ -21,7 +21,7 @@ pub(super) fn dropped_file_paths(value: &dyn TypedData) -> io::Result<Vec<PathBu
 }
 
 /// Converts a `file:` URI to a path without checking that the file exists.
-fn dropped_file_path(uri: &str) -> Option<PathBuf> {
+pub(super) fn dropped_file_path(uri: &str) -> Option<PathBuf> {
     let url = url::Url::parse(uri).ok()?;
     if url.scheme() != "file" {
         return None;
@@ -163,7 +163,7 @@ fn absolute_path_with_appimage(
 /// accepting both recognized extensions and extensionless/misnamed files whose
 /// magic bytes match a supported decoder. Folder navigation keeps extension-only
 /// filtering via [`is_supported_image`].
-fn is_selectable_image_path(path: &Path) -> bool {
+pub(super) fn is_selectable_image_path(path: &Path) -> bool {
     is_supported_image(path) || is_supported_image_file(path)
 }
 

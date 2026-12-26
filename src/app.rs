@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use winit::application::ApplicationHandler;
 use winit::cursor::CursorIcon;
-use winit::data_transfer::{DataTransferId, TypeHint, TypedData};
+use winit::data_transfer::{DataTransferId, DataTransferSend, TransferType, TypeHint, TypedData};
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{
     ButtonSource, ElementState, KeyEvent, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent,
@@ -52,6 +52,7 @@ use xl_view::memory::total_system_memory_bytes;
 use xl_view::units::{BYTES_PER_MIB, mib_to_bytes, milliseconds, u64_from_usize};
 
 mod animation;
+mod clipboard;
 mod decoded_cache;
 mod files;
 mod folder;
@@ -61,7 +62,11 @@ mod session;
 mod thumbnails;
 mod trash;
 
-use self::animation::{AnimationController, AnimationTick, RING_MAX_BYTES};
+use self::animation::{AnimationController, AnimationTick, RING_MAX_BYTES, ShownFrame};
+use self::clipboard::{
+    Canceled, Clipboard, ClipboardError, CopiedImage, CopyJob, CopySource, FileSearch, FoundFile,
+    PasteStage, PastedImage, PendingPaste, UNREADABLE_CLIPBOARD,
+};
 use self::decoded_cache::automatic_decoded_cache_bytes;
 use self::files::{
     FilePickerResult, ImageFile, absolute_path, dropped_file_paths, file_name, first_image_path,
@@ -80,6 +85,7 @@ use self::thumbnails::{ThumbnailCache, ThumbnailReady, ThumbnailWorker};
 use self::trash::{Trash, TrashResult};
 
 const FULLSCREEN_CURSOR_HIDE_DELAY: Duration = Duration::from_secs(2);
+const NOTHING_TO_PASTE: &str = "Failed to paste: no image or file on the clipboard";
 const HDR_SHOWN_IN_SDR: &str = "HDR image shown in standard range";
 #[cfg(target_os = "linux")]
 const WAYLAND_MONITOR_POLL_INTERVAL: Duration = Duration::from_millis(500);
@@ -206,6 +212,7 @@ struct Application {
     animation: AnimationController,
     /// The cursor last set on the window.
     applied_cursor: Option<CursorIcon>,
+    clipboard: Clipboard,
     cursor_hide_deadline: Option<Instant>,
     cursor_position: Option<PhysicalPosition<f64>>,
     cursor_visibility: CursorVisibility,
@@ -337,6 +344,13 @@ impl Application {
         }
 
         self.offer_thumbnail_source(install.file(), install.image());
+        // Another rendition is still the same picture.
+        if !install.preserves_view() {
+            self.clipboard.copy.cancel();
+            // A pasted file is shown, so nothing else on the clipboard is needed.
+            let pending_paste = &mut self.clipboard.pending_paste;
+            pending_paste.take_if(|paste| paste.is_opening_file());
+        }
         let retain_decoded_image = self.gpu.is_none();
         self.session.commit_install(install, retain_decoded_image);
         self.gallery.scroll_to_active = true;
@@ -568,6 +582,11 @@ impl Application {
     /// Reads the shown image from its file again, even if that has not changed,
     /// and lists its folder again.
     fn reload_image(&mut self) {
+        if self.session.current_path().is_none() {
+            return;
+        }
+        // First, because it may cancel an open.
+        self.cancel_paste();
         let Some(path) = self.session.reload() else {
             return;
         };
@@ -619,7 +638,8 @@ impl Application {
             self.start_folder_listing(current.to_path_buf());
         }
         if let Some(target) = self.session.search_target() {
-            self.navigate_folder(target);
+            // Not the user's, so a paste goes on.
+            let _ = self.navigate_folder(target);
         }
         self.sync_thumbnail_pause();
         self.update_window_title();
@@ -634,7 +654,9 @@ impl Application {
         }
         while let Some(step) = self.session.leave_deleted_image() {
             match step {
-                LeaveDeleted::OpenSuccessor => self.navigate_folder(FolderTarget::Successor),
+                LeaveDeleted::OpenSuccessor => {
+                    let _ = self.navigate_folder(FolderTarget::Successor);
+                }
                 LeaveDeleted::Close => self.close_image(),
             }
         }
@@ -655,24 +677,366 @@ impl Application {
         }
         self.animation.stop();
         self.clear_present_retry();
+        self.clipboard.copy.cancel();
         self.session.close_image();
         if let Some(gpu) = self.gpu.as_mut() {
             gpu.clear_image();
         }
-        self.folder_position = None;
-        self.navigation_position = None;
-        self.gallery.clear_listing();
-        self.gallery.worker.invalidate();
+        self.leave_folder();
         self.stop_dragging();
         self.update_window_title();
         self.request_ui_pass();
         self.request_redraw();
     }
 
-    fn navigate_folder(&mut self, target: impl Into<FolderTarget>) {
+    /// Forgets the folder when no image of one is shown any more.
+    fn leave_folder(&mut self) {
+        self.folder_position = None;
+        self.navigation_position = None;
+        self.gallery.clear_listing();
+        self.gallery.worker.invalidate();
+    }
+
+    /// Copies the shown image, and its file if it has one. The clipboard is set
+    /// once the PNG is ready.
+    fn copy_image(&mut self) {
+        let Some(still) = self.session.shown_pixels() else {
+            return;
+        };
+        let source = match self.animation.shown_frame() {
+            ShownFrame::None => still.clone(),
+            ShownFrame::Frame(frame) => CopySource::from_frame(frame),
+            ShownFrame::Released => {
+                self.clipboard.copy.cancel();
+                self.session.notify(Notice::error(
+                    "Failed to copy the image: this frame is no longer in memory",
+                ));
+                return;
+            }
+        };
+        let file = self
+            .session
+            .current_path()
+            .and_then(clipboard::file_uri)
+            .zip(self.session.current_key().cloned());
+        let job = CopyJob { file, source };
+        let event_sender = self.event_sender.clone();
+        let started = self.clipboard.copy.start(
+            move |canceled| job.run(canceled),
+            move |generation, result| {
+                event_sender.send(UserEvent::ImageCopied { generation, result });
+            },
+        );
+        if let Err(error) = started {
+            self.copy_failed(&error, None);
+        }
+    }
+
+    fn handle_copied_image(
+        &mut self,
+        event_loop: &dyn ActiveEventLoop,
+        generation: u64,
+        result: Option<Result<CopiedImage, ClipboardError>>,
+    ) {
+        if !self.clipboard.copy.finish(generation) {
+            return;
+        }
+        match result {
+            Some(Ok(image)) => self.set_clipboard(event_loop, image.into_transfer()),
+            Some(Err(error)) => self.copy_failed(&error, error.reason().as_deref()),
+            None => self.copy_failed(&"the encoder crashed", None),
+        }
+    }
+
+    fn set_clipboard(
+        &mut self,
+        event_loop: &dyn ActiveEventLoop,
+        transfer: Box<dyn DataTransferSend>,
+    ) {
+        if let Err(error) = event_loop.set_clipboard(transfer) {
+            self.copy_failed(&error, None);
+        }
+    }
+
+    fn copy_failed(&mut self, error: &dyn std::fmt::Display, reason: Option<&str>) {
+        tracing::warn!(%error, "failed to copy to the clipboard");
+        self.session.notify(Notice::error(match reason {
+            Some(reason) => format!("Failed to copy the image: {reason}"),
+            None => "Failed to copy to the clipboard".to_owned(),
+        }));
+    }
+
+    /// Copies the path of the shown file as text.
+    fn copy_path(&mut self, event_loop: &dyn ActiveEventLoop) {
+        let Some(path) = self.session.current_path() else {
+            return;
+        };
+        let text = path.to_str().map(str::to_owned);
+        // The user wants the path now, not an image that is not ready yet.
+        self.clipboard.copy.cancel();
+        match text {
+            Some(text) => self.set_clipboard(event_loop, clipboard::text_transfer(text)),
+            // A changed name would lead nowhere.
+            None => self.session.notify(Notice::error(
+                "Failed to copy the path: it is not valid Unicode",
+            )),
+        }
+    }
+
+    /// Gives up a paste, also a file of it that is being opened. That one must
+    /// not show up later, even if what the user does instead leads nowhere.
+    fn cancel_paste(&mut self) {
+        if self.clipboard.cancel_paste() {
+            self.session.cancel_open();
+            self.update_window_title();
+        }
+    }
+
+    /// Opens the files on the clipboard, or shows the image on it.
+    fn paste(&mut self, event_loop: &dyn ActiveEventLoop) {
+        self.cancel_paste();
+        let id = match event_loop.clipboard() {
+            Ok(Some(id)) => id,
+            Ok(None) => {
+                self.session.notify(Notice::error(NOTHING_TO_PASTE));
+                return;
+            }
+            Err(error) => {
+                tracing::warn!(%error, "failed to access the clipboard");
+                self.session.notify(Notice::error(UNREADABLE_CLIPBOARD));
+                return;
+            }
+        };
+        let list_type = clipboard::file_list_type;
+        let failure = match request_clipboard_data(event_loop, id, list_type) {
+            Ok(Some(serial)) => {
+                self.wait_for_paste(id, PasteStage::FetchingFiles(serial), None);
+                return;
+            }
+            Ok(None) => None,
+            Err(()) => Some(UNREADABLE_CLIPBOARD.to_owned()),
+        };
+        self.paste_image(event_loop, id, failure);
+    }
+
+    /// Goes on with the image on the clipboard, after its files could not be
+    /// opened because of `failure`, or if there are none.
+    fn paste_image(
+        &mut self,
+        event_loop: &dyn ActiveEventLoop,
+        id: DataTransferId,
+        failure: Option<String>,
+    ) {
+        self.cancel_paste();
+        let notice = match request_clipboard_data(event_loop, id, clipboard::image_type) {
+            Ok(Some(serial)) => {
+                self.wait_for_paste(id, PasteStage::FetchingImage(serial), failure);
+                return;
+            }
+            Ok(None) => NOTHING_TO_PASTE,
+            Err(()) => UNREADABLE_CLIPBOARD,
+        };
+        let notice = failure.unwrap_or_else(|| notice.to_owned());
+        self.session.notify(Notice::error(notice));
+    }
+
+    fn wait_for_paste(&mut self, id: DataTransferId, stage: PasteStage, failure: Option<String>) {
+        self.clipboard.pending_paste = Some(PendingPaste { id, stage, failure });
+        self.cancel_successor_search();
+    }
+
+    /// Looks for an image among pasted files with `search`.
+    fn start_file_search(
+        &mut self,
+        event_loop: &dyn ActiveEventLoop,
+        search: impl FnOnce(&Canceled) -> Result<FileSearch, ClipboardError> + Send + 'static,
+    ) {
+        let event_sender = self.event_sender.clone();
+        let started = self
+            .clipboard
+            .paste
+            .start(search, move |generation, result| {
+                event_sender.send(UserEvent::PastedFilesSearched { generation, result });
+            });
+        if let Err(error) = started {
+            tracing::warn!(%error, "failed to start looking at the pasted files");
+            self.handle_file_search(event_loop, FileSearch::unreadable());
+        }
+    }
+
+    fn handle_pasted_files(
+        &mut self,
+        event_loop: &dyn ActiveEventLoop,
+        generation: u64,
+        result: Option<Result<FileSearch, ClipboardError>>,
+    ) {
+        if !self.clipboard.paste.finish(generation) {
+            return;
+        }
+        let search = match result {
+            Some(Ok(search)) => search,
+            // Winit reports the data once more. The paste waits for that.
+            Some(Err(error)) if error.is_not_ready() => return,
+            Some(Err(error)) => {
+                tracing::warn!(%error, "failed to read the pasted file paths");
+                FileSearch::unreadable()
+            }
+            None => FileSearch::unreadable(),
+        };
+        self.handle_file_search(event_loop, search);
+    }
+
+    fn handle_file_search(&mut self, event_loop: &dyn ActiveEventLoop, search: FileSearch) {
+        let Some(paste) = self.clipboard.pending_paste.as_mut() else {
+            return;
+        };
+        let Some(FoundFile { path, rest }) = search.found else {
+            // The first failure is about the file that the user most likely means.
+            let failure = paste.failure.take().or(search.failure);
+            let id = paste.id;
+            self.paste_image(event_loop, id, failure);
+            return;
+        };
+        paste.stage = PasteStage::OpeningFile {
+            path: path.clone(),
+            rest,
+        };
+        self.forget_older_files();
+        self.select_path(path, None);
+    }
+
+    /// Goes on with the next pasted file, or the image, once one has failed to
+    /// open. The paste ends when one is shown, in `install_image`.
+    fn settle_pasted_file(&mut self, event_loop: &dyn ActiveEventLoop) {
+        if self.session.is_opening() {
+            return;
+        }
+        let Some(PendingPaste {
+            id,
+            stage: PasteStage::OpeningFile { path, rest },
+            failure,
+        }) = self
+            .clipboard
+            .pending_paste
+            .take_if(|paste| paste.is_opening_file())
+        else {
+            return;
+        };
+        // It shows only if nothing else works either.
+        let notice = self.session.take_notice();
+        let failure = failure
+            .or(notice.map(|notice| notice.text))
+            .unwrap_or_else(|| open_failure(&path, "not found"));
+        if rest.is_empty() {
+            self.paste_image(event_loop, id, Some(failure));
+        } else {
+            self.wait_for_paste(id, PasteStage::SearchingFiles, Some(failure));
+            self.start_file_search(event_loop, move |canceled| {
+                clipboard::search_files(rest, canceled)
+            });
+        }
+    }
+
+    /// Lets no file that was dropped or sent earlier replace a pasted one.
+    fn forget_older_files(&mut self) {
+        self.open_generation = self.open_generation.wrapping_add(1);
+        self.pending_drop.take_if(|drop| drop.dropped);
+    }
+
+    /// Decodes for the display that the window is on now. The image stays like
+    /// that, because its bytes are not kept.
+    fn start_paste_decode(&mut self, data: Arc<dyn TypedData>) {
+        let limits = self.clipboard.decode_limits;
+        let rendition = self
+            .gpu
+            .as_ref()
+            .map_or(self.session.rendition(), gpu::GpuState::gain_map_rendition);
+        let event_sender = self.event_sender.clone();
+        let started = self.clipboard.paste.start(
+            move |canceled| clipboard::decode_pasted(data, limits, rendition, canceled),
+            move |generation, result| {
+                event_sender.send(UserEvent::PasteDecoded { generation, result });
+            },
+        );
+        if let Err(error) = started {
+            self.paste_failed(&error, None);
+        }
+    }
+
+    fn handle_paste_decoded(
+        &mut self,
+        generation: u64,
+        result: Option<Result<PastedImage, ClipboardError>>,
+    ) {
+        if !self.clipboard.paste.finish(generation) {
+            return;
+        }
+        match result {
+            Some(Ok(pasted)) => {
+                self.cancel_paste();
+                self.show_pasted_image(&pasted);
+            }
+            // Winit reports the data once more. The paste waits for that.
+            Some(Err(error)) if error.is_not_ready() => {}
+            Some(Err(error)) => self.paste_failed(&error, error.reason().as_deref()),
+            None => self.paste_failed(&"the decoder crashed", Some("the decoder crashed")),
+        }
+    }
+
+    /// Reports why the image cannot be pasted, or why the files before it could
+    /// not be.
+    fn paste_failed(&mut self, error: &dyn std::fmt::Display, reason: Option<&str>) {
+        tracing::warn!(%error, "failed to paste an image");
+        let paste = self.clipboard.pending_paste.take();
+        self.cancel_paste();
+        let failure = paste.and_then(|paste| paste.failure);
+        self.session
+            .notify(Notice::error(failure.unwrap_or_else(|| match reason {
+                Some(reason) => format!("Failed to paste the image: {reason}"),
+                None => UNREADABLE_CLIPBOARD.to_owned(),
+            })));
+    }
+
+    /// Shows an image that has no file. Files that were still being opened when
+    /// it was pasted do not replace it afterwards.
+    fn show_pasted_image(&mut self, pasted: &PastedImage) {
+        let previous_image_report = self.current_image_finished_report("replaced");
+        if let Some(gpu) = self.gpu.as_mut() {
+            if let Err(error) = gpu.set_image(&pasted.image, false) {
+                tracing::warn!(%error, "failed to install the pasted image on the GPU");
+                self.session
+                    .notify(Notice::error("Failed to display the pasted image"));
+                return;
+            }
+            if let Some(report) = previous_image_report {
+                diagnostics::print_report("image-finished", &report);
+            }
+        }
+        self.clipboard.copy.cancel();
+        self.forget_older_files();
+        self.session.commit_pasted(pasted);
+        self.clear_present_retry();
+        self.animation.stop();
+        self.leave_folder();
+        self.update_window_title();
+        self.request_ui_pass();
+        self.update_cursor();
+        self.request_redraw();
+    }
+
+    /// Navigation by the user, which goes before a paste that is not ready yet,
+    /// unless it leads nowhere.
+    fn navigate(&mut self, target: impl Into<FolderTarget>) {
+        if self.navigate_folder(target) {
+            self.cancel_paste();
+        }
+    }
+
+    /// Returns whether there is a folder to look in.
+    fn navigate_folder(&mut self, target: impl Into<FolderTarget>) -> bool {
         let Some(request) = self.session.begin_navigation(target) else {
             self.update_window_title();
-            return;
+            return false;
         };
         self.update_window_title();
         let generation = request.generation;
@@ -694,6 +1058,7 @@ impl Application {
             self.session.navigation_start_failed(&request, &error);
             self.update_window_title();
         }
+        true
     }
 
     fn open_file_picker(&mut self) {
@@ -730,7 +1095,10 @@ impl Application {
     fn handle_file_picker_result(&mut self, result: FilePickerResult) {
         self.file_picker_state = FilePickerState::Closed;
         match result {
-            FilePickerResult::Selected(path) => self.select_path(path, None),
+            FilePickerResult::Selected(path) => {
+                self.cancel_paste();
+                self.select_path(path, None);
+            }
             FilePickerResult::Canceled => {}
             FilePickerResult::Unsupported(path) => {
                 tracing::warn!(path = %path.display(), "selected file is not a supported image");
@@ -1003,7 +1371,7 @@ impl Application {
     fn sync_thumbnail_pause(&self) {
         self.gallery
             .worker
-            .set_paused(self.session.is_decode_busy());
+            .set_paused(self.session.is_decode_busy() || self.clipboard.paste.is_running());
     }
 
     /// Makes the strip's thumbnail from an image that was just decoded for
@@ -1082,8 +1450,8 @@ impl Application {
     fn handle_ui_action(&mut self, action: Action) {
         match action {
             Action::Open => self.open_file_picker(),
-            Action::Previous => self.navigate_folder(FolderDirection::Previous),
-            Action::Next => self.navigate_folder(FolderDirection::Next),
+            Action::Previous => self.navigate(FolderDirection::Previous),
+            Action::Next => self.navigate(FolderDirection::Next),
             Action::SetExposure(stops) => {
                 if let Some(gpu) = self.gpu.as_mut() {
                     gpu.set_exposure(stops);
@@ -1102,7 +1470,9 @@ impl Application {
                     && let Some(direction) =
                         tile_direction(listing.current_index, index, self.session.is_opening())
                 {
-                    self.select_path(file.path.clone(), Some(direction));
+                    let path = file.path.clone();
+                    self.cancel_paste();
+                    self.select_path(path, Some(direction));
                 }
             }
             Action::ToggleToolbarPin => {
@@ -1203,17 +1573,17 @@ impl Application {
         }
     }
 
-    /// Whether files were dropped or sent by the system, and it is not known
-    /// yet which image they open.
+    /// Whether files were dropped, pasted or sent by the system, and it is not
+    /// known yet which image they open. A pasted image counts until it is shown.
     fn has_incoming_files(&self) -> bool {
-        self.pending_drop.as_ref().is_some_and(|drop| drop.dropped)
+        self.clipboard.pending_paste.is_some()
+            || self.pending_drop.as_ref().is_some_and(|drop| drop.dropped)
             || self.probe_generation == Some(self.open_generation)
     }
 
     fn unsupported_files(&mut self) {
-        self.session.notify(Notice::error(
-            "Failed to open the files: no supported image",
-        ));
+        self.session
+            .notify(Notice::error(clipboard::NO_SUPPORTED_IMAGE));
     }
 
     fn handle_decode_completion(&mut self, completion: DecodeCompletion) {
@@ -1248,7 +1618,17 @@ impl Application {
                     path_count = paths.len(),
                     "received macOS open-document event"
                 );
+                self.cancel_paste();
                 self.open_paths(paths);
+            }
+            UserEvent::ImageCopied { generation, result } => {
+                self.handle_copied_image(event_loop, generation, result);
+            }
+            UserEvent::PastedFilesSearched { generation, result } => {
+                self.handle_pasted_files(event_loop, generation, result);
+            }
+            UserEvent::PasteDecoded { generation, result } => {
+                self.handle_paste_decoded(generation, result);
             }
             UserEvent::ProbeComplete { generation, path } => {
                 if generation == self.open_generation {
@@ -1328,6 +1708,7 @@ impl Application {
                 self.request_redraw();
             }
         }
+        self.settle_pasted_file(event_loop);
     }
 
     fn request_redraw(&self) {
@@ -1376,12 +1757,15 @@ impl Application {
             }
             (KeyboardAction::ToggleFullscreen, _) => self.toggle_fullscreen(),
             (KeyboardAction::LeaveFullscreen, _) => self.set_fullscreen(FullscreenState::Windowed),
-            (KeyboardAction::PreviousImage, _) => self.navigate_folder(FolderDirection::Previous),
-            (KeyboardAction::NextImage, _) => self.navigate_folder(FolderDirection::Next),
-            (KeyboardAction::FirstImage, _) => self.navigate_folder(FolderTarget::First),
-            (KeyboardAction::LastImage, _) => self.navigate_folder(FolderTarget::Last),
+            (KeyboardAction::PreviousImage, _) => self.navigate(FolderDirection::Previous),
+            (KeyboardAction::NextImage, _) => self.navigate(FolderDirection::Next),
+            (KeyboardAction::FirstImage, _) => self.navigate(FolderTarget::First),
+            (KeyboardAction::LastImage, _) => self.navigate(FolderTarget::Last),
             (KeyboardAction::Reload, _) => self.reload_image(),
             (KeyboardAction::Delete, _) => self.delete_image(),
+            (KeyboardAction::CopyImage, _) => self.copy_image(),
+            (KeyboardAction::CopyPath, _) => self.copy_path(event_loop),
+            (KeyboardAction::Paste, _) => self.paste(event_loop),
             (KeyboardAction::Fit, Some(gpu)) => gpu.fit_view(),
             (KeyboardAction::OneToOne, Some(gpu)) => gpu.one_to_one(),
             (KeyboardAction::ZoomIn, Some(gpu)) => {
@@ -1531,6 +1915,7 @@ impl Application {
             && pending.id == id
         {
             pending.dropped = true;
+            self.cancel_paste();
             self.cancel_successor_search();
             self.finish_pending_drop_if_ready();
         }
@@ -1548,22 +1933,36 @@ impl Application {
 
     fn handle_data_transfer_received(
         &mut self,
+        event_loop: &dyn ActiveEventLoop,
         id: DataTransferId,
         serial: AsyncRequestSerial,
-        value: &dyn TypedData,
+        value: &Arc<dyn TypedData>,
     ) {
+        let paste = self.clipboard.pending_paste.as_ref();
+        match paste
+            .filter(|paste| paste.id == id)
+            .map(|paste| &paste.stage)
+        {
+            Some(PasteStage::FetchingFiles(fetch)) if *fetch == serial => {
+                let data = Arc::clone(value);
+                self.start_file_search(event_loop, move |canceled| {
+                    clipboard::search_pasted(data, canceled)
+                });
+                return;
+            }
+            Some(PasteStage::FetchingImage(fetch)) if *fetch == serial => {
+                self.start_paste_decode(Arc::clone(value));
+                return;
+            }
+            _ => {}
+        }
         if let Some(pending) = self.pending_drop.as_mut()
             && pending.id == id
             && pending.fetch_serial == serial
         {
-            let data = match dropped_file_paths(value) {
+            let data = match dropped_file_paths(value.as_ref()) {
                 Ok(paths) => PendingDropData::Paths(paths),
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Deadlock
-                    ) =>
-                {
+                Err(error) if clipboard::is_not_ready(&error) => {
                     // winit re-delivers DataTransferReceived. A new drag replaces pending state.
                     return;
                 }
@@ -1719,9 +2118,8 @@ impl Application {
                 return;
             }
             // Winit reports a key that is already held when the window gets
-            // the focus. It was pressed for another window, such as to delete
-            // something there.
-            if is_synthetic && action == KeyboardAction::Delete {
+            // the focus.
+            if is_synthetic && !action.allows_synthetic_press() {
                 return;
             }
             self.handle_keyboard_action(event_loop, action);
@@ -1845,6 +2243,27 @@ impl Application {
     }
 }
 
+/// Requests the clipboard's content in the type that `choose` picks. `Ok(None)`
+/// without such a type, and `Err` if it fails, which is logged.
+fn request_clipboard_data(
+    event_loop: &dyn ActiveEventLoop,
+    id: DataTransferId,
+    choose: impl for<'a> Fn(&[&'a dyn TransferType]) -> Option<&'a dyn TransferType>,
+) -> Result<Option<AsyncRequestSerial>, ()> {
+    let transfer = event_loop.data_transfer(id).map_err(|error| {
+        tracing::warn!(%error, "failed to inspect the clipboard");
+    })?;
+    let Some(transfer_type) = choose(&transfer.available_types()) else {
+        return Ok(None);
+    };
+    event_loop
+        .fetch_data_transfer(id, transfer_type)
+        .map(Some)
+        .map_err(|error| {
+            tracing::warn!(%error, ?transfer_type, "failed to request the clipboard's content");
+        })
+}
+
 fn surface_timeout_retry_delay(attempt: u8) -> Duration {
     let shift = u32::from(attempt.min(4));
     let factor = 1_u32 << shift;
@@ -1953,6 +2372,19 @@ enum UserEvent {
         path: PathBuf,
         key: ImageKey,
         result: TrashResult,
+    },
+    /// `None` in place of a result means that the work crashed.
+    ImageCopied {
+        generation: u64,
+        result: Option<Result<CopiedImage, ClipboardError>>,
+    },
+    PastedFilesSearched {
+        generation: u64,
+        result: Option<Result<FileSearch, ClipboardError>>,
+    },
+    PasteDecoded {
+        generation: u64,
+        result: Option<Result<PastedImage, ClipboardError>>,
     },
     DisplayChanged,
     GpuFailure(gpu::GpuFailure),
@@ -2186,7 +2618,7 @@ impl ApplicationHandler for Application {
             WindowEvent::DragDropped { id, .. } => self.handle_file_dropped(id),
             WindowEvent::DragLeft { id } => self.handle_file_drag_left(id),
             WindowEvent::DataTransferReceived { id, serial, value } => {
-                self.handle_data_transfer_received(id, serial, value.as_ref());
+                self.handle_data_transfer_received(event_loop, id, serial, &value);
             }
             WindowEvent::PointerEntered { position, .. } => self.handle_pointer_entered(position),
             WindowEvent::PointerLeft { .. } => {
@@ -2278,6 +2710,7 @@ pub(super) fn run(cli: &Cli) -> Result<(), AppError> {
     let mut application = Application {
         animation,
         applied_cursor: None,
+        clipboard: Clipboard::new(decode_limits),
         cursor_hide_deadline: None,
         cursor_position: None,
         cursor_visibility: CursorVisibility::Visible,

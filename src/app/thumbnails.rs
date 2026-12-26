@@ -391,15 +391,7 @@ fn shrink(
 ) -> ThumbnailImage {
     let (dst_w, dst_h) = fit_dimensions(src_w, src_h, bounds);
 
-    let white = f64::from(HDR_REFERENCE_WHITE_NITS);
-    let transform = OutputTransform {
-        encoding: OutputEncoding::SdrSrgbHardware,
-        source_peak,
-        output_peak: OutputPeak::new(white).expect("reference white is positive"),
-        presentation_white_nits: white,
-        exposure_stops: 0.0,
-    };
-
+    let transform = sdr_transform(source_peak);
     let mut rgba = Vec::with_capacity((dst_w as usize) * (dst_h as usize) * 4);
     for dy in 0..dst_h {
         let y0 = (dy * src_h) / dst_h;
@@ -434,9 +426,7 @@ fn shrink(
             } else {
                 [0.0; 4]
             };
-            let [red, green, blue, alpha] = transform.transform(average);
-            rgba.extend([red, green, blue].map(|channel| to_u8(srgb_oetf(channel))));
-            rgba.push(to_u8(alpha));
+            rgba.extend(srgb8(transform, average));
         }
     }
 
@@ -445,6 +435,25 @@ fn shrink(
         height: dst_h,
         rgba,
     }
+}
+
+/// Shows an image with `source_peak` on an SDR display, without exposure.
+pub(super) fn sdr_transform(source_peak: SourceIntensityTarget) -> OutputTransform {
+    let white = f64::from(HDR_REFERENCE_WHITE_NITS);
+    OutputTransform {
+        encoding: OutputEncoding::SdrSrgbHardware,
+        source_peak,
+        output_peak: OutputPeak::new(white).expect("reference white is positive"),
+        presentation_white_nits: white,
+        exposure_stops: 0.0,
+    }
+}
+
+/// Converts a pixel with straight alpha to 8-bit sRGB through `transform`.
+pub(super) fn srgb8(transform: OutputTransform, straight: [f64; 4]) -> [u8; 4] {
+    let [red, green, blue, alpha] = transform.transform(straight);
+    let [red, green, blue] = [red, green, blue].map(|channel| to_u8(srgb_oetf(channel)));
+    [red, green, blue, to_u8(alpha)]
 }
 
 #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // Clamped to 0..=255.

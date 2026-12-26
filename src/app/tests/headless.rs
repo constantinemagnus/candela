@@ -3,7 +3,10 @@
 //! real. The strip's thumbnails must arrive whatever interrupts them.
 
 use winit::cursor::{CustomCursor, CustomCursorSource};
-use winit::error::{CreateWindowError, CustomCursorError};
+use winit::data_transfer::{DataTransfer, TransferType};
+use winit::error::{
+    CreateWindowError, CustomCursorError, FetchError, TransferError, UnknownTransfer,
+};
 use winit::event::{KeyEvent, PointerSource, ScrollSource};
 use winit::event_loop::{DeviceEvents, EventLoopProxyProvider, OwnedDisplayHandle};
 use winit::keyboard::{Key, KeyCode, KeyLocation, PhysicalKey};
@@ -13,6 +16,10 @@ use winit::window::Theme;
 
 use super::super::*;
 use crate::test_utils::TestTempDir;
+
+mod clipboard;
+
+use self::clipboard::FakeClipboard;
 
 const TIMEOUT: Duration = Duration::from_secs(20);
 const SIZE: PhysicalSize<u32> = PhysicalSize::new(1200, 800);
@@ -89,8 +96,29 @@ impl ActiveEventLoop for HeadlessLoop {
     fn rwh_06_handle(&self) -> &dyn HasDisplayHandle {
         unreachable!("headless tests have no display")
     }
+
+    fn fetch_data_transfer(
+        &self,
+        id: DataTransferId,
+        transfer_type: &dyn TransferType,
+    ) -> Result<AsyncRequestSerial, FetchError> {
+        FakeClipboard::with(|clipboard| clipboard.fetch(id, transfer_type))
+    }
+
+    fn data_transfer(&self, id: DataTransferId) -> Result<Box<dyn DataTransfer>, UnknownTransfer> {
+        FakeClipboard::with(|clipboard| clipboard.offer(id))
+    }
+
+    fn clipboard(&self) -> Result<Option<DataTransferId>, TransferError> {
+        FakeClipboard::with(|clipboard| clipboard.id())
+    }
+
+    fn set_clipboard(&self, transfer: Box<dyn DataTransferSend>) -> Result<(), TransferError> {
+        FakeClipboard::with(|clipboard| clipboard.set(transfer))
+    }
 }
 
+#[expect(clippy::struct_excessive_bools)] // Each holds back another kind of event.
 struct Headless {
     app: Application,
     size: PhysicalSize<u32>,
@@ -102,6 +130,8 @@ struct Headless {
     hold_thumbnails: bool,
     /// The same for files that were checked for an image.
     hold_probes: bool,
+    /// The same for copied and pasted images.
+    hold_clipboard: bool,
     held: Vec<UserEvent>,
     /// The panels of the last pass.
     panels: Vec<gpu::BlurPanel>,
@@ -136,6 +166,7 @@ impl Headless {
             hold_decodes: false,
             hold_thumbnails: false,
             hold_probes: false,
+            hold_clipboard: false,
             held: Vec::new(),
             panels: Vec::new(),
             trash_calls,
@@ -156,6 +187,13 @@ impl Headless {
             if self.hold_decodes && matches!(event, UserEvent::DecodeComplete(_))
                 || self.hold_thumbnails && matches!(event, UserEvent::ThumbnailReady(_))
                 || self.hold_probes && matches!(event, UserEvent::ProbeComplete { .. })
+                || self.hold_clipboard
+                    && matches!(
+                        event,
+                        UserEvent::ImageCopied { .. }
+                            | UserEvent::PastedFilesSearched { .. }
+                            | UserEvent::PasteDecoded { .. }
+                    )
             {
                 self.held.push(event);
             } else {
@@ -282,6 +320,7 @@ impl Headless {
         self.hold_decodes = false;
         self.hold_thumbnails = false;
         self.hold_probes = false;
+        self.hold_clipboard = false;
         for event in std::mem::take(&mut self.held) {
             self.app.handle_user_event(&HeadlessLoop, event);
         }
@@ -409,6 +448,7 @@ fn application(toolbar: ToolbarMode) -> Application {
     Application {
         animation,
         applied_cursor: None,
+        clipboard: Clipboard::new(limits),
         cursor_hide_deadline: None,
         cursor_position: None,
         cursor_visibility: CursorVisibility::Visible,

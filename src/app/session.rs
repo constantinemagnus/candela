@@ -13,6 +13,7 @@ use xl_view::decode::{
 };
 use xl_view::units::milliseconds;
 
+use super::clipboard::{CopySource, PastedImage};
 use super::decoded_cache::{CachedDecodedImage, DecodedImageCache};
 use super::files::{ImageFile, file_name, io_failure_reason, open_failure};
 use super::folder::{
@@ -97,6 +98,9 @@ impl DecodeQueue for DecodeCoordinator {
 /// generations independently invalidate their corresponding asynchronous
 /// results, while `current_image_presentation` belongs to the committed image.
 ///
+/// A pasted image has no file. It sets `loaded_image` without a key and a path,
+/// so everything that needs the file does nothing.
+///
 /// Gain map files show their SDR image until the display is known to be
 /// HDR. `rendition` follows the display, and a shown image of the other
 /// rendition is decoded again and swapped in place.
@@ -126,6 +130,9 @@ pub(super) struct ImageSession {
     /// What a folder search that is still running looks for.
     searching: Option<FolderTarget>,
     selection_generation: u64,
+    /// The pixels of the shown image, for copying it. The GPU state keeps them
+    /// as well, so this takes no more memory. The cache may lose them earlier.
+    shown_pixels: Option<CopySource>,
     /// Waits here until the UI takes it.
     notice: Option<Notice>,
 }
@@ -348,6 +355,7 @@ impl ImageSession {
             rendition_swap_failed: false,
             searching: None,
             selection_generation: 0,
+            shown_pixels: None,
             notice: None,
         }
     }
@@ -447,8 +455,8 @@ impl ImageSession {
         }
         // Any other file, such as a dropped one, moves navigation only once it
         // is shown. Without a shown image it is the only place to start from.
-        self.navigation_path =
-            (direction.is_some() || self.current_path.is_none()).then(|| path.clone());
+        let nothing_shown = self.current_path.is_none() && self.loaded_image.is_none();
+        self.navigation_path = (direction.is_some() || nothing_shown).then(|| path.clone());
         self.cancel_pending_presentation();
         self.selection_generation = self.selection_generation.wrapping_add(1);
         self.prefetch_generation = self.prefetch_generation.wrapping_add(1);
@@ -626,9 +634,35 @@ impl ImageSession {
         self.decoded_image = None;
         self.deleted = None;
         self.loaded_image = None;
+        self.shown_pixels = None;
         self.prefetch_generation = self.prefetch_generation.wrapping_add(1);
         self.prefetch_plan = None;
         self.rendition_swap_failed = false;
+    }
+
+    /// Gives up the image that is being opened. The shown one stays.
+    pub(super) fn cancel_open(&mut self) {
+        self.pending_open = None;
+        self.decode_queue.cancel_queued();
+    }
+
+    /// Shows an image from the clipboard, which has no file. It goes before
+    /// everything that was still being opened, and leaves the folder.
+    pub(super) fn commit_pasted(&mut self, pasted: &PastedImage) {
+        self.close_image();
+        self.navigation_path = None;
+        self.navigation_generation = self.navigation_generation.wrapping_add(1);
+        self.searching = None;
+        self.selection_generation = self.selection_generation.wrapping_add(1);
+        self.pending_open = None;
+        self.decode_queue.cancel_queued();
+        self.decoded_cache.clear();
+        self.shown_pixels = Some(CopySource::from_image(&pasted.image));
+        self.loaded_image = Some(LoadedImageSummary::from_pasted(
+            pasted.encoded_bytes,
+            &pasted.image,
+            pasted.decode_time,
+        ));
     }
 
     /// What the running folder search looks for.
@@ -751,6 +785,7 @@ impl ImageSession {
         if direction.is_none() && !rendition_swap {
             self.decoded_cache.clear();
         }
+        self.shown_pixels = Some(CopySource::from_image(&cached.image));
         self.decoded_cache.commit_current(key.clone(), cached);
         self.current_key = Some(key.clone());
         self.current_path = Some(path.clone());
@@ -979,7 +1014,8 @@ impl ImageSession {
             .as_ref()
             .filter(|path| target != FolderTarget::Successor && path.is_file());
         let Some(source_path) = chosen_path.or(self.current_path.as_ref()).cloned() else {
-            if matches!(target, FolderTarget::Adjacent(_)) {
+            // A pasted image is in no folder.
+            if matches!(target, FolderTarget::Adjacent(_)) && self.loaded_image.is_none() {
                 self.notify(Notice::info("Open an image first"));
             }
             return None;
@@ -1316,6 +1352,15 @@ impl ImageSession {
         self.current_key.as_ref()
     }
 
+    pub(super) fn shown_pixels(&self) -> Option<&CopySource> {
+        self.shown_pixels.as_ref()
+    }
+
+    /// The rendition that gain map images are decoded for.
+    pub(super) const fn rendition(&self) -> Rendition {
+        self.rendition
+    }
+
     /// What is in progress, for the window title.
     pub(super) fn status_message(&self) -> Option<String> {
         if let Some(target) = self.searching {
@@ -1396,7 +1441,7 @@ fn ordered_neighbor_paths(
 /// the error's own message, without paths and sizes. A decoder's message shows
 /// too, because it tells a damaged file from one with an unsupported feature.
 /// The log keeps the full error.
-fn decode_failure_reason(error: &DecodeError) -> String {
+pub(super) fn decode_failure_reason(error: &DecodeError) -> String {
     let reason = match error {
         DecodeError::SourceMetadata { source, .. } | DecodeError::Read { source, .. } => {
             io_failure_reason(source)

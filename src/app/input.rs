@@ -15,6 +15,10 @@ pub(super) fn keyboard_action(
         return None;
     }
 
+    if let Some(action) = clipboard_action(key, modifiers, cfg!(target_os = "macos")) {
+        return Some(action);
+    }
+
     // With Ctrl, Alt or Super these keys stay free for other shortcuts.
     let plain = !(modifiers.control_key() || modifiers.alt_key() || modifiers.meta_key());
 
@@ -52,6 +56,28 @@ pub(super) fn keyboard_action(
         PhysicalKey::Code(KeyCode::Space) => Some(KeyboardAction::TogglePlayback),
         PhysicalKey::Code(KeyCode::Comma) => Some(KeyboardAction::StepFrameBackward),
         PhysicalKey::Code(KeyCode::Period) => Some(KeyboardAction::StepFrameForward),
+        _ => None,
+    }
+}
+
+/// The clipboard shortcuts, which use Command on macOS and Ctrl elsewhere. Any
+/// other modifier makes it another shortcut, which does nothing.
+fn clipboard_action(
+    key: PhysicalKey,
+    modifiers: ModifiersState,
+    macos: bool,
+) -> Option<KeyboardAction> {
+    let primary = if macos {
+        ModifiersState::META
+    } else {
+        ModifiersState::CONTROL
+    };
+    match key {
+        PhysicalKey::Code(KeyCode::KeyC) if modifiers == primary => Some(KeyboardAction::CopyImage),
+        PhysicalKey::Code(KeyCode::KeyC) if modifiers == primary | ModifiersState::SHIFT => {
+            Some(KeyboardAction::CopyPath)
+        }
+        PhysicalKey::Code(KeyCode::KeyV) if modifiers == primary => Some(KeyboardAction::Paste),
         _ => None,
     }
 }
@@ -177,6 +203,9 @@ pub(super) enum KeyboardAction {
     LastImage,
     Reload,
     Delete,
+    CopyImage,
+    CopyPath,
+    Paste,
     TogglePlayback,
     StepFrameBackward,
     StepFrameForward,
@@ -185,6 +214,16 @@ pub(super) enum KeyboardAction {
 impl KeyboardAction {
     pub(super) const fn allows_key_repeat(self) -> bool {
         matches!(self, Self::StepFrameBackward | Self::StepFrameForward)
+    }
+
+    /// Whether a key that was already held when the window got the focus acts
+    /// here. It was pressed for another window, such as to delete or paste
+    /// something there.
+    pub(super) const fn allows_synthetic_press(self) -> bool {
+        !matches!(
+            self,
+            Self::Delete | Self::CopyImage | Self::CopyPath | Self::Paste
+        )
     }
 }
 
@@ -321,6 +360,58 @@ mod tests {
             let plain = action(key, ModifiersState::empty()).unwrap();
             assert!(!plain.allows_key_repeat());
         }
+    }
+
+    #[test]
+    fn clipboard_shortcuts_need_exactly_their_modifiers() {
+        const CONTROL: ModifiersState = ModifiersState::CONTROL;
+        const META: ModifiersState = ModifiersState::META;
+        const SHIFT: ModifiersState = ModifiersState::SHIFT;
+        const ALT: ModifiersState = ModifiersState::ALT;
+        let every_combination = (0..16_u8).map(|bits| {
+            [CONTROL, META, SHIFT, ALT]
+                .into_iter()
+                .enumerate()
+                .filter(|(index, _)| bits & (1 << index) != 0)
+                .fold(ModifiersState::empty(), |all, (_, modifier)| all | modifier)
+        });
+        for modifiers in every_combination {
+            for (macos, primary) in [(false, CONTROL), (true, META)] {
+                let copy = match modifiers {
+                    _ if modifiers == primary => Some(KeyboardAction::CopyImage),
+                    _ if modifiers == primary | SHIFT => Some(KeyboardAction::CopyPath),
+                    _ => None,
+                };
+                let paste = (modifiers == primary).then_some(KeyboardAction::Paste);
+                for (key, expected) in [
+                    (KeyCode::KeyC, copy),
+                    (KeyCode::KeyV, paste),
+                    (KeyCode::KeyX, None),
+                ] {
+                    let key = PhysicalKey::Code(key);
+                    let context = format!("{key:?} {modifiers:?} macos: {macos}");
+                    assert_eq!(
+                        clipboard_action(key, modifiers, macos),
+                        expected,
+                        "{context}"
+                    );
+                    if macos == cfg!(target_os = "macos") {
+                        let action = keyboard_action(key, modifiers, FullscreenState::Windowed);
+                        assert_eq!(action, expected, "{context}");
+                    }
+                }
+            }
+        }
+        for action in [
+            KeyboardAction::CopyImage,
+            KeyboardAction::CopyPath,
+            KeyboardAction::Paste,
+            KeyboardAction::Delete,
+        ] {
+            assert!(!action.allows_key_repeat());
+            assert!(!action.allows_synthetic_press());
+        }
+        assert!(KeyboardAction::ToggleMetadata.allows_synthetic_press());
     }
 
     #[test]

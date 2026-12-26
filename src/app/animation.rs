@@ -116,6 +116,17 @@ impl Deref for UploadFrameLease {
     }
 }
 
+/// The animation frame on screen, for copying it.
+#[derive(Debug)]
+pub(super) enum ShownFrame {
+    /// No frame has been shown yet, or the image is not animated.
+    None,
+    Frame(Arc<AnimationFrame>),
+    /// Only on the GPU, because the frame is too large to be kept, or because a
+    /// seek needs the memory.
+    Released,
+}
+
 /// Actions returned by [`AnimationController`] for `Application` to apply to
 /// the GPU and info sidebar.
 #[derive(Debug)]
@@ -463,6 +474,14 @@ impl AnimationController {
 
     pub(super) fn is_active(&self) -> bool {
         self.playback != PlaybackState::Inactive && self.info.is_some()
+    }
+
+    pub(super) fn shown_frame(&self) -> ShownFrame {
+        match (&self.current_frame, &self.current_pixels) {
+            (None, _) => ShownFrame::None,
+            (Some(_), Some(frame)) => ShownFrame::Frame(Arc::clone(frame)),
+            (Some(_), None) => ShownFrame::Released,
+        }
     }
 
     pub(super) const fn is_pending_present(&self) -> bool {
@@ -2675,6 +2694,29 @@ mod tests {
         fn release(&self) {
             self.release.send(()).unwrap();
         }
+    }
+
+    #[test]
+    fn a_frame_released_for_a_seek_is_not_offered_for_copying() {
+        let mut seek = GatedSeek::new(2, 32);
+        assert!(matches!(
+            seek.controller.shown_frame(),
+            ShownFrame::Frame(frame) if frame.index == 7
+        ));
+        seek.step_backward_to_gate(2);
+        // Frame 7 is still on screen.
+        assert!(matches!(
+            seek.controller.shown_frame(),
+            ShownFrame::Released
+        ));
+        seek.release();
+        let _ = seek.wait_for_upload();
+        assert!(matches!(
+            seek.controller.shown_frame(),
+            ShownFrame::Frame(frame) if frame.index == 6
+        ));
+        seek.controller.stop();
+        assert!(matches!(seek.controller.shown_frame(), ShownFrame::None));
     }
 
     #[test]
