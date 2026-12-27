@@ -121,8 +121,7 @@ struct GalleryState {
     file_names: Vec<String>,
     /// The part of the listing whose thumbnails were last requested.
     last_visible_range: Option<Range<usize>>,
-    /// The latest folder listing that was started. Older ones may end later
-    /// and are dropped.
+    /// Discard older folder listings even if they finish last.
     listing_generation: u64,
     cache: ThumbnailCache,
     worker: ThumbnailWorker,
@@ -158,15 +157,13 @@ impl GalleryState {
         self.scroll_to_active = true;
     }
 
-    /// Shows no folder, as before the first image.
     fn clear_listing(&mut self) {
         self.listing = None;
         self.file_names.clear();
         self.last_visible_range = None;
     }
 
-    /// Takes out a deleted file. A listing or a thumbnail that is still being
-    /// made cannot bring it back.
+    /// Pending listings and thumbnails must not restore a deleted file.
     fn remove_file(&mut self, path: &Path) {
         if let Some(listing) = self.listing.as_mut()
             && let Some(index) = listing.remove(path)
@@ -179,8 +176,6 @@ impl GalleryState {
         self.last_visible_range = None;
     }
 
-    /// Whether the listing holds `file` in another version, because it was
-    /// overwritten since.
     fn lists_old_version(&self, file: &ImageFile) -> bool {
         self.listing.as_ref().is_some_and(|listing| {
             listing
@@ -249,8 +244,7 @@ struct Application {
     present_timeout_retries: u8,
     pinch_fit_block: Option<PinchDirection>,
     primary_click: PrimaryClickTracker,
-    /// The item that was clicked in the context menu, until the event loop is
-    /// there to run it.
+    /// Clipboard actions need the event loop, which is unavailable during redraw.
     queued_menu_action: Option<KeyboardAction>,
     revealer: Revealer,
     rotating_arrows: RotatingArrows,
@@ -356,11 +350,9 @@ impl Application {
         }
 
         self.offer_thumbnail_source(install.file(), install.image());
-        // Another rendition is still the same picture.
         if !install.preserves_view() {
             self.leave_context_menu();
             self.clipboard.copy.cancel();
-            // A pasted file is shown, so nothing else on the clipboard is needed.
             let pending_paste = &mut self.clipboard.pending_paste;
             pending_paste.take_if(|paste| paste.is_opening_file());
         }
@@ -382,8 +374,7 @@ impl Application {
         self.sync_image_rendition();
     }
 
-    /// The shown file, also after F5, is still the same image and stays rotated
-    /// (`only_the_shown_file_keeps_its_rotation`).
+    /// Reloading the same file preserves rotation (`only_the_shown_file_keeps_its_rotation`).
     fn kept_view(&self, install: &PendingImageInstall) -> gpu::KeptView {
         if install.preserves_view() {
             gpu::KeptView::Everything
@@ -604,13 +595,12 @@ impl Application {
             .map(|position| (position.index, position.count))
     }
 
-    /// Reads the shown image from its file again, even if that has not changed,
-    /// and lists its folder again.
+    /// Bypass the cache and rescan the folder even if the file looks unchanged.
     fn reload_image(&mut self) {
         if self.session.current_path().is_none() {
             return;
         }
-        // First, because it may cancel an open.
+        // Cancel the paste before opening the file again.
         self.cancel_paste();
         let Some(path) = self.session.reload() else {
             return;
@@ -623,8 +613,7 @@ impl Application {
         self.sync_thumbnail_pause();
     }
 
-    /// Moves the shown image to the trash. It stays on screen until that has
-    /// worked.
+    /// Keep the image visible until the move to the trash succeeds.
     fn delete_image(&mut self) {
         // The user may already mean the image that these files open.
         if self.has_incoming_files() {
@@ -663,7 +652,7 @@ impl Application {
             self.start_folder_listing(current.to_path_buf());
         }
         if let Some(target) = self.session.search_target() {
-            // Not the user's, so a paste goes on.
+            // A restarted search must not cancel a paste.
             let _ = self.navigate_folder(target);
         }
         self.sync_thumbnail_pause();
@@ -671,8 +660,7 @@ impl Application {
         self.request_ui_pass();
     }
 
-    /// Replaces a deleted image that is still shown, unless another one is
-    /// being opened already.
+    /// Wait for pending opens before replacing a deleted image.
     fn leave_deleted_image(&mut self) {
         if self.has_incoming_files() {
             return;
@@ -687,15 +675,13 @@ impl Application {
         }
     }
 
-    /// Files that arrive go before the successor of a deleted image, whose late
-    /// result would otherwise discard them.
+    /// A late successor could replace newly arrived files.
     fn cancel_successor_search(&mut self) {
         if self.session.cancel_successor_search() {
             self.update_window_title();
         }
     }
 
-    /// Goes back to the welcome screen.
     fn close_image(&mut self) {
         if let Some(report) = self.current_image_finished_report("closed") {
             diagnostics::print_report("image-finished", &report);
@@ -723,8 +709,7 @@ impl Application {
         self.gallery.worker.invalidate();
     }
 
-    /// Copies the shown image, and its file if it has one. The clipboard is set
-    /// once the PNG is ready.
+    /// Wait for the PNG before offering it and the optional file together.
     fn copy_image(&mut self) {
         let Some(still) = self.session.shown_pixels() else {
             return;
@@ -792,26 +777,23 @@ impl Application {
         }));
     }
 
-    /// Copies the path of the shown file as text.
     fn copy_path(&mut self, event_loop: &dyn ActiveEventLoop) {
         let Some(path) = self.session.current_path() else {
             return;
         };
         let text = path.to_str().map(str::to_owned);
-        // The user wants the path now, not an image that is not ready yet.
+        // A pending image copy must not overwrite the path.
         self.clipboard.copy.cancel();
         match text {
             Some(text) => self.set_clipboard(event_loop, clipboard::text_transfer(text)),
-            // A changed name would lead nowhere.
+            // Lossy paths can name the wrong file.
             None => self.session.notify(Notice::error(
                 "Failed to copy the path: it is not valid Unicode",
             )),
         }
     }
 
-    /// Shows the file of the displayed image in the file manager, also while
-    /// another one is being opened. Success needs no toast, since the file
-    /// manager shows up.
+    /// Reveal the displayed file even while another image loads.
     fn reveal_file(&mut self) {
         let Some(path) = self.session.current_path().map(Path::to_path_buf) else {
             return;
@@ -844,9 +826,8 @@ impl Application {
 
     fn reveal_failed(&mut self, path: &Path, error: &dyn std::fmt::Display, reason: Option<&str>) {
         tracing::warn!(path = %path.display(), %error, "failed to show the file in the file manager");
-        // INVARIANT: a failure that comes late shows only while it is still
-        // about the image on screen, whose path stays for a moment after it was
-        // deleted (`a_reveal_that_fails_too_late_shows_no_toast`).
+        // INVARIANT: Ignore late errors for deleted files even while their paths remain current
+        // (`a_reveal_that_fails_too_late_shows_no_toast`).
         let is_stale = self.session.current_path() != Some(path)
             || self.session.shows_deleted_image()
             || self.trash.is_moving(path);
@@ -856,8 +837,7 @@ impl Application {
         }
     }
 
-    /// Gives up a paste, also a file of it that is being opened. That one must
-    /// not show up later, even if what the user does instead leads nowhere.
+    /// Cancel the pending file open too, even if the next action fails.
     fn cancel_paste(&mut self) {
         if self.clipboard.cancel_paste() {
             self.session.cancel_open();
@@ -865,7 +845,6 @@ impl Application {
         }
     }
 
-    /// Opens the files on the clipboard, or shows the image on it.
     fn paste(&mut self, event_loop: &dyn ActiveEventLoop) {
         self.cancel_paste();
         let id = match event_loop.clipboard() {
@@ -892,8 +871,7 @@ impl Application {
         self.paste_image(event_loop, id, failure);
     }
 
-    /// Goes on with the image on the clipboard, after its files could not be
-    /// opened because of `failure`, or if there are none.
+    /// Fall back to the clipboard image, keeping the file error in case both fail.
     fn paste_image(
         &mut self,
         event_loop: &dyn ActiveEventLoop,
@@ -918,7 +896,6 @@ impl Application {
         self.cancel_successor_search();
     }
 
-    /// Looks for an image among pasted files with `search`.
     fn start_file_search(
         &mut self,
         event_loop: &dyn ActiveEventLoop,
@@ -948,7 +925,7 @@ impl Application {
         }
         let search = match result {
             Some(Ok(search)) => search,
-            // Winit reports the data once more. The paste waits for that.
+            // Winit sends another event when the data is ready.
             Some(Err(error)) if error.is_not_ready() => return,
             Some(Err(error)) => {
                 tracing::warn!(%error, "failed to read the pasted file paths");
@@ -978,8 +955,7 @@ impl Application {
         self.select_path(path, None);
     }
 
-    /// Goes on with the next pasted file, or the image, once one has failed to
-    /// open. The paste ends when one is shown, in `install_image`.
+    /// Try the remaining files, then the clipboard image. `install_image` ends a successful paste.
     fn settle_pasted_file(&mut self, event_loop: &dyn ActiveEventLoop) {
         if self.session.is_opening() {
             return;
@@ -1016,8 +992,7 @@ impl Application {
         self.pending_drop.take_if(|drop| drop.dropped);
     }
 
-    /// Decodes for the display that the window is on now. The image stays like
-    /// that, because its bytes are not kept.
+    /// The current display determines the rendition because we discard the encoded bytes.
     fn start_paste_decode(&mut self, data: Arc<dyn TypedData>) {
         let limits = self.clipboard.decode_limits;
         let rendition = self
@@ -1049,15 +1024,14 @@ impl Application {
                 self.cancel_paste();
                 self.show_pasted_image(&pasted);
             }
-            // Winit reports the data once more. The paste waits for that.
+            // Winit sends another event when the data is ready.
             Some(Err(error)) if error.is_not_ready() => {}
             Some(Err(error)) => self.paste_failed(&error, error.reason().as_deref()),
             None => self.paste_failed(&"the decoder crashed", Some("the decoder crashed")),
         }
     }
 
-    /// Reports why the image cannot be pasted, or why the files before it could
-    /// not be.
+    /// Prefer the file error when both paste paths fail.
     fn paste_failed(&mut self, error: &dyn std::fmt::Display, reason: Option<&str>) {
         tracing::warn!(%error, "failed to paste an image");
         let paste = self.clipboard.pending_paste.take();
@@ -1070,8 +1044,7 @@ impl Application {
             })));
     }
 
-    /// Shows an image that has no file. Files that were still being opened when
-    /// it was pasted do not replace it afterwards.
+    /// A pasted image has no file and supersedes pending opens.
     fn show_pasted_image(&mut self, pasted: &PastedImage) {
         let previous_image_report = self.current_image_finished_report("replaced");
         if let Some(gpu) = self.gpu.as_mut() {
@@ -1098,8 +1071,7 @@ impl Application {
         self.request_redraw();
     }
 
-    /// Navigation by the user, which goes before a paste that is not ready yet,
-    /// unless it leads nowhere.
+    /// Starting a folder search supersedes a pending paste.
     fn navigate(&mut self, target: impl Into<FolderTarget>) {
         if self.navigate_folder(target) {
             self.cancel_paste();
@@ -1656,8 +1628,7 @@ impl Application {
         }
     }
 
-    /// Whether files were dropped, pasted or sent by the system, and it is not
-    /// known yet which image they open. A pasted image counts until it is shown.
+    /// A paste counts as incoming until its image appears, so deletion stays disabled.
     fn has_incoming_files(&self) -> bool {
         self.clipboard.pending_paste.is_some()
             || self.pending_drop.as_ref().is_some_and(|drop| drop.dropped)
@@ -2217,9 +2188,7 @@ impl Application {
             if event.repeat && !action.allows_key_repeat() {
                 return;
             }
-            // INVARIANT: a repeat never restarts a running folder search. In a
-            // folder that is slow to read, every result would come too late,
-            // and holding the key would lead nowhere
+            // INVARIANT: Restarting a slow search on every repeat would starve navigation
             // (`a_held_arrow_key_steps_even_if_folder_searches_are_slower_than_its_repeats`).
             if event.repeat
                 && matches!(
@@ -2230,8 +2199,7 @@ impl Application {
             {
                 return;
             }
-            // Winit reports a key that is already held when the window gets
-            // the focus.
+            // Winit reports held keys when the window gains focus.
             if is_synthetic && !action.allows_synthetic_press() {
                 return;
             }
@@ -2314,8 +2282,7 @@ impl Application {
         self.sync_to_surface();
     }
 
-    /// Lets files that were just deleted reach the trash before the process
-    /// ends, which would stop moving them.
+    /// Exiting mid-move can interrupt a deletion.
     fn finish_deletions(&mut self, timeout: Duration) {
         let deadline = Instant::now() + timeout;
         while self.trash.is_busy() {
@@ -2356,8 +2323,7 @@ impl Application {
     }
 }
 
-/// Requests the clipboard's content in the type that `choose` picks. `Ok(None)`
-/// without such a type, and `Err` if it fails, which is logged.
+/// Request the chosen type. `Ok(None)` means no type matched.
 fn request_clipboard_data(
     event_loop: &dyn ActiveEventLoop,
     id: DataTransferId,
@@ -2437,7 +2403,6 @@ const fn toggled_gallery(visible: bool, toolbar: ToolbarMode) -> (bool, ToolbarM
     }
 }
 
-/// The toast for an image that could not be deleted.
 fn trash_failure(path: &Path, reason: Option<&str>) -> String {
     let name = file_name(path);
     match reason {
@@ -2446,7 +2411,6 @@ fn trash_failure(path: &Path, reason: Option<&str>) -> String {
     }
 }
 
-/// The toast for a file that the file manager could not show.
 fn reveal_failure(path: &Path, reason: Option<&str>) -> String {
     let name = file_name(path);
     match reason {
@@ -2605,8 +2569,7 @@ impl ApplicationHandler for Application {
     }
 
     fn proxy_wake_up(&mut self, event_loop: &dyn ActiveEventLoop) {
-        // Clicked in a pass of the last redraw. First, because the events may
-        // show another image.
+        // Run the click before queued events can change the displayed image.
         self.run_queued_menu_action(event_loop);
         while let Ok(event) = self.event_receiver.try_recv() {
             self.handle_user_event(event_loop, event);
@@ -2627,8 +2590,7 @@ impl ApplicationHandler for Application {
             self.handle_window_moved(event_loop);
         }
 
-        // Every event ends here, so a deleted image is left as soon as nothing
-        // is being opened any more.
+        // Any event can finish the last open and unblock replacement of a deleted image.
         self.leave_deleted_image();
 
         let now = Instant::now();

@@ -75,7 +75,7 @@ impl CopySource {
         }
     }
 
-    /// Reads the pixels from the one at `start` on, counted row by row.
+    /// Read in row-major order from pixel `start`.
     fn read(&self, start: usize, mut output: &mut [[f32; 4]]) -> io::Result<()> {
         match &self.pixels {
             Pixels::Still(store) => {
@@ -112,8 +112,7 @@ impl CopySource {
     }
 }
 
-/// Appends `data`, unless `bytes` would get longer than `limit`. It never
-/// reserves more than that either.
+/// Bound both length and reserved capacity by `limit`.
 fn append(bytes: &mut Vec<u8>, data: &[u8], limit: usize) -> Result<(), ClipboardError> {
     let needed = bytes
         .len()
@@ -152,8 +151,7 @@ pub(super) fn read_bounded(
     }
 }
 
-/// Takes the encoded PNG and keeps why it stopped doing so, which would get
-/// lost in the encoder's error.
+/// Preserve the write error that the PNG encoder would obscure.
 struct PngSink {
     bytes: Vec<u8>,
     limit: usize,
@@ -176,12 +174,8 @@ impl Write for PngSink {
     }
 }
 
-/// Encodes what an SDR display shows of `source` as an 8-bit sRGB PNG of at
-/// most `limit` bytes.
-///
-/// INVARIANT: besides the PNG, this holds one band and three rows, both of a
-/// bounded size, however large the image is. Tasks use only their stack, so
-/// their number does not matter (`an_image_that_is_too_large_is_not_copied`).
+/// INVARIANT: Encoding the SDR view as 8-bit sRGB needs one band and three rows beyond
+/// the PNG, plus worker stacks (`an_image_that_is_too_large_is_not_copied`).
 pub(super) fn encode_png(
     source: &CopySource,
     limit: usize,
@@ -243,8 +237,7 @@ fn write_png(
     Ok(())
 }
 
-/// Converts the pixels from the one at `start` on to 8-bit sRGB with straight
-/// alpha, or without alpha for three `channels`.
+/// Convert to 8-bit sRGB with straight alpha, omitting alpha for RGB.
 fn convert(
     source: &CopySource,
     transform: OutputTransform,
@@ -275,9 +268,7 @@ fn straight(premultiplied: [f32; 4]) -> [f64; 4] {
     [red / alpha, green / alpha, blue / alpha, alpha]
 }
 
-/// The PNG file that was decoded as `key`, if it shows the same picture in
-/// every program. `None` when it has to be encoded instead, also after the
-/// file has changed.
+/// Reuse the PNG only if the file is unchanged and needs no color or orientation conversion.
 pub(super) fn read_plain_png(
     key: &ImageKey,
     limit: usize,
@@ -317,14 +308,8 @@ pub(super) fn read_plain_png(
     }))
 }
 
-/// The length of a PNG, without anything that follows it, if it is a still
-/// sRGB image. Programs treat everything else differently: they may ignore a
-/// color profile, HDR signaling or a rotation, or play an animation.
-///
-/// INVARIANT: `sRGB` overrides other calibration only if `png` accepted it when
-/// the file was decoded, and it ignores a chunk with a wrong checksum. No chunk
-/// may have one, because programs differ in what they do then
-/// (`only_plain_srgb_files_are_copied_as_they_are`).
+/// INVARIANT: Copy only complete, CRC-valid still sRGB PNGs through IEND. Trust an `sRGB`
+/// override only if `png` accepts it (`only_plain_srgb_files_are_copied_as_they_are`).
 fn plain_png_len(bytes: &[u8]) -> Option<usize> {
     let mut chunks = bytes.strip_prefix(PNG_SIGNATURE)?;
     let (mut has_pixels, mut srgb, mut calibrated) = (false, false, false);
@@ -357,7 +342,6 @@ fn plain_png_len(bytes: &[u8]) -> Option<usize> {
     (!calibrated || png_accepts_srgb(bytes)).then_some(bytes.len() - chunks.len())
 }
 
-/// Whether the decoder takes the image as sRGB because of its `sRGB` chunk.
 fn png_accepts_srgb(bytes: &[u8]) -> bool {
     let limits = png::Limits {
         bytes: HEADER_LIMIT_BYTES,

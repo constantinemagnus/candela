@@ -122,16 +122,14 @@ pub(super) struct ImageSession {
     pending_open: Option<ImageOpenContext>,
     prefetch_generation: u64,
     prefetch_plan: Option<PrefetchPlan>,
-    /// Reloads that a decode from before them may still follow.
+    /// Reloads and deletions with potentially stale reads in flight.
     reloads: Vec<Reload>,
     rendition: Rendition,
     /// Stops retrying a swap of the shown image after it failed once.
     rendition_swap_failed: bool,
-    /// What a folder search that is still running looks for.
     searching: Option<FolderTarget>,
     selection_generation: u64,
-    /// The pixels of the shown image, for copying it. The GPU state keeps them
-    /// as well, so this takes no more memory. The cache may lose them earlier.
+    /// Share pixels with the GPU state so copies still work after cache eviction.
     shown_pixels: Option<CopySource>,
     /// Waits here until the UI takes it.
     notice: Option<Notice>,
@@ -153,19 +151,15 @@ struct ImageOpenContext {
     rendition_swap: bool,
 }
 
-/// How far the viewer is with leaving a deleted image, which stays on screen
-/// until another one replaces it.
+/// A deleted image stays visible until replacement or closure.
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum DeletedImage {
-    /// Its successor is still to be found. This also holds while the user
-    /// navigates instead, because that may lead nowhere.
+    /// Retry successor lookup if user navigation fails.
     Shown,
-    /// Its successor is being looked up, or opened once the path is known. If
-    /// that fails, nothing is left to show.
+    /// Look up or open the successor. Failure leaves no image to show.
     Replacing(Option<PathBuf>),
 }
 
-/// What to do about a deleted image that is still shown.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum LeaveDeleted {
     OpenSuccessor,
@@ -177,11 +171,9 @@ pub(super) enum LeaveDeleted {
 #[derive(Debug)]
 struct Reload {
     key: ImageKey,
-    /// The selection that reloads the file, or the first one after its
-    /// deletion.
+    /// First selection generation that must see the reload or deletion.
     generation: u64,
-    /// The decoder was reading the file already. That decode takes over any
-    /// later demand for `key`, first of all the reload's own.
+    /// A running decode can inherit a later demand for the same key, including the reload.
     running: bool,
 }
 
@@ -430,8 +422,7 @@ impl ImageSession {
         self.open(path, direction, false)
     }
 
-    /// Reads the shown file again, even if it has not changed. Returns its
-    /// path, or `None` without an image.
+    /// Bypass cached pixels even if the file's size and timestamp match.
     pub(super) fn reload(&mut self) -> Option<PathBuf> {
         let path = self.current_path.clone()?;
         // The folder stays the same, so its other decoded images are kept.
@@ -464,8 +455,7 @@ impl ImageSession {
         self.decode_queue.cancel_queued();
         let generation = self.selection_generation;
         let started = Instant::now();
-        // Before the file is looked up, which may fail. Decodes from before
-        // the reload are outdated all the same.
+        // Invalidate old reads even if looking up the new key fails.
         if reload && let Some(key) = self.current_key.clone() {
             // Queued work was canceled above, so this one is running.
             let running = self.decode_queue.contains(&key);
@@ -541,8 +531,7 @@ impl ImageSession {
         }
     }
 
-    /// The shown file, if deleting it now would delete what the user means.
-    /// While another image is being opened, they may already mean that one.
+    /// Disable deletion during an open because the intended target is ambiguous.
     pub(super) fn deletable_file(&self) -> Option<(PathBuf, ImageKey)> {
         if self.is_opening() || self.deleted.is_some() {
             return None;
@@ -550,15 +539,13 @@ impl ImageSession {
         self.current_path.clone().zip(self.current_key.clone())
     }
 
-    /// Whether the file of the shown image was deleted. The image stays until
-    /// another one replaces it.
+    /// The displayed image can outlive its file.
     pub(super) const fn shows_deleted_image(&self) -> bool {
         self.deleted.is_some()
     }
 
-    /// Forgets a file that was deleted. No open, preload or decode that is
-    /// still running brings it back. If it is shown,
-    /// [`Self::leave_deleted_image`] says how to go on.
+    /// Prevent pending work from restoring a deleted file. [`Self::leave_deleted_image`]
+    /// handles replacement if the file is still on screen.
     pub(super) fn forget_deleted(&mut self, path: &Path, key: &ImageKey) {
         if self.navigation_path.as_deref() == Some(path) {
             self.navigation_path = None;
@@ -578,8 +565,7 @@ impl ImageSession {
         if is_successor || self.current_path.as_deref() == Some(path) {
             self.deleted = Some(DeletedImage::Shown);
         }
-        // A new plan drops the result of a running preload, which may be of
-        // the deleted file, and finds the neighbor that took its place.
+        // Rebuild the plan so a late preload cannot restore the deleted neighbor.
         let direction = self.prefetch_plan.as_ref().and_then(|plan| plan.direction);
         self.prefetch_generation = self.prefetch_generation.wrapping_add(1);
         self.prefetch_plan = None;
@@ -597,9 +583,7 @@ impl ImageSession {
         self.invalidate_decodes(key.clone(), self.selection_generation, running);
     }
 
-    /// Call this whenever nothing is going on. A deleted image stays while
-    /// another one is being opened. Otherwise its successor is opened, and if
-    /// that fails too, the image is closed.
+    /// Wait for other opens, then try the deleted image's successor or close the image.
     pub(super) fn leave_deleted_image(&mut self) -> Option<LeaveDeleted> {
         if self.is_opening() {
             return None;
@@ -618,9 +602,8 @@ impl ImageSession {
         }
     }
 
-    /// Stops looking for the successor of a deleted image, because the user
-    /// opens something else. If that fails, it is looked up again. Returns
-    /// whether a search was running.
+    /// Suspend successor lookup during a user open and retry if it fails.
+    /// Return whether a search was running.
     pub(super) fn cancel_successor_search(&mut self) -> bool {
         if self.searching != Some(FolderTarget::Successor) {
             return false;
@@ -631,8 +614,7 @@ impl ImageSession {
         true
     }
 
-    /// Goes back to the state without an image. Navigation still continues
-    /// from a file that failed to open.
+    /// Keep the failed file as the navigation origin after clearing the image.
     pub(super) fn close_image(&mut self) {
         self.current_key = None;
         self.current_path = None;
@@ -652,8 +634,7 @@ impl ImageSession {
         self.decode_queue.cancel_queued();
     }
 
-    /// Shows an image from the clipboard, which has no file. It goes before
-    /// everything that was still being opened, and leaves the folder.
+    /// Pasted images have no folder and take precedence over pending opens.
     pub(super) fn commit_pasted(&mut self, pasted: &PastedImage) {
         self.close_image();
         self.navigation_path = None;
@@ -671,13 +652,11 @@ impl ImageSession {
         ));
     }
 
-    /// What the running folder search looks for.
     pub(super) const fn search_target(&self) -> Option<FolderTarget> {
         self.searching
     }
 
-    /// Forgets the decoded image of `key`'s file, and lets no decode that read
-    /// it before the selection `generation` bring it back.
+    /// Evict the file and reject decodes that read it before `generation`.
     fn invalidate_decodes(&mut self, key: ImageKey, generation: u64, running: bool) {
         self.decoded_cache.evict_path(&key.normalized_path);
         self.reloads.retain(|reload| reload.key != key);
@@ -688,15 +667,8 @@ impl ImageSession {
         });
     }
 
-    /// Whether a completed demand read its file before the file was reloaded
-    /// or deleted.
-    ///
-    /// INVARIANT: such a decode is neither shown nor cached, because the file
-    /// may have changed while its size and time stayed the same
-    /// (`a_decode_that_was_running_before_a_reload_is_not_its_result`). One
-    /// thread decodes, and its completions arrive in order. So the first one
-    /// that carries a reload's generation or a later one is the decode that
-    /// was running, if there was one, and nothing older follows it.
+    /// INVARIANT: A stale read can inherit the reload generation. Only the first result can do
+    /// so because reads finish in order (`a_decode_that_was_running_before_a_reload_is_not_its_result`).
     fn is_outdated(&mut self, key: &ImageKey, selection_generation: u64) -> bool {
         let stale = self.reloads.iter().any(|reload| {
             reload.key.normalized_path == key.normalized_path
@@ -708,8 +680,7 @@ impl ImageSession {
         stale
     }
 
-    /// Queues the pending open once more, after a decode that read its file
-    /// too early has ended.
+    /// Retry the pending open after discarding a stale decode.
     fn decode_pending_again(&mut self) {
         let Some(context) = self.pending_open.as_mut() else {
             return;
@@ -1005,8 +976,7 @@ impl ImageSession {
         }
     }
 
-    /// Whether there is a folder to navigate in. Without looking at the disk,
-    /// so [`Self::begin_navigation`] may still find nothing.
+    /// Navigation can still fail in [`Self::begin_navigation`] because this skips disk I/O.
     pub(super) const fn can_navigate(&self) -> bool {
         self.navigation_path.is_some() || self.current_path.is_some()
     }
@@ -1019,8 +989,7 @@ impl ImageSession {
         if self.deleted.is_some() && target != FolderTarget::Successor {
             self.deleted = Some(DeletedImage::Shown);
         }
-        // If the chosen file was deleted, continue from the shown image. A
-        // successor always takes the shown image's place.
+        // Replace a deleted image relative to its own position, even after a failed open.
         let chosen_path = self
             .navigation_path
             .as_ref()
@@ -1337,8 +1306,7 @@ impl ImageSession {
         self.searching.is_some() || self.opening_path().is_some()
     }
 
-    /// The image being opened. A rendition swap is left out, because the
-    /// picture stays the same.
+    /// Exclude rendition swaps because the displayed image stays the same.
     fn opening_path(&self) -> Option<&Path> {
         self.pending_open
             .as_ref()
@@ -1368,7 +1336,6 @@ impl ImageSession {
         self.shown_pixels.as_ref()
     }
 
-    /// The rendition that gain map images are decoded for.
     pub(super) const fn rendition(&self) -> Rendition {
         self.rendition
     }
@@ -1478,10 +1445,7 @@ pub(super) fn decode_failure_reason(error: &DecodeError) -> String {
     reason.to_owned()
 }
 
-/// The start of a decoder's message.
-///
-/// INVARIANT: some decoders quote names from the file, which may be of any
-/// length, and the toast lays out all of its text
+/// INVARIANT: Bound file-supplied names because the toast lays out the entire message
 /// (`a_decoders_message_is_cut_to_fit_a_toast`).
 fn decoder_failure_reason(message: &str) -> String {
     const MAX_CHARS: usize = 120;

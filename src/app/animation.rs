@@ -116,14 +116,12 @@ impl Deref for UploadFrameLease {
     }
 }
 
-/// The animation frame on screen, for copying it.
 #[derive(Debug)]
 pub(super) enum ShownFrame {
     /// No frame has been shown yet, or the image is not animated.
     None,
     Frame(Arc<AnimationFrame>),
-    /// Only on the GPU, because the frame is too large to be kept, or because a
-    /// seek needs the memory.
+    /// Only the GPU retains this frame if it exceeds the budget or a seek needs the space.
     Released,
 }
 
@@ -1187,13 +1185,11 @@ fn crash_error() -> DecodeError {
     DecodeError::Decoder("the decoder crashed".into())
 }
 
-/// INVARIANT: a panic in a codec must not end the only animation thread, so
-/// every call into one is caught
+/// INVARIANT: Catch codec panics to keep the sole animation worker alive
 /// (`a_panicking_codec_fails_only_its_own_animation`).
 enum WorkerStream {
     Real(Box<AnimationStream>),
-    /// A codec call panicked, which may have left the codec in any state. It is
-    /// dropped, and every further call fails, so that seeks still get an answer.
+    /// Discard the panicked codec but keep answering seeks with an error.
     Crashed,
     #[cfg(test)]
     Custom(TestCustomStream),

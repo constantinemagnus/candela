@@ -263,12 +263,8 @@ fn decode_half_blocks(
     Ok(())
 }
 
-/// Reads and decompresses EXR chunks in bounded batches of at most `batch_size`
-/// on Candela's global rayon pool so memory stays bounded by `concurrency`
-/// without creating a per-image thread pool.
-///
-/// INVARIANT: never collects more than `batch_size` chunks before consuming
-/// (`half_block_batches_stay_bounded_under_fixed_pool`).
+/// INVARIANT: Consume each batch of at most `batch_size` chunks before reading more
+/// to bound memory on the shared Rayon pool (`half_block_batches_stay_bounded_under_fixed_pool`).
 fn decompress_chunk_batches<T, U, E, I, D, C>(
     mut chunks: I,
     batch_size: usize,
@@ -352,7 +348,6 @@ fn decode_f32_layer(
         maximum_retained_bytes,
     )?;
 
-    // Pass 2: decode the selected layer sequentially into the pre-allocated f32 buffer.
     let samples = read_layer_samples(bytes, layer_kind, width, height, channels, sample_count)?;
     Ok(layer_raw_image(
         header,
@@ -445,8 +440,7 @@ fn select_decode_concurrency(
     limits: DecodeLimits,
     maximum_retained_bytes: Option<u64>,
 ) -> Result<(bool, u64), DecodeError> {
-    // Parallel HALF block decompression runs bounded batches of at most
-    // `rayon::current_num_threads()` blocks on the global rayon pool.
+    // Budget one in-flight HALF block per Rayon worker.
     let in_flight = u64_from_usize(rayon::current_num_threads().max(1));
     if in_flight > 1
         && let Some(parallel_working) = single_block_working.checked_mul(in_flight)

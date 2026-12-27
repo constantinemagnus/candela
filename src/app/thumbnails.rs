@@ -184,12 +184,8 @@ impl ThumbnailWorker {
         state.decoded.clear();
     }
 
-    /// Drops all queued work and the result of a running job, which may have
-    /// the wrong size or show an old state of its file.
-    ///
-    /// INVARIANT: the running file no longer counts as being made, so the next
-    /// `set_requests` queues it again. Its tile would otherwise load forever
-    /// (`an_invalidated_job_delivers_nothing_and_its_file_is_made_again`).
+    /// INVARIANT: Invalidate running work as well as queued jobs so `set_requests` can retry
+    /// the file (`an_invalidated_job_delivers_nothing_and_its_file_is_made_again`).
     pub(super) fn invalidate(&self) {
         self.clear();
         let mut state = lock(&self.shared);
@@ -197,8 +193,7 @@ impl ThumbnailWorker {
         state.active = None;
     }
 
-    /// Whether `ready` was made after the last `invalidate`. One that was
-    /// already delivered may still wait in the event queue.
+    /// Reject results queued before the last invalidation.
     pub(super) fn is_current(&self, ready: &ThumbnailReady) -> bool {
         ready.generation == lock(&self.shared).generation
     }
@@ -215,10 +210,8 @@ impl Drop for ThumbnailWorker {
     }
 }
 
-/// Turns a panic into an error of the one image, like the decode coordinator.
-/// INVARIANT: a panic must not end the only thumbnail thread, which would leave
-/// `active` set and every later thumbnail loading
-/// (`a_panicking_decode_fails_only_its_own_thumbnail`). The panic hook logs it.
+/// INVARIANT: Catch panics so the only thumbnail worker survives and clears `active`
+/// (`a_panicking_decode_fails_only_its_own_thumbnail`).
 fn catch_crash(
     make: impl FnOnce() -> Result<ThumbnailImage, DecodeError>,
 ) -> Result<ThumbnailImage, DecodeError> {
@@ -400,9 +393,7 @@ fn shrink(
             let x0 = (dx * src_w) / dst_w;
             let x1 = (((dx + 1) * src_w) / dst_w).max(x0 + 1).min(src_w);
 
-            // Coarse previews are premultiplied linear BT.2020: sum premultiplied
-            // RGB directly, then unpremultiply once by accumulated alpha so
-            // transparent neighbors do not darken edges and alpha is applied once.
+            // Unpremultiply linear BT.2020 only after summing to avoid dark edges and double alpha.
             let mut sum = [0.0_f64; 4];
             for sy in y0..y1 {
                 let start = ((sy * src_w + x0) as usize) * 4;

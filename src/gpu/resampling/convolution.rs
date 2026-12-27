@@ -954,13 +954,8 @@ fn encode_resampled_row_span(
             } else {
                 0.0
             };
-            // INVARIANT: matches `rgba[c] / raw_alpha.max(1.0)` bit-for-bit
-            // (`encode_resampled_row_preserves_negative_zero_and_overshoot_edge_cases`):
-            // - up to a `raw_alpha` of 1.0, and for `NaN`, that divides by
-            //   `1.0`, which is an exact IEEE-754 identity;
-            // - above it, dividing the premultiplied color by the overshoot
-            //   keeps the straight color of translucent edges.
-            // Positive color under an alpha of 0 is added light and stays.
+            // INVARIANT: Divide RGB only above alpha 1 to preserve straight color and added light
+            // (`encode_resampled_row_preserves_negative_zero_and_overshoot_edge_cases`).
             if raw_alpha > 1.0 {
                 rgba[0] = sanitize_resampled_color(rgba[0] / raw_alpha, alpha);
                 rgba[1] = sanitize_resampled_color(rgba[1] / raw_alpha, alpha);

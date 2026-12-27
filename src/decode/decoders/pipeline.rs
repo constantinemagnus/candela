@@ -705,10 +705,8 @@ impl ColorSpec {
     }
 }
 
-/// Resolves the declared HDR `intensity_target` consistently across PNG, AVIF,
-/// and HEIC (`None` when the file declares no qualifying target):
-/// - HLG (18): mastering display peak `L_W` from `mDCv` only (never `cLLi`).
-/// - PQ (16): `mDCv`, else `cLLi` above reference white.
+/// HLG (18) requires the mastering peak from `mDCv`. PQ (16) can fall back to `cLLi`
+/// above reference white.
 pub(super) fn resolve_hdr_intensity_target(
     transfer_code: u8,
     mdcv_max_nits: Option<f64>,
@@ -734,9 +732,7 @@ pub(super) fn resolve_hdr_intensity_target(
     }
 }
 
-/// Effective intensity target used for HLG OOTF and HDR claims when the file
-/// declared none: 10,000 nits for PQ, 1,000 nits for HLG, and 203 nits
-/// otherwise.
+/// Default to 10,000 nits for PQ, 1,000 for the HLG OOTF and 203 otherwise.
 fn effective_intensity_target(
     dynamic_range: SourceDynamicRange,
     declared: Option<SourceIntensityTarget>,
@@ -2984,8 +2980,7 @@ impl<'a> BandPreview<'a> {
         }
     }
 
-    /// Adds premultiplied linear pixels to the premultiplied coarse preview,
-    /// matching upstream `src/decode/pipeline.rs`.
+    /// Keep preview sums premultiplied to match `src/decode/pipeline.rs`.
     fn add_premultiplied(&mut self, first: usize, pixels: &[[f32; 4]]) {
         if self.downsample == 1 {
             self.preview[first..first + pixels.len()].copy_from_slice(pixels);

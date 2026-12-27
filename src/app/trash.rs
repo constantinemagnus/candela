@@ -11,7 +11,6 @@ type MoveToTrash = dyn Fn(&Path) -> TrashResult + Send + Sync;
 
 pub(super) struct Trash {
     move_to_trash: Arc<MoveToTrash>,
-    /// The files that are being moved right now.
     in_flight: HashSet<PathBuf>,
 }
 
@@ -20,8 +19,7 @@ impl Trash {
         Self::new(move_to_system_trash)
     }
 
-    /// Tests pass their own `move_to_trash`, so that none of them ever reaches
-    /// the real trash.
+    /// Inject the operation so tests never use the system trash.
     pub(super) fn new(
         move_to_trash: impl Fn(&Path) -> TrashResult + Send + Sync + 'static,
     ) -> Self {
@@ -31,9 +29,7 @@ impl Trash {
         }
     }
 
-    /// Moves `path` to the trash on a thread of its own, which can take long on
-    /// a slow disk, and hands the result to `deliver` there. Does nothing while
-    /// `path` is being moved already.
+    /// Move files off the UI thread and ignore duplicate requests while a move is pending.
     pub(super) fn start(
         &mut self,
         path: PathBuf,
@@ -47,8 +43,7 @@ impl Trash {
         std::thread::Builder::new()
             .name("candela-trash".to_owned())
             .spawn(move || {
-                // Without a result, the file could never be deleted again. The
-                // panic hook logs it.
+                // Report panics too so the path becomes eligible for retry.
                 let result = panic::catch_unwind(AssertUnwindSafe(|| move_to_trash(&file)))
                     .unwrap_or_else(|_| Err(::trash::into_unknown("the trash crashed")));
                 deliver(file, result);
@@ -57,8 +52,7 @@ impl Trash {
         Ok(())
     }
 
-    /// Must follow every result, so that a file that could not be moved can be
-    /// deleted again.
+    /// Call after every result so failed moves can be retried.
     pub(super) fn finish(&mut self, path: &Path) {
         self.in_flight.remove(path);
     }
@@ -80,14 +74,13 @@ fn move_to_system_trash(path: &Path) -> TrashResult {
     #[cfg(target_os = "macos")]
     {
         use ::trash::macos::{DeleteMethod, TrashContextExtMacos};
-        // The default asks Finder, which needs a permission from the user.
+        // Use `NsFileManager` to avoid Finder's permission prompt.
         context.set_delete_method(DeleteMethod::NsFileManager);
     }
     context.delete(path)
 }
 
-/// A short reason for a toast, if there is a clear one. The log keeps the full
-/// error.
+/// Keep the full error in the log and show only a short reason in the toast.
 pub(super) fn failure_reason(error: &::trash::Error) -> Option<&'static str> {
     match error {
         #[cfg(target_os = "linux")]

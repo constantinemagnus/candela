@@ -23,14 +23,12 @@ impl FolderDirection {
     }
 }
 
-/// The image that folder navigation looks for.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum FolderTarget {
     Adjacent(FolderDirection),
     First,
     Last,
-    /// The next image, or the previous one after the last. It replaces an
-    /// image that was deleted.
+    /// Replace a deleted image with its next neighbor, or the previous one at the end.
     Successor,
 }
 
@@ -80,8 +78,7 @@ impl FolderPosition {
     }
 }
 
-/// The images in the folder of the shown image, in navigation's order. The
-/// thumbnail strip shows them, and the toolbar shows the image's place.
+/// The thumbnail strip and toolbar share the folder's navigation order.
 #[derive(Debug, Eq, PartialEq)]
 pub(super) struct FolderListing {
     pub(super) files: Vec<ImageFile>,
@@ -90,7 +87,6 @@ pub(super) struct FolderListing {
 }
 
 impl FolderListing {
-    /// The place of the image that the folder was listed for.
     pub(super) fn position(&self) -> Option<FolderPosition> {
         let index = self.current_index?;
         Some(FolderPosition {
@@ -141,7 +137,6 @@ impl FolderReadError {
     }
 }
 
-/// The `target` image in the folder of `current`, with its place there.
 pub(super) fn find_image(
     current: &Path,
     target: FolderTarget,
@@ -168,7 +163,6 @@ pub(super) fn neighbors(current: &Path) -> Result<NeighborPaths, FolderReadError
     })
 }
 
-/// The images in the folder of `current`, and its place among them.
 pub(super) fn listing(current: &Path) -> Result<FolderListing, FolderReadError> {
     let is_current = |path: &Path| path.file_name() == current.file_name();
     // Hidden images are left out, except the one that is shown.
@@ -198,8 +192,7 @@ fn visible_images(current: &Path) -> Result<Vec<PathBuf>, FolderReadError> {
     Ok(paths)
 }
 
-/// Everything in the folder of `current` that is named like an image and that
-/// `is_listed` accepts. It may still be a folder or a broken link.
+/// Matching names can still refer to folders or broken links.
 fn image_candidates(
     current: &Path,
     is_listed: impl Fn(&Path) -> bool,

@@ -9,8 +9,7 @@ pub(super) fn keyboard_action(
     modifiers: ModifiersState,
     fullscreen: FullscreenState,
 ) -> Option<KeyboardAction> {
-    // With yet another modifier, Shift+O does nothing instead of falling
-    // through to Open.
+    // Extra modifiers must not turn Shift+O into Open.
     if modifiers.shift_key() && key == PhysicalKey::Code(KeyCode::KeyO) {
         return (modifiers == ModifiersState::SHIFT).then_some(KeyboardAction::RevealInFileManager);
     }
@@ -22,7 +21,6 @@ pub(super) fn keyboard_action(
         return Some(action);
     }
 
-    // With Ctrl, Alt or Super these keys stay free for other shortcuts.
     let plain = !(modifiers.control_key() || modifiers.alt_key() || modifiers.meta_key());
 
     match key {
@@ -71,8 +69,7 @@ const fn primary_modifier(macos: bool) -> ModifiersState {
     }
 }
 
-/// The left and right arrow keys, which rotate with the primary modifier. With
-/// yet another one they do nothing, instead of leaving the image.
+/// Extra modifiers must not turn rotation into navigation.
 fn arrow_action(
     key: PhysicalKey,
     modifiers: ModifiersState,
@@ -96,12 +93,8 @@ fn arrow_action(
     }
 }
 
-/// The held left and right arrow keys that were part of a rotate shortcut.
-///
-/// INVARIANT: their repeats never navigate, because the modifier is often
-/// released first (`a_held_rotate_shortcut_never_navigates`). A new press
-/// starts another hold, so a release needs no attention, and an old hold never
-/// stops new repeats (`a_plain_hold_navigates_whatever_was_held_before`).
+/// INVARIANT: Releasing the modifier must not let a held arrow navigate
+/// (`a_held_rotate_shortcut_never_navigates`, `a_plain_hold_navigates_whatever_was_held_before`).
 #[derive(Debug, Default)]
 pub(super) struct RotatingArrows {
     left: bool,
@@ -117,8 +110,7 @@ impl RotatingArrows {
         }
     }
 
-    /// Notes a press, which goes on with a hold if it is a repeat or synthetic.
-    /// Returns whether the key is part of a rotate shortcut.
+    /// Repeats and synthetic presses continue the current hold.
     pub(super) fn press(
         &mut self,
         key: PhysicalKey,
@@ -131,8 +123,7 @@ impl RotatingArrows {
         })
     }
 
-    /// Forgets the holds from before. An arrow may be held already, and its
-    /// next repeat may come only after the modifier is released.
+    /// An arrow held on focus may repeat after its modifier is released.
     pub(super) fn window_focused(&mut self, modifiers: ModifiersState) {
         let rotating = has_primary_modifier(modifiers);
         *self = Self {
@@ -146,8 +137,7 @@ fn has_primary_modifier(modifiers: ModifiersState) -> bool {
     modifiers.contains(primary_modifier(cfg!(target_os = "macos")))
 }
 
-/// The clipboard shortcuts, which use the primary modifier. Any other modifier
-/// makes it another shortcut, which does nothing.
+/// Clipboard shortcuts require the primary modifier alone.
 fn clipboard_action(
     key: PhysicalKey,
     modifiers: ModifiersState,
@@ -164,9 +154,8 @@ fn clipboard_action(
     }
 }
 
-/// Delete, and on macOS also Cmd+Backspace, because Delete is Fn+Backspace on
-/// Mac laptops. With any other modifier they do nothing: Shift+Delete means
-/// deleting for good elsewhere.
+/// Mac laptops use Fn+Backspace for Delete, so also accept Cmd+Backspace.
+/// Exclude Shift+Delete because it can imply permanent deletion.
 fn delete_action(
     key: PhysicalKey,
     modifiers: ModifiersState,
@@ -323,14 +312,8 @@ impl KeyboardAction {
         )
     }
 
-    /// Whether a key that was already held when the window got the focus acts
-    /// here. It was pressed for another window, such as to delete or paste
-    /// something there.
-    ///
-    /// INVARIANT: this also holds for the previous and the next image. On
-    /// Windows, winit reports held keys before the modifiers, so an arrow of a
-    /// rotate shortcut arrives here without its modifier and would leave the
-    /// image (`an_arrow_held_while_the_window_gets_the_focus_does_nothing`).
+    /// INVARIANT: Windows reports held keys before modifiers on focus. Ignore synthetic arrows
+    /// to prevent navigation (`an_arrow_held_while_the_window_gets_the_focus_does_nothing`).
     pub(super) const fn allows_synthetic_press(self) -> bool {
         !matches!(
             self,

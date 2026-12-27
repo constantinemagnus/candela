@@ -231,8 +231,7 @@ impl DecodedImageCache {
         self.entries.clear();
     }
 
-    /// Drops the image at `normalized_path` in every version of its file, even
-    /// if it is the current one.
+    /// Evict every version of the file, including the pinned image.
     pub(super) fn evict_path(&mut self, normalized_path: &Path) {
         self.entries
             .evict_keys_where(|key| key.normalized_path == normalized_path);

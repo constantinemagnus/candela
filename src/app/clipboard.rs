@@ -27,10 +27,8 @@ mod encode;
 
 pub(super) use self::encode::CopySource;
 
-/// The largest encoded image that is copied or pasted.
 const MAX_IMAGE_BYTES: usize = mib_to_usize_bytes(256);
-/// How much of a list of pasted files is looked at. The first image in it opens,
-/// so the rest of a longer one does not matter.
+/// Limit the file list because a paste opens only the first usable image.
 const MAX_URI_LIST_BYTES: usize = mib_to_usize_bytes(1);
 const MAX_URIS: usize = 1024;
 pub(super) const UNREADABLE_CLIPBOARD: &str = "Failed to paste: the clipboard could not be read";
@@ -42,7 +40,6 @@ const PNG: TypeHint = TypeHint::Image {
 pub(super) struct Clipboard {
     pub(super) copy: BackgroundTask,
     pub(super) paste: BackgroundTask,
-    /// Set until a paste has shown its image, opened its file or failed.
     pub(super) pending_paste: Option<PendingPaste>,
     pub(super) decode_limits: DecodeLimits,
 }
@@ -57,8 +54,7 @@ impl Clipboard {
         }
     }
 
-    /// Returns whether a file of the paste was being opened, which the caller
-    /// has to cancel as well.
+    /// Returns whether the caller must also cancel a pending file open.
     #[must_use]
     pub(super) fn cancel_paste(&mut self) -> bool {
         self.paste.cancel();
@@ -67,32 +63,25 @@ impl Clipboard {
     }
 }
 
-/// A paste that has not shown an image yet. It tries the files on the clipboard
-/// one after the other, and then the image there.
-///
-/// INVARIANT: all of its steps belong to it until then, also the search for an
-/// image among the files. So whatever the user does next cancels every one of
-/// them (`a_search_among_pasted_files_ends_with_its_paste`).
+/// INVARIANT: A paste owns every step from file search to image fallback, so cancellation
+/// covers them all (`a_search_among_pasted_files_ends_with_its_paste`).
 #[derive(Debug, Eq, PartialEq)]
 pub(super) struct PendingPaste {
     pub(super) id: DataTransferId,
     pub(super) stage: PasteStage,
-    /// Why the files could not be opened. It shows only if there is no image
-    /// either.
+    /// Report the file error only if the clipboard image also fails.
     pub(super) failure: Option<String>,
 }
 
 #[derive(Debug, Eq, PartialEq)]
 pub(super) enum PasteStage {
-    /// The list of files was requested, and is then read and searched.
     FetchingFiles(AsyncRequestSerial),
-    /// The files after one that failed to open are searched.
+    /// Retry the remaining paths after an open fails.
     SearchingFiles,
     OpeningFile {
         path: PathBuf,
         rest: Vec<PathBuf>,
     },
-    /// The image was requested, and is then decoded.
     FetchingImage(AsyncRequestSerial),
 }
 
@@ -119,8 +108,7 @@ pub(super) enum ClipboardError {
 }
 
 impl ClipboardError {
-    /// A short reason for a toast, if there is a clear one. The log keeps the
-    /// full error.
+    /// Keep the full error in the log and show only a short reason in the toast.
     pub(super) fn reason(&self) -> Option<String> {
         match self {
             Self::TooLarge | Self::OutOfMemory => Some(self.to_string()),
@@ -172,11 +160,8 @@ struct JobQueue {
     has_thread: bool,
 }
 
-/// Runs work of which only the latest matters.
-///
-/// INVARIANT: one job runs at a time and at most one waits, because each may
-/// hold a whole image. A codec cannot be interrupted, so a thread per job could
-/// pile up any number of them (`only_the_latest_work_runs_and_delivers`).
+/// INVARIANT: Each job can hold an image through an uninterruptible codec call.
+/// Allow one running job and one pending job (`only_the_latest_work_runs_and_delivers`).
 pub(super) struct BackgroundTask {
     thread_name: &'static str,
     queue: Arc<Mutex<JobQueue>>,
@@ -194,9 +179,8 @@ impl BackgroundTask {
         }
     }
 
-    /// Cancels earlier work and runs `work` on a thread, which hands the result
-    /// to `deliver` there, or `None` if `work` crashed. Canceled work is not
-    /// delivered. [`Self::finish`] must follow every result.
+    /// Supersede earlier jobs. Call [`Self::finish`] for every delivered result,
+    /// including `None` after a panic.
     pub(super) fn start<T>(
         &mut self,
         work: impl FnOnce(&Canceled) -> T + Send + 'static,
@@ -210,7 +194,6 @@ impl BackgroundTask {
             if canceled.is_set() {
                 return;
             }
-            // The panic hook logs it.
             let result = panic::catch_unwind(AssertUnwindSafe(|| work(&canceled))).ok();
             if !canceled.is_set() {
                 deliver(generation, result);
@@ -233,8 +216,7 @@ impl BackgroundTask {
         Ok(())
     }
 
-    /// Whether a result of `generation` is still wanted. One that was canceled
-    /// may have been delivered just before.
+    /// Check the generation even after delivery because cancellation can race with it.
     pub(super) fn finish(&mut self, generation: u64) -> bool {
         generation == self.generation && self.current.take().is_some()
     }
@@ -277,7 +259,6 @@ fn run_jobs(queue: &Mutex<JobQueue>) {
     }
 }
 
-/// An image on its way to the clipboard.
 pub(super) struct CopyJob {
     /// The shown file, unless the image was pasted.
     pub(super) file: Option<(String, ImageKey)>,
@@ -331,15 +312,8 @@ impl fmt::Debug for CopiedImage {
 }
 
 impl CopiedImage {
-    /// Offers the file, for file managers, and the picture.
-    ///
-    /// INVARIANT: only one PNG is kept, and a request for it copies exactly that
-    /// much (`each_request_for_a_copied_png_makes_one_exact_copy`). The copy
-    /// cannot be avoided or shared: winit 0.31.0-beta.5 takes an owned `Vec<u8>`
-    /// in `SendData`, and does not tell when it is done with it. On Windows and
-    /// macOS that is right after the request. On Wayland, winit keeps it until
-    /// the other program has read it or closed the pipe, so there is one copy
-    /// for each program that is reading. `MAX_IMAGE_BYTES` limits each of them.
+    /// INVARIANT: Winit owns one bounded PNG copy per request. Wayland keeps it until the reader
+    /// finishes or disconnects (`each_request_for_a_copied_png_makes_one_exact_copy`).
     pub(super) fn into_transfer(self) -> Box<dyn DataTransferSend> {
         let has_file = self.uri.is_some();
         let mut transfer = DataTransferSendBuilder::new(self);
@@ -364,7 +338,6 @@ pub(super) fn text_transfer(text: String) -> Box<dyn DataTransferSend> {
         .build()
 }
 
-/// The type in `types` that lists files.
 pub(super) fn file_list_type<'a>(types: &[&'a dyn TransferType]) -> Option<&'a dyn TransferType> {
     types
         .iter()
@@ -372,13 +345,8 @@ pub(super) fn file_list_type<'a>(types: &[&'a dyn TransferType]) -> Option<&'a d
         .find(|transfer_type| transfer_type.hint() == Some(TypeHint::UriList))
 }
 
-/// The best type in `types` to get an image in: PNG, or else the first other
-/// format that is known. The last resort is one that winit has no name for, such
-/// as AVIF, because its content still tells what it is.
-///
-/// INVARIANT: request the type that this returns, not a hint like it. On
-/// Wayland, the hint for PNG also matches formats without a name
-/// (`a_png_is_requested_by_its_own_type`).
+/// Prefer PNG, then known formats, then unnamed images. Request the exact offered type.
+/// INVARIANT: Wayland hints can match unnamed images (`a_png_is_requested_by_its_own_type`).
 pub(super) fn image_type<'a>(types: &[&'a dyn TransferType]) -> Option<&'a dyn TransferType> {
     let rank = |transfer_type: &dyn TransferType| match transfer_type.hint()? {
         PNG => Some(0),
@@ -404,18 +372,11 @@ pub(super) struct PastedImage {
     pub(super) decode_time: Duration,
 }
 
-/// Gives access to the bytes of `data` and lets go of it.
-///
-/// INVARIANT: this side reads through the returned reader, never with
-/// `try_as_bytes`, so that nothing beyond a limit is copied
-/// (`pasted_data_is_read_only_up_to_its_limit`). That does not limit what winit
-/// 0.31.0-beta.5 itself holds. On Wayland it collects everything the other
-/// program sends before it reports the data, on Windows it reads every format
-/// when the clipboard is inspected, and on all systems `try_read` copies the
-/// data once.
+/// INVARIANT: Cap reads through the reader. Winit's own copies can exceed this limit
+/// (`pasted_data_is_read_only_up_to_its_limit`).
 fn open_data(data: Arc<dyn TypedData>) -> Result<Box<dyn BufRead>, ClipboardError> {
     let Some(reader) = data.try_read() else {
-        // Only this tells why. It fails like `try_read`, before it copies.
+        // `try_as_bytes` exposes the error without copying on failure.
         let error = data.try_as_bytes().err();
         return Err(error
             .unwrap_or_else(|| io::Error::other("the data has no bytes"))
@@ -425,7 +386,6 @@ fn open_data(data: Arc<dyn TypedData>) -> Result<Box<dyn BufRead>, ClipboardErro
     Ok(reader)
 }
 
-/// An image among pasted files.
 #[derive(Debug)]
 pub(super) struct FoundFile {
     pub(super) path: PathBuf,
@@ -433,7 +393,6 @@ pub(super) struct FoundFile {
     pub(super) rest: Vec<PathBuf>,
 }
 
-/// What a search among pasted files found, or why it found nothing.
 #[derive(Debug)]
 pub(super) struct FileSearch {
     pub(super) found: Option<FoundFile>,
@@ -441,7 +400,6 @@ pub(super) struct FileSearch {
 }
 
 impl FileSearch {
-    /// The list could not be read.
     pub(super) fn unreadable() -> Self {
         Self {
             found: None,
@@ -455,7 +413,7 @@ pub(super) fn search_pasted(
     data: Arc<dyn TypedData>,
     canceled: &Canceled,
 ) -> Result<FileSearch, ClipboardError> {
-    // Winit has these lists in a form of the system there, not as bytes.
+    // Windows and macOS provide native file lists.
     let paths = if cfg!(any(target_os = "windows", target_os = "macos")) {
         let uris = data.try_as_uris()?;
         drop(data);
@@ -530,8 +488,7 @@ pub(super) fn search_files(
     })
 }
 
-/// Decodes an image from the clipboard, which blocks. Its size is limited, and
-/// counts toward `limits`, because it stays in memory meanwhile.
+/// This blocks. Count encoded bytes against `limits` while decoding.
 pub(super) fn decode_pasted(
     data: Arc<dyn TypedData>,
     limits: DecodeLimits,

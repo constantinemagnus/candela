@@ -13,29 +13,20 @@ use super::theme;
 use super::theme::icons::bold as icons;
 use super::view::{Action, Panel, Screen, ViewOutput, redo_pass_if_resized};
 
-/// The width of the menu and of its submenus. A test checks that every label
-/// and its shortcut fit.
 const WIDTH: f32 = 236.0;
 const ROW_HEIGHT: f32 = 27.0;
 const SEPARATOR_HEIGHT: f32 = 9.0;
-/// Between the panel's edge and its rows.
 const PADDING: i8 = 6;
-/// Between a row's edge and its text.
 const TEXT_PADDING: f32 = 10.0;
-/// The least space between a label and its shortcut.
 const SHORTCUT_GAP: f32 = 16.0;
 /// Corner radius of a row, like the theme's widgets.
 const ROW_RADIUS: u8 = 8;
-/// The arrow of a row that opens a submenu.
 const ARROW_SIZE: f32 = 12.0;
 /// The menu keeps this far from the window's edges.
 const EDGE: f32 = 4.0;
-/// Between the menu and a submenu beside it.
 const SUBMENU_GAP: f32 = 2.0;
-/// A submenu that would get less height than this above or below its row, or
-/// less than it needs, covers the menu instead.
+/// Allow overlap with the opener only if neither side has room for a usable submenu.
 const MIN_SUBMENU_HEIGHT: f32 = 120.0;
-// Area ids.
 const MENU: &str = "context-menu";
 const VIEW_SUBMENU: &str = "context-menu-view";
 const NAVIGATE_SUBMENU: &str = "context-menu-navigate";
@@ -229,7 +220,6 @@ pub struct ContextMenu {
     /// The panels that the last pass drew, in points. `NOTHING` without one.
     menu_rect: Cell<Rect>,
     submenu_rect: Cell<Rect>,
-    /// The rows in these panels.
     menu_targets: RefCell<Vec<Target>>,
     submenu_targets: RefCell<Vec<Target>>,
     /// The row that the primary button went down on, until it is released.
@@ -254,13 +244,8 @@ impl ContextMenu {
         self.menu_rect.get().contains(position) || self.submenu_rect.get().contains(position)
     }
 
-    /// The row at `position` that the last pass drew.
-    ///
-    /// INVARIANT: a panel hides everything behind it, also where it has no row,
-    /// such as at its edge. A click or the pointer would otherwise reach a row
-    /// of the menu through a submenu that covers it
-    /// (`a_submenu_lets_no_click_through_to_the_menu_behind_it`,
-    /// `a_submenu_lets_no_hover_through_to_the_menu_behind_it`).
+    /// INVARIANT: Margins block clicks (`a_submenu_lets_no_click_through_to_the_menu_behind_it`)
+    /// and hover (`a_submenu_lets_no_hover_through_to_the_menu_behind_it`) on covered rows.
     fn target_at(&self, position: Pos2) -> Option<Target> {
         let targets = if self.submenu_rect.get().contains(position) {
             self.submenu_targets.borrow()
@@ -275,13 +260,8 @@ impl ContextMenu {
             .copied()
     }
 
-    /// The row that was clicked since the last pass.
-    ///
-    /// INVARIANT: a click counts only if the button went down and up on the same
-    /// row, judged by where each event happened and by the rows on screen at
-    /// that time. egui looks for the widget only once per pass, at the
-    /// pointer's last position, and would run an item that the pointer reached
-    /// after the click (`a_click_counts_only_for_the_row_under_it`).
+    /// INVARIANT: Match press and release on the same row using each event's position.
+    /// Egui checks only the last position (`a_click_counts_only_for_the_row_under_it`).
     fn take_click(&self, ctx: &Context, disabled: &[MenuAction]) -> Option<Entry> {
         ctx.input(|input| {
             let mut clicked = None;
@@ -314,12 +294,9 @@ impl ContextMenu {
         })
     }
 
-    /// Opens the submenu under the pointer and closes one that the pointer has
-    /// left for another row.
     fn update_submenu(&self, ctx: &Context, menu: Rect, rows: &[Row]) -> Option<Submenu> {
         let open = self.submenu.get();
-        // If the pointer has moved on since a click, the pass that egui runs
-        // after every click looks at where it is.
+        // Process the click first. The next egui pass picks up any later pointer movement.
         let clicked = rows.iter().find(|row| row.clicked);
         let Some(row) = clicked.or_else(|| rows.iter().find(|row| row.hovered)) else {
             return open;
@@ -329,7 +306,7 @@ impl ContextMenu {
                 let size = panel_size(submenu.entries());
                 let covers_row = place_submenu(row.rect, menu, size, ctx.content_rect())
                     .contains(row.rect.center());
-                // It would get in the way of scrolling the menu to other rows.
+                // Opening over the hovered row would block scrolling.
                 if covers_row && !row.clicked {
                     return open;
                 }
@@ -346,8 +323,7 @@ impl ContextMenu {
             && !row.clicked
             && ctx.input(|input| input.pointer.is_moving_towards_rect(&rect))
         {
-            // Without another movement, notice that the pointer rests here. It
-            // counts as moving for a tenth of a second.
+            // Recheck after egui's 100 ms motion window even if the pointer stops.
             ctx.request_repaint();
             return open;
         }
@@ -359,7 +335,6 @@ impl ContextMenu {
 
 pub struct ContextMenuView<'a> {
     pub menu: &'a ContextMenu,
-    /// Items that would do nothing now.
     pub disabled: &'a [MenuAction],
 }
 
@@ -371,7 +346,6 @@ struct Target {
     enabled: bool,
 }
 
-/// A row of the menu in the current pass.
 struct Row {
     entry: Entry,
     rect: Rect,
@@ -393,8 +367,7 @@ pub(super) fn show(
     if let Some(Entry::Item(action)) = clicked {
         out.actions.push(Action::Menu(action));
     }
-    // Like a click, by the rows on screen. egui's own hover also finds the rows
-    // behind a panel near its edge.
+    // Use the same hit test as clicks because egui can hover through panel edges.
     let pointer = ctx.pointer_hover_pos();
     let hovered = pointer.and_then(|position| menu.target_at(position));
     let mut drawing = Drawing {
@@ -426,12 +399,10 @@ pub(super) fn show(
     let rect = place_submenu(opener, rect, panel_size(entries), window);
     let drawn = (&menu.submenu_rect, &menu.submenu_targets);
     drawing.panel(submenu.area(), rect, entries, drawn, |_| None);
-    // A click on the menu would otherwise bring it in front of a submenu that
-    // covers it.
+    // Keep the submenu above the menu even when a click raises the menu.
     ctx.set_sublayer(layer(MENU), layer(submenu.area()));
 }
 
-/// Draws the panels of one pass.
 struct Drawing<'a> {
     ctx: &'a Context,
     on_image: bool,
@@ -442,10 +413,8 @@ struct Drawing<'a> {
 }
 
 impl Drawing<'_> {
-    /// Draws a panel of rows at `rect`. A panel that is lower than its rows
-    /// scrolls. `drawn_rect` and `drawn_targets` are where it and its rows were
-    /// in the last pass, and are updated. The first is `NOTHING` if the panel is
-    /// new. `open_submenu` tells from the rows which submenu is open.
+    /// Replace the last pass's bounds and hit targets after layout. `Rect::NOTHING`
+    /// marks a newly opened panel.
     fn panel(
         &mut self,
         area: &str,
@@ -497,8 +466,7 @@ impl Drawing<'_> {
         area.inner
     }
 
-    /// Lays out the rows of a panel with `inner` as its room, and finds out what
-    /// the pointer does with them, before any of them is painted.
+    /// Resolve row interactions before painting so the whole panel reflects the same input.
     fn rows(&self, ui: &mut Ui, inner: Vec2, entries: &[Entry]) -> (Vec<Row>, Vec<Target>) {
         let size = vec2(inner.x, rows_height(entries));
         let (content, _) = ui.allocate_exact_size(size, Sense::hover());
@@ -534,12 +502,8 @@ impl Drawing<'_> {
             .unzip()
     }
 
-    /// The panels' grey over the image, which the shader frosts.
-    ///
-    /// INVARIANT: opaque over other UI, because the shader blurs only the
-    /// image. Its text would show through and make the menu hard to read
-    /// (`the_menu_is_opaque_over_other_ui`). Over a panel that fades, this
-    /// fades along.
+    /// INVARIANT: The shader blurs only the image. Make the menu opaque over other UI and
+    /// fade with it to hide underlying text (`the_menu_is_opaque_over_other_ui`).
     fn fill(&self, rect: Rect) -> Color32 {
         let covered = if self.on_image {
             let below = self.out.panels.iter();
@@ -591,7 +555,6 @@ fn paint(ui: &Ui, row: &Row, open: Option<Submenu>) {
             color(theme::TEXT_LABEL.gamma_multiply(0.8)),
         );
         let label = painter.layout_no_wrap(label.to_owned(), font.clone(), Color32::WHITE);
-        // A window too narrow for both shows only the label.
         if label.size().x + SHORTCUT_GAP + shortcut.size().x <= text.width() {
             let position = text.right_center() - vec2(shortcut.size().x, shortcut.size().y / 2.0);
             painter.galley(position, shortcut, muted);
@@ -615,7 +578,6 @@ fn frame() -> Frame {
     theme::panel_frame().inner_margin(Margin::same(PADDING))
 }
 
-/// A panel with all of its rows, with its padding and border.
 fn panel_size(entries: &[Entry]) -> Vec2 {
     let margin = frame().total_margin().sum();
     vec2(WIDTH, rows_height(entries) + margin.y)
@@ -633,10 +595,8 @@ fn place_menu(anchor: Pos2, size: Vec2, window: Rect) -> Rect {
     fit(anchor, size, window.shrink(EDGE))
 }
 
-/// Beside the menu, on the right if there is room, with its first item next to
-/// the `opener`. In a window too narrow for that, it lies below or above the
-/// opener, so that a second click there does not hit an item. Only a window
-/// that is also too low for that has it over the opener, once that is clicked.
+/// Keep the opener clear so a second click cannot select an item. Overlap it only
+/// when the window lacks space both beside the menu and above or below the opener.
 fn place_submenu(opener: Rect, menu: Rect, size: Vec2, window: Rect) -> Rect {
     let room = window.shrink(EDGE);
     let right = menu.right() + SUBMENU_GAP;

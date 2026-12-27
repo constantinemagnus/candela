@@ -193,8 +193,7 @@ impl ImageBindings {
     }
 }
 
-/// Everything that a frame shows besides the image. It needs no surface, so
-/// tests can present an image without one.
+/// Keep frame state independent of the surface for offscreen rendering.
 struct PresentationContext<'a> {
     selection: SurfaceSelection,
     rendering_options: RenderingOptions,
@@ -237,7 +236,6 @@ impl PresentationContext<'_> {
         queue.write_buffer(&presentation.params_buffer, 0, params.as_flattened());
     }
 
-    /// Frees the shown image and presents the state before the first one.
     fn clear_image(
         &self,
         workers: &WorkerContext,
@@ -728,8 +726,7 @@ impl GpuState {
         }
     }
 
-    /// Installs `image`, fitted to the window except for what `kept_view`
-    /// takes over from the shown one.
+    /// Fit the new image to the window, retaining the view components selected by `kept_view`.
     pub fn set_image(
         &mut self,
         image: &Arc<DecodedImage>,
@@ -912,8 +909,7 @@ impl GpuState {
         Ok(dimensions_changed)
     }
 
-    /// Handles a new window size or scale factor. The view ignores the scale
-    /// factor, which upstream needs, because 1:1 means physical pixels here
+    /// At 1:1 the image tracks physical pixels across display scale changes
     /// (`one_to_one_keeps_physical_scale_across_monitors`).
     pub fn resize(
         &mut self,
@@ -1710,10 +1706,8 @@ fn resampling_reservation(
     allow_unit_scale: bool,
 ) -> ResamplingReservation {
     let Some(required) = view_transform.and_then(|view| {
-        // INVARIANT: the same sides as in `ViewportResampler::request_view`.
-        // Texture rows are padded, so a turned viewport may need more bytes,
-        // and a reservation that is too small leaves the image soft
-        // (`a_rotated_viewport_fits_its_own_reservation`).
+        // INVARIANT: Match `ViewportResampler::request_view` dimensions because rotation can
+        // increase row padding (`a_rotated_viewport_fits_its_own_reservation`).
         required_resampling_gpu_bytes(
             view.rotation().image_sides(viewport_dimensions),
             view.scale(),
@@ -1769,13 +1763,8 @@ fn output_status(
     }
 }
 
-/// Splits a coordinate of the view's center into the image pixel and the
-/// position inside it, from 0 to 1. Rounding makes it 1 right below the next
-/// pixel.
-///
-/// INVARIANT: an f32 holds no pixel center above 2^23, so the whole pixel stays
-/// an integer up to the shader's tile lookup, which needs a pixel of the image
-/// (`the_view_center_is_split_without_losing_a_pixel`).
+/// INVARIANT: `f32` loses pixel centers above 2^23. Keep the pixel index integral even
+/// when the fraction rounds to 1 (`the_view_center_is_split_without_losing_a_pixel`).
 #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // Clamped to a u32 side first. The fraction may be rounded.
 fn split_center(center: f64, side: u32) -> (u32, f32) {
     // The center is never outside the image. `max` also turns NaN into 0.

@@ -15,13 +15,10 @@ use std::time::{Duration, Instant};
 use super::clipboard::{BackgroundTask, Canceled, file_uri};
 use super::files::io_failure_reason;
 
-/// How long a file manager may take to answer over D-Bus, which may have to
-/// start it first.
+/// Allow time for D-Bus to start the file manager.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
-/// `dbus-send` ends by itself after `REPLY_TIMEOUT`, unless it cannot even reach
-/// the bus.
+/// Bound startup too, since `dbus-send` may never reach the bus.
 const REPLY_EXIT_LIMIT: Duration = Duration::from_secs(12);
-/// How long a command that opens a file manager has to report a failure.
 const START_LIMIT: Duration = Duration::from_secs(3);
 const EXIT_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const REAP_INTERVAL: Duration = Duration::from_secs(1);
@@ -38,8 +35,7 @@ pub(super) enum RevealError {
 }
 
 impl RevealError {
-    /// A short reason for a toast, if there is a clear one. The log keeps the
-    /// full error.
+    /// Keep the full error in the log and show only a short reason in the toast.
     pub(super) fn reason(&self) -> Option<&'static str> {
         match self {
             Self::File(error) => Some(io_failure_reason(error)),
@@ -48,8 +44,7 @@ impl RevealError {
     }
 }
 
-/// INVARIANT: however often the user asks, one reveal runs at a time and only
-/// the latest waits. Dropping this waits for none
+/// INVARIANT: Run one reveal, queue only the latest, and never block shutdown
 /// (`one_reveal_runs_at_a_time_and_quitting_waits_for_none`).
 pub(super) struct Revealer {
     reveal: Arc<Reveal>,
@@ -62,8 +57,7 @@ impl Revealer {
         Self::new(move |path, canceled| reveal_path(path, canceled, |launch| launcher.run(launch)))
     }
 
-    /// Tests pass their own `reveal`, so that none of them ever opens a file
-    /// manager.
+    /// Inject the operation so tests never launch a file manager.
     pub(super) fn new(
         reveal: impl Fn(&Path, &Canceled) -> RevealResult + Send + Sync + 'static,
     ) -> Self {
@@ -73,9 +67,8 @@ impl Revealer {
         }
     }
 
-    /// Reveals `path` on a thread, which hands the result to `deliver`, or
-    /// `None` if it crashed. The result of an earlier reveal is dropped.
-    /// [`Self::finish`] must follow every result.
+    /// A newer reveal cancels the previous one. Call [`Self::finish`] for each result,
+    /// including `None` after a panic.
     pub(super) fn start(
         &mut self,
         path: PathBuf,
@@ -100,8 +93,7 @@ impl Revealer {
     }
 }
 
-/// A command that shows a file. On Windows, its arguments are passed on as they
-/// are, without any quoting.
+/// Windows passes these arguments verbatim, so the caller supplies any quoting.
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Launch {
     program: &'static str,
@@ -109,19 +101,16 @@ struct Launch {
     wait: Wait,
 }
 
-/// What tells whether a command has worked.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Wait {
     /// That it started. Its exit code means nothing.
     Spawn,
     /// Its exit code, which has to come within this time.
     Exit(Duration),
-    /// Its exit code if it ends within this time. If it is still running then,
-    /// it is the file manager itself.
+    /// Check for early failure only. A long-lived command may be the file manager itself.
     Start(Duration),
 }
 
-/// Reveals `path` with the commands of this system, which `run` starts.
 fn reveal_path(
     path: &Path,
     canceled: &Canceled,
@@ -130,8 +119,7 @@ fn reveal_path(
     // INVARIANT: no command gets a relative path. It has no URI, and its name
     // may look like an option (`a_relative_path_is_made_absolute_first`).
     let path = std::path::absolute(path).map_err(RevealError::File)?;
-    // INVARIANT: nothing starts without the file. Explorer would open another
-    // folder and still report nothing
+    // INVARIANT: Check existence first. Explorer can silently open another folder
     // (`a_missing_file_is_reported_and_nothing_is_started`).
     path.symlink_metadata().map_err(RevealError::File)?;
     let result = if cfg!(target_os = "windows") {
@@ -144,9 +132,7 @@ fn reveal_path(
     result.map_err(RevealError::Launch)
 }
 
-/// INVARIANT: the path is always in quotes, because Explorer also splits its
-/// arguments at commas. The standard library would add quotes only for spaces,
-/// and then around `/select,` as well
+/// INVARIANT: Quote only the path after `/select,` because Explorer splits on commas
 /// (`explorer_gets_a_quoted_path_without_a_verbatim_prefix`).
 fn select_in_explorer(path: &Path) -> io::Result<Launch> {
     let path = without_verbatim_prefix(path.as_os_str());
@@ -163,13 +149,12 @@ fn select_in_explorer(path: &Path) -> io::Result<Launch> {
     Ok(Launch {
         program: "explorer.exe",
         arguments: vec![select],
-        // It exits with 1 even if it has worked.
+        // Explorer can return 1 on success.
         wait: Wait::Spawn,
     })
 }
 
-/// Explorer does not know paths like `\\?\C:\image.png`. The few that have no
-/// other form, or are not valid Unicode, stay as they are.
+/// Explorer rejects verbatim paths. Strip the prefix only for drive and UNC paths.
 fn without_verbatim_prefix(path: &OsStr) -> Cow<'_, OsStr> {
     let Some(rest) = path.to_str().and_then(|path| path.strip_prefix(r"\\?\")) else {
         return Cow::Borrowed(path);
@@ -191,8 +176,7 @@ fn select_in_finder(path: &Path) -> Launch {
     }
 }
 
-/// Only some file managers can select a file. For the others, this opens its
-/// folder.
+/// Fall back to the folder if the file manager cannot select a file.
 fn reveal_on_linux(
     path: &Path,
     canceled: &Canceled,
@@ -205,15 +189,13 @@ fn reveal_on_linux(
         return Ok(());
     };
     tracing::debug!(%error, "failed to select the file in a file manager");
-    // The user has asked for another file since, or quits.
     if canceled.is_set() {
         return Err(error);
     }
     run(&open_folder(path))
 }
 
-/// Asks the file manager over D-Bus. Without `--print-reply`, `dbus-send` would
-/// not wait for an answer and report success even if there is no file manager.
+/// Without `--print-reply`, `dbus-send` can report success with no file manager.
 fn show_items(path: &Path) -> Option<Launch> {
     // INVARIANT: `dbus-send` splits an array at commas, which are valid in a
     // URI (`a_comma_does_not_split_the_uri`).
@@ -236,8 +218,7 @@ fn show_items(path: &Path) -> Option<Launch> {
     })
 }
 
-/// INVARIANT: this never waits for `xdg-open` to end. On desktops that it does
-/// not know, it runs the file manager itself and ends together with it
+/// INVARIANT: Limit the wait because `xdg-open` can run for the file manager's lifetime
 /// (`a_file_manager_that_keeps_running_has_worked`).
 fn open_folder(path: &Path) -> Launch {
     Launch {
@@ -247,10 +228,8 @@ fn open_folder(path: &Path) -> Launch {
     }
 }
 
-/// Runs commands, and collects those that go on after their reveal has ended.
-/// They would stay as zombies otherwise.
+/// Reap children that outlive the reveal to prevent zombies.
 struct Launcher {
-    /// Leads to the thread that collects them, once there is one.
     reaper: Mutex<Option<Sender<Child>>>,
     start_reaper: StartReaper,
 }
@@ -267,8 +246,7 @@ impl Launcher {
 
     /// Blocks as long as `launch.wait` says.
     fn run(&self, launch: &Launch) -> io::Result<()> {
-        // INVARIANT: the thread is there before the command is, so that every
-        // child has one that collects it
+        // INVARIANT: Start the reaper before spawning any child
         // (`nothing_is_started_that_could_not_be_collected`).
         let reaper = self.reaper()?;
         let child = spawn(launch)?;
@@ -299,15 +277,13 @@ fn spawn(launch: &Launch) -> io::Result<Child> {
     }
     #[cfg(not(target_os = "windows"))]
     command.args(&launch.arguments);
-    // Ctrl+C in the terminal that Candela runs in must not end the file
-    // manager as well.
+    // Keep terminal Ctrl+C from killing the file manager.
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut command, 0);
     command.spawn()
 }
 
-/// Waits for `child` as long as `launch.wait` says. One that goes on after that
-/// is left to `reaper`, whose thread runs as long as there is a sender.
+/// Hand long-lived children to the reaper once the launch check ends.
 fn wait_for(mut child: Child, launch: &Launch, reaper: &Sender<Child>) -> io::Result<()> {
     let limit = match launch.wait {
         Wait::Spawn => {
@@ -339,15 +315,12 @@ fn wait_for(mut child: Child, launch: &Launch, reaper: &Sender<Child>) -> io::Re
         let _ = reaper.send(child);
         return Err(error);
     }
-    // INVARIANT: only this removes the killed child from the system
-    // (`a_command_that_never_answers_is_stopped_and_collected`).
+    // INVARIANT: Reap the killed child (`a_command_that_never_answers_is_stopped_and_collected`).
     child.wait()?;
     Err(io::ErrorKind::TimedOut.into())
 }
 
-/// An interrupted wait tells nothing about the child, so it counts as still
-/// running. Any other error is final: there is no such child any more, or it
-/// cannot be waited for at all.
+/// An interrupted wait leaves the child's status unknown. Other errors are final.
 fn unless_interrupted(status: io::Result<Option<ExitStatus>>) -> io::Result<Option<ExitStatus>> {
     match status {
         Err(error) if error.kind() == io::ErrorKind::Interrupted => Ok(None),

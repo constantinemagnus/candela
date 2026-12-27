@@ -11,8 +11,7 @@ pub enum ViewMode {
     Manual,
 }
 
-/// How far the image is turned on screen, clockwise. The pixels and every image
-/// position keep the orientation of the decoded image.
+/// Clockwise display rotation leaves decoded pixels and image coordinates unchanged.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Rotation {
     #[default]
@@ -46,11 +45,8 @@ impl Rotation {
         }
     }
 
-    /// Turns a distance in the window into the one along the image's own axes.
-    ///
-    /// INVARIANT: the same as `window_to_image` in presentation.wgsl. The
-    /// offscreen test `rotated_images_show_every_pixel_in_its_place` compares
-    /// the shader with pixels turned on the CPU.
+    /// INVARIANT: Match `window_to_image` in `presentation.wgsl` so CPU and shader rotations
+    /// agree (`rotated_images_show_every_pixel_in_its_place`).
     fn window_to_image(self, x: f64, y: f64) -> (f64, f64) {
         match self {
             Self::None => (x, y),
@@ -60,8 +56,7 @@ impl Rotation {
         }
     }
 
-    /// The width and height of a part of the window, along the image's own
-    /// axes.
+    /// Window dimensions along the image axes.
     pub const fn image_sides(self, (width, height): (u32, u32)) -> (u32, u32) {
         match self {
             Self::None | Self::Half => (width, height),
@@ -126,7 +121,6 @@ impl ViewTransform {
         view
     }
 
-    /// The view of an image that replaces the one shown in `previous`.
     pub fn replacing(
         previous: Option<Self>,
         kept: KeptView,
@@ -162,8 +156,7 @@ impl ViewTransform {
         self.set_fit();
     }
 
-    /// Keeps the zoom mode and, unless the image is fitted, the scale and the
-    /// image point in the middle of the window.
+    /// Preserve the zoom mode and, outside fit mode, the scale and center point.
     fn set_rotation(&mut self, rotation: Rotation) {
         self.rotation = rotation;
         // The sides of the window along the image's axes may have changed.
@@ -175,8 +168,7 @@ impl ViewTransform {
         self.rotation.image_sides(self.viewport.into()).into()
     }
 
-    /// How far a window position is from the middle of the window, along the
-    /// image's own axes but in window pixels.
+    /// Offset from the window center in physical pixels along the image axes.
     fn offset_from_middle(&self, position: PhysicalPosition<f64>) -> (f64, f64) {
         self.rotation.window_to_image(
             position.x - f64::from(self.viewport.width) / 2.0,
@@ -220,9 +212,8 @@ impl ViewTransform {
         }
     }
 
-    /// The window pixels whose centers are inside the image. Its bounds are
-    /// half-open along its own axes: a center exactly on the left or the top
-    /// edge of the image is inside, one on the right or the bottom edge is not.
+    /// Include pixel centers on the image's left and top edges and exclude those on its
+    /// right and bottom edges, regardless of rotation.
     pub fn covered_window(self) -> WindowBounds {
         let center = self.center();
         let viewport = self.image_viewport();
@@ -344,13 +335,8 @@ impl ViewTransform {
     }
 }
 
-/// The first window pixel along one axis of the image that shows it, and the
-/// first one after it that does not.
-///
-/// INVARIANT: windows and zoom steps often put the center of a pixel exactly on
-/// an edge of the image, and f64 rounds that to either side. So both edges are
-/// moved towards the start by more than the rounding error and far less than
-/// anyone can see (`only_window_pixels_inside_the_image_are_covered`).
+/// INVARIANT: Bias both edges toward the start to keep bounds half-open when `f64` rounds
+/// a pixel center across an edge (`only_window_pixels_inside_the_image_are_covered`).
 #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // Clamped to the u32 side of the window.
 fn covered_axis(center: f64, image: u32, viewport: u32, scale: f64) -> (u32, u32) {
     let (image, viewport) = (f64::from(image), f64::from(viewport));
