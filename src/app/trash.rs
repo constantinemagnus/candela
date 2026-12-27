@@ -110,6 +110,71 @@ mod tests {
 
     use super::*;
 
+    /// Without the crate's "jiff" feature, no date is recorded. Runs itself once
+    /// more with a trash of its own, because the environment is the same for all
+    /// tests of a process and the real trash must stay out of this.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_trash_records_the_local_time_of_the_deletion() {
+        use std::process::Command;
+
+        use crate::test_utils::TestTempDir;
+
+        const FILE: &str = "CANDELA_TEST_TRASH_FILE";
+        // No real place is at this offset, so UTC and the system's time differ.
+        const TIME_ZONE: &str = "XXX-3:17";
+        if let Some(file) = std::env::var_os(FILE) {
+            let file = PathBuf::from(file);
+            // Beside the file, so on the same disk, which makes it the trash.
+            let data_home = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from);
+            assert_eq!(data_home.as_deref(), file.parent());
+            move_to_system_trash(&file).unwrap();
+            return;
+        }
+
+        let folder = TestTempDir::new("candela-trash");
+        let file = folder.path().join("a.png");
+        std::fs::write(&file, []).unwrap();
+        let local_time = || {
+            let output = Command::new("date")
+                .arg("+%Y-%m-%dT%H:%M:%S")
+                .env("TZ", TIME_ZONE)
+                .output()
+                .unwrap();
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        let before = local_time();
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let test = format!("{module}::the_trash_records_the_local_time_of_the_deletion");
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &test])
+            .env(FILE, &file)
+            .env("HOME", folder.path())
+            .env("XDG_DATA_HOME", folder.path())
+            .env("TZ", TIME_ZONE)
+            .output()
+            .unwrap();
+        let after = local_time();
+        let report = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{report}");
+        assert!(report.contains("1 passed"), "{report}");
+
+        assert!(!file.exists());
+        let info = folder.path().join("Trash/info/a.png.trashinfo");
+        let info = std::fs::read_to_string(info).unwrap();
+        let date = info
+            .lines()
+            .find_map(|line| line.strip_prefix("DeletionDate="))
+            .unwrap_or_else(|| panic!("no date in {info}"));
+        // Times of this form sort like text.
+        let form = date.replace(|character: char| character.is_ascii_digit(), "0");
+        assert_eq!(form, "0000-00-00T00:00:00");
+        assert!(
+            *before <= *date && *date <= *after,
+            "{before} {date} {after}"
+        );
+    }
+
     #[test]
     fn a_file_is_moved_once_at_a_time_and_a_crash_is_a_failure() {
         let (release, released) = mpsc::channel();

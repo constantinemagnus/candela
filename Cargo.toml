@@ -82,10 +82,12 @@ thiserror = "2.0.21"
 tiff = "0.11.3"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
-# Moves deleted images to the system's trash. "freedesktop" is its Linux backend.
+# Moves deleted images to the system's trash. "freedesktop" is its Linux backend,
+# which needs "jiff" to record when a file was deleted.
 trash = { version = "5.4.2", default-features = false, features = [
     "coinit_apartmentthreaded",
     "freedesktop",
+    "jiff",
 ] }
 # Converts the `file:` URIs of dropped files to paths.
 url = "2.5.9"
