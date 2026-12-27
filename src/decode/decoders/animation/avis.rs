@@ -869,7 +869,12 @@ pub(in crate::decode::decoders) fn decode_avis_first_frame_planes(
     if sequence.color_track.samples.is_empty() {
         return Err(avis_err("AVIS sequence contains no samples"));
     }
-    check_memory_budget(bytes.len(), limits.memory_ceiling_bytes)?;
+    // The profiles of the tracks are in memory beside everything that is decoded.
+    let reserved_bytes = bytes
+        .len()
+        .checked_add(sequence.icc_bytes())
+        .ok_or(DecodeError::SizeOverflow)?;
+    check_memory_budget(reserved_bytes, limits.memory_ceiling_bytes)?;
     let mut owned = Vec::new();
     owned
         .try_reserve_exact(bytes.len())
@@ -878,7 +883,6 @@ pub(in crate::decode::decoders) fn decode_avis_first_frame_planes(
             source,
         })?;
     owned.extend_from_slice(bytes);
-    let owned_len = owned.len();
     let shared_bytes = Arc::new(owned);
     let threads = u32::try_from(rayon::current_num_threads().clamp(1, 8)).unwrap_or(1);
     let expected_extents = sequence.color_track.expected_extents();
@@ -887,15 +891,15 @@ pub(in crate::decode::decoders) fn decode_avis_first_frame_planes(
     let mut color_decoder = TrackDecoder::new(
         Arc::clone(&shared_bytes),
         color_samples,
-        owned_len,
+        reserved_bytes,
         limits,
         threads,
         1,
     )?;
     let color_emitted = color_decoder
-        .next_picture(owned_len)?
+        .next_picture(reserved_bytes)?
         .ok_or_else(|| avis_err("AVIS sequence produced no visible frames"))?;
-    let color_base = owned_len
+    let color_base = reserved_bytes
         .checked_add(color_decoder.retained_bytes())
         .ok_or(DecodeError::SizeOverflow)?;
     let color_planes =
@@ -910,7 +914,7 @@ pub(in crate::decode::decoders) fn decode_avis_first_frame_planes(
         } else {
             expected_extents.or_else(|| alpha_track.expected_extents())
         };
-        let reserved = owned_len
+        let reserved = reserved_bytes
             .checked_add(color_planes.plane_bytes())
             .ok_or(DecodeError::SizeOverflow)?;
         let alpha_samples = std::mem::take(&mut alpha_track.samples);

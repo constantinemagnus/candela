@@ -1501,6 +1501,16 @@ pub(super) fn has_meta_primary_item(bytes: &[u8]) -> bool {
 }
 
 impl AvisSequence {
+    /// Size of the ICC profiles that the tracks hold.
+    pub(super) fn icc_bytes(&self) -> usize {
+        [Some(&self.color_track), self.alpha_track.as_ref()]
+            .into_iter()
+            .flatten()
+            .filter_map(|track| track.icc.as_ref())
+            .map(Vec::len)
+            .sum()
+    }
+
     /// Parses an ISOBMFF `moov` AV1 image sequence (`.avis` / `msf1`) if present.
     /// Returns `Ok(None)` if the file has no `moov` box or no primary `pict` AV1 track.
     pub(super) fn parse(bytes: &[u8], limits: DecodeLimits) -> Result<Option<Self>, DecodeError> {

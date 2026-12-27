@@ -1115,7 +1115,7 @@ impl DecodeTarget {
     }
 }
 
-fn validate_ceiling(required: u64, limits: DecodeLimits) -> Result<(), DecodeError> {
+pub(super) fn validate_ceiling(required: u64, limits: DecodeLimits) -> Result<(), DecodeError> {
     let limit = u64_from_usize(limits.memory_ceiling_bytes);
     if required > limit {
         return Err(DecodeError::OutputMemoryLimit { required, limit });
@@ -1186,6 +1186,18 @@ pub(super) fn allocate_vec<T: Clone + Default + Send>(
         buffer.resize_with(count, T::default);
     }
     Ok(buffer)
+}
+
+/// A copy that takes no more than its size and fails if there is no memory for it.
+pub(super) fn copy_bytes(bytes: &[u8]) -> Result<Vec<u8>, DecodeError> {
+    let mut copy = Vec::new();
+    copy.try_reserve_exact(bytes.len())
+        .map_err(|source| DecodeError::ScratchAllocation {
+            required: bytes.len(),
+            source,
+        })?;
+    copy.extend_from_slice(bytes);
+    Ok(copy)
 }
 
 /// How to convert the pixels of a [`RawImage`].

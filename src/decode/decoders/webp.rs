@@ -5,7 +5,7 @@ use std::io::Cursor;
 use image_webp::{DecodingError, WebPDecoder};
 
 use super::pipeline::{
-    AlphaMode, ColorSpec, DecodeTarget, PixelData, RawImage, allocate_vec,
+    AlphaMode, ColorSpec, DecodeTarget, PixelData, RawImage, allocate_vec, copy_bytes,
     extract_exif_orientation, stored_channels, strip_exif_prefix,
 };
 use crate::decode::{DecodeError, DecodeLimits};
@@ -24,7 +24,6 @@ pub(super) fn decode(
     let (width, height) = decoder.dimensions();
     checked_webp_canvas_bytes(width, height)?;
     let metadata = read_metadata(bytes, limits)?;
-    let icc = metadata.icc.map(<[u8]>::to_vec);
     let orientation = metadata
         .exif
         .map_or_else(Default::default, extract_exif_orientation);
@@ -45,12 +44,18 @@ pub(super) fn decode(
     } else {
         4
     };
+    let codec_bytes = u64::from(width) * u64::from(height) * codec_bytes_per_pixel;
+    // The profile is copied once the codec is done, and stays until the pixels are
+    // converted.
+    let icc_bytes = u64_from_usize(metadata.icc.map_or(0, <[u8]>::len));
     target.validate_memory(
         out_w,
         out_h,
         stored_channels(decoder.has_alpha()),
-        u64_from_usize(out_bytes),
-        u64::from(width) * u64::from(height) * codec_bytes_per_pixel,
+        u64_from_usize(out_bytes)
+            .checked_add(icc_bytes)
+            .ok_or(DecodeError::SizeOverflow)?,
+        codec_bytes.saturating_sub(icc_bytes),
         limits,
     )?;
 
@@ -65,7 +70,11 @@ pub(super) fn decode(
     } else {
         (3, AlphaMode::Opaque)
     };
-    let color = icc.map_or_else(ColorSpec::srgb, ColorSpec::Icc);
+    drop(decoder);
+    let color = match metadata.icc {
+        Some(icc) => ColorSpec::Icc(copy_bytes(icc)?),
+        None => ColorSpec::srgb(),
+    };
 
     Ok(RawImage {
         svg: None,

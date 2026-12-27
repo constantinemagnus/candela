@@ -4,6 +4,7 @@
 
 use std::io::{self, BufRead, Cursor, Read, Seek, SeekFrom};
 
+use flate2::{Crc, Decompress, FlushDecompress, Status};
 use png::{BitDepth, ColorType, Decoder, Limits, Reader, Transformations};
 
 use super::pipeline::{
@@ -65,11 +66,15 @@ pub(super) fn decode(
     } else {
         0
     };
+    // The profile stays until the pixels are converted.
+    let decoded_bytes = u64_from_usize(frame_bytes)
+        .checked_add(u64_from_usize(color.icc_bytes()))
+        .ok_or(DecodeError::SizeOverflow)?;
     target.validate_memory(
         out_w,
         out_h,
         stored_channels(has_alpha),
-        u64_from_usize(frame_bytes),
+        decoded_bytes,
         u64_from_usize(copied_bytes).max(codec_bytes),
         limits,
     )?;
@@ -139,6 +144,8 @@ pub(super) fn open_reader<R: BufRead + Seek>(
     );
     // Expand sub-8-bit grayscale, palettes, and tRNS while keeping 16-bit intact.
     decoder.set_transformations(Transformations::EXPAND);
+    // `read_icc_profile` reads it instead.
+    decoder.set_ignore_iccp_chunk(true);
     decoder
         .read_info()
         .map_err(|error| map_png_error(error, limits))
@@ -270,8 +277,8 @@ pub(super) fn extract_header_metadata(
         }
     }
 
-    if let Some(icc) = &info.icc_profile {
-        let (color, hdr_transfer) = ColorSpec::from_icc(icc.to_vec(), false)?;
+    if let Some(icc) = read_icc_profile(bytes, limits)? {
+        let (color, hdr_transfer) = ColorSpec::from_icc(icc, false)?;
         if !color.is_mismatched_icc(color_channels(info.color_type)) {
             return Ok(PngHeaderMetadata {
                 color,
@@ -301,6 +308,101 @@ pub(super) fn extract_header_metadata(
         exif_raw,
         xmp_raw,
     })
+}
+
+/// The profile of the `iCCP` chunk. A broken one does not count.
+///
+/// INVARIANT: `png` never sees it. It would keep a copy as long as its reader, whose
+/// buffer takes up to three times the size of the profile while it grows, and leave
+/// out a profile above its limit without an error, which changes the colors
+/// (`images_count_every_copy_of_a_profile`, `animations_count_every_copy_of_a_profile`).
+fn read_icc_profile(bytes: &[u8], limits: DecodeLimits) -> Result<Option<Vec<u8>>, DecodeError> {
+    let limit = limits.memory_ceiling_bytes;
+    let Some(compressed) = find_icc_stream(bytes) else {
+        return Ok(None);
+    };
+    let mut length = 0_usize;
+    let is_whole = inflate(compressed, |output| {
+        length = length.saturating_add(output.len());
+        if length > limit {
+            return Err(DecodeError::DecoderMemoryLimit { limit });
+        }
+        Ok(())
+    })?;
+    if !is_whole {
+        return Ok(None);
+    }
+    let mut profile = Vec::new();
+    profile
+        .try_reserve_exact(length)
+        .map_err(|source| DecodeError::ScratchAllocation {
+            required: length,
+            source,
+        })?;
+    inflate(compressed, |output| {
+        profile.extend_from_slice(output);
+        Ok(())
+    })?;
+    Ok(Some(profile))
+}
+
+/// The zlib stream in the first `iCCP` chunk before the pixels that has a correct
+/// checksum, as `png` chooses it.
+fn find_icc_stream(bytes: &[u8]) -> Option<&[u8]> {
+    const MAX_NAME_BYTES: usize = 80;
+    let mut chunks = bytes.get(8..)?; // The signature.
+    loop {
+        let (length, rest) = chunks.split_first_chunk()?;
+        let length = usize_from_u32(u32::from_be_bytes(*length));
+        // The checksum covers the type and the data.
+        let (chunk, rest) = rest.split_at_checked(length.checked_add(4)?)?;
+        let (checksum, rest) = rest.split_first_chunk()?;
+        match chunk.split_at(4) {
+            (b"IDAT", _) => return None,
+            (b"iCCP", data) if crc(chunk) == u32::from_be_bytes(*checksum) => {
+                let mut name_and_data = data.splitn(2, |&byte| byte == 0);
+                let name = name_and_data.next()?;
+                if name.is_empty() || name.len() > MAX_NAME_BYTES {
+                    return None;
+                }
+                // 0 is the only compression method.
+                return name_and_data.next()?.strip_prefix(&[0]);
+            }
+            _ => chunks = rest,
+        }
+    }
+}
+
+fn crc(bytes: &[u8]) -> u32 {
+    let mut crc = Crc::new();
+    crc.update(bytes);
+    crc.sum()
+}
+
+/// Hands a decompressed zlib stream to `output` in small pieces. Returns whether the
+/// stream is whole and correct.
+fn inflate(
+    mut input: &[u8],
+    mut output: impl FnMut(&[u8]) -> Result<(), DecodeError>,
+) -> Result<bool, DecodeError> {
+    let mut decompress = Decompress::new(true);
+    let mut buffer = [0; 4_096];
+    loop {
+        let (read, written) = (decompress.total_in(), decompress.total_out());
+        let status = decompress.decompress(input, &mut buffer, FlushDecompress::None);
+        let count = |after: u64, before: u64| {
+            usize::try_from(after - before).expect("at most the length of a slice")
+        };
+        let read = count(decompress.total_in(), read);
+        let written = count(decompress.total_out(), written);
+        input = &input[read..];
+        output(&buffer[..written])?;
+        match status {
+            Ok(Status::StreamEnd) => return Ok(true),
+            Ok(_) if read > 0 || written > 0 => {}
+            Ok(_) | Err(_) => return Ok(false),
+        }
+    }
 }
 
 fn gama_chrm_color(info: &png::Info<'_>) -> ColorSpec {
@@ -431,4 +533,76 @@ fn trailing_exif_obeys_chunk_bounds_and_budget() {
     assert_eq!(find_png_exif_chunk(png, 4), Some(b"data".to_vec()));
     assert_eq!(find_png_exif_chunk(png, 3), None);
     assert_eq!(find_png_exif_chunk(&png[..png.len() - 1], 4), None);
+}
+
+/// [`read_icc_profile`] and `png` agree about which profiles are broken.
+#[test]
+fn png_profiles_are_read_like_png_reads_them() {
+    let chunk = |kind: &[u8; 4], data: &[u8]| {
+        let chunk = [kind, data].concat();
+        let length = u32::try_from(data.len())
+            .expect("small chunk")
+            .to_be_bytes();
+        [&length, &chunk[..], &crc(&chunk).to_be_bytes()].concat()
+    };
+    let mut image = Vec::new();
+    let mut writer = png::Encoder::new(&mut image, 1, 1)
+        .write_header()
+        .expect("header");
+    writer.write_image_data(&[0]).expect("pixel");
+    writer.finish().expect("end");
+    // Behind the header, or behind the pixel, which takes 22 to 24 bytes.
+    let end = image.len() - 12;
+    let insert = |at: usize, chunks: &[u8]| [&image[..at], chunks, &image[at..]].concat();
+    let limits = DecodeLimits::from_memory_ceiling_mib(1);
+    let check = |file: &[u8]| {
+        let reader = Decoder::new(Cursor::new(file)).read_info().expect("PNG");
+        let expected = reader.info().icc_profile.as_deref();
+        let profile = read_icc_profile(file, limits).expect("small profile");
+        assert_eq!(profile.as_deref(), expected);
+        profile
+    };
+
+    let icc = moxcms::ColorProfile::new_display_p3()
+        .encode()
+        .expect("profile");
+    let compress = |data: &[u8]| {
+        use std::io::Write;
+        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+        encoder.write_all(data).expect("compress");
+        encoder.finish().expect("compress")
+    };
+    let stream = compress(&icc);
+    let named = |name: &[u8], method: u8, stream: &[u8]| {
+        chunk(b"iCCP", &[name, &[0, method], stream].concat())
+    };
+    let valid = named(b"P3", 0, &stream);
+    let broken = named(b"P3", 0, &stream[..stream.len() - 1]);
+    let mut wrong_checksum = valid.clone();
+    *wrong_checksum.last_mut().expect("checksum") ^= 1;
+
+    let found = |chunks: &[&[u8]]| check(&insert(33, &chunks.concat())).is_some();
+    assert_eq!(check(&insert(33, &valid)).as_deref(), Some(&icc[..]));
+    assert!(found(&[&chunk(b"tEXt", b"a\0b"), &wrong_checksum, &valid]));
+    assert!(found(&[&named(&[b'a'; 80], 0, &stream)]));
+    assert!(found(&[&named(b"P3", 0, &[&stream[..], b"rest"].concat())]));
+    assert!(found(&[&named(b"P3", 0, &compress(b""))]));
+    assert!(!found(&[]));
+    assert!(!found(&[&wrong_checksum]));
+    assert!(!found(&[&broken, &valid]));
+    assert!(!found(&[&named(b"", 0, &stream)]));
+    assert!(!found(&[&named(&[b'a'; 81], 0, &stream)]));
+    assert!(!found(&[&named(b"P3", 1, &stream)]));
+    for data in [&b""[..], b"P3", b"P3\0", b"P3\0\0"] {
+        assert!(!found(&[&chunk(b"iCCP", data)]));
+    }
+    assert!(check(&insert(end, &valid)).is_none());
+
+    let tight = DecodeLimits {
+        memory_ceiling_bytes: icc.len() - 1,
+    };
+    assert!(matches!(
+        read_icc_profile(&insert(33, &valid), tight),
+        Err(DecodeError::DecoderMemoryLimit { limit }) if limit == icc.len() - 1
+    ));
 }

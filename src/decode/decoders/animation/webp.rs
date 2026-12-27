@@ -13,7 +13,7 @@ use super::super::webp::{checked_webp_canvas_bytes, read_metadata, webp_error};
 use super::{AnimationFrame, AnimationInfo, LoopPolicy, check_memory_budget, clamp_webp_delay_ms};
 use crate::decode::decoders::pipeline::{
     AlphaMode, ColorSpec, FrameColorConverter, PixelSlice, allocate_vec, checked_pixel_count,
-    extract_exif_orientation, validate_dimensions,
+    copy_bytes, extract_exif_orientation, validate_dimensions,
 };
 use crate::decode::{CANONICAL_BYTES_PER_PIXEL, DecodeError, DecodeLimits};
 use crate::units::usize_from_u32;
@@ -39,7 +39,8 @@ impl WebpAnimation {
         let orientation = metadata
             .exif
             .map_or_else(Default::default, extract_exif_orientation);
-        let icc = metadata.icc.map(<[u8]>::to_vec);
+        // Nothing else is in memory yet, and `read_metadata` limits its size.
+        let icc = metadata.icc.map(copy_bytes).transpose()?;
         let mut decoder =
             WebPDecoder::new(Cursor::new(bytes)).map_err(|error| webp_error(error, limits))?;
         decoder.set_memory_limit(limits.memory_ceiling_bytes);

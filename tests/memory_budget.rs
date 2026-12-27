@@ -17,15 +17,15 @@
 //! of a codec as well.
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::io::Cursor;
+use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use tiff::encoder::Compression;
 use xl_view::decode::{
-    AnimationStream, DecodeError, DecodeLimits, GainMapStatus, decode_file, decode_file_preview,
-    decode_memory,
+    AnimationFrame, AnimationStream, DecodeError, DecodeLimits, DecodedImage, GainMapStatus,
+    SourceColorEncoding, decode_file, decode_file_preview, decode_memory,
 };
 
 const KIB: usize = 1024;
@@ -272,14 +272,24 @@ fn preview_bytes(path: &Path, limits: DecodeLimits) -> Result<usize, DecodeError
         .map(|preview| size_of_val(preview.pixels.as_slice()))
 }
 
-/// Plays an animation twice and returns the bytes of a frame.
 fn animation_bytes(file: &[u8], frames: usize, limits: DecodeLimits) -> Result<usize, DecodeError> {
+    play(file, frames, limits, |_| {})
+}
+
+/// Plays an animation twice and returns the bytes of a frame.
+fn play(
+    file: &[u8],
+    frames: usize,
+    limits: DecodeLimits,
+    check: impl Fn(&AnimationFrame),
+) -> Result<usize, DecodeError> {
     let stream = AnimationStream::open_memory(file.to_vec(), limits)?;
     let mut stream = stream.expect("an animation");
     let mut bytes = 0;
     for _ in 0..2 {
         let mut played = 0;
         while let Some(frame) = stream.next_frame()? {
+            check(&frame);
             bytes = frame.memory_bytes();
             played += 1;
         }
@@ -399,15 +409,14 @@ fn gif((width, height): (u32, u32), widths: &[u16]) -> Vec<u8> {
     file
 }
 
-fn webp() -> Vec<u8> {
+/// With an empty profile, the file has none.
+fn webp((width, height): (u32, u32), profile: &[u8]) -> Vec<u8> {
     let mut file = Vec::new();
-    image_webp::WebPEncoder::new(&mut file)
-        .encode(
-            &samples(PIXELS * 4),
-            WIDTH,
-            HEIGHT,
-            image_webp::ColorType::Rgba8,
-        )
+    let mut encoder = image_webp::WebPEncoder::new(&mut file);
+    encoder.set_icc_profile(profile.to_vec());
+    let data = samples(width as usize * height as usize * 4);
+    encoder
+        .encode(&data, width, height, image_webp::ColorType::Rgba8)
         .unwrap();
     file
 }
@@ -499,7 +508,7 @@ fn exr_images_fit_their_budget() {
 #[test]
 fn webp_images_fit_their_budget() {
     let measuring = start_measuring();
-    assert_image_fits(&measuring, "WebP", &webp(), bytes_per_pixel(4));
+    assert_image_fits(&measuring, "WebP", &webp(SIZE, &[]), bytes_per_pixel(4));
 }
 
 #[test]
@@ -634,7 +643,7 @@ fn previews_fit_their_budget() {
     for (name, path, buffers) in [
         ("PNG", write_file("preview.png", &png), 3 + 6),
         ("TIFF", write_file("preview.tiff", &tiff), 3 + 6),
-        ("WebP", write_file("preview.webp", &webp()), 4 + 8),
+        ("WebP", write_file("preview.webp", &webp(SIZE, &[])), 4 + 8),
         ("GIF", write_file("preview.gif", &gif(SIZE, &[512])), 4 + 8),
         ("AVIF", fixture_path("gradient.avif"), 3 + 6),
         #[cfg(feature = "heic")]
@@ -813,6 +822,20 @@ fn tiffs_with_many_strips_count_the_tables_of_each_thread() {
     });
 }
 
+/// Puts a color profile behind the header of a PNG.
+fn png_with_profile(mut file: Vec<u8>, profile: &[u8]) -> Vec<u8> {
+    let mut chunk = b"iCCPprofile\0\0".to_vec();
+    let mut encoder = flate2::write::ZlibEncoder::new(&mut chunk, flate2::Compression::fast());
+    encoder.write_all(profile).unwrap();
+    encoder.finish().unwrap();
+    let mut crc = flate2::Crc::new();
+    crc.update(&chunk);
+    let length = u32::try_from(chunk.len() - 4).unwrap();
+    let chunk = [&length.to_be_bytes(), &chunk[..], &crc.sum().to_be_bytes()].concat();
+    file.splice(33..33, chunk);
+    file
+}
+
 fn gif_with_profile(size: (u32, u32), widths: &[u16], profile: &[u8]) -> Vec<u8> {
     let mut extension = b"\x21\xff\x0bICCRGBG1012".to_vec();
     for block in profile.chunks(255) {
@@ -877,6 +900,74 @@ fn ico(entry: &[u8]) -> Vec<u8> {
     file
 }
 
+/// The profiles are far larger than the images, so that each copy counts, also one
+/// that a codec makes.
+#[test]
+fn images_count_every_copy_of_a_profile() {
+    let measuring = start_measuring();
+    let size = (128, 128);
+    let profile = color_profile(MIB);
+    let png = png(size, png::ColorType::Rgb, png::BitDepth::Eight, 1);
+    let png = png_with_profile(png, &profile);
+    let ico = ico(&png);
+    let gif = gif_with_profile(size, &[128], &profile);
+    let webp = webp(size, &profile);
+    let length = profile.len();
+    drop(profile);
+    for (name, file) in [("PNG", png), ("ICO", ico), ("GIF", gif), ("WebP", webp)] {
+        assert_ceilings_hold(&measuring, name, 0, &|limits| {
+            let image = decode_memory(&file, limits)?;
+            assert_uses_profile(&image, length);
+            Ok(image.memory_cost_bytes)
+        });
+
+        let path = write_file(&format!("profile.{name}"), &file);
+        let preview = |limits| decode_file_preview(&path, limits, THUMBNAIL);
+        let expected = preview(ceiling(512 * MIB)).expect(name).pixels;
+        // The file is in memory until the pixels are decoded. Only PNG compresses the
+        // profile, so for the others this leaves room for another copy.
+        let beside = read_bytes(&path);
+        assert_ceilings_hold(&measuring, name, beside, &|limits| {
+            let pixels = preview(limits)?.pixels;
+            assert!(pixels == expected, "{name} with {limits:?}");
+            Ok(size_of_val(pixels.as_slice()))
+        });
+    }
+}
+
+#[test]
+fn animations_count_every_copy_of_a_profile() {
+    let measuring = start_measuring();
+    let size = (128, 128);
+    let profile = color_profile(2 * MIB);
+    let apng = png(size, png::ColorType::Rgba, png::BitDepth::Eight, 3);
+    let files = [
+        // The decompressors of `png` and of the profile take about 100 KiB.
+        ("APNG", png_with_profile(apng, &profile), 128 * KIB),
+        ("GIF", gif_with_profile(size, &[120, 128, 128], &profile), 0),
+    ];
+    drop(profile);
+    for (name, file, codec) in files {
+        let stream = AnimationStream::open_memory(file.clone(), ceiling(512 * MIB));
+        let expected = stream.unwrap().unwrap().next_frame().unwrap().unwrap();
+        assert_ceilings_hold(&measuring, name, file.len() + codec, &|limits| {
+            play(&file, 3, limits, |frame| {
+                let same = frame.index != 0 || frame.pixels == expected.pixels;
+                assert!(same, "{name} with {limits:?}");
+            })
+        });
+    }
+}
+
+/// A small ceiling refuses an image and must not change its colors.
+fn assert_uses_profile(image: &DecodedImage, length: usize) {
+    let encoding = &image.metadata.color_encoding;
+    assert!(
+        matches!(encoding, SourceColorEncoding::Icc { profile_bytes, .. } if *profile_bytes == length),
+        "{encoding:?}"
+    );
+}
+
 /// Display P3, padded to `length` bytes if it is shorter.
 fn color_profile(length: usize) -> Vec<u8> {
     let mut profile = moxcms::ColorProfile::new_display_p3().encode().unwrap();
@@ -896,83 +987,144 @@ fn avif_full_box(kind: [u8; 4], version: u8, body: &[u8]) -> Vec<u8> {
     avif_box(kind, &[&[version, 0, 0, 0], body].concat())
 }
 
-/// An image of 4 x 4 pixels with a profile. With `alternate`, it also has a gain
-/// map whose HDR image has that profile.
-fn avif_with_profiles(profile: &[u8], alternate: Option<&[u8]>) -> Vec<u8> {
-    const PICTURE: &[u8] = &[
-        18, 0, 10, 8, 56, 4, 125, 180, 4, 52, 6, 64, 50, 9, 16, 0, 0, 0, 15, 248, 142, 171, 73,
-    ];
-    const GAIN_MAP: &[u8] = &[
-        18, 0, 10, 5, 24, 4, 125, 181, 64, 50, 8, 16, 0, 0, 24, 222, 162, 149, 80,
-    ];
-    let color = |profile: &[u8]| avif_box(*b"colr", &[b"prof", profile].concat());
-    // Each item has a type, data, and its properties, counted from 1.
-    let mut items: Vec<(&[u8; 4], Vec<u8>, &[u8])> = vec![(b"av01", PICTURE.to_vec(), &[1, 2])];
-    let mut properties = avif_full_box(*b"ispe", 0, &[0, 0, 0, 4, 0, 0, 0, 4]);
-    properties.extend(color(profile));
-    let mut references = Vec::new();
-    if let Some(alternate) = alternate {
-        properties.extend(color(alternate));
-        // Up to two stops, as ISO 21496-1 fractions.
-        let mut metadata = vec![0, 0, 0, 0, 0, 0x40];
-        for value in [0_u32, 1, 2, 1, 0, 1, 2, 1, 1, 1, 0, 1, 0, 1] {
-            metadata.extend(value.to_be_bytes());
-        }
-        items.push((b"av01", GAIN_MAP.to_vec(), &[1]));
-        items.push((b"tmap", metadata, &[1, 3]));
-        let inputs = avif_box(*b"dimg", &[0, 3, 0, 2, 0, 1, 0, 2]);
-        references.extend(avif_full_box(*b"iref", 0, &inputs));
-        let group = [0, 0, 0, 9, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 1];
-        references.extend(avif_box(*b"grpl", &avif_full_box(*b"altr", 0, &group)));
-    }
-
-    let count = u8::try_from(items.len()).unwrap();
-    let mut types = vec![0, count];
-    let mut locations = vec![0x44, 0, 0, count];
-    let mut associations = vec![0, 0, 0, count];
-    let mut data = Vec::new();
-    for (id, (kind, item, properties)) in (1_u8..).zip(items) {
-        let entry = [&[0, id, 0, 0], &kind[..], &[0]].concat();
-        types.extend(avif_full_box(*b"infe", 2, &entry));
-        locations.extend([0, id, 0, 1, 0, 0, 0, 1]);
-        for value in [data.len(), item.len()] {
-            locations.extend(u32::try_from(value).unwrap().to_be_bytes());
-        }
-        data.extend(item);
-        associations.extend([0, id, u8::try_from(properties.len()).unwrap()]);
-        associations.extend(properties);
-    }
-    let properties = [
-        avif_box(*b"ipco", &properties),
-        avif_full_box(*b"ipma", 0, &associations),
-    ];
-    let meta = [
-        avif_full_box(*b"pitm", 0, &[0, 1]),
-        avif_full_box(*b"iinf", 0, &types),
-        avif_full_box(*b"iloc", 1, &locations),
-        avif_box(*b"iprp", &properties.concat()),
-        references,
-        avif_box(*b"idat", &data),
-    ];
-    let brands = avif_box(*b"ftyp", b"avif\0\0\0\0mif1miafavif");
-    [brands, avif_full_box(*b"meta", 0, &meta.concat())].concat()
+/// What an AVIF file consists of.
+#[derive(Clone, Copy)]
+struct Avif<'a> {
+    picture: &'a [u8],
+    /// The width and the height.
+    side: u8,
+    profile: Option<&'a [u8]>,
+    /// Of the HDR image. With this, the file has a gain map.
+    alternate: Option<&'a [u8]>,
+    exif: &'a [u8],
+    xmp: &'a [u8],
 }
 
-/// The profiles are far larger than the image, so that each copy counts.
+impl Avif<'_> {
+    /// 4 x 4 pixels and nothing else.
+    const SMALL: Self = Self {
+        picture: &[
+            18, 0, 10, 8, 56, 4, 125, 180, 4, 52, 6, 64, 50, 9, 16, 0, 0, 0, 15, 248, 142, 171, 73,
+        ],
+        side: 4,
+        profile: None,
+        alternate: None,
+        exif: &[],
+        xmp: &[],
+    };
+
+    fn encode(self) -> Vec<u8> {
+        const GAIN_MAP: &[u8] = &[
+            18, 0, 10, 5, 24, 4, 125, 181, 64, 50, 8, 16, 0, 0, 24, 222, 162, 149, 80,
+        ];
+        let size = |side| avif_full_box(*b"ispe", 0, &[0, 0, 0, side, 0, 0, 0, side]);
+        let color = |profile: &[u8]| avif_box(*b"colr", &[b"prof", profile].concat());
+        // Each item has a type, data, and its properties, counted from 1.
+        let mut items = vec![(*b"av01", self.picture.to_vec(), vec![1])];
+        let mut properties = vec![size(self.side)];
+        if let Some(profile) = self.profile {
+            properties.push(color(profile));
+            items[0].2.push(2);
+        }
+        let mut references = Vec::new();
+        let mut groups = Vec::new();
+        if let Some(alternate) = self.alternate {
+            // Up to two stops, as ISO 21496-1 fractions.
+            let mut metadata = vec![0, 0, 0, 0, 0, 0x40];
+            for value in [0_u32, 1, 2, 1, 0, 1, 2, 1, 1, 1, 0, 1, 0, 1] {
+                metadata.extend(value.to_be_bytes());
+            }
+            properties.extend([size(4), color(alternate)]);
+            let last = u8::try_from(properties.len()).unwrap();
+            items.push((*b"av01", GAIN_MAP.to_vec(), vec![last - 1]));
+            items.push((*b"tmap", metadata, vec![1, last]));
+            references.extend(avif_box(*b"dimg", &[0, 3, 0, 2, 0, 1, 0, 2]));
+            let group = [0, 0, 0, 9, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 1];
+            groups = avif_box(*b"grpl", &avif_full_box(*b"altr", 0, &group));
+        }
+        for (kind, data) in [(*b"Exif", self.exif), (*b"mime", self.xmp)] {
+            if !data.is_empty() {
+                items.push((kind, data.to_vec(), Vec::new()));
+                let id = u8::try_from(items.len()).unwrap();
+                references.extend(avif_box(*b"cdsc", &[0, id, 0, 1, 0, 1]));
+            }
+        }
+
+        let count = u8::try_from(items.len()).unwrap();
+        let mut types = vec![0, count];
+        let mut locations = vec![0x44, 0, 0, count];
+        let mut associations = vec![0, 0, 0, count];
+        let mut data = Vec::new();
+        for (id, (kind, item, properties)) in (1_u8..).zip(items) {
+            let mut entry = [&[0, id, 0, 0], &kind[..], &[0]].concat();
+            if kind == *b"mime" {
+                entry.extend(b"application/rdf+xml\0");
+            }
+            types.extend(avif_full_box(*b"infe", 2, &entry));
+            locations.extend([0, id, 0, 1, 0, 0, 0, 1]);
+            for value in [data.len(), item.len()] {
+                locations.extend(u32::try_from(value).unwrap().to_be_bytes());
+            }
+            data.extend(item);
+            associations.extend([0, id, u8::try_from(properties.len()).unwrap()]);
+            associations.extend(properties);
+        }
+        let properties = [
+            avif_box(*b"ipco", &properties.concat()),
+            avif_full_box(*b"ipma", 0, &associations),
+        ];
+        let meta = [
+            avif_full_box(*b"pitm", 0, &[0, 1]),
+            avif_full_box(*b"iinf", 0, &types),
+            avif_full_box(*b"iloc", 1, &locations),
+            avif_box(*b"iprp", &properties.concat()),
+            avif_full_box(*b"iref", 0, &references),
+            groups,
+            avif_box(*b"idat", &data),
+        ];
+        let brands = avif_box(*b"ftyp", b"avif\0\0\0\0mif1miafavif");
+        [brands, avif_full_box(*b"meta", 0, &meta.concat())].concat()
+    }
+}
+
+/// The AV1 picture of `gradient.avif`, which is in the `mdat` box at the end.
+fn gradient_picture() -> Vec<u8> {
+    fixture("gradient.avif").split_off(275)
+}
+
+/// The profiles are far larger than the small image, so that each copy counts. The
+/// other one takes more when it is converted, beside one copy, than two copies.
 #[test]
 fn avif_images_count_every_copy_of_a_profile() {
     let measuring = start_measuring();
-    let file = avif_with_profiles(&color_profile(600 * KIB), None);
-    assert_ceilings_hold(&measuring, "AVIF with a profile", 0, &|limits| {
-        image_bytes(&file, limits)
-    });
+    let gradient = Avif {
+        picture: &gradient_picture(),
+        side: 200,
+        ..Avif::SMALL
+    };
+    for (name, image) in [
+        ("small AVIF with a profile", Avif::SMALL),
+        ("AVIF with a profile", gradient),
+    ] {
+        let file = Avif {
+            profile: Some(&color_profile(600 * KIB)),
+            ..image
+        };
+        let file = file.encode();
+        assert_ceilings_hold(&measuring, name, 0, &|limits| image_bytes(&file, limits));
+    }
 
     for (name, length) in [
         ("AVIF with a large alternate profile", 0),
         ("AVIF with two large profiles", 600 * KIB),
     ] {
         let alternate = color_profile(800 * KIB);
-        let file = avif_with_profiles(&color_profile(length), Some(&alternate));
+        let file = Avif {
+            profile: Some(&color_profile(length)),
+            alternate: Some(&alternate),
+            ..Avif::SMALL
+        };
+        let file = file.encode();
         drop(alternate);
         let image = decode_memory(&file, ceiling(512 * MIB)).unwrap();
         assert!(matches!(
@@ -981,6 +1133,159 @@ fn avif_images_count_every_copy_of_a_profile() {
         ));
         drop(image);
         assert_ceilings_hold(&measuring, name, 0, &|limits| image_bytes(&file, limits));
+    }
+}
+
+/// The container keeps its copies of all profiles until the picture is decoded and
+/// converted, also if the image has none that applies.
+#[test]
+fn avif_images_count_profiles_that_are_not_copied() {
+    let measuring = start_measuring();
+    let picture = gradient_picture();
+    let alternate = color_profile(4 * MIB);
+    let mut gray = color_profile(0);
+    gray[16..20].copy_from_slice(b"GRAY");
+    for (name, profile) in [
+        ("AVIF without a main profile", None),
+        ("AVIF with a gray profile", Some(&gray[..])),
+    ] {
+        let file = Avif {
+            picture: &picture,
+            side: 200,
+            profile,
+            alternate: Some(&alternate),
+            ..Avif::SMALL
+        };
+        let file = file.encode();
+        assert_ceilings_hold(&measuring, name, 0, &|limits| image_bytes(&file, limits));
+    }
+}
+
+/// An image without its metadata is better than none.
+#[test]
+fn avif_metadata_is_left_out_where_it_does_not_fit() {
+    let measuring = start_measuring();
+    // A TIFF header with an empty directory, after the offset of that header.
+    let mut exif = b"\0\0\0\0II\x2a\0\x08\0\0\0\0\0\0\0\0\0".to_vec();
+    exif.resize(MIB, 0);
+    let mut xmp = b"<a/>".to_vec();
+    xmp.resize(MIB, b' ');
+    for (name, exif, xmp) in [
+        ("AVIF with EXIF", &exif[..], &[][..]),
+        ("AVIF with XMP", &[][..], &xmp[..]),
+    ] {
+        let file = Avif {
+            profile: Some(&color_profile(MIB / 2)),
+            exif,
+            xmp,
+            ..Avif::SMALL
+        };
+        let file = file.encode();
+        let has_metadata = |limits| {
+            let metadata = &decode_memory(&file, limits).expect(name).metadata;
+            metadata.exif.is_some() || metadata.xmp.is_some()
+        };
+        assert!(has_metadata(ceiling(4 * MIB)), "{name}");
+        assert!(!has_metadata(ceiling(MIB * 5 / 4)), "{name}");
+        let decode = |limits| image_bytes(&file, limits);
+        assert_ceilings_hold(&measuring, name, 0, &decode);
+        let ceilings = (10..32).map(|eighths| eighths * MIB / 8);
+        assert_peaks_fit(&measuring, name, 0, ceilings, &decode);
+    }
+}
+
+/// `gradient-animation.avif` with a profile in its track and without the still
+/// image, so that a decode takes the first frame.
+fn avis_with_profile(profile: &[u8]) -> Vec<u8> {
+    let mut file = fixture("gradient-animation.avif");
+    let color = avif_box(*b"colr", &[b"prof", profile].concat());
+    let added = u32::try_from(color.len()).unwrap();
+    // The boxes around the end of the sample entry, from `moov` to `av01`.
+    for start in [279, 407, 563, 648, 712, 720, 736] {
+        change_u32(&mut file, start, |length| length + added);
+    }
+    let still_image = 44..279;
+    let removed = u32::try_from(still_image.len()).unwrap();
+    // Where the frames start.
+    change_u32(&mut file, 969, |offset| offset + added - removed);
+    file.splice(869..869, color);
+    file.drain(still_image);
+    file
+}
+
+fn change_u32(file: &mut [u8], offset: usize, change: impl FnOnce(u32) -> u32) {
+    let bytes = file[offset..].first_chunk_mut().unwrap();
+    *bytes = change(u32::from_be_bytes(*bytes)).to_be_bytes();
+}
+
+/// Smaller and larger than what one thread takes for the images of `SIZE` with them.
+/// Two copies of the smaller one fit into what the converted image needs later, and two
+/// of the larger one do not.
+const PROFILES_AROUND_AN_IMAGE: [usize; 2] = [4 * MIB, 8 * MIB];
+
+#[test]
+fn avis_images_count_the_profile_of_the_track() {
+    let measuring = start_measuring();
+    for length in PROFILES_AROUND_AN_IMAGE {
+        let profile = color_profile(length);
+        let file = avis_with_profile(&profile);
+        drop(profile);
+        thread_pool(1).install(|| {
+            assert_ceilings_hold(&measuring, "AVIS with a profile", 0, &|limits| {
+                let image = decode_memory(&file, limits)?;
+                assert_uses_profile(&image, length);
+                Ok(image.memory_cost_bytes)
+            });
+        });
+    }
+}
+
+/// `gradient.heic` with a profile.
+#[cfg(feature = "heic")]
+fn heic_with_profile(profile: &[u8]) -> Vec<u8> {
+    let mut file = fixture("gradient.heic");
+    let color = avif_box(*b"colr", &[b"prof", profile].concat());
+    let added = u32::try_from(color.len()).unwrap();
+    // `meta`, `iprp`, `ipco` and `ipma`. The last one lists one more property.
+    for (start, added) in [(28, added + 1), (156, added + 1), (164, added), (348, 1)] {
+        change_u32(&mut file, start, |length| length + added);
+    }
+    // Where the picture starts.
+    change_u32(&mut file, 93, |offset| offset + added + 1);
+    file[366] += 1;
+    file.insert(371, 5);
+    file.splice(348..348, color);
+    file
+}
+
+#[cfg(feature = "heic")]
+#[test]
+fn heic_images_count_every_copy_of_a_profile() {
+    let measuring = start_measuring();
+    let pool = thread_pool(1);
+    for length in PROFILES_AROUND_AN_IMAGE {
+        let profile = color_profile(length);
+        let file = heic_with_profile(&profile);
+        drop(profile);
+        let mut opened = 0;
+        // `libheif` reports its limit as another error, but only below the profile's size.
+        for bytes in (1..12).map(|mib| length + mib * MIB) {
+            let (image, peak) = peak_of(&measuring, || {
+                pool.install(|| decode_memory(&file, ceiling(bytes)))
+            });
+            match &image {
+                Ok(image) => {
+                    assert_uses_profile(image, length);
+                    opened += 1;
+                }
+                Err(error) => assert!(is_limit_error(error), "{error}"),
+            }
+            assert!(
+                peak <= bytes + FIXED,
+                "{peak} bytes with a ceiling of {bytes}"
+            );
+        }
+        assert!((1..11).contains(&opened), "{opened}");
     }
 }
 

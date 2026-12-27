@@ -25,7 +25,7 @@ use super::isobmff::{
 use super::pipeline::{
     AlphaMode, CHUNK_PIXELS, ColorSpec, DecodeTarget, Orientation, PixelData, Primaries, RawImage,
     allocate_vec, checked_pixel_count, icc_is_mismatched, resolve_hdr_intensity_target,
-    stored_channels,
+    stored_channels, validate_ceiling,
 };
 use super::yuv::{
     AlphaPlane, PlaneRef, YuvFrame, YuvLayout, YuvMatrix, yuv_region, yuv_to_pixel_data,
@@ -135,6 +135,31 @@ fn decode_still_container<'a>(
         .map_or(0, |alpha| u64_from_usize(alpha.plane_bytes()));
     let (container_nclx, container_icc) = container.item_color_boxes(primary.color_id);
     let resolved_cicp = resolve_cicp(container_nclx, color_planes.bitstream_cicp);
+    let keeps_planes = alpha_planes.is_none()
+        && primary.tmap.is_none()
+        && container_icc.is_none()
+        && orientation == Orientation::Identity
+        && color_planes.can_keep_planar(crop, resolved_cicp, output_bytes);
+    // INVARIANT: `container` still holds its copy of every profile while the pixels are
+    // made, also of those that no color comes from
+    // (`avif_images_count_every_copy_of_a_profile`,
+    // `avif_images_count_profiles_that_are_not_copied`).
+    let container_icc_bytes = u64_from_usize(container.icc_bytes());
+    let pixel_bytes = if keeps_planes {
+        0
+    } else {
+        region_bytes(crop, &color_planes, alpha_planes.as_ref())?
+    };
+    let validate_profiles = |copied_bytes: u64| {
+        let live_bytes = [color_bytes, alpha_bytes, container_icc_bytes, pixel_bytes];
+        let required = live_bytes
+            .into_iter()
+            .fold(copied_bytes, u64::saturating_add);
+        validate_ceiling(required, limits)
+    };
+    if container_icc_bytes > 0 {
+        validate_profiles(0)?;
+    }
     let (color, intensity_target) = resolve_color_and_target(
         container.item_clli(primary.color_id),
         container.item_mdcv(primary.color_id),
@@ -144,43 +169,23 @@ fn decode_still_container<'a>(
         color_planes.mdcv,
         color_planes.color_channels(),
         |icc_len| {
-            let icc_u64 = u64_from_usize(icc_len);
-            let output_with_icc = output_bytes
-                .checked_add(icc_u64)
-                .ok_or(DecodeError::SizeOverflow)?;
-            // INVARIANT: `container` still holds its copy of every profile, also that of
-            // the gain map's alternate image (`avif_images_count_every_copy_of_a_profile`).
-            let codec_with_container_iccs = color_bytes
-                .checked_add(alpha_bytes)
-                .and_then(|bytes| bytes.checked_add(u64_from_usize(container.icc_bytes())))
-                .ok_or(DecodeError::SizeOverflow)?;
-            let live_with_all_iccs = output_with_icc
-                .checked_add(codec_with_container_iccs)
-                .ok_or(DecodeError::SizeOverflow)?;
-            let limit = u64_from_usize(limits.memory_ceiling_bytes);
-            if live_with_all_iccs > limit {
-                return Err(DecodeError::OutputMemoryLimit {
-                    required: live_with_all_iccs,
-                    limit,
-                });
-            }
+            let icc_bytes = u64_from_usize(icc_len);
+            validate_profiles(icc_bytes)?;
+            // The copy stays until the pixels are converted.
             target.validate_memory(
                 out_w,
                 out_h,
                 stored_channels(alpha_link.is_some()),
-                output_with_icc,
-                codec_with_container_iccs,
+                output_bytes
+                    .checked_add(icc_bytes)
+                    .ok_or(DecodeError::SizeOverflow)?,
+                color_bytes.saturating_add(alpha_bytes),
                 limits,
             )
         },
     )?;
 
-    let pixels = if alpha_planes.is_none()
-        && primary.tmap.is_none()
-        && container_icc.is_none()
-        && orientation == Orientation::Identity
-        && color_planes.can_keep_planar(crop, resolved_cicp, output_bytes)
-    {
+    let pixels = if keeps_planes {
         PixelData::PlanarRgb16(Box::new(PlanarRgb16(color_planes)))
     } else {
         color_planes.region_pixels(
@@ -193,41 +198,36 @@ fn decode_still_container<'a>(
     };
     let (width, height) = (crop.width, crop.height);
 
+    // INVARIANT: the planes, the pixels and all copies of profiles are still in memory
+    // (`alternate_profiles_fit_beside_everything_in_memory`,
+    // `avif_metadata_is_left_out_where_it_does_not_fit`).
+    let live_bytes = [
+        if keeps_planes { 0 } else { color_bytes },
+        alpha_bytes,
+        u64_from_usize(pixels.byte_len()),
+        container_icc_bytes,
+        u64_from_usize(color.icc_bytes()),
+    ];
+    let remaining = remaining_bytes(limits, live_bytes);
+
     // MIAF/AVIF uses `irot`/`imir` exclusively; parse EXIF only for display metadata.
     let (exif_id, xmp_id) = container.find_metadata_items(primary.color_id);
     let exif = exif_id
-        .and_then(|id| {
-            container
-                .read_item_bytes(id, limits.memory_ceiling_bytes)
-                .ok()
-        })
+        // `parse_exif` makes a copy.
+        .and_then(|id| container.read_item_bytes(id, remaining / 2).ok())
         .and_then(|raw| strip_isobmff_exif_header(&raw).map(|tiff| parse_exif(tiff, 0)));
     let xmp = xmp_id
-        .and_then(|id| {
-            container
-                .read_item_bytes(id, limits.memory_ceiling_bytes)
-                .ok()
-        })
+        .and_then(|id| container.read_item_bytes(id, remaining).ok())
         .map(|raw| parse_xmp(&raw));
 
     let gain_map = primary.tmap.map(|(tmap_id, gain_map_item_id)| {
-        // INVARIANT: the planes, the pixels and all copies of profiles are still in memory
-        // (`alternate_profiles_fit_beside_everything_in_memory`).
-        let live_bytes = [
-            color_bytes,
-            alpha_bytes,
-            u64_from_usize(pixels.byte_len()),
-            u64_from_usize(container.icc_bytes()),
-            u64_from_usize(color.icc_bytes()),
-        ];
-        let max_alt_icc_bytes = remaining_bytes(limits, live_bytes);
         build_tmap_candidate(
             container,
             bytes,
             tmap_id,
             gain_map_item_id,
             base_orient,
-            max_alt_icc_bytes,
+            remaining,
         )
     });
 
@@ -288,6 +288,7 @@ fn decode_avis_first_frame<'a>(
 
     let (color_planes, alpha_planes) =
         super::animation::decode_avis_first_frame_planes(bytes, sequence, limits)?;
+    let icc = sequence.color_track.icc.take().map(std::borrow::Cow::Owned);
     let color_track = &sequence.color_track;
     let width = color_planes.width;
     let height = color_planes.height;
@@ -317,16 +318,34 @@ fn decode_avis_first_frame<'a>(
     let plane_bytes = color_planes
         .plane_bytes()
         .saturating_add(alpha_planes.as_ref().map_or(0, DecodedPlanes::plane_bytes));
+    let plane_bytes = u64_from_usize(plane_bytes);
+
+    let resolved_cicp = resolve_cicp(color_track.nclx, color_planes.bitstream_cicp);
+    let (color, intensity_target) = resolve_color_and_target(
+        color_track.clli,
+        color_track.mdcv,
+        icc,
+        resolved_cicp,
+        color_planes.clli,
+        color_planes.mdcv,
+        color_planes.color_channels(),
+        |_| Ok(()),
+    )?;
+    // INVARIANT: the profile moved into `color`, which keeps it until the pixels are
+    // converted (`avis_images_count_the_profile_of_the_track`). Only one of the alpha
+    // track can still be in `sequence`.
+    let icc_bytes = u64_from_usize(color.icc_bytes());
     target.validate_memory(
         out_w,
         out_h,
         alpha_mode.stored_channels(),
-        output_bytes,
-        u64_from_usize(plane_bytes),
+        output_bytes
+            .checked_add(icc_bytes)
+            .ok_or(DecodeError::SizeOverflow)?,
+        plane_bytes.saturating_add(u64_from_usize(sequence.icc_bytes())),
         limits,
     )?;
 
-    let resolved_cicp = resolve_cicp(color_track.nclx, color_planes.bitstream_cicp);
     let pixels = color_planes.region_pixels(
         crop,
         resolved_cicp,
@@ -335,17 +354,6 @@ fn decode_avis_first_frame<'a>(
         sequence.alpha_track.as_ref().and_then(|track| track.clap),
     )?;
     let (width, height) = (crop.width, crop.height);
-
-    let (color, intensity_target) = resolve_color_and_target(
-        sequence.color_track.clli,
-        sequence.color_track.mdcv,
-        sequence.color_track.icc.take().map(std::borrow::Cow::Owned),
-        resolved_cicp,
-        color_planes.clli,
-        color_planes.mdcv,
-        color_planes.color_channels(),
-        |_| Ok(()),
-    )?;
 
     Ok(RawImage {
         svg: None,
@@ -528,6 +536,24 @@ fn estimated_output_bytes(
         .and_then(|p| p.checked_mul(channels))
         .and_then(|s| s.checked_mul(bytes_per_sample))
         .ok_or(DecodeError::SizeOverflow)
+}
+
+/// What [`DecodedPlanes::region_pixels`] allocates for `crop`.
+fn region_bytes(
+    crop: Crop,
+    color: &DecodedPlanes,
+    alpha: Option<&DecodedPlanes>,
+) -> Result<u64, DecodeError> {
+    let bit_depth = alpha.map_or(color.bit_depth, |alpha| {
+        color.bit_depth.max(alpha.bit_depth)
+    });
+    estimated_output_bytes(
+        crop.width,
+        crop.height,
+        bit_depth,
+        color.layout,
+        alpha.is_some(),
+    )
 }
 
 fn decode_optional_alpha(

@@ -1,7 +1,6 @@
 //! Streaming animated GIF decoder with full `GIF89a` disposal/blending and
 //! palette-level sRGB -> linear BT.2020 RGBA16F conversion.
 
-use std::io::Cursor;
 use std::sync::OnceLock;
 
 use gif::{ColorOutput, Decoder, DisposalMethod, Repeat};
@@ -12,7 +11,7 @@ use super::{
     clamp_gif_delay_cs, clipped_rect, conversion_peak_bytes,
 };
 use crate::color::HDR_REFERENCE_WHITE_NITS;
-use crate::decode::decoders::gif::{map_gif_error, open_decoder_with_output};
+use crate::decode::decoders::gif::{GifInput, map_gif_error, open_decoder, read_icc_profile};
 use crate::decode::decoders::pipeline::{
     AlphaMode, CHUNK_PIXELS, ColorSpec, FrameColorConverter, Orientation, PixelSlice, Primaries,
     allocate_vec, canonical_to_rgba16f_bytes, checked_pixel_count, downscale_canonical_rgba16f,
@@ -51,7 +50,7 @@ pub(super) struct GifAnimation {
     bytes: SharedBytes,
     limits: DecodeLimits,
     decoder_budget: usize,
-    decoder: Decoder<Cursor<SharedBytes>>,
+    decoder: Decoder<GifInput<SharedBytes>>,
     global_palette: Vec<u8>,
     canvas_w: u32,
     canvas_h: u32,
@@ -92,16 +91,11 @@ impl GifAnimation {
         check_memory_budget(required, limits.memory_ceiling_bytes)?;
         let decoder_budget = limits.memory_ceiling_bytes.saturating_sub(owned_reserved);
 
-        let decoder = open_decoder_with_output(
-            Cursor::new(bytes.clone()),
-            limits,
-            decoder_budget,
-            ColorOutput::Indexed,
-        )?;
+        let decoder = open_decoder(bytes.clone(), limits, decoder_budget, ColorOutput::Indexed)?;
         let global_palette = decoder.global_palette().map_or_default(<[u8]>::to_vec);
-        let canvas = if let Some(icc) = decoder.icc_profile() {
+        let canvas = if let Some(icc) = read_icc_profile(bytes.as_ref(), limits)? {
             let converter = FrameColorConverter::new(
-                ColorSpec::Icc(icc.to_vec()),
+                ColorSpec::Icc(icc),
                 AlphaMode::Straight,
                 Orientation::Identity,
                 None,
@@ -364,8 +358,8 @@ impl GifAnimation {
     }
 
     pub(super) fn rewind(&mut self) -> Result<(), DecodeError> {
-        self.decoder = open_decoder_with_output(
-            Cursor::new(self.bytes.clone()),
+        self.decoder = open_decoder(
+            self.bytes.clone(),
             self.limits,
             self.decoder_budget,
             ColorOutput::Indexed,
@@ -395,8 +389,8 @@ fn probe_gif_header(
     limits: DecodeLimits,
 ) -> Result<Option<(u32, u32, LoopPolicy)>, DecodeError> {
     // Probe frame metadata without allocating full pixel buffers.
-    let mut probe = open_decoder_with_output(
-        Cursor::new(bytes.clone()),
+    let mut probe = open_decoder(
+        bytes.clone(),
         limits,
         limits.memory_ceiling_bytes,
         ColorOutput::Indexed,

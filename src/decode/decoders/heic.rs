@@ -19,7 +19,7 @@ use super::gain_map::{
 use super::isobmff::{ALPHA_AUX_URN, AvifContainer, strip_isobmff_exif_header};
 use super::pipeline::{
     AlphaMode, ColorSpec, DecodeTarget, Orientation, PixelData, RawImage, allocate_vec,
-    stored_channels,
+    stored_channels, validate_ceiling,
 };
 use super::yuv::{
     AlphaPlane, PlaneRef, YuvFrame, YuvLayout, YuvMatrix, validate_plane_bounds, yuv_to_pixel_data,
@@ -123,7 +123,20 @@ pub(super) fn decode(
     let nclx = image
         .color_profile_nclx()
         .or_else(|| handle.color_profile_nclx());
-    let raw_icc = read_bounded_icc(container.as_ref(), id, &handle, &image, meta_budget);
+    // INVARIANT: the planes and the profiles of `container` are in memory beside the copy
+    // of the profile and the pixels (`heic_images_count_every_copy_of_a_profile`).
+    let container_icc_bytes = container.as_ref().map_or(0, AvifContainer::icc_bytes);
+    let live_bytes = plane_bytes
+        .saturating_add(u64_from_usize(container_icc_bytes))
+        .saturating_add(actual_extra_bytes);
+    let raw_icc = read_bounded_icc(
+        container.as_ref(),
+        id,
+        &handle,
+        &image,
+        meta_budget,
+        |icc_len| validate_ceiling(live_bytes.saturating_add(u64_from_usize(icc_len)), limits),
+    )?;
 
     let (pixels, actual_has_alpha) = extract_heif_pixels(&image, nclx.as_ref())?;
     let alpha = if actual_has_alpha || has_alpha && pixels.channels() % 2 == 0 {
@@ -140,6 +153,19 @@ pub(super) fn decode(
     let color_channels = if pixels.channels() <= 2 { 1 } else { 3 };
     let (color, transfer_code) =
         resolve_heif_color(raw_icc.map(|p| p.data), nclx.as_ref(), color_channels)?;
+    if color.icc_bytes() > 0 {
+        // The profile stays until the pixels are converted.
+        target.validate_memory(
+            dec_w,
+            dec_h,
+            decoded_stored_channels,
+            actual_extra_bytes
+                .checked_add(u64_from_usize(color.icc_bytes()))
+                .ok_or(DecodeError::SizeOverflow)?,
+            plane_bytes,
+            limits,
+        )?;
+    }
     let intensity_target = transfer_code.and_then(|code| {
         container_hdr_target(
             code,
@@ -965,23 +991,30 @@ fn decoded_output_spec(image: &Image) -> Result<(u32, u32, usize, u8), DecodeErr
     }
 }
 
+/// `check_copy` gets the size of the profile before it is copied, if the container
+/// tells it, and what the copy has in any case.
 fn read_bounded_icc(
     container: Option<&AvifContainer<'_>>,
     item_id: u32,
     handle: &ImageHandle,
     image: &Image,
     meta_budget: usize,
-) -> Option<libheif_rs::ColorProfileRaw> {
-    let icc_allowed = container
-        .and_then(|c| c.item_color_boxes(item_id).1)
-        .is_none_or(|icc| icc.len() <= meta_budget);
-    if !icc_allowed {
-        return None;
+    check_copy: impl Fn(usize) -> Result<(), DecodeError>,
+) -> Result<Option<libheif_rs::ColorProfileRaw>, DecodeError> {
+    if let Some(icc) = container.and_then(|c| c.item_color_boxes(item_id).1) {
+        if icc.len() > meta_budget {
+            return Ok(None);
+        }
+        check_copy(icc.len())?;
     }
-    handle
+    let profile = handle
         .color_profile_raw()
         .or_else(|| image.color_profile_raw())
-        .filter(|profile| profile.data.len() <= meta_budget)
+        .filter(|profile| profile.data.len() <= meta_budget);
+    if let Some(profile) = &profile {
+        check_copy(profile.data.len())?;
+    }
+    Ok(profile)
 }
 
 fn list_metadata_ids(handle: &ImageHandle, filter: [u8; 4]) -> Vec<u32> {
