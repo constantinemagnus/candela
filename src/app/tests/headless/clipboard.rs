@@ -231,6 +231,15 @@ fn uri(path: &Path) -> String {
     url::Url::from_file_path(path).unwrap().into()
 }
 
+/// The path that a pasted `file:` URI produces. On Windows, `file:` URIs drop
+/// the `\\?\` verbatim prefix that `canonicalize` adds.
+fn uri_path(path: &Path) -> PathBuf {
+    url::Url::from_file_path(path)
+        .unwrap()
+        .to_file_path()
+        .unwrap()
+}
+
 impl Headless {
     fn shortcut(&mut self, code: KeyCode, shift: bool) {
         self.app.modifiers = if cfg!(target_os = "macos") {
@@ -662,7 +671,7 @@ fn pasted_files_open_like_dropped_ones() {
     assert_eq!(headless.deliver_fetch(), URI_LIST);
     headless.finish_paste();
     headless.assert_no_notice();
-    headless.settle(&second);
+    headless.settle(&uri_path(&second));
     // The picture is not needed any more.
     assert!(FakeClipboard::with(|clipboard| clipboard
         .fetches
@@ -680,7 +689,7 @@ fn pasted_files_open_like_dropped_ones() {
     headless.paste();
     headless.deliver_fetch();
     assert!(headless.app.has_incoming_files());
-    headless.settle(&unnamed);
+    headless.settle(&uri_path(&unnamed));
 }
 
 #[test]
@@ -817,7 +826,7 @@ fn the_next_pasted_file_opens_if_one_fails() {
     headless.deliver_fetch();
     headless.finish_paste();
     headless.assert_no_notice();
-    assert_eq!(headless.shown(), good);
+    assert_eq!(headless.shown(), uri_path(&good));
     assert!(FakeClipboard::with(|clipboard| clipboard
         .fetches
         .is_empty()));
@@ -917,7 +926,7 @@ fn a_search_among_pasted_files_ends_with_its_paste() {
         headless.finish_paste();
         headless.assert_no_notice();
         if is_file {
-            headless.settle(&newer);
+            headless.settle(&uri_path(&newer));
         } else {
             assert!(headless.shows_pasted(5));
         }
@@ -927,7 +936,7 @@ fn a_search_among_pasted_files_ends_with_its_paste() {
     let mut headless = Headless::open_folder(1, ToolbarMode::Pinned);
     let found = paste_and_hold_search(&mut headless);
     headless.release_held();
-    headless.settle(&found);
+    headless.settle(&uri_path(&found));
 }
 
 #[test]
@@ -957,7 +966,7 @@ fn files_that_were_dropped_earlier_do_not_replace_a_pasted_one() {
     headless.release_held();
     assert!(headless.app.pending_drop.is_none());
     assert!(!headless.app.session.is_opening());
-    headless.settle(&pasted);
+    headless.settle(&uri_path(&pasted));
 }
 
 #[test]

@@ -267,7 +267,7 @@ fn blur_panels_serialize_in_wgsl_layout() {
 /// also takes another read.
 #[test]
 fn the_shader_reads_every_blur_panel() {
-    let shader = include_str!("../shaders/presentation.wgsl");
+    let shader = include_str!("../shaders/presentation.wgsl").replace("\r\n", "\n");
     for index in 0..MAX_BLUR_PANELS {
         let read = format!(
             "if count > {index}u {{\n        coverage = {}panel_coverage(point, \
