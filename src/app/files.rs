@@ -178,14 +178,18 @@ pub(super) fn first_image_path(paths: &[PathBuf]) -> Option<PathBuf> {
 
 /// What to open for two or more paths from the command line: the first image, and
 /// all of them to go through if they are in one folder. Without any image, it is
-/// the first path, whose error then tells why. Reads the disk.
+/// the first path that is a file or missing, whose error then tells why. Reads the
+/// disk.
 pub(super) fn choose_images(paths: Vec<PathBuf>) -> Option<(PathBuf, FolderScope)> {
-    let fallback = paths.first()?.clone();
+    // INVARIANT: opening a pipe can block the only decoder, so nothing that is known not
+    // to be a regular file is chosen (`arguments_never_open_a_special_file`).
+    let is_special = |path: &PathBuf| path.metadata().is_ok_and(|metadata| !metadata.is_file());
+    let fallback = paths.iter().find(|path| !is_special(path)).cloned();
     let mut images = paths;
     // Unlike a dropped file, one that was typed may not exist.
     images.retain(|path| path.is_file() && is_selectable_image_path(path));
     let scope = FolderScope::of_images(&images);
-    Some((images.into_iter().next().unwrap_or(fallback), scope))
+    Some((images.into_iter().next().or(fallback)?, scope))
 }
 
 #[derive(Debug)]
@@ -353,6 +357,32 @@ mod tests {
         // Opening it reports the error.
         assert_eq!(choose(&[&missing, &notes]), (missing, folder));
         assert_eq!(choose_images(Vec::new()), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn arguments_never_open_a_special_file() {
+        let dir = TestTempDir::new("candela-special-arguments");
+        // Its extension is that of an image.
+        let pipe = dir.path().join("pipe.jxl");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
+        let link = dir.path().join("link.jxl");
+        std::os::unix::fs::symlink(&pipe, &link).unwrap();
+        let folder = dir.path().to_path_buf();
+        let notes = dir.path().join("notes.txt");
+        std::fs::write(&notes, b"plain text file, not an image").unwrap();
+        let missing = dir.path().join("missing.jxl");
+
+        for special in [&pipe, &link, &folder] {
+            assert_eq!(choose_images(vec![special.clone(), special.clone()]), None);
+            for other in [&notes, &missing] {
+                assert_eq!(
+                    choose_images(vec![special.clone(), other.clone()]),
+                    Some((other.clone(), FolderScope::Folder))
+                );
+            }
+        }
     }
 
     #[test]

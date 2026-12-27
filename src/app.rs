@@ -360,6 +360,12 @@ impl Application {
             }
         }
 
+        if install.changes_scope(&self.session) {
+            // The strip and the positions are those of other images. This comes before
+            // the new image offers its own thumbnail
+            // (`the_strip_of_a_selection_ends_with_it`).
+            self.leave_folder();
+        }
         self.offer_thumbnail_source(install.file(), install.image());
         if !install.preserves_view() {
             self.leave_context_menu();
@@ -368,13 +374,7 @@ impl Application {
             pending_paste.take_if(|paste| paste.is_opening_file());
         }
         let retain_decoded_image = self.gpu.is_none();
-        let scope = self.session.scope().clone();
         self.session.commit_install(install, retain_decoded_image);
-        if *self.session.scope() != scope {
-            // The same image can have another place now.
-            self.folder_position = None;
-            self.navigation_position = None;
-        }
         self.gallery.scroll_to_active = true;
         self.clear_present_retry();
         self.animation.stop();
@@ -720,11 +720,13 @@ impl Application {
         self.request_redraw();
     }
 
-    /// Forgets the folder when no image of one is shown any more.
+    /// Forgets the listed images, also those of a listing that is still running,
+    /// when no image of a folder is shown any more or a selection ends.
     fn leave_folder(&mut self) {
         self.folder_position = None;
         self.navigation_position = None;
         self.gallery.clear_listing();
+        self.gallery.listing_generation = self.gallery.listing_generation.wrapping_add(1);
         self.gallery.worker.invalidate();
     }
 

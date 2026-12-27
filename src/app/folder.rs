@@ -659,6 +659,21 @@ mod tests {
         assert_eq!(of_images(&["b.jxl", "other/../a.jxl", "b.jxl"]), both);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_link_in_a_selection_is_an_image_of_its_own() {
+        let folder = TestFolder::new(&["a.jxl"]);
+        std::os::unix::fs::symlink(folder.path("a.jxl"), folder.path("b.jxl")).unwrap();
+        let files = folder.paths(&["a.jxl", "b.jxl"]);
+        let listed = |scope| {
+            let listing = listing(&files[0], &scope).unwrap();
+            let paths = listing.files.into_iter().map(|file| file.path);
+            paths.collect::<Vec<_>>()
+        };
+        assert_eq!(listed(FolderScope::of_images(&files)), files);
+        assert_eq!(listed(FolderScope::Folder), files);
+    }
+
     #[test]
     fn dot_prefixed_names_are_hidden_on_every_platform() {
         assert!(is_hidden(Path::new(".image.jxl")));

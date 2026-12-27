@@ -131,7 +131,8 @@ pub(super) struct ImageSession {
     ///
     /// INVARIANT: it changes together with where navigation starts. A dropped file
     /// that fails to open, or that is still opening, leaves both as they are
-    /// (`a_selection_ends_only_when_another_image_is_shown`).
+    /// (`a_selection_ends_only_when_another_image_is_shown`), also while no image is
+    /// shown (`a_failed_open_keeps_a_selection_that_shows_nothing`).
     scope: FolderScope,
     searching: Option<FolderTarget>,
     selection_generation: u64,
@@ -285,6 +286,12 @@ impl PendingImageInstall {
 
     pub(super) fn direction(&self) -> Option<FolderDirection> {
         self.context.direction
+    }
+
+    /// Whether navigation goes through other images once this one is shown.
+    pub(super) fn changes_scope(&self, session: &ImageSession) -> bool {
+        let scope = self.context.scope.as_ref();
+        scope.is_some_and(|scope| *scope != session.scope)
     }
 
     pub(super) const fn generation(&self) -> u64 {
@@ -482,11 +489,21 @@ impl ImageSession {
             *deleted = DeletedImage::Shown;
         }
         // Any other file, such as a dropped one, moves navigation only once it
-        // is shown. Without a shown image it is the only place to start from.
+        // is shown. Without a shown image it is the only place to start from,
+        // unless navigation can still go on in a selection.
         let nothing_shown = self.current_path.is_none() && self.loaded_image.is_none();
-        self.navigation_path = (direction.is_some() || nothing_shown).then(|| path.clone());
-        if nothing_shown && let Some(scope) = &scope {
-            self.scope = scope.clone();
+        let selection_goes_on = nothing_shown
+            && direction.is_none()
+            && matches!(self.scope, FolderScope::Selection(_))
+            && self
+                .navigation_path
+                .as_ref()
+                .is_some_and(|path| path.is_file());
+        if !selection_goes_on {
+            self.navigation_path = (direction.is_some() || nothing_shown).then(|| path.clone());
+            if nothing_shown && let Some(scope) = &scope {
+                self.scope = scope.clone();
+            }
         }
         self.cancel_pending_presentation();
         self.selection_generation = self.selection_generation.wrapping_add(1);
@@ -815,8 +832,13 @@ impl ImageSession {
         self.current_key = Some(key.clone());
         self.current_path = Some(path.clone());
         self.navigation_path = None;
-        if let Some(scope) = scope {
+        if let Some(scope) = scope.filter(|scope| *scope != self.scope) {
             self.scope = scope;
+            // INVARIANT: a search that is still running goes through the old scope, so its
+            // result has no place in the new one
+            // (`a_search_in_a_selection_that_ended_opens_nothing`).
+            self.navigation_generation = self.navigation_generation.wrapping_add(1);
+            self.searching = None;
         }
         self.loaded_image = Some(summary);
         self.deleted = None;

@@ -192,11 +192,56 @@ fn opening_the_shown_image_again_ends_the_selection() {
     let shown = headless.paths[4].clone();
     headless.app.open_paths(vec![shown.clone()]);
     headless.run_until("the whole folder", |headless| {
-        headless.listed() == headless.paths
+        headless.app.gallery.listing.is_some() && headless.listed() == headless.paths
     });
     headless.settle(&shown);
     assert_eq!(headless.app.current_folder_position(), Some((5, 6)));
     headless.go(KeyCode::ArrowRight, 5);
+}
+
+#[test]
+fn the_strip_of_a_selection_ends_with_it() {
+    let mut headless = Headless::beside_folder(6, ToolbarMode::Pinned);
+    let paths = headless.at(&[4, 1, 3]);
+    headless.hold_thumbnails = true;
+    headless.app.open_arguments(paths);
+    headless.press_key(KeyCode::KeyG, false);
+    headless.run_until("the thumbnails of the selection", |headless| {
+        headless.files_in_view().len() == 3 && headless.held.len() >= 3
+    });
+    let selected = headless.files_in_view().to_vec();
+
+    let opened = headless.paths[0].clone();
+    headless.app.select_path(opened.clone(), None);
+    let deadline = Instant::now() + TIMEOUT;
+    while headless.app.session.current_path() != Some(&opened) {
+        let event = headless.next_event(deadline);
+        if matches!(event, UserEvent::ThumbnailReady(_)) {
+            headless.held.push(event);
+        } else {
+            headless.app.handle_user_event(&HeadlessLoop, event);
+        }
+    }
+    // The folder is not listed yet, so there is no tile to click.
+    assert!(headless.app.gallery.listing.is_none());
+    assert_eq!(headless.app.gallery.file_names, [] as [String; 0]);
+    // Thumbnails that arrive too late are not used.
+    headless.release_held();
+    let missing = headless.app.gallery.cache.touch_and_find_missing(&selected);
+    assert_eq!(missing, selected);
+
+    headless.settle(&opened);
+    assert_eq!(headless.listed(), headless.paths);
+    assert_eq!(headless.app.current_folder_position(), Some((1, 6)));
+
+    // A listing from before that is still running has no place either.
+    headless.app.start_folder_listing(opened);
+    let listing = headless.next_event(deadline);
+    assert!(matches!(listing, UserEvent::FolderListingComplete { .. }));
+    headless.app.leave_folder();
+    headless.app.handle_user_event(&HeadlessLoop, listing);
+    assert!(headless.app.gallery.listing.is_none());
+    assert_eq!(headless.app.folder_position, None);
 }
 
 #[test]

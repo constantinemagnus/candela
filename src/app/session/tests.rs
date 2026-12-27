@@ -1609,6 +1609,101 @@ fn a_selection_ends_only_when_another_image_is_shown() {
 }
 
 #[test]
+fn a_failed_open_keeps_a_selection_that_shows_nothing() {
+    let (path, _, image) = decoded_fixture();
+    let other = fixture_path("jxl/alpha.jxl");
+    let selection = FolderScope::of_images(&[path.clone(), fixture_path("jxl/icc.jxl")]);
+    let queue = FakeDecodeQueue::new(DecodeQueueDisposition::Queued);
+    let queue_state = Arc::clone(&queue.state);
+    let mut session = ImageSession::with_decode_queue(64 * 1024 * 1024, queue);
+    let start = |session: &mut ImageSession| {
+        let request = session.begin_navigation(FolderDirection::Next).unwrap();
+        (request.source_path, request.scope)
+    };
+    let selected = (path.clone(), selection.clone());
+    session.select_in_scope(path, selection);
+    complete_demand(&mut session, &queue_state, Err(DecodeError::Canceled));
+
+    // It cannot be identified, is still opening, fails to decode, or is canceled.
+    session.select_path(fixture_path("missing.jxl"), None);
+    assert_eq!(start(&mut session), selected);
+    session.select_path(other.clone(), None);
+    assert_eq!(start(&mut session), selected);
+    complete_demand(&mut session, &queue_state, Err(DecodeError::Canceled));
+    assert_eq!(start(&mut session), selected);
+    session.select_path(other.clone(), None);
+    session.cancel_open();
+    assert_eq!(start(&mut session), selected);
+
+    show(&mut session, &queue_state, &other, &image);
+    assert_eq!(start(&mut session), (other.clone(), FolderScope::Folder));
+
+    // Without a file to go on from, the selection leads nowhere.
+    let gone = FolderScope::Selection([fixture_path("missing.jxl"), other.clone()].into());
+    let queue = FakeDecodeQueue::new(DecodeQueueDisposition::Queued);
+    let mut session = ImageSession::with_decode_queue(64 * 1024 * 1024, queue);
+    session.select_in_scope(fixture_path("missing.jxl"), gone);
+    session.select_path(other.clone(), None);
+    assert_eq!(start(&mut session), (other, FolderScope::Folder));
+}
+
+/// The key was pressed while a dropped file was still opening.
+#[test]
+fn a_search_in_a_selection_that_ended_opens_nothing() {
+    let (path, _, image) = decoded_fixture();
+    let next = fixture_path("jxl/icc.jxl");
+    let other = fixture_path("jxl/alpha.jxl");
+    let selection = FolderScope::of_images(&[path.clone(), next.clone()]);
+    assert_ne!(selection, FolderScope::Folder);
+    // In a folder, the key that was pressed last wins in either order.
+    for (scope, shown_first, opens) in [
+        (selection.clone(), true, false),
+        (selection, false, true),
+        (FolderScope::Folder, true, true),
+        (FolderScope::Folder, false, true),
+    ] {
+        let queue = FakeDecodeQueue::new(DecodeQueueDisposition::Queued);
+        let queue_state = Arc::clone(&queue.state);
+        let mut session = ImageSession::with_decode_queue(64 * 1024 * 1024, queue);
+        session.select_in_scope(path.clone(), scope.clone());
+        let install = |session: &mut ImageSession| {
+            let effect = complete_demand(session, &queue_state, Ok(Arc::clone(&image)));
+            let DecodeEffect::Install(install) = effect else {
+                panic!("the image should be ready to install");
+            };
+            session.commit_install(install, false);
+        };
+        install(&mut session);
+
+        session.select_path(other.clone(), None);
+        let request = session.begin_navigation(FolderDirection::Next).unwrap();
+        assert_eq!(request.scope, scope);
+        if shown_first {
+            install(&mut session);
+            assert_eq!(session.search_target().is_some(), opens);
+        }
+        let position = FolderPosition {
+            path: next.clone(),
+            index: 2,
+            count: 2,
+        };
+        let effect = session.handle_navigation_result(
+            request.generation,
+            request.target,
+            &request.source_path,
+            Ok(Some(position)),
+        );
+        let case = format!("{scope:?}, shown first: {shown_first}");
+        assert_eq!(
+            matches!(effect, NavigationEffect::Select { .. }),
+            opens,
+            "{case}"
+        );
+        assert_eq!(session.search_target(), None, "{case}");
+    }
+}
+
+#[test]
 fn the_end_of_a_selection_is_not_called_the_end_of_the_folder() {
     let (path, _, _) = decoded_fixture();
     let selection = FolderScope::of_images(&[path.clone(), fixture_path("jxl/icc.jxl")]);
