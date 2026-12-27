@@ -98,8 +98,8 @@ impl MenuAction {
             Self::First => "First",
             Self::Last => "Last",
             Self::Reload => "Reload",
-            Self::Reveal if cfg!(target_os = "windows") => "Reveal in Explorer",
-            Self::Reveal if cfg!(target_os = "macos") => "Reveal in Finder",
+            Self::Reveal if cfg!(target_os = "windows") => "Show in Explorer",
+            Self::Reveal if cfg!(target_os = "macos") => "Show in Finder",
             Self::Reveal => "Show in Folder",
             Self::MoveToTrash => "Move to Trash",
         }

@@ -208,9 +208,9 @@ fn the_menu_has_the_agreed_structure() {
             .collect()
     };
     let reveal = if cfg!(target_os = "windows") {
-        "Reveal in Explorer"
+        "Show in Explorer"
     } else if cfg!(target_os = "macos") {
-        "Reveal in Finder"
+        "Show in Finder"
     } else {
         "Show in Folder"
     };
