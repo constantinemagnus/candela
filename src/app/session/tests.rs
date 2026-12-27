@@ -1257,6 +1257,61 @@ fn a_running_preload_does_not_bring_back_a_deleted_neighbor() {
 }
 
 #[test]
+fn a_file_deleted_by_another_path_while_it_opens_is_not_decoded_forever() {
+    let (fixture, _, image) = decoded_fixture();
+    let other = fixture_path("jxl/alpha.jxl");
+    for (running, gone) in [(false, false), (false, true), (true, false), (true, true)] {
+        let folder = TestTempDir::new("candela-deleted-alias");
+        let path = folder.path().join("image.jxl");
+        std::fs::copy(&fixture, &path).unwrap();
+        // Like `C:\a.jxl` and `\\?\C:\a.jxl`: other paths, but the same key.
+        let name = folder.path().file_name().unwrap();
+        let alias = folder.path().join("..").join(name).join("image.jxl");
+        let key = ImageKey::from_path(&path).unwrap();
+        assert_ne!(alias, path);
+        assert_eq!(ImageKey::from_path(&alias).unwrap(), key);
+
+        let queue = FakeDecodeQueue::new(DecodeQueueDisposition::Queued);
+        let queue_state = Arc::clone(&queue.state);
+        let mut session = ImageSession::with_decode_queue(64 * 1024 * 1024, queue);
+        show(&mut session, &queue_state, &path, &image);
+        show(&mut session, &queue_state, &other, &image);
+        assert!(session.select_path(alias, None).is_none());
+        if running {
+            queue_state.lock().unwrap().contained.insert(key.clone());
+        }
+        if gone {
+            std::fs::remove_file(&path).unwrap();
+        }
+        session.forget_deleted(&path, &key);
+
+        // The first result is from before the deletion. A decode that was
+        // running then could have taken over the next demand too.
+        let outdated = 1 + usize::from(running);
+        let demands = demand_count(&queue_state);
+        for _ in 0..outdated {
+            let effect = complete_demand(&mut session, &queue_state, Ok(Arc::clone(&image)));
+            assert!(matches!(effect, DecodeEffect::None));
+            assert!(session.is_opening());
+        }
+        assert_eq!(demand_count(&queue_state), demands + outdated);
+
+        // The next one counts, whether the file is still there or not.
+        let result = if gone {
+            Err(DecodeError::Canceled)
+        } else {
+            Ok(Arc::clone(&image))
+        };
+        let effect = complete_demand(&mut session, &queue_state, result);
+        assert_eq!(matches!(effect, DecodeEffect::StatusChanged), gone);
+        assert_eq!(matches!(effect, DecodeEffect::Install(_)), !gone);
+        assert!(!session.is_opening());
+        assert_eq!(demand_count(&queue_state), demands + outdated);
+        assert!(session.reloads.is_empty());
+    }
+}
+
+#[test]
 fn a_deleted_image_is_left_once_and_closed_if_nothing_replaces_it() {
     let (path, key, image) = decoded_fixture();
     let other = fixture_path("jxl/alpha.jxl");

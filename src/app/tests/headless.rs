@@ -399,11 +399,19 @@ impl Headless {
         self.trash_calls.recv_timeout(TIMEOUT).unwrap()
     }
 
+    /// Fails at `deadline` even if events never stop arriving.
+    fn next_event(&self, deadline: Instant) -> UserEvent {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(!remaining.is_zero(), "timed out while events kept arriving");
+        self.app.event_receiver.recv_timeout(remaining).unwrap()
+    }
+
     /// Ends a move to the trash and handles its result, but nothing after it.
     fn finish_delete(&mut self, outcome: TrashResult) {
         self.trash_outcomes.send(outcome).unwrap();
+        let deadline = Instant::now() + TIMEOUT;
         loop {
-            let event = self.app.event_receiver.recv_timeout(TIMEOUT).unwrap();
+            let event = self.next_event(deadline);
             let finished = matches!(event, UserEvent::TrashComplete { .. });
             if self.hold_probes && matches!(event, UserEvent::ProbeComplete { .. }) {
                 self.held.push(event);

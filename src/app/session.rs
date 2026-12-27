@@ -685,6 +685,10 @@ impl ImageSession {
         let Some(context) = self.pending_open.as_mut() else {
             return;
         };
+        // INVARIANT: A file deleted by another path leaves its open pending with a generation
+        // from before the deletion. Kept, it would outdate every retry, without end
+        // (`a_file_deleted_by_another_path_while_it_opens_is_not_decoded_forever`).
+        context.generation = self.selection_generation;
         // If the file is gone, decoding reports it.
         if let Ok(key) = ImageKey::from_path(&context.path) {
             context.key = key;

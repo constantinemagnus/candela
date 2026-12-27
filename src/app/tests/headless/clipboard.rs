@@ -258,8 +258,9 @@ impl Headless {
 
     /// Handles events, without a UI pass that would take the notice.
     pub(super) fn handle_until(&mut self, done: impl Fn(&Self) -> bool) {
+        let deadline = Instant::now() + TIMEOUT;
         while !done(self) {
-            let event = self.app.event_receiver.recv_timeout(TIMEOUT).unwrap();
+            let event = self.next_event(deadline);
             self.app.handle_user_event(&HeadlessLoop, event);
         }
     }
@@ -784,8 +785,27 @@ fn the_next_pasted_file_opens_if_one_fails() {
 
 #[test]
 fn a_pasted_file_that_is_deleted_while_it_opens_gives_way_to_the_picture() {
+    delete_a_pasted_file_while_it_opens(Path::to_path_buf);
+}
+
+/// On Windows, the test above does this as well: the folder's paths start with
+/// `\\?\`, which their URIs lose.
+#[cfg(unix)]
+#[test]
+fn a_file_that_is_pasted_by_another_path_and_deleted_gives_way_to_the_picture() {
+    delete_a_pasted_file_while_it_opens(|path| {
+        let folder = path.parent().unwrap();
+        let link = folder.join("link");
+        std::os::unix::fs::symlink(folder, &link).unwrap();
+        link.join(path.file_name().unwrap())
+    });
+}
+
+/// `pasted_path` names the deleted file for the clipboard.
+fn delete_a_pasted_file_while_it_opens(pasted_path: impl FnOnce(&Path) -> PathBuf) {
     let mut headless = Headless::open_folder(5, ToolbarMode::Pinned);
     let deleted = headless.paths[0].clone();
+    let pasted = pasted_path(&deleted);
     headless.settle(&deleted);
     headless.start_delete();
     // Not a neighbor, so the deleted image is not in memory any more.
@@ -793,7 +813,7 @@ fn a_pasted_file_that_is_deleted_while_it_opens_gives_way_to_the_picture() {
     headless.app.select_path(other.clone(), None);
     headless.settle(&other);
     headless.hold_decodes = true;
-    offer(&[(URI_LIST, &uri_list([&deleted])), (IMAGE_PNG, &gray_png(5))]);
+    offer(&[(URI_LIST, &uri_list([&pasted])), (IMAGE_PNG, &gray_png(5))]);
     headless.paste();
     headless.deliver_fetch();
     headless.run_until("the slow decode", |headless| !headless.held.is_empty());
