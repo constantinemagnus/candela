@@ -148,18 +148,19 @@ fn decode_still_container<'a>(
             let output_with_icc = output_bytes
                 .checked_add(icc_u64)
                 .ok_or(DecodeError::SizeOverflow)?;
-            // `container` still holds its parsed copy while `decode_still_avif` runs.
-            let codec_with_container_icc = color_bytes
+            // INVARIANT: `container` still holds its copy of every profile, also that of
+            // the gain map's alternate image (`avif_images_count_every_copy_of_a_profile`).
+            let codec_with_container_iccs = color_bytes
                 .checked_add(alpha_bytes)
-                .and_then(|bytes| bytes.checked_add(icc_u64))
+                .and_then(|bytes| bytes.checked_add(u64_from_usize(container.icc_bytes())))
                 .ok_or(DecodeError::SizeOverflow)?;
-            let live_with_both_iccs = output_with_icc
-                .checked_add(codec_with_container_icc)
+            let live_with_all_iccs = output_with_icc
+                .checked_add(codec_with_container_iccs)
                 .ok_or(DecodeError::SizeOverflow)?;
             let limit = u64_from_usize(limits.memory_ceiling_bytes);
-            if live_with_both_iccs > limit {
+            if live_with_all_iccs > limit {
                 return Err(DecodeError::OutputMemoryLimit {
-                    required: live_with_both_iccs,
+                    required: live_with_all_iccs,
                     limit,
                 });
             }
@@ -168,7 +169,7 @@ fn decode_still_container<'a>(
                 out_h,
                 stored_channels(alpha_link.is_some()),
                 output_with_icc,
-                codec_with_container_icc,
+                codec_with_container_iccs,
                 limits,
             )
         },

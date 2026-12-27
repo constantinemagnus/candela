@@ -785,16 +785,21 @@ fn avif_images_count_every_copy_of_a_profile() {
         image_bytes(&file, limits)
     });
 
-    let file = avif_with_profiles(&color_profile(0), Some(&color_profile(800 * KIB)));
-    let image = decode_memory(&file, ceiling(512 * MIB)).unwrap();
-    assert!(matches!(
-        image.gain_map,
-        Some(GainMapStatus::Applied { .. })
-    ));
-    drop(image);
-    assert_ceilings_hold(&measuring, "AVIF with two profiles", 0, &|limits| {
-        image_bytes(&file, limits)
-    });
+    for (name, length) in [
+        ("AVIF with a large alternate profile", 0),
+        ("AVIF with two large profiles", 600 * KIB),
+    ] {
+        let alternate = color_profile(800 * KIB);
+        let file = avif_with_profiles(&color_profile(length), Some(&alternate));
+        drop(alternate);
+        let image = decode_memory(&file, ceiling(512 * MIB)).unwrap();
+        assert!(matches!(
+            image.gain_map,
+            Some(GainMapStatus::Applied { .. })
+        ));
+        drop(image);
+        assert_ceilings_hold(&measuring, name, 0, &|limits| image_bytes(&file, limits));
+    }
 }
 
 /// A few bytes can declare an image of any size.
