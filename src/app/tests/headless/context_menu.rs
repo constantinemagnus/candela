@@ -458,13 +458,14 @@ fn every_item_does_what_its_shortcut_says() {
         let shortcut = keyboard_action(key, modifiers, FullscreenState::Windowed);
         assert_eq!(shortcut, queued, "{action:?}");
 
-        // On macOS it is the same with the symbols of the modifiers.
+        // On macOS it is the same with the symbols of the modifiers, except
+        // that it shows Cmd+Backspace, which deletes there as well.
         let expected = action
             .shortcut(false)
             .replace("Ctrl+Shift+", "⇧⌘")
             .replace("Ctrl+", "⌘")
             .replace("Shift+", "⇧")
-            .replace("Del", "⌦");
+            .replace("Del", "⌘⌫");
         assert_eq!(action.shortcut(true), expected);
     }
 }

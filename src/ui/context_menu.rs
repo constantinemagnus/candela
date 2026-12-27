@@ -130,7 +130,7 @@ impl MenuAction {
             Self::Reload => "F5",
             Self::Reveal if macos => "⇧O",
             Self::Reveal => "Shift+O",
-            Self::MoveToTrash if macos => "⌦",
+            Self::MoveToTrash if macos => "⌘⌫",
             Self::MoveToTrash => "Del",
         }
     }

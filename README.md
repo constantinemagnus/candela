@@ -118,7 +118,7 @@ Output defaults to HDR when supported by the display environment and falls back 
 | `Ctrl+←` / `Ctrl+→` (macOS: `Cmd`) | Rotate the view 90° counterclockwise / clockwise. The file stays unchanged |
 | `Home` / `End` | First / last image in folder |
 | `F5` | Reload the image from its file |
-| `Delete` | Move the image to the system trash |
+| `Delete` (macOS: also `Cmd+Backspace`) | Move the image to the system trash |
 | `[` / `]` | Decrease / increase exposure |
 | `R` | Reset view, rotation and exposure |
 | `B` | Cycle background (black, middle gray, white, checkerboard) |

@@ -18,6 +18,9 @@ pub(super) fn keyboard_action(
     if let Some(action) = clipboard_action(key, modifiers, cfg!(target_os = "macos")) {
         return Some(action);
     }
+    if let Some(action) = delete_action(key, modifiers, cfg!(target_os = "macos")) {
+        return Some(action);
+    }
 
     // With Ctrl, Alt or Super these keys stay free for other shortcuts.
     let plain = !(modifiers.control_key() || modifiers.alt_key() || modifiers.meta_key());
@@ -26,8 +29,6 @@ pub(super) fn keyboard_action(
         PhysicalKey::Code(KeyCode::Home) if plain => Some(KeyboardAction::FirstImage),
         PhysicalKey::Code(KeyCode::End) if plain => Some(KeyboardAction::LastImage),
         PhysicalKey::Code(KeyCode::F5) if plain => Some(KeyboardAction::Reload),
-        // Shift+Delete means deleting for good elsewhere, so it does nothing.
-        PhysicalKey::Code(KeyCode::Delete) if modifiers.is_empty() => Some(KeyboardAction::Delete),
         PhysicalKey::Code(KeyCode::KeyF) => Some(KeyboardAction::Fit),
         PhysicalKey::Code(KeyCode::Digit1 | KeyCode::Numpad1) => Some(KeyboardAction::OneToOne),
         PhysicalKey::Code(KeyCode::Equal | KeyCode::NumpadAdd) => Some(KeyboardAction::ZoomIn),
@@ -161,6 +162,22 @@ fn clipboard_action(
         PhysicalKey::Code(KeyCode::KeyV) if modifiers == primary => Some(KeyboardAction::Paste),
         _ => None,
     }
+}
+
+/// Delete, and on macOS also Cmd+Backspace, because Delete is Fn+Backspace on
+/// Mac laptops. With any other modifier they do nothing: Shift+Delete means
+/// deleting for good elsewhere.
+fn delete_action(
+    key: PhysicalKey,
+    modifiers: ModifiersState,
+    macos: bool,
+) -> Option<KeyboardAction> {
+    let deletes = match key {
+        PhysicalKey::Code(KeyCode::Delete) => modifiers.is_empty(),
+        PhysicalKey::Code(KeyCode::Backspace) => macos && modifiers == primary_modifier(macos),
+        _ => false,
+    };
+    deletes.then_some(KeyboardAction::Delete)
 }
 
 fn is_double_click(previous: PrimaryPress, current: PrimaryPress) -> bool {
@@ -616,6 +633,32 @@ mod tests {
             assert!(!action.allows_synthetic_press());
         }
         assert!(KeyboardAction::ToggleMetadata.allows_synthetic_press());
+    }
+
+    #[test]
+    fn delete_needs_no_modifier_and_backspace_exactly_command_on_macos() {
+        for modifiers in every_modifier_combination() {
+            for macos in [false, true] {
+                for (key, deletes) in [
+                    (KeyCode::Delete, modifiers.is_empty()),
+                    (KeyCode::Backspace, macos && modifiers == META),
+                    (KeyCode::KeyX, false),
+                ] {
+                    let expected = deletes.then_some(KeyboardAction::Delete);
+                    let key = PhysicalKey::Code(key);
+                    let context = format!("{key:?} {modifiers:?} macos: {macos}");
+                    assert_eq!(delete_action(key, modifiers, macos), expected, "{context}");
+                    if macos == cfg!(target_os = "macos") {
+                        let action = keyboard_action(key, modifiers, FullscreenState::Windowed);
+                        assert_eq!(action, expected, "{context}");
+                    }
+                }
+            }
+        }
+        // Both keys share the action, so neither acts while it is held down or
+        // if it was pressed for another window.
+        assert!(!KeyboardAction::Delete.allows_key_repeat());
+        assert!(!KeyboardAction::Delete.allows_synthetic_press());
     }
 
     #[test]
