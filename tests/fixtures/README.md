@@ -8,7 +8,7 @@ codecs' tools.
 | --- | --- | --- |
 | `sources/` | Small source images shared by fixture generators. | Checked in by hand. |
 | `jxl/` | JPEG XL fixtures and JPEG XL box payloads. See [jxl/README.md](jxl/README.md). | `scripts/fixtures/jxl.sh` |
-| `gradient.*`, `gradient-animation.*` | 512x384 color gradients, as a still image and with three frames. `tests/memory_budget.rs` measures the memory of their decoders, and makes the files of the other formats itself. | Generated once (see below). |
+| `gradient.*`, `gradient-animation.*` | 512x384 color gradients, as a still image and with three frames. `tests/memory_budget.rs` measures the memory of their decoders, and makes the files of the other formats itself. `gradient-long-alpha.jxl` is an animation of 16384x16 pixels with alpha and one frame, because more frames make `jxl` keep more memory than the conversion takes. | Generated once (see below). |
 | `zone-plate.jpg` | Progressive 4:2:0 color lines that get as thin as a pixel. Bounds how much a thumbnail changes when its JPEG is decoded at a reduced size. | Generated once (see below). |
 
 ## Naming
@@ -66,4 +66,21 @@ heif-enc -q 60 gradient-0.png -o gradient.heic
 magick -delay 10 gradient-?.png -loop 0 -quality 75 gradient-animation.webp
 magick -delay 10 gradient-?.png -loop 0 apng:gradient-animation.png
 cjxl gradient-animation.png gradient-animation.jxl -d 1 -e 7
+```
+
+ImageMagick and `ffmpeg` leave out the animation of a single frame, so a script
+adds it for `gradient-long-alpha.jxl`:
+
+```sh
+magick -size 16x16384 gradient:'#ff000080-#0000ffff' -rotate 90 -strip PNG32:long.png
+python3 - <<'EOF'
+import struct, zlib
+def chunk(kind, data):
+    return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+png = open("long.png", "rb").read()
+control = struct.pack(">I", 0) + png[16:24] + struct.pack(">IIHHBB", 0, 0, 1, 10, 0, 0)
+frames = chunk(b"acTL", struct.pack(">II", 1, 0)) + chunk(b"fcTL", control)
+open("long-animation.png", "wb").write(png[:33] + frames + png[33:])
+EOF
+cjxl long-animation.png gradient-long-alpha.jxl -d 0 -e 1
 ```

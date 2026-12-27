@@ -6,6 +6,10 @@
 //! buffer that nobody counted. So the peak must also fit into the buffers that
 //! the test names, up to less than one byte per pixel.
 //!
+//! Decoders use as many threads as the ceiling allows, and only one under the
+//! smallest. So files whose shape makes such buffers large are also decoded under
+//! larger ceilings (`assert_ceilings_hold`).
+//!
 //! The allocator sees only Rust allocations, so the pictures inside of `dav1d`
 //! and `libheif` do not count here. `docs/INVARIANTS.md` leaves out the memory
 //! of a codec as well.
@@ -16,12 +20,17 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use tiff::encoder::Compression;
 use xl_view::decode::{
-    AnimationStream, DecodeError, DecodeLimits, decode_file_preview, decode_memory,
+    AnimationStream, DecodeError, DecodeLimits, GainMapStatus, decode_file, decode_file_preview,
+    decode_memory,
 };
 
 const KIB: usize = 1024;
 const MIB: usize = 1024 * KIB;
+
+/// Allocations whose size does not depend on the file, such as small tables.
+const FIXED: usize = 32 * KIB;
 
 /// Bytes that are allocated now, by all threads.
 static LIVE_BYTES: AtomicUsize = AtomicUsize::new(0);
@@ -131,8 +140,11 @@ fn tightest_ceilings(name: &str, decode: Decode<'_>) -> Ceilings {
 struct Budget {
     /// Of the image, which bounds everything that has no name here.
     pixels: usize,
-    /// The file, if the decode reads or owns it.
+    /// The file, if the decode owns it until the end.
     file: usize,
+    /// What is read from the disk before a decode can be refused. It must be free
+    /// before the peak, so it does not count there.
+    read: usize,
     /// Pixels before their conversion, and other named buffers beside the result.
     buffers: usize,
     /// Rust allocations of the codec that the ceiling does not cover.
@@ -141,18 +153,22 @@ struct Budget {
 
 impl Budget {
     /// Everything without a name. A conversion thread takes 16 KiB and converts
-    /// at least 65,536 pixels, which is a quarter of a byte per pixel. The rest
-    /// does not depend on the size of the image.
+    /// at least 65,536 pixels, which is a quarter of a byte per pixel.
     const fn unnamed(self) -> usize {
-        self.pixels / 4 + 32 * KIB
+        self.pixels / 4 + FIXED
     }
 }
 
 /// Checks the peak of a decode under the smallest ceiling that it accepts, and
 /// that a smaller one refuses it before the result is allocated.
 fn assert_fits(measuring: &Measuring, name: &str, budget: Budget, decode: Decode<'_>) {
-    // A buffer with one byte per pixel must not pass as unnamed.
+    // Neither a buffer with one byte per pixel nor one of 256 KiB may pass as
+    // unnamed. Only the memory of a codec can hide one.
     assert!(budget.unnamed() < budget.pixels, "{name}");
+    assert!(
+        budget.unnamed() < 256 * KIB || budget.codec > 0,
+        "{name}: use a smaller image"
+    );
     // The first decode also makes what the process keeps, such as threads.
     let result = decode(ceiling(512 * MIB)).expect(name);
     let Ceilings { refused, accepted } = tightest_ceilings(name, decode);
@@ -168,13 +184,29 @@ fn assert_fits(measuring: &Measuring, name: &str, budget: Budget, decode: Decode
     let (error, peak) = peak_of(measuring, || decode(ceiling(refused)));
     let error = error.expect_err(name);
     assert!(is_limit_error(&error), "{name}: {error}");
-    let early = budget.file + result / 2;
+    let early = budget.file + budget.read + result / 2;
     assert!(peak < early, "{name}: refused after {peak} bytes");
+}
+
+/// Checks the peak of a decode under the smallest ceiling that it accepts, and
+/// under larger ones. `beside` are the file and the codec, which no ceiling covers.
+fn assert_ceilings_hold(measuring: &Measuring, name: &str, beside: usize, decode: Decode<'_>) {
+    decode(ceiling(512 * MIB)).expect(name);
+    let mut bytes = tightest_ceilings(name, decode).accepted;
+    for _ in 0..6 {
+        let (decoded, peak) = peak_of(measuring, || decode(ceiling(bytes)));
+        decoded.expect(name);
+        let allowed = bytes + beside + FIXED;
+        assert!(
+            peak <= allowed,
+            "{name}: {peak} bytes with a ceiling of {bytes}"
+        );
+        bytes += bytes / 2;
+    }
 }
 
 fn assert_image_fits(measuring: &Measuring, name: &str, file: &[u8], budget: Budget) {
     // The test owns the file, so only the decode's own buffers count.
-    assert_eq!(budget.file, 0, "{name}");
     assert_fits(measuring, name, budget, &|limits| {
         let image = decode_memory(file, limits)?;
         let (width, height) = image.store.dimensions();
@@ -183,39 +215,60 @@ fn assert_image_fits(measuring: &Measuring, name: &str, file: &[u8], budget: Bud
     });
 }
 
+fn image_bytes(file: &[u8], limits: DecodeLimits) -> Result<usize, DecodeError> {
+    decode_memory(file, limits).map(|image| image.memory_cost_bytes)
+}
+
+fn preview_bytes(path: &Path, limits: DecodeLimits) -> Result<usize, DecodeError> {
+    decode_file_preview(path, limits, THUMBNAIL)
+        .map(|preview| size_of_val(preview.pixels.as_slice()))
+}
+
+/// Plays an animation twice and returns the bytes of a frame.
+fn animation_bytes(file: &[u8], frames: usize, limits: DecodeLimits) -> Result<usize, DecodeError> {
+    let stream = AnimationStream::open_memory(file.to_vec(), limits)?;
+    let mut stream = stream.expect("an animation");
+    let mut bytes = 0;
+    for _ in 0..2 {
+        let mut played = 0;
+        while let Some(frame) = stream.next_frame()? {
+            bytes = frame.memory_bytes();
+            played += 1;
+        }
+        assert_eq!(played, frames);
+        stream.rewind()?;
+    }
+    Ok(bytes)
+}
+
+/// What a decode of `path` reads: the file, in chunks.
+fn read_bytes(path: &Path) -> usize {
+    const READ_CHUNK: usize = 64 * KIB;
+    usize::try_from(path.metadata().unwrap().len()).unwrap() + READ_CHUNK
+}
+
 /// The bytes per pixel in `budget` are those of the decoded pixels and of the
 /// strips of the converted image. In small images, the strips are all of it.
 fn assert_preview_fits(measuring: &Measuring, name: &str, path: &Path, mut budget: Budget) {
-    const READ_CHUNK: usize = 64 * KIB;
-    let length = usize::try_from(path.metadata().unwrap().len()).unwrap();
-    budget.file = length + READ_CHUNK;
+    budget.read = read_bytes(path);
     assert_fits(measuring, name, budget, &|limits| {
-        let preview = decode_file_preview(path, limits, THUMBNAIL)?;
-        Ok(size_of_val(preview.pixels.as_slice()))
+        preview_bytes(path, limits)
     });
 }
 
-/// Plays all three frames twice.
 fn assert_animation_fits(measuring: &Measuring, name: &str, file: &[u8], mut budget: Budget) {
     budget.file = file.len();
     assert_fits(measuring, name, budget, &|limits| {
-        let stream = AnimationStream::open_memory(file.to_vec(), limits)?;
-        let mut stream = stream.expect("an animation");
-        let mut frame_bytes = Vec::with_capacity(6);
-        for _ in 0..2 {
-            while let Some(frame) = stream.next_frame()? {
-                frame_bytes.push(frame.memory_bytes());
-            }
-            stream.rewind()?;
-        }
-        assert_eq!(frame_bytes, [budget.pixels * 8; 6], "{name}");
-        Ok(frame_bytes[0])
+        let bytes = animation_bytes(file, 3, limits)?;
+        assert_eq!(bytes, budget.pixels * 8, "{name}");
+        Ok(bytes)
     });
 }
 
 const WIDTH: u32 = 512;
 const HEIGHT: u32 = 384;
-/// Of the images made here and of the `gradient` fixtures.
+/// Of most images made here and of the `gradient` fixtures.
+const SIZE: (u32, u32) = (WIDTH, HEIGHT);
 const PIXELS: usize = WIDTH as usize * HEIGHT as usize;
 /// The linear value of every 16-bit code.
 const U16_TABLE: usize = 256 * KIB;
@@ -250,15 +303,20 @@ fn fixture(name: &str) -> Vec<u8> {
 }
 
 /// Runs and noise, so that every codec has something to do.
-fn samples(bytes_per_pixel: usize) -> Vec<u8> {
-    (0..u32::try_from(PIXELS * bytes_per_pixel).unwrap())
+fn samples(count: usize) -> Vec<u8> {
+    (0..u32::try_from(count).unwrap())
         .map(|index| ((index / 97) ^ (index.wrapping_mul(0x9E37_79B1) >> 30)).to_le_bytes()[0])
         .collect()
 }
 
-fn png(color: png::ColorType, depth: png::BitDepth, frames: u32) -> Vec<u8> {
+fn png(
+    (width, height): (u32, u32),
+    color: png::ColorType,
+    depth: png::BitDepth,
+    frames: u32,
+) -> Vec<u8> {
     let mut file = Vec::new();
-    let mut encoder = png::Encoder::new(&mut file, WIDTH, HEIGHT);
+    let mut encoder = png::Encoder::new(&mut file, width, height);
     encoder.set_color(color);
     encoder.set_depth(depth);
     if frames > 1 {
@@ -268,21 +326,24 @@ fn png(color: png::ColorType, depth: png::BitDepth, frames: u32) -> Vec<u8> {
         encoder.set_blend_op(png::BlendOp::Over).unwrap();
     }
     let mut writer = encoder.write_header().unwrap();
-    let bytes_per_pixel = color.samples() * depth as usize / 8;
+    let pixels = width as usize * height as usize;
+    let data = samples(pixels * color.samples() * depth as usize / 8);
     for _ in 0..frames {
-        writer.write_image_data(&samples(bytes_per_pixel)).unwrap();
+        writer.write_image_data(&data).unwrap();
     }
     writer.finish().unwrap();
     file
 }
 
-fn gif(frames: usize) -> Vec<u8> {
+/// Frames of these widths, each of which needs a copy of what it covers.
+fn gif(widths: &[u16]) -> Vec<u8> {
     let (width, height) = (WIDTH.try_into().unwrap(), HEIGHT.try_into().unwrap());
     let palette: Vec<u8> = (0..=u8::MAX).flat_map(|v| [v, 255 - v, v / 2]).collect();
     let mut file = Vec::new();
     let mut encoder = gif::Encoder::new(&mut file, width, height, &palette).unwrap();
-    for _ in 0..frames {
-        let mut frame = gif::Frame::from_indexed_pixels(width, height, samples(1), None);
+    for &width in widths {
+        let data = samples(usize::from(width) * usize::from(height));
+        let mut frame = gif::Frame::from_indexed_pixels(width, height, data, None);
         frame.dispose = gif::DisposalMethod::Previous;
         encoder.write_frame(&frame).unwrap();
     }
@@ -293,20 +354,26 @@ fn gif(frames: usize) -> Vec<u8> {
 fn webp() -> Vec<u8> {
     let mut file = Vec::new();
     image_webp::WebPEncoder::new(&mut file)
-        .encode(&samples(4), WIDTH, HEIGHT, image_webp::ColorType::Rgba8)
+        .encode(
+            &samples(PIXELS * 4),
+            WIDTH,
+            HEIGHT,
+            image_webp::ColorType::Rgba8,
+        )
         .unwrap();
     file
 }
 
-fn tiff() -> Vec<u8> {
-    use tiff::encoder::{Compression, TiffEncoder, colortype::RGB8};
-
+fn tiff((width, height): (u32, u32), compression: Compression, rows_per_strip: u32) -> Vec<u8> {
     let mut file = Cursor::new(Vec::new());
-    let encoder = TiffEncoder::new(&mut file).unwrap();
-    let mut encoder = encoder.with_compression(Compression::Lzw);
-    let mut image = encoder.new_image::<RGB8>(WIDTH, HEIGHT).unwrap();
-    image.rows_per_strip(16).unwrap();
-    image.write_data(&samples(3)).unwrap();
+    let encoder = tiff::encoder::TiffEncoder::new(&mut file).unwrap();
+    let mut encoder = encoder.with_compression(compression);
+    let mut image = encoder
+        .new_image::<tiff::encoder::colortype::RGB8>(width, height)
+        .unwrap();
+    image.rows_per_strip(rows_per_strip).unwrap();
+    let data = samples(width as usize * height as usize * 3);
+    image.write_data(&data).unwrap();
     file.into_inner()
 }
 
@@ -336,10 +403,10 @@ fn exr<T: exr::prelude::IntoSample>(convert: impl Fn(f32) -> T + Sync) -> Vec<u8
 #[test]
 fn png_images_fit_their_budget() {
     let measuring = start_measuring();
-    let file = png(png::ColorType::Rgb, png::BitDepth::Eight, 1);
+    let file = png(SIZE, png::ColorType::Rgb, png::BitDepth::Eight, 1);
     assert_image_fits(&measuring, "8-bit PNG", &file, bytes_per_pixel(3));
 
-    let file = png(png::ColorType::Rgba, png::BitDepth::Sixteen, 1);
+    let file = png(SIZE, png::ColorType::Rgba, png::BitDepth::Sixteen, 1);
     let mut budget = bytes_per_pixel(8);
     budget.buffers += U16_TABLE;
     assert_image_fits(&measuring, "16-bit PNG", &file, budget);
@@ -359,7 +426,12 @@ fn jpeg_images_fit_their_budget() {
 #[test]
 fn tiff_images_fit_their_budget() {
     let measuring = start_measuring();
-    assert_image_fits(&measuring, "TIFF", &tiff(), bytes_per_pixel(3));
+    assert_image_fits(
+        &measuring,
+        "TIFF",
+        &tiff(SIZE, Compression::Lzw, 16),
+        bytes_per_pixel(3),
+    );
 }
 
 #[test]
@@ -385,7 +457,7 @@ fn webp_images_fit_their_budget() {
 #[test]
 fn gif_images_fit_their_budget() {
     let measuring = start_measuring();
-    assert_image_fits(&measuring, "GIF", &gif(1), bytes_per_pixel(4));
+    assert_image_fits(&measuring, "GIF", &gif(&[512]), bytes_per_pixel(4));
 }
 
 #[test]
@@ -457,12 +529,13 @@ fn svg_images_shrink_to_fit_their_budget() {
 #[test]
 fn previews_fit_their_budget() {
     let measuring = start_measuring();
-    let png = png(png::ColorType::Rgb, png::BitDepth::Eight, 1);
+    let png = png(SIZE, png::ColorType::Rgb, png::BitDepth::Eight, 1);
+    let tiff = tiff(SIZE, Compression::Lzw, 16);
     for (name, path, buffers) in [
         ("PNG", write_file("preview.png", &png), 3 + 6),
-        ("TIFF", write_file("preview.tiff", &tiff()), 3 + 6),
+        ("TIFF", write_file("preview.tiff", &tiff), 3 + 6),
         ("WebP", write_file("preview.webp", &webp()), 4 + 8),
-        ("GIF", write_file("preview.gif", &gif(1)), 4 + 8),
+        ("GIF", write_file("preview.gif", &gif(&[512])), 4 + 8),
         ("AVIF", fixture_path("gradient.avif"), 3 + 6),
         #[cfg(feature = "heic")]
         ("HEIC", fixture_path("gradient.heic"), 3 + 6),
@@ -510,11 +583,12 @@ fn animations_fit_their_budget() {
     ] {
         let mut budget = bytes_per_pixel(buffers);
         budget.buffers += U16_TABLE;
-        assert_animation_fits(&measuring, name, &png(rgba, depth, 3), budget);
+        assert_animation_fits(&measuring, name, &png(SIZE, rgba, depth, 3), budget);
     }
     // The canvas and its copy have 8 bytes per pixel, and a frame has indices.
+    // The copy grows, but only by a little.
     let budget = bytes_per_pixel(2 * 8 + 1);
-    assert_animation_fits(&measuring, "GIF", &gif(3), budget);
+    assert_animation_fits(&measuring, "GIF", &gif(&[500, 512, 512]), budget);
     // The canvas has 4 bytes per pixel, and a frame 3.
     let file = fixture("gradient-animation.webp");
     assert_animation_fits(&measuring, "WebP", &file, bytes_per_pixel(4 + 3));
@@ -526,6 +600,201 @@ fn animations_fit_their_budget() {
     let mut budget = bytes_per_pixel(8);
     budget.codec = PIXELS * 64;
     assert_animation_fits(&measuring, "JPEG XL", &file, budget);
+}
+
+/// Memory use peaks in the conversion, and these files are as large as their
+/// pixels. So this fails if one is still in memory then.
+#[test]
+fn files_are_freed_before_the_conversion() {
+    let measuring = start_measuring();
+    let mut ppm = b"P6 512 384 255\n".to_vec();
+    ppm.extend(samples(PIXELS * 3));
+    let tiff = tiff(SIZE, Compression::Uncompressed, 16);
+    for (name, path) in [
+        ("PPM", write_file("freed.ppm", &ppm)),
+        ("TIFF", write_file("freed.tiff", &tiff)),
+    ] {
+        let mut budget = bytes_per_pixel(3);
+        budget.read = read_bytes(&path);
+        assert!(budget.read > PIXELS * 3);
+        assert_fits(&measuring, name, budget, &|limits| {
+            decode_file(&path, limits).map(|image| image.memory_cost_bytes)
+        });
+        assert_preview_fits(&measuring, name, &path, bytes_per_pixel(3 + 6));
+    }
+}
+
+/// `png` keeps several rows, and here a row is the whole image.
+#[test]
+fn previews_of_a_very_wide_png_count_the_rows_of_the_codec() {
+    let measuring = start_measuring();
+    let size = (262_144, 1);
+    let file = png(size, png::ColorType::Rgba, png::BitDepth::Sixteen, 1);
+    let path = write_file("wide.png", &file);
+    assert_ceilings_hold(&measuring, "wide PNG", file.len(), &|limits| {
+        preview_bytes(&path, limits)
+    });
+}
+
+/// Each thread that composites a frame has buffers for a row, and here a frame has
+/// only four.
+#[test]
+fn short_apngs_count_the_row_buffers_of_each_thread() {
+    let measuring = start_measuring();
+    let size = (65_536, 4);
+    let file = png(size, png::ColorType::Rgba, png::BitDepth::Sixteen, 2);
+    // `png` keeps about as many rows itself.
+    let codec = 65_536 * 4 * 8;
+    assert_ceilings_hold(&measuring, "short APNG", file.len() + codec, &|limits| {
+        animation_bytes(&file, 2, limits)
+    });
+}
+
+/// A color profile makes each thread take 2 MiB to convert a frame.
+#[test]
+fn gifs_with_a_profile_count_the_memory_of_each_thread() {
+    let measuring = start_measuring();
+    let mut file = gif(&[500, 512, 512]);
+    let mut extension = b"\x21\xff\x0bICCRGBG1012".to_vec();
+    for block in color_profile(0).chunks(255) {
+        extension.push(u8::try_from(block.len()).unwrap());
+        extension.extend(block);
+    }
+    extension.push(0);
+    // After the header and the palette.
+    let start = 13 + 256 * 3;
+    file.splice(start..start, extension);
+    assert_ceilings_hold(&measuring, "GIF with a profile", file.len(), &|limits| {
+        animation_bytes(&file, 3, limits)
+    });
+}
+
+/// Opaque images need no alpha buffers, so only this one counts them.
+///
+/// The image is 16384 x 16. Its groups of 256 x 16 pixels keep the buffers of
+/// `jxl` smaller than those of the conversion, which takes 65,536 pixels at once.
+#[test]
+fn jxl_animations_count_the_alpha_of_each_thread() {
+    let measuring = start_measuring();
+    let file = fixture("gradient-long-alpha.jxl");
+    let codec = 512 * KIB + rayon::current_num_threads() * 48 * KIB;
+    let beside = file.len() + codec;
+    assert_ceilings_hold(&measuring, "JPEG XL with alpha", beside, &|limits| {
+        animation_bytes(&file, 1, limits)
+    });
+}
+
+/// Every thread has a decoder with tables of all strips. With 100,000 strips,
+/// about eight decoders outweigh what is counted for the image.
+#[test]
+fn tiffs_with_many_strips_count_the_tables_of_each_thread() {
+    let measuring = start_measuring();
+    let file = tiff((4, 100_000), Compression::Uncompressed, 1);
+    assert_ceilings_hold(&measuring, "TIFF with many strips", 0, &|limits| {
+        image_bytes(&file, limits)
+    });
+}
+
+/// Display P3, padded to `length` bytes if it is shorter.
+fn color_profile(length: usize) -> Vec<u8> {
+    let mut profile = moxcms::ColorProfile::new_display_p3().encode().unwrap();
+    profile.resize(length.max(profile.len()), 0);
+    let length = u32::try_from(profile.len()).unwrap();
+    profile[..4].copy_from_slice(&length.to_be_bytes());
+    profile
+}
+
+/// A box of an AVIF file.
+fn avif_box(kind: [u8; 4], body: &[u8]) -> Vec<u8> {
+    let length = u32::try_from(body.len() + 8).unwrap();
+    [&length.to_be_bytes(), &kind[..], body].concat()
+}
+
+fn avif_full_box(kind: [u8; 4], version: u8, body: &[u8]) -> Vec<u8> {
+    avif_box(kind, &[&[version, 0, 0, 0], body].concat())
+}
+
+/// An image of 4 x 4 pixels with a profile. With `alternate`, it also has a gain
+/// map whose HDR image has that profile.
+fn avif_with_profiles(profile: &[u8], alternate: Option<&[u8]>) -> Vec<u8> {
+    const PICTURE: &[u8] = &[
+        18, 0, 10, 8, 56, 4, 125, 180, 4, 52, 6, 64, 50, 9, 16, 0, 0, 0, 15, 248, 142, 171, 73,
+    ];
+    const GAIN_MAP: &[u8] = &[
+        18, 0, 10, 5, 24, 4, 125, 181, 64, 50, 8, 16, 0, 0, 24, 222, 162, 149, 80,
+    ];
+    let color = |profile: &[u8]| avif_box(*b"colr", &[b"prof", profile].concat());
+    // Each item has a type, data, and its properties, counted from 1.
+    let mut items: Vec<(&[u8; 4], Vec<u8>, &[u8])> = vec![(b"av01", PICTURE.to_vec(), &[1, 2])];
+    let mut properties = avif_full_box(*b"ispe", 0, &[0, 0, 0, 4, 0, 0, 0, 4]);
+    properties.extend(color(profile));
+    let mut references = Vec::new();
+    if let Some(alternate) = alternate {
+        properties.extend(color(alternate));
+        // Up to two stops, as ISO 21496-1 fractions.
+        let mut metadata = vec![0, 0, 0, 0, 0, 0x40];
+        for value in [0_u32, 1, 2, 1, 0, 1, 2, 1, 1, 1, 0, 1, 0, 1] {
+            metadata.extend(value.to_be_bytes());
+        }
+        items.push((b"av01", GAIN_MAP.to_vec(), &[1]));
+        items.push((b"tmap", metadata, &[1, 3]));
+        let inputs = avif_box(*b"dimg", &[0, 3, 0, 2, 0, 1, 0, 2]);
+        references.extend(avif_full_box(*b"iref", 0, &inputs));
+        let group = [0, 0, 0, 9, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 1];
+        references.extend(avif_box(*b"grpl", &avif_full_box(*b"altr", 0, &group)));
+    }
+
+    let count = u8::try_from(items.len()).unwrap();
+    let mut types = vec![0, count];
+    let mut locations = vec![0x44, 0, 0, count];
+    let mut associations = vec![0, 0, 0, count];
+    let mut data = Vec::new();
+    for (id, (kind, item, properties)) in (1_u8..).zip(items) {
+        let entry = [&[0, id, 0, 0], &kind[..], &[0]].concat();
+        types.extend(avif_full_box(*b"infe", 2, &entry));
+        locations.extend([0, id, 0, 1, 0, 0, 0, 1]);
+        for value in [data.len(), item.len()] {
+            locations.extend(u32::try_from(value).unwrap().to_be_bytes());
+        }
+        data.extend(item);
+        associations.extend([0, id, u8::try_from(properties.len()).unwrap()]);
+        associations.extend(properties);
+    }
+    let properties = [
+        avif_box(*b"ipco", &properties),
+        avif_full_box(*b"ipma", 0, &associations),
+    ];
+    let meta = [
+        avif_full_box(*b"pitm", 0, &[0, 1]),
+        avif_full_box(*b"iinf", 0, &types),
+        avif_full_box(*b"iloc", 1, &locations),
+        avif_box(*b"iprp", &properties.concat()),
+        references,
+        avif_box(*b"idat", &data),
+    ];
+    let brands = avif_box(*b"ftyp", b"avif\0\0\0\0mif1miafavif");
+    [brands, avif_full_box(*b"meta", 0, &meta.concat())].concat()
+}
+
+/// The profiles are far larger than the image, so that each copy counts.
+#[test]
+fn avif_images_count_every_copy_of_a_profile() {
+    let measuring = start_measuring();
+    let file = avif_with_profiles(&color_profile(600 * KIB), None);
+    assert_ceilings_hold(&measuring, "AVIF with a profile", 0, &|limits| {
+        image_bytes(&file, limits)
+    });
+
+    let file = avif_with_profiles(&color_profile(0), Some(&color_profile(800 * KIB)));
+    let image = decode_memory(&file, ceiling(512 * MIB)).unwrap();
+    assert!(matches!(
+        image.gain_map,
+        Some(GainMapStatus::Applied { .. })
+    ));
+    drop(image);
+    assert_ceilings_hold(&measuring, "AVIF with two profiles", 0, &|limits| {
+        image_bytes(&file, limits)
+    });
 }
 
 /// A few bytes can declare an image of any size.
@@ -542,7 +811,7 @@ fn huge_images_are_refused_before_they_are_allocated() {
     let mut jpeg = fixture("zone-plate.jpg");
     let frame = jpeg.windows(2).position(|marker| marker == [0xFF, 0xC2]);
     jpeg[frame.unwrap() + 5..][..4].copy_from_slice(&[0x3E, 0x80, 0x3E, 0x80]);
-    let mut gif = gif(1);
+    let mut gif = gif(&[512]);
     gif[6..10].copy_from_slice(&[0x80, 0x3E, 0x80, 0x3E]);
     let mut qoi = b"qoif".to_vec();
     qoi.extend([SIDE; 2].map(u32::to_be_bytes).as_flattened());
