@@ -212,7 +212,7 @@ fn the_menu_has_the_agreed_structure() {
     } else if cfg!(target_os = "macos") {
         "Reveal in Finder"
     } else {
-        "Reveal in Files"
+        "Show in Folder"
     };
     assert_eq!(
         titles(&MENU_ENTRIES),
