@@ -10,7 +10,9 @@ use libheif_rs::{
     HeifContext, Image, ImageHandle, LibHeif, RgbChroma, SecurityLimits, TransferCharacteristics,
 };
 
-use super::avif::{container_hdr_target, gain_pixels, resolve_primary_and_tmap, tmap_metadata};
+use super::avif::{
+    container_hdr_target, gain_pixels, remaining_bytes, resolve_primary_and_tmap, tmap_metadata,
+};
 use super::gain_map::{
     GainMapCandidate, GainMapEquation, GainMapMetadata, GainMapPixels, parse_apple_hdr_headroom,
 };
@@ -134,7 +136,10 @@ pub(super) fn decode(
         AlphaMode::Opaque
     };
 
-    let (color, transfer_code) = resolve_heif_color(raw_icc.map(|p| p.data), nclx.as_ref())?;
+    // Without the alpha that an even number of channels ends with.
+    let color_channels = if pixels.channels() <= 2 { 1 } else { 3 };
+    let (color, transfer_code) =
+        resolve_heif_color(raw_icc.map(|p| p.data), nclx.as_ref(), color_channels)?;
     let intensity_target = transfer_code.and_then(|code| {
         container_hdr_target(
             code,
@@ -159,7 +164,17 @@ pub(super) fn decode(
         if items.display_id == tmap {
             orientation = c.item_orientation(tmap);
         }
-        Some(match tmap_metadata(c, tmap, remaining_meta) {
+        // `image` and the profiles are still in memory, and so is the raw metadata.
+        let live_bytes = [
+            plane_bytes,
+            u64_from_usize(pixels.byte_len()),
+            u64_from_usize(c.icc_bytes()),
+            u64_from_usize(color.icc_bytes()),
+            u64_from_usize(primary_exif_tiff.as_ref().map_or(0, Vec::len)),
+            u64_from_usize(primary_xmp_raw.as_ref().map_or(0, Vec::len)),
+        ];
+        let max_alt_icc_bytes = remaining_meta.min(remaining_bytes(limits, live_bytes));
+        Some(match tmap_metadata(c, tmap, max_alt_icc_bytes) {
             Ok(metadata) => GainMapCandidate::Deferred {
                 metadata,
                 decode: Box::new(move |budget, limits| {
@@ -732,12 +747,16 @@ fn extract_heif_interleaved_rgb(
 fn resolve_heif_color(
     icc: Option<Vec<u8>>,
     nclx: Option<&ColorProfileNCLX>,
+    color_channels: usize,
 ) -> Result<(ColorSpec, Option<u8>), DecodeError> {
     if let Some(icc_bytes) = icc
         && !icc_bytes.is_empty()
     {
         // The range of the coded picture is that of `nclx`, not of the profile.
-        return ColorSpec::from_icc(icc_bytes, true);
+        let resolved = ColorSpec::from_icc(icc_bytes, true)?;
+        if !resolved.0.is_mismatched_icc(color_channels) {
+            return Ok(resolved);
+        }
     }
     if let Some(nclx) = nclx {
         let primaries = map_heif_primaries(nclx.color_primaries());

@@ -657,6 +657,25 @@ mod tests {
         assert_eq!(plain_png_len(&long), None);
     }
 
+    #[test]
+    fn a_file_with_too_much_before_its_pixels_is_encoded_again() {
+        let plain = png(png::ColorType::Rgb, (1, 1), &[1, 2, 3]);
+        let calibrated = with_chunk(&plain, *b"gAMA", &LINEAR_GAMMA, false);
+        let srgb = with_chunk(&calibrated, *b"sRGB", &[0], false);
+        // `png` counts each text chunk before the pixels as it stores it.
+        let text = |length: usize| {
+            let mut text = b"a\0".to_vec();
+            text.resize(length, b'b');
+            with_chunk(&srgb, *b"tEXt", &text, false)
+        };
+        let fitting = text(HEADER_LIMIT_BYTES / 4);
+        assert!(png_accepts_srgb(&fitting));
+        assert_eq!(plain_png_len(&fitting), Some(fitting.len()));
+        let too_long = text(HEADER_LIMIT_BYTES + 1);
+        assert!(!png_accepts_srgb(&too_long));
+        assert_eq!(plain_png_len(&too_long), None);
+    }
+
     /// Linear light, which looks much brighter than sRGB.
     const LINEAR_GAMMA: [u8; 4] = 100_000_u32.to_be_bytes();
 
@@ -673,6 +692,7 @@ mod tests {
             let job = crate::app::clipboard::CopyJob {
                 file: Some((String::new(), ImageKey::from_path(&path).unwrap())),
                 source: CopySource::from_image(&image),
+                sdr_limits: None,
             };
             let copied = job.run(&Canceled::default()).unwrap().png;
             assert_eq!(*copied == *bytes, value == 90);

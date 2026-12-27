@@ -6,7 +6,6 @@
 use std::io::Cursor;
 use std::num::NonZeroUsize;
 
-use moxcms::{ColorProfile, DataColorSpace};
 use rayon::prelude::*;
 use tiff::decoder::{BufferLayoutPreference, ChunkType, Decoder, DecodingResult, Limits};
 use tiff::tags::{CompressionMethod, SampleFormat, Tag, Type};
@@ -205,7 +204,8 @@ pub(super) fn decode(
             result,
             DecodingResult::F16(_) | DecodingResult::F32(_) | DecodingResult::F64(_)
         );
-    let color = resolve_tiff_color(icc, is_cmyk, is_float)?;
+    let color_channels = channels - usize::from(alpha != AlphaMode::Opaque);
+    let color = resolve_tiff_color(icc, color_channels, is_cmyk, is_float)?;
     let pixels = if let Some(color_map) = palette {
         expand_palette(&result, &color_map, width, height)?
     } else if is_packed_gray {
@@ -447,15 +447,14 @@ fn tiff_limits(limits: DecodeLimits) -> Limits {
 
 fn resolve_tiff_color(
     icc: Option<Vec<u8>>,
+    color_channels: usize,
     is_cmyk: bool,
     is_float: bool,
 ) -> Result<ColorSpec, DecodeError> {
     if let Some(bytes) = icc {
-        let valid_cmyk_match = !is_cmyk
-            || ColorProfile::new_from_slice(&bytes)
-                .is_ok_and(|profile| profile.color_space == DataColorSpace::Cmyk);
-        if valid_cmyk_match {
-            return Ok(ColorSpec::from_icc(bytes, false)?.0);
+        let (color, _) = ColorSpec::from_icc(bytes, false)?;
+        if !color.is_mismatched_icc(color_channels) {
+            return Ok(color);
         }
     }
     Ok(if is_float && !is_cmyk {

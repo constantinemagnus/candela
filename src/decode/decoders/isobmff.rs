@@ -348,6 +348,17 @@ impl<'a> AvifContainer<'a> {
         (nclx, icc)
     }
 
+    /// Size of every ICC profile that the container holds a copy of.
+    pub(super) fn icc_bytes(&self) -> usize {
+        self.properties
+            .iter()
+            .map(|property| match property {
+                ItemProperty::Color(ColorBox::Icc(bytes)) => bytes.len(),
+                _ => 0,
+            })
+            .sum()
+    }
+
     pub(super) fn item_clli(&self, item_id: u32) -> Option<ContentLightLevel> {
         self.item_properties(item_id).into_iter().find_map(|prop| {
             if let ItemProperty::ContentLightLevel(clli) = *prop {

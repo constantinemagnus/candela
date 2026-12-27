@@ -16,7 +16,7 @@ use winit::data_transfer::{
 use winit::event_loop::AsyncRequestSerial;
 use xl_view::decode::{
     DecodeError, DecodeLimits, DecodedImage, ImageKey, Rendition, SUPPORTED_EXTENSIONS,
-    decode_memory_with_rendition,
+    decode_file_with_rendition, decode_memory_with_rendition,
 };
 use xl_view::units::{mib_to_usize_bytes, u64_from_usize};
 
@@ -263,12 +263,25 @@ pub(super) struct CopyJob {
     /// The shown file, unless the image was pasted.
     pub(super) file: Option<(String, ImageKey)>,
     pub(super) source: CopySource,
+    /// Set if `source` is the HDR image of a gain map file. Then the file is decoded
+    /// again within these limits, because a copy shows its SDR image.
+    pub(super) sdr_limits: Option<DecodeLimits>,
 }
 
 impl CopyJob {
-    pub(super) fn run(self, canceled: &Canceled) -> Result<CopiedImage, ClipboardError> {
+    pub(super) fn run(mut self, canceled: &Canceled) -> Result<CopiedImage, ClipboardError> {
         let mut png = None;
-        if let Some((_, key)) = self.file.as_ref().filter(|_| self.source.is_still()) {
+        let still_file = self.file.as_ref().filter(|_| self.source.is_still());
+        if let (Some((_, key)), Some(limits)) = (still_file, self.sdr_limits) {
+            match decode_sdr(key, limits, canceled) {
+                Ok(source) => self.source = source,
+                Err(ClipboardError::Canceled) => return Err(ClipboardError::Canceled),
+                Err(error) => {
+                    // The HDR pixels are still in memory, and are tone mapped.
+                    tracing::debug!(%error, "failed to decode the SDR image of the copied file");
+                }
+            }
+        } else if let Some((_, key)) = still_file {
             png = match encode::read_plain_png(key, MAX_IMAGE_BYTES, canceled) {
                 Ok(png) => png,
                 Err(ClipboardError::Canceled) => return Err(ClipboardError::Canceled),
@@ -288,6 +301,29 @@ impl CopyJob {
             png: png.into_boxed_slice(),
         })
     }
+}
+
+/// Decodes the SDR image of the file that `key` identifies. This blocks.
+///
+/// INVARIANT: a file that was overwritten is another image, which must not be copied
+/// instead of the shown one (`a_gain_map_file_is_copied_as_its_sdr_image`).
+fn decode_sdr(
+    key: &ImageKey,
+    limits: DecodeLimits,
+    canceled: &Canceled,
+) -> Result<CopySource, ClipboardError> {
+    let path = &key.normalized_path;
+    let check = || {
+        canceled.check()?;
+        if ImageKey::from_path(path)? != *key {
+            return Err(DecodeError::SourceChanged { path: path.clone() }.into());
+        }
+        Ok::<_, ClipboardError>(())
+    };
+    check()?;
+    let image = decode_file_with_rendition(path, limits, Rendition::Sdr)?;
+    check()?;
+    Ok(CopySource::from_image(&image))
 }
 
 /// The `file:` URI of `path`, which has to be absolute.
@@ -526,7 +562,7 @@ mod tests {
     use std::sync::mpsc;
 
     use super::*;
-    use crate::test_utils::fixture_path;
+    use crate::test_utils::{TestTempDir, fixture_path};
 
     const TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -674,6 +710,61 @@ mod tests {
         // Its bytes leave nothing for the pixels.
         let error = error(paste(size, size, Rendition::Sdr));
         assert!(matches!(error, ClipboardError::Decode(_)), "{error}");
+    }
+
+    #[test]
+    fn a_gain_map_file_is_copied_as_its_sdr_image() {
+        let limits = DecodeLimits::from_memory_ceiling_mib(256);
+        let folder = TestTempDir::new("candela-copy-gain-map");
+        let path = folder.path().join("image.jxl");
+        std::fs::copy(fixture_path("jxl/pattern-gain-map.jxl"), &path).unwrap();
+        let key = ImageKey::from_path(&path).unwrap();
+        let source = |rendition| {
+            let image = decode_file_with_rendition(&path, limits, rendition).unwrap();
+            assert_eq!(image.hdr_source, rendition == Rendition::Hdr);
+            CopySource::from_image(&image)
+        };
+        let (hdr, sdr) = (source(Rendition::Hdr), source(Rendition::Sdr));
+        let encode = |source: &CopySource| {
+            encode::encode_png(source, MAX_IMAGE_BYTES, &Canceled::default()).unwrap()
+        };
+        let (tone_mapped, sdr) = (encode(&hdr), encode(&sdr));
+        assert_ne!(tone_mapped, sdr);
+
+        let copy = |file, sdr_limits, canceled: &Canceled| {
+            let job = CopyJob {
+                file,
+                source: hdr.clone(),
+                sdr_limits,
+            };
+            job.run(canceled).map(|image| image.png.into_vec())
+        };
+        let file = || Some((String::new(), key.clone()));
+        let run = |file, sdr_limits| copy(file, sdr_limits, &Canceled::default()).unwrap();
+        assert_eq!(run(file(), Some(limits)), sdr);
+        // Nothing is left of a pasted image but the pixels.
+        assert_eq!(run(None, Some(limits)), tone_mapped);
+        // The SDR image does not fit into the memory.
+        let tiny = DecodeLimits {
+            memory_ceiling_bytes: 1,
+        };
+        assert_eq!(run(file(), Some(tiny)), tone_mapped);
+
+        let canceled = Canceled::default();
+        canceled.set();
+        let result = copy(file(), Some(limits), &canceled);
+        assert!(matches!(result, Err(ClipboardError::Canceled)));
+
+        // Another image that took the name, and no file at all.
+        std::fs::copy(fixture_path("jxl/alpha.jxl"), &path).unwrap();
+        let changed = decode_sdr(&key, limits, &Canceled::default());
+        assert!(matches!(
+            changed,
+            Err(ClipboardError::Decode(DecodeError::SourceChanged { .. }))
+        ));
+        assert_eq!(run(file(), Some(limits)), tone_mapped);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(run(file(), Some(limits)), tone_mapped);
     }
 
     /// Endless data that must never be asked for as a whole.

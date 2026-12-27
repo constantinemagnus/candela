@@ -795,6 +795,7 @@ impl AvisAnimation {
                 resolved_cicp,
                 color_planes.clli,
                 color_planes.mdcv,
+                color_channels,
                 |icc_len| {
                     let peak = live_before_convert
                         .checked_add(icc_len)

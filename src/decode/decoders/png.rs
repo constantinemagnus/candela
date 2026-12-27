@@ -230,8 +230,17 @@ pub(super) struct PngHeaderMetadata {
     pub(super) xmp_raw: Option<Vec<u8>>,
 }
 
+/// Color channels of the decoded pixels, where a palette has become RGB.
+const fn color_channels(color_type: ColorType) -> usize {
+    match color_type {
+        ColorType::Grayscale | ColorType::GrayscaleAlpha => 1,
+        ColorType::Rgb | ColorType::Rgba | ColorType::Indexed => 3,
+    }
+}
+
 /// Resolves PNG color encoding using strict PNG 3rd Edition precedence:
-/// `cICP` > `iCCP` > `sRGB` > `gAMA` + `cHRM` > default sRGB.
+/// `cICP` > `iCCP` > `sRGB` > `gAMA` + `cHRM` > default sRGB. An `iCCP` profile for
+/// other color channels does not count.
 pub(super) fn extract_header_metadata(
     info: &png::Info<'_>,
     bytes: &[u8],
@@ -240,14 +249,14 @@ pub(super) fn extract_header_metadata(
     let exif_raw = png_exif(info, bytes, limits);
     let xmp_raw = extract_xmp_chunk(info);
 
+    let mut cicp_error = None;
     if let Some(cicp) = info.coding_independent_code_points {
-        let color = ColorSpec::from_cicp(
+        match ColorSpec::from_cicp(
             cicp.color_primaries,
             cicp.transfer_function,
             cicp.matrix_coefficients,
             cicp.is_video_full_range_image,
-        );
-        match color {
+        ) {
             Ok(color) => {
                 return Ok(PngHeaderMetadata {
                     color,
@@ -256,88 +265,87 @@ pub(super) fn extract_header_metadata(
                     xmp_raw,
                 });
             }
-            Err(error) if info.icc_profile.is_none() => return Err(error),
-            Err(_) => {} // An unsupported cICP tuple cannot override iCCP.
+            // A usable `iCCP` profile overrides an unsupported `cICP` tuple.
+            Err(error) => cicp_error = Some(error),
         }
     }
 
     if let Some(icc) = &info.icc_profile {
         let (color, hdr_transfer) = ColorSpec::from_icc(icc.to_vec(), false)?;
-        return Ok(PngHeaderMetadata {
-            color,
-            intensity_target: hdr_transfer
-                .and_then(|transfer| png_intensity_target(info, transfer)),
-            exif_raw,
-            xmp_raw,
-        });
+        if !color.is_mismatched_icc(color_channels(info.color_type)) {
+            return Ok(PngHeaderMetadata {
+                color,
+                intensity_target: hdr_transfer
+                    .and_then(|transfer| png_intensity_target(info, transfer)),
+                exif_raw,
+                xmp_raw,
+            });
+        }
     }
 
-    if info.srgb.is_some() {
-        return Ok(PngHeaderMetadata {
-            color: ColorSpec::srgb(),
-            intensity_target: None,
-            exif_raw,
-            xmp_raw,
-        });
+    if let Some(error) = cicp_error {
+        return Err(error);
     }
 
-    if info.gama_chunk.is_some() || info.chrm_chunk.is_some() {
-        let primaries = info.chrm_chunk.map_or(Primaries::BT709, |chrm| Primaries {
-            white: [
-                f64::from(chrm.white.0.into_value()),
-                f64::from(chrm.white.1.into_value()),
-            ],
-            red: [
-                f64::from(chrm.red.0.into_value()),
-                f64::from(chrm.red.1.into_value()),
-            ],
-            green: [
-                f64::from(chrm.green.0.into_value()),
-                f64::from(chrm.green.1.into_value()),
-            ],
-            blue: [
-                f64::from(chrm.blue.0.into_value()),
-                f64::from(chrm.blue.1.into_value()),
-            ],
-        });
-        let (transfer, transfer_label) = match info.gama_chunk {
-            Some(gama) if gama.into_value() > 0.0 => {
-                let display_gamma = 1.0 / gama.into_value();
-                if (display_gamma - 1.0).abs() <= 1.0e-4 {
-                    (TransferSpec::Linear, "Linear".to_owned())
-                } else {
-                    let formatted = format!("{display_gamma:.2}");
-                    let label = format!(
-                        "Gamma {}",
-                        formatted.trim_end_matches('0').trim_end_matches('.')
-                    );
-                    (TransferSpec::Gamma(display_gamma), label)
-                }
-            }
-            _ => (TransferSpec::Srgb, "sRGB".to_owned()),
-        };
-        let color = ColorSpec::Enumerated {
-            primaries,
-            transfer,
-            primaries_label: primaries.label(),
-            white_point_label: white_point_label(primaries.white),
-            transfer_label,
-            narrow_range: false,
-        };
-        return Ok(PngHeaderMetadata {
-            color,
-            intensity_target: None,
-            exif_raw,
-            xmp_raw,
-        });
-    }
+    let color = if info.srgb.is_some() {
+        ColorSpec::srgb()
+    } else if info.gama_chunk.is_some() || info.chrm_chunk.is_some() {
+        gama_chrm_color(info)
+    } else {
+        ColorSpec::srgb()
+    };
 
     Ok(PngHeaderMetadata {
-        color: ColorSpec::srgb(),
+        color,
         intensity_target: None,
         exif_raw,
         xmp_raw,
     })
+}
+
+fn gama_chrm_color(info: &png::Info<'_>) -> ColorSpec {
+    let primaries = info.chrm_chunk.map_or(Primaries::BT709, |chrm| Primaries {
+        white: [
+            f64::from(chrm.white.0.into_value()),
+            f64::from(chrm.white.1.into_value()),
+        ],
+        red: [
+            f64::from(chrm.red.0.into_value()),
+            f64::from(chrm.red.1.into_value()),
+        ],
+        green: [
+            f64::from(chrm.green.0.into_value()),
+            f64::from(chrm.green.1.into_value()),
+        ],
+        blue: [
+            f64::from(chrm.blue.0.into_value()),
+            f64::from(chrm.blue.1.into_value()),
+        ],
+    });
+    let (transfer, transfer_label) = match info.gama_chunk {
+        Some(gama) if gama.into_value() > 0.0 => {
+            let display_gamma = 1.0 / gama.into_value();
+            if (display_gamma - 1.0).abs() <= 1.0e-4 {
+                (TransferSpec::Linear, "Linear".to_owned())
+            } else {
+                let formatted = format!("{display_gamma:.2}");
+                let label = format!(
+                    "Gamma {}",
+                    formatted.trim_end_matches('0').trim_end_matches('.')
+                );
+                (TransferSpec::Gamma(display_gamma), label)
+            }
+        }
+        _ => (TransferSpec::Srgb, "sRGB".to_owned()),
+    };
+    ColorSpec::Enumerated {
+        primaries,
+        transfer,
+        primaries_label: primaries.label(),
+        white_point_label: white_point_label(primaries.white),
+        transfer_label,
+        narrow_range: false,
+    }
 }
 
 fn png_intensity_target(info: &png::Info<'_>, transfer: u8) -> Option<SourceIntensityTarget> {

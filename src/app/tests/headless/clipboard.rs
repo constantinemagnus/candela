@@ -8,6 +8,7 @@ use winit::data_transfer::SendData;
 use winit::error::NotSupportedError;
 
 use super::*;
+use crate::test_utils::fixture_path;
 use crate::ui::NoticeLevel;
 
 const PNG: TypeHint = TypeHint::Image {
@@ -353,6 +354,45 @@ fn copying_a_file_offers_the_file_and_its_picture() {
     headless.handle_until(|_| copied_anything());
     assert!(matches!(&take_copied()[1], (PNG, SendData::Bytes(png)) if *png == gray_png(3)));
     headless.assert_no_notice();
+}
+
+#[test]
+fn a_gain_map_image_shown_in_hdr_is_copied_in_sdr() {
+    let mut headless = Headless::open_folder(1, ToolbarMode::Pinned);
+    let path = headless.paths[0].with_file_name("gain-map.jxl");
+    std::fs::copy(fixture_path("jxl/pattern-gain-map.jxl"), &path).unwrap();
+    let copy = |headless: &mut Headless| {
+        headless.copy_image();
+        headless.handle_until(|_| copied_anything());
+        headless.assert_no_notice();
+        let copied = take_copied();
+        let [
+            (TypeHint::UriList, SendData::Uris(uris)),
+            (PNG, SendData::Bytes(png)),
+        ] = &copied[..]
+        else {
+            panic!("{copied:?}");
+        };
+        assert_eq!(uris, &[uri(&path)]);
+        png_pixels(png)
+    };
+    headless.app.select_path(path.clone(), None);
+    headless.settle(&path);
+    assert!(!headless.app.session.shows_hdr_rendition());
+    let sdr = copy(&mut headless);
+
+    // Without a GPU, nothing else tells the session about the display.
+    headless.app.session.sync_rendition(Rendition::Hdr);
+    headless.run_until("the HDR image", |headless| {
+        headless.app.session.shows_hdr_rendition() && !headless.app.session.is_decode_busy()
+    });
+    assert_eq!(copy(&mut headless), sdr);
+
+    // The shown pixels are all that is left of a deleted file.
+    std::fs::remove_file(&path).unwrap();
+    let tone_mapped = copy(&mut headless);
+    assert_eq!(tone_mapped.0, sdr.0);
+    assert_ne!(tone_mapped.1, sdr.1);
 }
 
 #[test]

@@ -1423,6 +1423,66 @@ fn only_a_failed_successor_closes_a_deleted_image() {
     assert_eq!(session.leave_deleted_image(), Some(LeaveDeleted::Close));
 }
 
+/// A folder on a broken mount, or without the permission to search it, lists files
+/// whose metadata cannot be read. A missing file stands in for one here.
+#[test]
+fn a_listed_successor_that_is_never_there_closes_the_deleted_image() {
+    let unreadable = fixture_path("missing.jxl");
+    let look_up = |session: &mut ImageSession, found: &Path| {
+        assert_eq!(
+            session.leave_deleted_image(),
+            Some(LeaveDeleted::OpenSuccessor)
+        );
+        let request = session.begin_navigation(FolderTarget::Successor).unwrap();
+        session.handle_navigation_result(
+            request.generation,
+            request.target,
+            &request.source_path,
+            Ok(Some(FolderPosition {
+                path: found.to_path_buf(),
+                index: 1,
+                count: 1,
+            })),
+        )
+    };
+
+    let (mut session, queue_state) = session_with_successor(&unreadable);
+    assert!(!session.is_opening());
+    let demands = demand_count(&queue_state);
+    let effect = look_up(&mut session, &unreadable);
+    assert!(matches!(effect, NavigationEffect::StatusChanged));
+    assert_eq!(session.leave_deleted_image(), Some(LeaveDeleted::Close));
+    assert_eq!(demand_count(&queue_state), demands);
+    // Why the image is gone.
+    assert_eq!(
+        error_notice(&mut session).as_deref(),
+        Some("Failed to open missing.jxl: not found")
+    );
+    session.close_image();
+    assert_eq!(session.leave_deleted_image(), None);
+
+    // Another file is opened, and its own failure counts anew.
+    let (mut session, _) = session_with_successor(&unreadable);
+    let other = fixture_path("also-missing.jxl");
+    let NavigationEffect::Select { position, .. } = look_up(&mut session, &other) else {
+        panic!("another successor should be opened");
+    };
+    session.select_path(position.path, Some(FolderDirection::Next));
+    let effect = look_up(&mut session, &other);
+    assert!(matches!(effect, NavigationEffect::StatusChanged));
+    assert_eq!(session.leave_deleted_image(), Some(LeaveDeleted::Close));
+
+    // The user opens an image in between, which fails too. That starts over.
+    let (mut session, _) = session_with_successor(&unreadable);
+    assert_eq!(
+        session.leave_deleted_image(),
+        Some(LeaveDeleted::OpenSuccessor)
+    );
+    session.select_path(other, Some(FolderDirection::Next));
+    let effect = look_up(&mut session, &unreadable);
+    assert!(matches!(effect, NavigationEffect::Select { .. }));
+}
+
 #[test]
 fn a_search_without_a_result_keeps_the_pending_open_in_the_title() {
     let queue = FakeDecodeQueue::new(DecodeQueueDisposition::Queued);

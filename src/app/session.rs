@@ -158,6 +158,12 @@ enum DeletedImage {
     Shown,
     /// Look up or open the successor. Failure leaves no image to show.
     Replacing(Option<PathBuf>),
+    /// Look up another successor, because this one was gone when it was opened.
+    ///
+    /// INVARIANT: a folder can list a file whose metadata cannot be read, such as on a
+    /// broken mount. Finding it again ends the search, or it would never end
+    /// (`a_listed_successor_that_is_never_there_closes_the_deleted_image`).
+    Retrying(PathBuf),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -374,12 +380,7 @@ impl ImageSession {
 
     fn swap_current_rendition(&mut self) {
         // Checked on every redraw, so the common case must stay cheap.
-        let differs = self.loaded_image.as_ref().is_some_and(|image| {
-            image
-                .gain_map
-                .is_some_and(|status| status.differs_for(self.rendition))
-        });
-        if !differs
+        if !self.shown_image_differs_for(self.rendition)
             || self.pending_open.is_some()
             || self.rendition_swap_failed
             || self.deleted.is_some()
@@ -410,6 +411,18 @@ impl ImageSession {
             direction: None,
             rendition_swap: true,
         });
+    }
+
+    fn shown_image_differs_for(&self, rendition: Rendition) -> bool {
+        self.loaded_image
+            .as_ref()
+            .and_then(|image| image.gain_map)
+            .is_some_and(|status| status.differs_for(rendition))
+    }
+
+    /// Whether the HDR image of a gain map file is shown, which also has an SDR one.
+    pub(super) fn shows_hdr_rendition(&self) -> bool {
+        self.shown_image_differs_for(Rendition::Sdr)
     }
 
     /// Returns the image if it is cached and ready to install. Otherwise it is
@@ -559,7 +572,8 @@ impl ImageSession {
         }
         let is_successor = matches!(
             &self.deleted,
-            Some(DeletedImage::Replacing(Some(successor))) if successor == path
+            Some(DeletedImage::Replacing(Some(successor)) | DeletedImage::Retrying(successor))
+                if successor == path
         );
         // A deleted successor needs one itself.
         if is_successor || self.current_path.as_deref() == Some(path) {
@@ -588,18 +602,18 @@ impl ImageSession {
         if self.is_opening() {
             return None;
         }
-        match self.deleted.as_mut()? {
+        let next = match self.deleted.as_ref()? {
+            DeletedImage::Shown => DeletedImage::Replacing(None),
             // A successor may be gone before its own deletion is reported.
-            DeletedImage::Replacing(successor)
-                if successor.as_ref().is_none_or(|path| path.is_file()) =>
-            {
-                Some(LeaveDeleted::Close)
+            DeletedImage::Replacing(Some(successor)) if !successor.is_file() => {
+                DeletedImage::Retrying(successor.clone())
             }
-            deleted => {
-                *deleted = DeletedImage::Replacing(None);
-                Some(LeaveDeleted::OpenSuccessor)
+            DeletedImage::Replacing(_) | DeletedImage::Retrying(_) => {
+                return Some(LeaveDeleted::Close);
             }
-        }
+        };
+        self.deleted = Some(next);
+        Some(LeaveDeleted::OpenSuccessor)
     }
 
     /// Suspend successor lookup during a user open and retry if it fails.
@@ -1046,6 +1060,16 @@ impl ImageSession {
         }
         self.searching = None;
         match result {
+            Ok(Some(position))
+                if target == FolderTarget::Successor
+                    && matches!(&self.deleted, Some(DeletedImage::Retrying(failed)) if *failed == position.path) =>
+            {
+                tracing::warn!(
+                    path = %position.path.display(),
+                    "the folder still lists a successor that cannot be opened"
+                );
+                NavigationEffect::StatusChanged
+            }
             Ok(Some(position))
                 if matches!(target, FolderTarget::Adjacent(_)) || position.path != source_path =>
             {

@@ -845,18 +845,98 @@ fn packed_batches_match_single_f16_conversions() {
     for (value, bits) in values.iter().zip(packed) {
         assert_eq!(bits, half::f16::from_f32(*value).to_bits(), "{value:e}");
     }
-    // 65,520 is the first value that rounds to infinity.
-    assert!(pack_batch(&[0.0, 65_519.99], &mut [0; 2]).is_ok());
-    for value in [65_520.0, -65_520.0, f32::INFINITY, f32::NAN] {
-        for position in [0, 7, 9] {
+    assert!(!pack_batch(&[0.0, 65_000.0], &mut [0; 2]).expect("in range"));
+    for position in [0, 7, 9] {
+        let pack = |value: f32| {
             let mut values = [0.5; 10];
             values[position] = value;
-            assert!(matches!(
-                pack_batch(&values, &mut [0; 10]),
-                Err(DecodeError::NonFiniteOutput)
-            ));
+            let mut packed = [0; 10];
+            let reached_limit = pack_batch(&values, &mut packed)?;
+            Ok::<_, DecodeError>((reached_limit, packed.map(half::f16::from_bits)))
+        };
+        // 65,520 is the first value that rounds to infinity.
+        for value in [MAX_FINITE_F16, 65_519.99, 65_520.0, f32::MAX] {
+            for (value, limit) in [(value, half::f16::MAX), (-value, half::f16::MIN)] {
+                let mut expected = [half::f16::from_f32(0.5); 10];
+                expected[position] = limit;
+                assert_eq!(pack(value).expect("finite"), (true, expected), "{value:e}");
+            }
+        }
+        for value in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+            assert!(matches!(pack(value), Err(DecodeError::NonFiniteOutput)));
         }
     }
+}
+
+/// Associated color divided by a tiny alpha can exceed the range of f16.
+#[test]
+fn colors_beyond_f16_are_clamped_in_pixels_and_preview() {
+    let limits = DecodeLimits::from_memory_ceiling_mib(64);
+    let decode = |raw| finalize(raw, limits, None, &|| Rendition::Hdr);
+    let pixel = |image: &DecodedImage, x: u32| {
+        let mut pixel = [0.0; 4];
+        let store = &image.store;
+        store
+            .read_canonical_row_range_rgba_f32(0, x, &mut pixel)
+            .expect("pixel");
+        pixel
+    };
+    let tiny_alpha = 1.0 / 65_535.0;
+    let samples = vec![
+        u16::MAX,
+        u16::MAX,
+        u16::MAX,
+        1,
+        9_000,
+        9_000,
+        9_000,
+        u16::MAX,
+    ];
+    let pixels = PixelData::U16 {
+        samples,
+        channels: 4,
+    };
+    let raw = raw_image((2, 1), pixels, AlphaMode::Associated, ColorSpec::srgb());
+    let image = decode(raw).expect("finite colors");
+    let stored_alpha = half::f16::from_f32(tiny_alpha).to_f32();
+    let white = [MAX_FINITE_F16, MAX_FINITE_F16, MAX_FINITE_F16, stored_alpha];
+    assert_eq!(pixel(&image, 0), white);
+    assert_eq!(image.store.coarse_pixels()[..3], white[..3]);
+    assert_eq!(image.histogram.iter().sum::<u64>(), 2);
+    // The other pixel is not affected.
+    let gray = srgb_eotf_f32(9_000.0 / 65_535.0);
+    for value in &pixel(&image, 1)[..3] {
+        assert!((value - gray).abs() < 1.0e-4, "{value} instead of {gray}");
+    }
+
+    // Straight and opaque colors are clamped in the same way. Infinity and NaN are
+    // errors, unless alpha hides them.
+    let floats = |value: f32, alpha: Option<f32>| {
+        let mode = alpha.map_or(AlphaMode::Opaque, |_| AlphaMode::Straight);
+        let samples: Vec<f32> = [value; 3].into_iter().chain(alpha).collect();
+        let pixels = PixelData::F32 {
+            channels: samples.len(),
+            samples,
+        };
+        let color = ColorSpec::linear_primaries(Primaries::BT2020);
+        decode(RawImage {
+            sanitize_non_finite: false,
+            ..raw_image((1, 1), pixels, mode, color)
+        })
+    };
+    for alpha in [None, Some(1.0)] {
+        for (value, limit) in [(1.0e9, MAX_FINITE_F16), (-1.0e9, -MAX_FINITE_F16)] {
+            let image = floats(value, alpha).expect("finite color");
+            assert_eq!(pixel(&image, 0), [limit, limit, limit, 1.0]);
+            assert_eq!(image.store.coarse_pixels(), [limit, limit, limit, 1.0]);
+        }
+        for value in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+            let result = floats(value, alpha);
+            assert!(matches!(result, Err(DecodeError::NonFiniteOutput)));
+        }
+    }
+    let hidden = floats(f32::NAN, Some(0.0)).expect("transparent");
+    assert_eq!(pixel(&hidden, 0), [0.0; 4]);
 }
 
 #[test]
@@ -1172,12 +1252,8 @@ fn frame_color_converter_matches_scalar_bit_for_bit() {
             AlphaMode::Straight,
             3,
         ),
-        u8_case(
-            "p3 icc u8 gray",
-            ColorSpec::Icc(p3_icc.clone()),
-            AlphaMode::Opaque,
-            1,
-        ),
+        // The CMS gets three channels from one.
+        u8_case("SMPTE 240M u8 gray", cicp(1, 7, true), AlphaMode::Opaque, 1),
         u16_case(
             "p3 icc u16 straight",
             ColorSpec::Icc(p3_icc),

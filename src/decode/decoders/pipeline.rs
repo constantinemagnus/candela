@@ -14,9 +14,9 @@ use std::sync::{Arc, LazyLock, OnceLock};
 use exif::{In, Tag};
 use half::prelude::{HalfBitsSliceExt, HalfFloatSliceExt};
 use moxcms::{
-    CicpColorPrimaries, CicpProfile, ColorProfile, DataColorSpace, Layout, MatrixCoefficients,
-    ProfileText, ToneCurveEvaluator, ToneReprCurve, TransferCharacteristics, TransformF32Executor,
-    TransformOptions,
+    BarycentricWeightScale, CicpColorPrimaries, CicpProfile, ColorProfile, DataColorSpace, Layout,
+    MatrixCoefficients, ProfileText, ToneCurveEvaluator, ToneReprCurve, TransferCharacteristics,
+    TransformF32Executor, TransformOptions,
 };
 use rayon::prelude::*;
 
@@ -280,7 +280,7 @@ impl PixelData {
         }
     }
 
-    fn byte_len(&self) -> usize {
+    pub(super) fn byte_len(&self) -> usize {
         match self {
             Self::PlanarRgb16(planes) => planes.byte_len(),
             Self::U8 { samples, .. } => samples.len(),
@@ -756,6 +756,30 @@ impl ColorSpec {
         Ok((Self::Icc(bytes), None))
     }
 
+    /// [`Self::from_icc`], or sRGB if [`Self::is_mismatched_icc`]. Decoders whose
+    /// images are not sRGB without a profile have to check for that themselves.
+    fn from_matching_icc(bytes: Vec<u8>, color_channels: usize) -> Result<Self, DecodeError> {
+        let (color, _) = Self::from_icc(bytes, false)?;
+        Ok(if color.is_mismatched_icc(color_channels) {
+            Self::srgb()
+        } else {
+            color
+        })
+    }
+
+    /// Whether this is a profile that [`icc_is_mismatched`].
+    pub(super) fn is_mismatched_icc(&self, color_channels: usize) -> bool {
+        matches!(self, Self::Icc(bytes) if icc_is_mismatched(bytes, color_channels))
+    }
+
+    /// Size of the profile that this holds.
+    pub(super) fn icc_bytes(&self) -> usize {
+        match self {
+            Self::Icc(bytes) => bytes.len(),
+            _ => 0,
+        }
+    }
+
     /// Whether the samples are codes of a narrow range that is not expanded yet.
     pub(super) const fn is_narrow_range(&self) -> bool {
         matches!(
@@ -768,6 +792,32 @@ impl ColorSpec {
                 ..
             }
         )
+    }
+}
+
+/// Whether an ICC profile describes another number of color channels than the image
+/// has: 1 for gray, 3 for RGB and 4 for CMYK. It says nothing about the samples then,
+/// so the image counts as one without a profile, as in `src/decode/pipeline.rs`.
+/// Profiles of any other color space are left to the CMS, which rejects them.
+pub(super) fn icc_is_mismatched(icc: &[u8], color_channels: usize) -> bool {
+    let channels = match icc.get(16..20) {
+        Some(b"GRAY") => 1,
+        Some(b"RGB ") => 3,
+        Some(b"CMYK") => 4,
+        _ => return false,
+    };
+    channels != color_channels
+}
+
+/// The color channels that a profile of an image has to describe. Some RGB decoders
+/// leave an unused fourth channel.
+const fn profile_channels(is_cmyk: bool, is_gray: bool) -> usize {
+    if is_cmyk {
+        4
+    } else if is_gray {
+        1
+    } else {
+        3
     }
 }
 
@@ -1156,7 +1206,8 @@ impl Conversion {
 
         // Before the gain map, which depends on the range and space of the base.
         if let ColorSpec::Icc(bytes) = &mut raw.color {
-            raw.color = ColorSpec::from_icc(std::mem::take(bytes), false)?.0;
+            let channels = profile_channels(raw.is_cmyk, is_gray);
+            raw.color = ColorSpec::from_matching_icc(std::mem::take(bytes), channels)?;
         }
         let base_dynamic_range = match &raw.color {
             ColorSpec::Enumerated { transfer, .. } => transfer.dynamic_range(),
@@ -1588,9 +1639,12 @@ impl ColorProcessor {
         cms_target_override: Option<&ColorProfile>,
     ) -> Result<ResolvedColor, DecodeError> {
         let source = ColorProfile::new_from_slice(bytes).map_err(profile_error)?;
-        // `ColorSpec::from_icc` has already replaced these.
+        // `ColorSpec::from_matching_icc` has already replaced these.
         if icc_hdr_cicp(bytes)?.is_some() {
             return Err(profile_error("unresolved PQ/HLG ICC profile"));
+        }
+        if icc_is_mismatched(bytes, profile_channels(raw.is_cmyk, color_channels == 1)) {
+            return Err(profile_error("ICC profile for other color channels"));
         }
         let (input_layout, input_channels, space_label) = match source.color_space {
             DataColorSpace::Rgb => (Layout::Rgb, 3, "RGB"),
@@ -1602,15 +1656,6 @@ impl ColorProcessor {
                 ));
             }
         };
-        if raw.is_cmyk && source.color_space != DataColorSpace::Cmyk {
-            return Err(profile_error("CMYK image carries a non-CMYK ICC profile"));
-        }
-        if !raw.is_cmyk && source.color_space == DataColorSpace::Cmyk {
-            return Err(profile_error("non-CMYK image carries a CMYK ICC profile"));
-        }
-        if color_channels == 3 && source.color_space == DataColorSpace::Gray {
-            return Err(profile_error("RGB image carries a grayscale ICC profile"));
-        }
         let default_target;
         let target = if let Some(target_override) = cms_target_override {
             target_override
@@ -1630,6 +1675,9 @@ impl ColorProcessor {
                     rendering_intent: profile_intent(bytes),
                     prefer_fixed_point: false,
                     allow_extended_range_rgb_xyz: true,
+                    // The default rounds the input of lookup tables to 8 bits, also for
+                    // 16-bit images (`icc_tables_keep_more_than_8_bits`).
+                    barycentric_weight_scale: BarycentricWeightScale::High,
                     ..Default::default()
                 },
             )
@@ -2553,7 +2601,7 @@ fn convert_band_direct(
                 &mut alphas[range],
             );
         });
-        output.store(first, &rgb[..count], &alphas[..count], batch)?;
+        output.store(first, &mut rgb[..count], &alphas[..count], batch)?;
     }
     Ok(())
 }
@@ -2676,17 +2724,24 @@ struct BandOutput<'a> {
 impl BandOutput<'_> {
     /// Stores the pixels after `first` in the band as f16 `samples`, and adds
     /// them to the statistics and the preview. `alphas` are 1 for opaque images.
+    ///
+    /// Colors beyond the range of f16 are clamped in `rgb`, so that the preview shows
+    /// what is stored. The statistics count them as they were, as in
+    /// `src/decode/pipeline.rs`.
     fn store(
         &mut self,
         first: usize,
-        rgb: &[[f32; 3]],
+        rgb: &mut [[f32; 3]],
         alphas: &[f32],
         samples: &mut [u16],
     ) -> Result<(), DecodeError> {
         if self.preview.opaque {
             self.stats.add_all(rgb);
+            if pack_batch(rgb.as_flattened(), samples)? {
+                clamp_to_f16(rgb.as_flattened_mut());
+            }
             self.preview.add_opaque(first, rgb);
-            return pack_batch(rgb.as_flattened(), samples);
+            return Ok(());
         }
         let mut premultiplied = [[0.0; 4]; HALF_BATCH_PIXELS];
         for (index, ((rgb, alphas), samples)) in rgb
@@ -2715,24 +2770,47 @@ impl BandOutput<'_> {
                     *pixel = [r, g, b, alpha];
                 }
             }
+            if pack_batch(batch.as_flattened(), samples)? {
+                clamp_to_f16(batch.as_flattened_mut());
+            }
             self.preview.add_premultiplied(first, batch);
-            pack_batch(batch.as_flattened(), samples)?;
         }
         Ok(())
     }
 }
 
-/// Rounds `values` to f16 like [`half::f16::from_f32`].
-pub(super) fn pack_batch(values: &[f32], samples: &mut [u16]) -> Result<(), DecodeError> {
-    const EXPONENT: u16 = half::f16::INFINITY.to_bits();
+/// Rounds `values` to f16 like [`half::f16::from_f32`], and clamps finite ones to its
+/// range as `src/decode/pipeline.rs` does. Color divided by a tiny alpha can exceed it.
+/// Infinity and NaN are errors. Returns whether any value reached the end of the range,
+/// where [`clamp_to_f16`] may change it as well.
+pub(super) fn pack_batch(values: &[f32], samples: &mut [u16]) -> Result<bool, DecodeError> {
+    const MAGNITUDE: u16 = !half::f16::NEG_ZERO.to_bits();
     samples
         .reinterpret_cast_mut::<half::f16>()
         .convert_from_f32_slice(values);
-    let largest_exponent = samples.iter().map(|bits| bits & EXPONENT).max();
-    if largest_exponent == Some(EXPONENT) {
+    let largest = samples.iter().map(|bits| bits & MAGNITUDE).max();
+    if largest < Some(half::f16::MAX.to_bits()) {
+        return Ok(false);
+    }
+    for (sample, value) in samples.iter_mut().zip(values) {
+        *sample = pack_sample(*value)?;
+    }
+    Ok(true)
+}
+
+/// One value of [`pack_batch`].
+fn pack_sample(value: f32) -> Result<u16, DecodeError> {
+    if !value.is_finite() {
         return Err(DecodeError::NonFiniteOutput);
     }
-    Ok(())
+    let value = value.clamp(-MAX_FINITE_F16, MAX_FINITE_F16);
+    Ok(half::f16::from_f32(value).to_bits())
+}
+
+fn clamp_to_f16(values: &mut [f32]) {
+    for value in values {
+        *value = value.clamp(-MAX_FINITE_F16, MAX_FINITE_F16);
+    }
 }
 
 pub(super) fn working_bt2020_linear_profile() -> ColorProfile {
@@ -2965,23 +3043,13 @@ pub(super) fn pack_already_premultiplied(
     rgb: &[f32; 3],
     alpha: f32,
 ) -> Result<CanonicalPixel, DecodeError> {
-    let [red, green, blue] = pack_opaque(rgb)?;
-    let alpha = half::f16::from_f32(alpha);
-    if alpha.is_finite() {
-        Ok([red, green, blue, alpha.to_bits()])
-    } else {
-        Err(DecodeError::NonFiniteOutput)
-    }
-}
-
-/// Packs the color of an opaque pixel, whose alpha of 1 the store leaves out.
-fn pack_opaque(rgb: &[f32; 3]) -> Result<[u16; 3], DecodeError> {
-    let pixel = rgb.map(half::f16::from_f32);
-    if pixel.iter().all(|value| value.is_finite()) {
-        Ok(pixel.map(half::f16::to_bits))
-    } else {
-        Err(DecodeError::NonFiniteOutput)
-    }
+    let [red, green, blue] = *rgb;
+    Ok([
+        pack_sample(red)?,
+        pack_sample(green)?,
+        pack_sample(blue)?,
+        pack_sample(alpha)?,
+    ])
 }
 
 pub(super) fn measured_source_peak(observed_peak_linear: f32) -> SourceIntensityTarget {
@@ -4638,7 +4706,9 @@ impl FrameColorConverter {
     ) -> Result<Self, DecodeError> {
         let is_gray = color_channels == 1;
         let color = match color {
-            ColorSpec::Icc(bytes) => ColorSpec::from_icc(bytes, false)?.0,
+            ColorSpec::Icc(bytes) => {
+                ColorSpec::from_matching_icc(bytes, profile_channels(false, is_gray))?
+            }
             color => color,
         };
         let shell = RawImage {

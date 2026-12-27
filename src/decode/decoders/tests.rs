@@ -1260,6 +1260,9 @@ fn build_test_iinf(items: &[TestAvifItem]) -> Vec<u8> {
         infe.extend_from_slice(&0_u16.to_be_bytes());
         infe.extend_from_slice(&item.item_type);
         infe.push(0);
+        if item.item_type == *b"mime" {
+            infe.extend_from_slice(b"application/rdf+xml\0");
+        }
         body.extend_from_slice(&mp4_full_box(*b"infe", 2, 0, &infe));
     }
     mp4_full_box(*b"iinf", 0, 0, &body)
@@ -4696,6 +4699,17 @@ fn heic_config_64x64() -> Vec<u8> {
 
 #[cfg(feature = "heic")]
 fn white_heic(transfer: u16, matrix: u16, extra: Vec<Vec<u8>>, gain: bool) -> Vec<u8> {
+    white_heic_with(transfer, matrix, extra, gain.then(Vec::new))
+}
+
+/// `gain` holds more properties of the `tmap` item of a gain map.
+#[cfg(feature = "heic")]
+fn white_heic_with(
+    transfer: u16,
+    matrix: u16,
+    extra: Vec<Vec<u8>>,
+    gain: Option<Vec<Vec<u8>>>,
+) -> Vec<u8> {
     // 64x64 white PNG encoded with heif-enc -q 100. Keep only hvcC and the slice.
     let mut b = TestAvifBuilder::new(1);
     let ispe = b.add_prop(box_ispe(64, 64));
@@ -4710,9 +4724,13 @@ fn white_heic(transfer: u16, matrix: u16, extra: Vec<Vec<u8>>, gain: bool) -> Ve
         props.push(b.add_prop(property));
     }
     b.add_item(1, *b"hvc1", slice.clone(), props);
-    if gain {
+    if let Some(gain) = gain {
+        let mut tmap = vec![ispe];
+        for property in gain {
+            tmap.push(b.add_prop(property));
+        }
         b.add_item(2, *b"hvc1", slice, vec![ispe, config]);
-        b.add_item(3, *b"tmap", two_stop_tmap(), vec![ispe]);
+        b.add_item(3, *b"tmap", two_stop_tmap(), tmap);
         b.add_iref(*b"dimg", 3, vec![1, 2]);
         b.altr_groups.push(vec![3, 1]);
     }
@@ -7711,4 +7729,593 @@ fn avif_icc_copy_respects_memory_ceiling_and_hdr_cicp_skips_copy() {
     ));
     let decoded = decode_memory(&build_avif(hdr_icc), tight).expect("borrowed HDR ICC AVIF");
     assert_eq!(decoded.source_dynamic_range, SourceDynamicRange::Pq);
+}
+
+/// A profile with nothing but a LUT, which gives a Lab color for each corner of its
+/// device space.
+fn lut_icc(space: moxcms::DataColorSpace, lab: impl Fn(&[f64]) -> [f64; 3]) -> Vec<u8> {
+    use moxcms::{DataColorSpace, LutDataType, LutStore, LutType, LutWarehouse};
+
+    let channels = match space {
+        DataColorSpace::Cmyk => 4_u8,
+        _ => 3,
+    };
+    // The first channel varies slowest.
+    let clut = (0..1_u8 << channels)
+        .flat_map(|corner| {
+            let device: Vec<f64> = (0..channels)
+                .rev()
+                .map(|channel| f64::from(corner >> channel & 1))
+                .collect();
+            let [l, a, b] = lab(&device);
+            [l * 652.8, (a + 128.0) * 256.0, (b + 128.0) * 256.0]
+        })
+        .map(|value| {
+            #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let code = value.round() as u16; // Saturates.
+            code
+        })
+        .collect();
+    let ramps = |count: u8| LutStore::Store16([0, u16::MAX].repeat(usize::from(count)));
+    let mut profile = ColorProfile::new_srgb();
+    for colorant in [
+        &mut profile.red_colorant,
+        &mut profile.green_colorant,
+        &mut profile.blue_colorant,
+    ] {
+        *colorant = moxcms::Xyzd::default();
+    }
+    (profile.red_trc, profile.green_trc, profile.blue_trc) = (None, None, None);
+    profile.cicp = None;
+    profile.color_space = space;
+    profile.pcs = DataColorSpace::Lab;
+    profile.lut_a_to_b_perceptual = Some(LutWarehouse::Lut(LutDataType {
+        num_input_channels: channels,
+        num_output_channels: 3,
+        num_clut_grid_points: 2,
+        matrix: moxcms::Matrix3d::IDENTITY,
+        num_input_table_entries: 2,
+        num_output_table_entries: 2,
+        input_table: ramps(channels),
+        clut_table: LutStore::Store16(clut),
+        output_table: ramps(3),
+        lut_type: LutType::Lut16,
+    }));
+    profile.encode().expect("encode ICC")
+}
+
+/// Inks on white paper. Each has a color of its own, and black hides the others.
+fn cmyk_icc() -> Vec<u8> {
+    lut_icc(moxcms::DataColorSpace::Cmyk, |inks| {
+        let [cyan, magenta, yellow, black] = inks else {
+            panic!("four inks");
+        };
+        let light = 1.0 - black;
+        [
+            100.0 * light * (1.0 - 0.3 * cyan - 0.4 * magenta - 0.1 * yellow),
+            light * (60.0 * magenta - 40.0 * cyan),
+            light * (70.0 * yellow - 40.0 * cyan),
+        ]
+    })
+}
+
+fn raw_pixels(
+    pixels: super::pipeline::PixelData,
+    (width, height): (u32, u32),
+    is_cmyk: bool,
+    color: super::pipeline::ColorSpec,
+) -> super::pipeline::RawImage<'static> {
+    use super::pipeline::{AlphaMode, Orientation, RawImage};
+
+    RawImage {
+        svg: None,
+        width,
+        height,
+        pixels,
+        alpha: AlphaMode::Opaque,
+        is_cmyk,
+        orientation: Orientation::Identity,
+        color,
+        intensity_target: None,
+        linear_unit: None,
+        exif: None,
+        xmp: None,
+        sanitize_non_finite: false,
+        clamp_to_nominal_range: true,
+        gain_map: None,
+    }
+}
+
+fn icc_app2(icc: &[u8]) -> (u8, Vec<u8>) {
+    (0xE2, [b"ICC_PROFILE\0\x01\x01", icc].concat())
+}
+
+/// Adobe writes YCCK as the YCbCr transform of the plain C, M and Y inks beside the
+/// inverted K, and CMYK as four inverted inks.
+#[test]
+fn ycck_jpegs_with_a_cmyk_profile_keep_their_colors() {
+    use super::pipeline::{ColorSpec, PixelData, finalize};
+
+    let icc = cmyk_icc();
+    let names = ["paper", "cyan", "magenta", "yellow", "black", "mixed"];
+    let inks: [[u8; 4]; 6] = [
+        [0, 0, 0, 0],
+        [255, 0, 0, 0],
+        [0, 255, 0, 0],
+        [0, 0, 255, 0],
+        [0, 0, 0, 255],
+        [40, 90, 160, 60],
+    ];
+    let blocks = u16::try_from(inks.len()).expect("blocks");
+    let ycck = inks.map(|[c, m, y, k]| {
+        let [red, green, blue] = [c, m, y].map(f64::from);
+        let luma = 0.299 * red + 0.587 * green + 0.114 * blue;
+        let code = |value: f64| {
+            #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let code = value.round() as u8; // Saturates.
+            code
+        };
+        let blue_difference = (blue - luma) / 1.772 + 128.0;
+        let red_difference = (red - luma) / 1.402 + 128.0;
+        [
+            code(luma),
+            code(blue_difference),
+            code(red_difference),
+            255 - k,
+        ]
+    });
+    let mut ycck = encode_solid_blocks_jpeg(blocks, 1, &ycck, &[icc_app2(&icc)]);
+    let adobe = ycck.windows(5).position(|bytes| bytes == b"Adobe");
+    ycck[adobe.expect("APP14") + 11] = 2;
+    let inverted = inks.map(|inks| inks.map(|ink| 255 - ink));
+    let cmyk = encode_solid_blocks_jpeg(blocks, 1, &inverted, &[icc_app2(&icc)]);
+
+    let samples = PixelData::U8 {
+        samples: inks.as_flattened().to_vec(),
+        channels: 4,
+    };
+    let raw = raw_pixels(samples, (6, 1), true, ColorSpec::Icc(icc));
+    let expected = finalize(raw, limits(), None, &|| Rendition::Hdr).expect("inks");
+    for (format, jpeg) in [("YCCK", ycck), ("CMYK", cmyk)] {
+        let image = decode_memory(&jpeg, limits()).expect(format);
+        assert!(matches!(
+            &image.metadata.color_encoding,
+            SourceColorEncoding::Icc { color_space, .. } if color_space == "CMYK"
+        ));
+        let colors = [0_u32, 1, 2, 3, 4, 5].map(|block| canonical_pixel(&image, block * 8 + 4, 4));
+        for (index, color) in (0_u32..).zip(&colors) {
+            let expected = canonical_pixel(&expected, index, 0);
+            for (actual, expected) in color.iter().zip(expected) {
+                let name = format!("{format} {}", names[index as usize]);
+                assert_near(*actual, expected, 0.02, &name);
+            }
+        }
+        // The colors themselves, however the profile is applied.
+        let [paper, cyan, magenta, yellow, black, _] = colors;
+        assert!(paper[..3].iter().all(|value| *value > 0.9), "{paper:?}");
+        assert!(black[..3].iter().all(|value| *value < 0.02), "{black:?}");
+        assert!(cyan[0] < cyan[1] && cyan[0] < cyan[2], "{cyan:?}");
+        assert!(magenta[1] < magenta[0] && magenta[1] < magenta[2]);
+        assert!(yellow[2] < yellow[0] && yellow[2] < yellow[1]);
+    }
+}
+
+/// `moxcms` rounds the input of a LUT to 8 bits unless it is told not to.
+#[test]
+fn icc_tables_keep_more_than_8_bits() {
+    use super::pipeline::{ColorSpec, PixelData, finalize};
+
+    let gray = lut_icc(moxcms::DataColorSpace::Rgb, |rgb| {
+        [100.0 * rgb.iter().sum::<f64>() / 3.0, 0.0, 0.0]
+    });
+    for (name, icc, channels) in [("RGB", gray, 3_usize), ("CMYK", cmyk_icc(), 4)] {
+        let ramp = (0..4_096_u16).map(|step| step * 16);
+        let samples = ramp
+            .flat_map(|code| match channels {
+                3 => vec![code; 3],
+                _ => vec![0, 0, 0, code],
+            })
+            .collect();
+        let pixels = PixelData::U16 { samples, channels };
+        let raw = raw_pixels(pixels, (4_096, 1), channels == 4, ColorSpec::Icc(icc));
+        let image = finalize(raw, limits(), None, &|| Rendition::Hdr).expect(name);
+        let mut row = vec![0.0; 4_096 * 4];
+        image
+            .store
+            .read_canonical_row_range_rgba_f32(0, 0, &mut row)
+            .expect("row");
+        let levels: std::collections::BTreeSet<_> = row
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|pixel| pixel[1].to_bits())
+            .collect();
+        assert!(levels.len() > 1_000, "{name}: {} levels", levels.len());
+    }
+}
+
+/// A profile for other color channels than the image has says nothing about it.
+#[test]
+fn icc_profiles_for_other_channels_are_ignored() {
+    use super::pipeline::{
+        AlphaMode, ColorSpec, FrameColorConverter, Orientation, PixelData, RawImage, finalize,
+    };
+
+    let profiles = [
+        (1, ColorProfile::new_gray_with_gamma(1.0).encode()),
+        (3, ColorProfile::new_display_p3().encode()),
+        (4, Ok(cmyk_icc())),
+    ]
+    .map(|(channels, icc)| (channels, icc.expect("encode ICC")));
+    for (name, channels) in [("gray", 1_usize), ("RGB", 3), ("CMYK", 4)] {
+        for alpha in [
+            AlphaMode::Opaque,
+            AlphaMode::Straight,
+            AlphaMode::Associated,
+        ] {
+            let stored = channels + usize::from(alpha != AlphaMode::Opaque);
+            let raw = |color| {
+                let samples = (0..32 * 24 * stored)
+                    .map(|index| u8::try_from(index * 73 % 251).expect("u8"))
+                    .collect();
+                let pixels = PixelData::U8 {
+                    samples,
+                    channels: stored,
+                };
+                RawImage {
+                    alpha,
+                    ..raw_pixels(pixels, (32, 24), channels == 4, color)
+                }
+            };
+            let decode = |color| {
+                let image = finalize(raw(color), limits(), None, &|| Rendition::Hdr);
+                image.expect(name)
+            };
+            let unprofiled = decode(ColorSpec::srgb());
+            for (profile_channels, icc) in &profiles {
+                let name = format!("{name} {alpha:?}, profile for {profile_channels}");
+                let color = || ColorSpec::Icc(icc.clone());
+                let is_match = *profile_channels == channels;
+                // Unpremultiplied samples may be outside of the range of a LUT.
+                if is_match && alpha == AlphaMode::Associated {
+                    continue;
+                }
+                let image = decode(color());
+                let encoding = &image.metadata.color_encoding;
+                let used = matches!(encoding, SourceColorEncoding::Icc { .. });
+                assert_eq!(used, is_match, "{name}");
+                if !is_match {
+                    assert_same_image(&image, &unprofiled, &name);
+                }
+                let preview = finalize_preview(raw(color()), limits()).expect(&name);
+                assert_same_preview(&preview, &image, &name);
+                if channels < 4 {
+                    FrameColorConverter::new(
+                        color(),
+                        alpha,
+                        Orientation::Identity,
+                        None,
+                        None,
+                        channels,
+                        true,
+                    )
+                    .expect(&name);
+                }
+            }
+        }
+    }
+}
+
+/// What an image is without a profile depends on its format and its other metadata.
+#[test]
+fn files_with_an_icc_profile_for_other_channels_open_like_without_it() {
+    use tiff::encoder::{TiffEncoder, colortype};
+    use tiff::tags::Tag;
+
+    let gray_icc = ColorProfile::new_gray_with_gamma(1.0)
+        .encode()
+        .expect("ICC");
+    let rgb_icc = ColorProfile::new_display_p3().encode().expect("ICC");
+    let cmyk_icc = cmyk_icc();
+    let samples: Vec<u8> = (0..4 * 4 * 4_u8).map(|index| index * 3).collect();
+    let compare = |name: &str, with: &[u8], without: &[u8]| {
+        let image = decode_memory(with, limits()).expect(name);
+        assert!(
+            matches!(
+                image.metadata.color_encoding,
+                SourceColorEncoding::Enumerated { .. }
+            ),
+            "{name}"
+        );
+        assert_same_image(&image, &decode_memory(without, limits()).expect(name), name);
+        image
+    };
+
+    for (color_type, channels, icc) in [
+        (PngColorType::Rgb, 3, &gray_icc),
+        (PngColorType::Rgb, 3, &cmyk_icc),
+        (PngColorType::Rgba, 4, &cmyk_icc),
+        (PngColorType::Grayscale, 1, &rgb_icc),
+        (PngColorType::GrayscaleAlpha, 2, &cmyk_icc),
+    ] {
+        // Linear light, which is not the default.
+        let gamma = (*b"gAMA", 100_000_u32.to_be_bytes().to_vec());
+        for others in [vec![], vec![gamma]] {
+            let png = |chunks: &[_]| {
+                let samples = &samples[..4 * 4 * channels];
+                encode_png(4, 4, color_type, BitDepth::Eight, samples, chunks)
+            };
+            let with = png(&[&[iccp_chunk(icc)], &others[..]].concat());
+            let name = format!("PNG {color_type:?} {}", others.len());
+            let image = compare(&name, &with, &png(&others));
+            let linear = image.source_dynamic_range == SourceDynamicRange::Linear;
+            assert_eq!(linear, !others.is_empty(), "{name}");
+        }
+    }
+
+    let jpeg = |segments: &[_]| encode_solid_blocks_jpeg(1, 1, &[[200, 100, 50]], segments);
+    for icc in [&gray_icc, &cmyk_icc] {
+        compare("JPEG", &jpeg(&[icc_app2(icc)]), &jpeg(&[]));
+    }
+    let gray_jpeg = |segments: &[_]| encode_solid_blocks_jpeg(1, 1, &[[90]], segments);
+    let with = gray_jpeg(&[icc_app2(&rgb_icc)]);
+    compare("gray JPEG", &with, &gray_jpeg(&[]));
+
+    macro_rules! tiff {
+        ($color:ty, $samples:expr, $icc:expr) => {{
+            let mut bytes = Vec::new();
+            let mut encoder = TiffEncoder::new(Cursor::new(&mut bytes)).expect("TIFF");
+            let mut image = encoder.new_image::<$color>(2, 2).expect("image");
+            let icc: Option<&Vec<u8>> = $icc;
+            if let Some(icc) = icc {
+                let directory = image.encoder();
+                directory
+                    .write_tag(Tag::Unknown(34_675), &icc[..])
+                    .expect("ICC tag");
+            }
+            image.write_data($samples).expect("samples");
+            bytes
+        }};
+    }
+    let rgb = &samples[..12];
+    let without = tiff!(colortype::RGB8, rgb, None);
+    for icc in [&gray_icc, &cmyk_icc] {
+        compare("TIFF", &tiff!(colortype::RGB8, rgb, Some(icc)), &without);
+    }
+    let with = tiff!(colortype::CMYK8, &samples[..16], Some(&rgb_icc));
+    let without = tiff!(colortype::CMYK8, &samples[..16], None);
+    compare("CMYK TIFF", &with, &without);
+    // Floats are linear without a profile.
+    let floats: Vec<f32> = rgb.iter().map(|code| f32::from(*code) / 20.0).collect();
+    let with = tiff!(colortype::RGB32Float, &floats, Some(&gray_icc));
+    let without = tiff!(colortype::RGB32Float, &floats, None);
+    let image = compare("float TIFF", &with, &without);
+    assert_eq!(image.source_dynamic_range, SourceDynamicRange::Linear);
+    assert!(image.linear_unit.is_some());
+
+    let avif = |picture: &[u8], icc: Option<&Vec<u8>>| {
+        let mut b = TestAvifBuilder::new(1);
+        let mut props = vec![b.add_prop(box_ispe(4, 4))];
+        if let Some(icc) = icc {
+            props.push(b.add_prop(mp4_box(*b"colr", &[b"prof", &icc[..]].concat())));
+        }
+        b.add_item(1, *b"av01", picture.to_vec(), props);
+        b.build()
+    };
+    for (picture, icc, range) in [
+        (AV1_GM_4X4_MAX, &rgb_icc, SourceDynamicRange::Sdr),
+        (AV1_SDR_4X4_GRAY, &gray_icc, SourceDynamicRange::Sdr),
+        (AV1_PQ_10BIT_FULL, &cmyk_icc, SourceDynamicRange::Pq),
+    ] {
+        let image = compare("AVIF", &avif(picture, Some(icc)), &avif(picture, None));
+        assert_eq!(image.source_dynamic_range, range);
+    }
+
+    #[cfg(feature = "heic")]
+    {
+        let icc = mp4_box(*b"colr", &[b"prof", &gray_icc[..]].concat());
+        let with = white_heic(16, 9, vec![icc], false);
+        compare("HEIC", &with, &white_heic(16, 9, vec![], false));
+    }
+}
+
+#[test]
+fn mismatched_icc_still_preserves_png_cicp_and_tiff_hdr_errors() {
+    use tiff::encoder::{TiffEncoder, colortype};
+    use tiff::tags::Tag;
+
+    let gray_icc = ColorProfile::new_gray_with_gamma(1.0)
+        .encode()
+        .expect("ICC");
+    let rgb_icc = ColorProfile::new_display_p3().encode().expect("ICC");
+    let samples = [128_u8; 16];
+
+    // Unsupported `cICP` still fails when an ignored mismatched `iCCP` is present.
+    let bad_cicp = (*b"cICP", vec![1, 99, 0, 1]);
+    let with_mismatched_icc = encode_png(
+        2,
+        2,
+        PngColorType::Rgb,
+        BitDepth::Eight,
+        &samples[..12],
+        &[bad_cicp.clone(), iccp_chunk(&gray_icc)],
+    );
+    assert!(matches!(
+        decode_memory(&with_mismatched_icc, limits()),
+        Err(DecodeError::UnsupportedColorProfile(_))
+    ));
+    let with_matching_icc = encode_png(
+        2,
+        2,
+        PngColorType::Rgb,
+        BitDepth::Eight,
+        &samples[..12],
+        &[bad_cicp, iccp_chunk(&rgb_icc)],
+    );
+    decode_memory(&with_matching_icc, limits()).expect("matching iCCP overrides unsupported cICP");
+
+    // CMYK TIFF still validates PQ/HLG and malformed `cicp` tags on ICC profiles.
+    let pq_icc = cicp_icc([9, 16, 0, 1]);
+    let mut cmyk_pq_tiff = Vec::new();
+    let mut encoder = TiffEncoder::new(Cursor::new(&mut cmyk_pq_tiff)).expect("TIFF");
+    let mut image = encoder.new_image::<colortype::CMYK8>(2, 2).expect("image");
+    image
+        .encoder()
+        .write_tag(Tag::Unknown(34_675), &pq_icc[..])
+        .expect("ICC tag");
+    image.write_data(&samples[..16]).expect("samples");
+    assert!(matches!(
+        decode_memory(&cmyk_pq_tiff, limits()),
+        Err(DecodeError::UnsupportedColorProfile(_))
+    ));
+}
+
+/// The lowest memory limit at which the alternate profile of a gain map is kept.
+fn alternate_profile_ceiling(file: &[u8]) -> usize {
+    use super::gain_map::GainMapCandidate;
+
+    let keeps_profile = |memory_ceiling_bytes| {
+        let limits = DecodeLimits {
+            memory_ceiling_bytes,
+        };
+        let target = DecodeTarget::Image {
+            maximum_retained_bytes: None,
+        };
+        let raw = match detect_format(file, None) {
+            #[cfg(feature = "heic")]
+            Some(ImageFormat::Heic) => super::heic::decode(file, limits, target),
+            _ => super::avif::decode(file, limits, target),
+        };
+        raw.is_ok_and(|raw| matches!(raw.gain_map, Some(GainMapCandidate::Deferred { .. })))
+    };
+    let (mut low, mut high) = (0, 256 << 20);
+    assert!(keeps_profile(high));
+    while high - low > 1 {
+        let middle = low + (high - low) / 2;
+        if keeps_profile(middle) {
+            high = middle;
+        } else {
+            low = middle;
+        }
+    }
+    high
+}
+
+#[test]
+fn alternate_profiles_fit_beside_everything_in_memory() {
+    const BASE: usize = 700_000;
+    const ALTERNATE: usize = 900_000;
+    const TMAP_PAD: usize = 16_384;
+    const PIXELS: usize = 4 * 2;
+    let profile = |length: usize| mp4_box(*b"colr", &[b"prof", &vec![0; length][..]].concat());
+    let ceiling = |base_icc: bool, alpha: bool, crop: bool, alt_icc: bool, tmap_pad: usize| {
+        let mut b = TestAvifBuilder::new(1);
+        let extent = b.add_prop(box_ispe(4, 2));
+        let mut base = vec![extent];
+        if crop {
+            let aperture = [1_i32, 1, 2, 1, 3, 2, 0, 1].map(i32::to_be_bytes);
+            base.push(b.add_prop(mp4_box(*b"clap", aperture.as_flattened())));
+        }
+        if base_icc {
+            base.push(b.add_prop(profile(BASE)));
+        }
+        let mut tmap_props = vec![extent];
+        if alt_icc {
+            tmap_props.push(b.add_prop(profile(ALTERNATE)));
+        }
+        let mut tmap = two_stop_tmap();
+        tmap.resize(tmap.len() + tmap_pad, 0);
+        let auxiliary = b.add_prop(box_auxc(super::isobmff::ALPHA_AUX_URN));
+        b.add_item(1, *b"av01", AV1_QUADRANTS_4X2.to_vec(), base);
+        b.add_item(2, *b"av01", AV1_QUADRANTS_4X2.to_vec(), vec![extent]);
+        b.add_item(3, *b"tmap", tmap, tmap_props);
+        b.add_iref(*b"dimg", 3, vec![1, 2]);
+        if alpha {
+            let picture = AV1_ALPHA_4X2_HALF.to_vec();
+            b.add_item(4, *b"av01", picture, vec![extent, auxiliary]);
+            b.add_iref(*b"auxl", 4, vec![1]);
+        }
+        alternate_profile_ceiling(&b.build())
+    };
+    let plain = ceiling(false, false, false, true, 0);
+    // The copy in the container, the new one, the RGB pixels and at least as large planes.
+    assert!(
+        plain >= 2 * ALTERNATE + 2 * 3 * PIXELS + two_stop_tmap().len(),
+        "{plain}"
+    );
+    // The container and the image each have a copy.
+    assert_eq!(ceiling(true, false, false, true, 0), plain + 2 * BASE);
+    // One more channel in the pixels, and the plane that it comes from.
+    assert!(ceiling(false, true, false, true, 0) >= plain + 2 * PIXELS);
+    // An aperture of one column leaves out pixels, but none of the planes.
+    assert_eq!(
+        ceiling(false, false, true, true, 0),
+        plain - 3 * (PIXELS - 2)
+    );
+    // `tmap_bytes` is counted beside the alternate ICC copy.
+    assert_eq!(
+        ceiling(false, false, false, true, TMAP_PAD),
+        plain + TMAP_PAD
+    );
+    // `tmap_bytes` is bounded by the remaining ceiling even without an alternate ICC.
+    let no_alt = ceiling(false, false, false, false, TMAP_PAD);
+    assert_eq!(
+        ceiling(false, false, false, false, 2 * TMAP_PAD),
+        no_alt + TMAP_PAD
+    );
+}
+
+#[cfg(feature = "heic")]
+#[test]
+fn alternate_heic_profiles_fit_beside_everything_in_memory() {
+    const BASE: usize = 700_000;
+    const ALTERNATE: usize = 900_000;
+    const META_PAD: usize = 32_768;
+    const PIXELS: usize = 64 * 64;
+    let profile = |length: usize| mp4_box(*b"colr", &[b"prof", &vec![0; length][..]].concat());
+    let mut exif_tiff = build_exif_tiff(1, "HeicCam");
+    exif_tiff.resize(META_PAD, 0);
+    let mut exif_item = 0_u32.to_be_bytes().to_vec();
+    exif_item.extend_from_slice(&exif_tiff);
+    let mut xmp_item = b"<x:xmpmeta></x:xmpmeta>".to_vec();
+    xmp_item.resize(META_PAD, b' ');
+    let ceiling = |base_icc: bool, with_exif: bool, with_xmp: bool| {
+        let mut b = TestAvifBuilder::new(1);
+        let ispe = b.add_prop(box_ispe(64, 64));
+        let config = b.add_prop(heic_config_64x64());
+        let slice = [
+            0, 0, 0, 18, 40, 1, 175, 6, 184, 99, 226, 155, 20, 255, 181, 20, 89, 31, 17, 22, 131,
+            248,
+        ]
+        .to_vec();
+        let color = b.add_prop(box_colr_nclx(9, 13, 9, true));
+        let mut props = vec![ispe, config, color];
+        if base_icc {
+            props.push(b.add_prop(profile(BASE)));
+        }
+        let alternate = b.add_prop(profile(ALTERNATE));
+        b.add_item(1, *b"hvc1", slice.clone(), props);
+        b.add_item(2, *b"hvc1", slice, vec![ispe, config]);
+        b.add_item(3, *b"tmap", two_stop_tmap(), vec![ispe, alternate]);
+        b.add_iref(*b"dimg", 3, vec![1, 2]);
+        b.altr_groups.push(vec![3, 1]);
+        if with_exif {
+            b.add_item(4, *b"Exif", exif_item.clone(), vec![]);
+            b.add_iref(*b"cdsc", 4, vec![1]);
+        }
+        if with_xmp {
+            b.add_item(5, *b"mime", xmp_item.clone(), vec![]);
+            b.add_iref(*b"cdsc", 5, vec![1]);
+        }
+        alternate_profile_ceiling(&b.build())
+    };
+    let plain = ceiling(false, false, false);
+    // The planes have at least one and a half bytes per pixel.
+    assert!(
+        plain >= 2 * ALTERNATE + 3 * PIXELS + PIXELS * 3 / 2,
+        "{plain}"
+    );
+    assert_eq!(ceiling(true, false, false), plain + 2 * BASE);
+    assert_eq!(ceiling(false, true, false), plain + exif_tiff.len());
+    assert_eq!(ceiling(false, false, true), plain + xmp_item.len());
 }

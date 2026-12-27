@@ -112,21 +112,11 @@ pub(super) fn decode(
         .map_err(|error| DecodeError::Decoder(Box::new(error)))?;
 
     if is_cmyk {
-        // Adobe JPEG stores CMYK inverted (255 - ink). `zune-jpeg` leaves all
-        // four channels inverted for `ColorSpace::CMYK` input, while for
-        // `ColorSpace::YCCK` it already inverted C/M/Y and left K inverted.
-        match input_cs {
-            ColorSpace::CMYK => {
-                for value in &mut samples {
-                    *value = 255 - *value;
-                }
-            }
-            ColorSpace::YCCK => {
-                for pixel in samples.as_chunks_mut::<4>().0 {
-                    pixel[3] = 255 - pixel[3];
-                }
-            }
-            _ => {}
+        // Adobe JPEG stores CMYK inverted (255 - ink). `zune-jpeg` gives YCCK in the
+        // same way: it undoes only the YCbCr transform, which Adobe applies to the ink
+        // itself (`ycck_jpegs_with_a_cmyk_profile_keep_their_colors`).
+        for value in &mut samples {
+            *value = 255 - *value;
         }
     }
 

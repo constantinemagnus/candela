@@ -730,7 +730,14 @@ impl Application {
             .current_path()
             .and_then(clipboard::file_uri)
             .zip(self.session.current_key().cloned());
-        let job = CopyJob { file, source };
+        let job = CopyJob {
+            file,
+            source,
+            sdr_limits: self
+                .session
+                .shows_hdr_rendition()
+                .then_some(self.clipboard.decode_limits),
+        };
         let event_sender = self.event_sender.clone();
         let started = self.clipboard.copy.start(
             move |canceled| job.run(canceled),

@@ -24,7 +24,8 @@ use super::isobmff::{
 };
 use super::pipeline::{
     AlphaMode, CHUNK_PIXELS, ColorSpec, DecodeTarget, Orientation, PixelData, Primaries, RawImage,
-    allocate_vec, checked_pixel_count, resolve_hdr_intensity_target, stored_channels,
+    allocate_vec, checked_pixel_count, icc_is_mismatched, resolve_hdr_intensity_target,
+    stored_channels,
 };
 use super::yuv::{
     AlphaPlane, PlaneRef, YuvFrame, YuvLayout, YuvMatrix, yuv_region, yuv_to_pixel_data,
@@ -141,6 +142,7 @@ fn decode_still_container<'a>(
         resolved_cicp,
         color_planes.clli,
         color_planes.mdcv,
+        color_planes.color_channels(),
         |icc_len| {
             let icc_u64 = u64_from_usize(icc_len);
             let output_with_icc = output_bytes
@@ -207,10 +209,17 @@ fn decode_still_container<'a>(
         })
         .map(|raw| parse_xmp(&raw));
 
-    let max_alt_icc_bytes = limits
-        .memory_ceiling_bytes
-        .saturating_sub(usize::try_from(output_bytes).unwrap_or(usize::MAX));
     let gain_map = primary.tmap.map(|(tmap_id, gain_map_item_id)| {
+        // INVARIANT: the planes, the pixels and all copies of profiles are still in memory
+        // (`alternate_profiles_fit_beside_everything_in_memory`).
+        let live_bytes = [
+            color_bytes,
+            alpha_bytes,
+            u64_from_usize(pixels.byte_len()),
+            u64_from_usize(container.icc_bytes()),
+            u64_from_usize(color.icc_bytes()),
+        ];
+        let max_alt_icc_bytes = remaining_bytes(limits, live_bytes);
         build_tmap_candidate(
             container,
             bytes,
@@ -240,6 +249,7 @@ fn decode_still_container<'a>(
     })
 }
 
+#[expect(clippy::too_many_lines)] // Top-level orchestration of the first color and alpha frames.
 fn decode_avis_first_frame<'a>(
     bytes: &'a [u8],
     sequence: &mut AvisSequence,
@@ -332,6 +342,7 @@ fn decode_avis_first_frame<'a>(
         resolved_cicp,
         color_planes.clli,
         color_planes.mdcv,
+        color_planes.color_channels(),
         |_| Ok(()),
     )?;
 
@@ -627,13 +638,33 @@ pub(super) fn resolve_primary_and_tmap(
     })
 }
 
+/// What `live_bytes` leave of the memory limit.
+pub(super) fn remaining_bytes(
+    limits: DecodeLimits,
+    live_bytes: impl IntoIterator<Item = u64>,
+) -> usize {
+    let live = live_bytes.into_iter().fold(0, u64::saturating_add);
+    limits
+        .memory_ceiling_bytes
+        .saturating_sub(usize::try_from(live).unwrap_or(usize::MAX))
+}
+
+/// `max_alt_icc_bytes` is what the metadata of `tmap_id` and a copy of its ICC profile
+/// may take together.
 pub(super) fn tmap_metadata(
     container: &AvifContainer<'_>,
     tmap_id: u32,
     max_alt_icc_bytes: usize,
 ) -> Result<GainMapMetadata, GainMapSkipReason> {
-    let Ok(tmap_bytes) = container.read_item_bytes(tmap_id, 65_536) else {
-        return Err(GainMapSkipReason::Malformed);
+    const MAX_TMAP_BYTES: usize = 65_536;
+    let tmap_limit = MAX_TMAP_BYTES.min(max_alt_icc_bytes);
+    let tmap_bytes = match container.read_item_bytes(tmap_id, tmap_limit) {
+        Ok(bytes) => bytes,
+        Err(DecodeError::DecoderMemoryLimit { .. }) if tmap_limit < MAX_TMAP_BYTES => {
+            return Err(GainMapSkipReason::TooLarge);
+        }
+        Err(DecodeError::ScratchAllocation { .. }) => return Err(GainMapSkipReason::OutOfMemory),
+        Err(_) => return Err(GainMapSkipReason::Malformed),
     };
     let (alt_nclx, alt_icc) = container.item_color_boxes(tmap_id);
     let mut unsupported_alt_primaries = false;
@@ -647,7 +678,7 @@ pub(super) fn tmap_metadata(
                 None
             }
             Ok(None) => {
-                if icc.len() > max_alt_icc_bytes {
+                if icc.len() > max_alt_icc_bytes.saturating_sub(tmap_bytes.len()) {
                     return Err(GainMapSkipReason::TooLarge);
                 }
                 let mut copy = Vec::new();
@@ -921,6 +952,15 @@ impl DecodedPlanes {
             && checked_pixel_count(self.width, self.height).is_ok_and(|count| count >= CHUNK_PIXELS)
             && (crop.width, crop.height) == (self.width, self.height)
             && u64_from_usize(self.plane_bytes()) <= output_bytes
+    }
+
+    /// Without alpha, which comes in planes of its own.
+    fn color_channels(&self) -> usize {
+        if self.layout == YuvLayout::Monochrome {
+            1
+        } else {
+            3
+        }
     }
 
     pub(super) fn plane_bytes(&self) -> usize {
@@ -1619,6 +1659,9 @@ pub(super) fn resolve_cicp(
     }
 }
 
+/// `check_icc_copy` gets the size of the profile before it is copied. One for other
+/// color channels than `color_channels` does not count.
+#[expect(clippy::too_many_arguments)]
 pub(super) fn resolve_color_and_target(
     container_clli: Option<ContentLightLevel>,
     container_mdcv: Option<MasteringDisplay>,
@@ -1626,30 +1669,34 @@ pub(super) fn resolve_color_and_target(
     resolved_cicp: BitstreamCicp,
     bitstream_clli: Option<ContentLightLevel>,
     bitstream_mdcv: Option<MasteringDisplay>,
+    color_channels: usize,
     check_icc_copy: impl FnOnce(usize) -> Result<(), DecodeError>,
 ) -> Result<(ColorSpec, Option<SourceIntensityTarget>), DecodeError> {
     // YUV -> RGB already expanded limited range to full-range [0, 1].
-    let (spec, hdr_transfer) = if let Some(icc_bytes) = container_icc {
-        if let Some((spec, transfer)) = ColorSpec::resolve_hdr_icc(&icc_bytes, true)? {
-            (spec, Some(transfer))
-        } else {
-            let owned = match icc_bytes {
-                std::borrow::Cow::Owned(bytes) => bytes,
-                std::borrow::Cow::Borrowed(slice) => {
-                    check_icc_copy(slice.len())?;
-                    let mut copy = Vec::new();
-                    copy.try_reserve_exact(slice.len()).map_err(|source| {
-                        DecodeError::ScratchAllocation {
-                            required: slice.len(),
-                            source,
-                        }
-                    })?;
-                    copy.extend_from_slice(slice);
-                    copy
-                }
-            };
-            (ColorSpec::Icc(owned), None)
-        }
+    let hdr_icc = match &container_icc {
+        Some(icc) => ColorSpec::resolve_hdr_icc(icc, true)?,
+        None => None,
+    };
+    let sdr_icc = container_icc.filter(|icc| !icc_is_mismatched(icc, color_channels));
+    let (spec, hdr_transfer) = if let Some((spec, transfer)) = hdr_icc {
+        (spec, Some(transfer))
+    } else if let Some(icc_bytes) = sdr_icc {
+        let owned = match icc_bytes {
+            std::borrow::Cow::Owned(bytes) => bytes,
+            std::borrow::Cow::Borrowed(slice) => {
+                check_icc_copy(slice.len())?;
+                let mut copy = Vec::new();
+                copy.try_reserve_exact(slice.len()).map_err(|source| {
+                    DecodeError::ScratchAllocation {
+                        required: slice.len(),
+                        source,
+                    }
+                })?;
+                copy.extend_from_slice(slice);
+                copy
+            }
+        };
+        (ColorSpec::Icc(owned), None)
     } else {
         let transfer = resolved_cicp.transfer;
         let spec = ColorSpec::from_cicp(resolved_cicp.primaries, transfer, 0, true)?;
