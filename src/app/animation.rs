@@ -909,7 +909,7 @@ impl AnimationController {
                 .saturating_add(bytes)
                 .saturating_add(frames_bytes(&state.seek_history));
             // Requesting the seek cleared the history.
-            self.history.extend(state.seek_history.drain(..));
+            self.history.append(&mut state.seek_history);
             None
         } else {
             state.in_flight_bytes = state.in_flight_bytes.saturating_add(bytes);
