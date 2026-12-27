@@ -1068,6 +1068,11 @@ impl DecodeTarget {
     /// image includes the canonical store, which is allocated after the codec is
     /// done and leaves it room. Without that store, a decoder must name every
     /// buffer that grows with the image (`previews_charge_codec_buffers`).
+    ///
+    /// KNOWN EXCEPTION: a preview of an extremely wide PNG that only the check for the
+    /// whole image allows can take up to a row more than the ceiling, because the row
+    /// buffer of `png` holds its old copy while it grows
+    /// (`previews_of_a_very_wide_png_count_the_rows_of_the_codec`).
     pub(super) fn validate_memory(
         self,
         width: u32,
