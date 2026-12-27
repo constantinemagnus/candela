@@ -10,6 +10,8 @@ use winit::data_transfer::TypedData;
 use winit::window::Window;
 use xl_view::decode::{ImageKey, SUPPORTED_EXTENSIONS, is_supported_image_file};
 
+use super::folder::FolderScope;
+
 pub(super) fn dropped_file_paths(value: &dyn TypedData) -> io::Result<Vec<PathBuf>> {
     // Return transfer errors, so the caller can wait for a drop that is not
     // finished yet.
@@ -174,6 +176,18 @@ pub(super) fn first_image_path(paths: &[PathBuf]) -> Option<PathBuf> {
         .cloned()
 }
 
+/// What to open for two or more paths from the command line: the first image, and
+/// all of them to go through if they are in one folder. Without any image, it is
+/// the first path, whose error then tells why. Reads the disk.
+pub(super) fn choose_images(paths: Vec<PathBuf>) -> Option<(PathBuf, FolderScope)> {
+    let fallback = paths.first()?.clone();
+    let mut images = paths;
+    // Unlike a dropped file, one that was typed may not exist.
+    images.retain(|path| path.is_file() && is_selectable_image_path(path));
+    let scope = FolderScope::of_images(&images);
+    Some((images.into_iter().next().unwrap_or(fallback), scope))
+}
+
 #[derive(Debug)]
 pub(super) enum FilePickerResult {
     Selected(PathBuf),
@@ -305,6 +319,43 @@ mod tests {
     }
 
     #[test]
+    fn several_arguments_open_the_first_image_and_go_through_one_folder() {
+        let dir = TestTempDir::new("candela-arguments");
+        std::fs::create_dir(dir.path().join("other")).unwrap();
+        let file = |name: &str, bytes: &[u8]| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path
+        };
+        let notes = file("notes.txt", b"plain text file, not an image");
+        let missing = dir.path().join("missing.jxl");
+        let b = file("b.jxl", &[]);
+        let unnamed = file("photo_no_ext", b"GIF89a\x01\x00\x01\x00");
+        let other = file("other/a.jxl", &[]);
+        let choose = |paths: &[&PathBuf]| {
+            let paths = paths.iter().map(|&path| path.clone()).collect();
+            choose_images(paths).unwrap()
+        };
+
+        let images = [b.clone(), unnamed.clone()];
+        let selection = FolderScope::Selection(images.into());
+        assert_eq!(
+            choose(&[&notes, &missing, &b, &unnamed, &b]),
+            (b.clone(), selection)
+        );
+        // Different folders, or a single image.
+        let folder = FolderScope::Folder;
+        assert_eq!(
+            choose(&[&missing, &other, &b, &unnamed]),
+            (other, folder.clone())
+        );
+        assert_eq!(choose(&[&notes, &b]), (b, folder.clone()));
+        // Opening it reports the error.
+        assert_eq!(choose(&[&missing, &notes]), (missing, folder));
+        assert_eq!(choose_images(Vec::new()), None);
+    }
+
+    #[test]
     fn explicit_selection_accepts_extensionless_and_misnamed_images() {
         let dir = TestTempDir::new("xl-view-magic-selection");
         let plain_txt = dir.path().join("notes.txt");
@@ -347,7 +398,7 @@ mod tests {
         ));
 
         // Folder navigation retains extension-only filtering.
-        let neighbors = folder::neighbors(&regular_jxl).unwrap();
+        let neighbors = folder::neighbors(&regular_jxl, &FolderScope::Folder).unwrap();
         assert_eq!(neighbors.previous, None);
         assert_eq!(neighbors.next, None);
     }

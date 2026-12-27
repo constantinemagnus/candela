@@ -17,7 +17,7 @@ use super::clipboard::{CopySource, PastedImage};
 use super::decoded_cache::{CachedDecodedImage, DecodedImageCache};
 use super::files::{ImageFile, file_name, io_failure_reason, open_failure};
 use super::folder::{
-    FolderDirection, FolderPosition, FolderReadError, FolderTarget, NeighborPaths,
+    FolderDirection, FolderPosition, FolderReadError, FolderScope, FolderTarget, NeighborPaths,
 };
 use super::info::{DecodeTiming, LoadedImageSummary};
 use crate::ui::Notice;
@@ -127,6 +127,12 @@ pub(super) struct ImageSession {
     rendition: Rendition,
     /// Stops retrying a swap of the shown image after it failed once.
     rendition_swap_failed: bool,
+    /// What navigation goes through from `navigation_path` or `current_path`.
+    ///
+    /// INVARIANT: it changes together with where navigation starts. A dropped file
+    /// that fails to open, or that is still opening, leaves both as they are
+    /// (`a_selection_ends_only_when_another_image_is_shown`).
+    scope: FolderScope,
     searching: Option<FolderTarget>,
     selection_generation: u64,
     /// Share pixels with the GPU state so copies still work after cache eviction.
@@ -147,6 +153,8 @@ struct ImageOpenContext {
     path: PathBuf,
     started: Instant,
     direction: Option<FolderDirection>,
+    /// What navigation goes through once the image is shown. `None` keeps it.
+    scope: Option<FolderScope>,
     /// Replaces the shown image with its other gain map rendition.
     rendition_swap: bool,
 }
@@ -299,6 +307,7 @@ pub(super) struct NavigationRequest {
     pub(super) generation: u64,
     pub(super) target: FolderTarget,
     pub(super) source_path: PathBuf,
+    pub(super) scope: FolderScope,
 }
 
 pub(super) enum NavigationEffect {
@@ -314,6 +323,7 @@ pub(super) struct NeighborLookupRequest {
     pub(super) generation: u64,
     pub(super) anchor_key: ImageKey,
     pub(super) anchor_path: PathBuf,
+    pub(super) scope: FolderScope,
 }
 
 impl ImageSession {
@@ -351,6 +361,7 @@ impl ImageSession {
             reloads: Vec::new(),
             rendition: Rendition::Sdr,
             rendition_swap_failed: false,
+            scope: FolderScope::Folder,
             searching: None,
             selection_generation: 0,
             shown_pixels: None,
@@ -409,6 +420,7 @@ impl ImageSession {
             path,
             started: Instant::now(),
             direction: None,
+            scope: None,
             rendition_swap: true,
         });
     }
@@ -432,14 +444,25 @@ impl ImageSession {
         path: PathBuf,
         direction: Option<FolderDirection>,
     ) -> Option<PendingImageInstall> {
-        self.open(path, direction, false)
+        let scope = direction.is_none().then_some(FolderScope::Folder);
+        self.open(path, direction, scope, false)
+    }
+
+    /// Like [`Self::select_path`] without a direction, but navigation then goes
+    /// through `scope`.
+    pub(super) fn select_in_scope(
+        &mut self,
+        path: PathBuf,
+        scope: FolderScope,
+    ) -> Option<PendingImageInstall> {
+        self.open(path, None, Some(scope), false)
     }
 
     /// Bypass cached pixels even if the file's size and timestamp match.
     pub(super) fn reload(&mut self) -> Option<PathBuf> {
         let path = self.current_path.clone()?;
         // The folder stays the same, so its other decoded images are kept.
-        let cached = self.open(path.clone(), Some(FolderDirection::Next), true);
+        let cached = self.open(path.clone(), Some(FolderDirection::Next), None, true);
         debug_assert!(cached.is_none(), "the image was just evicted");
         Some(path)
     }
@@ -448,6 +471,7 @@ impl ImageSession {
         &mut self,
         path: PathBuf,
         direction: Option<FolderDirection>,
+        scope: Option<FolderScope>,
         reload: bool,
     ) -> Option<PendingImageInstall> {
         self.navigation_generation = self.navigation_generation.wrapping_add(1);
@@ -461,6 +485,9 @@ impl ImageSession {
         // is shown. Without a shown image it is the only place to start from.
         let nothing_shown = self.current_path.is_none() && self.loaded_image.is_none();
         self.navigation_path = (direction.is_some() || nothing_shown).then(|| path.clone());
+        if nothing_shown && let Some(scope) = &scope {
+            self.scope = scope.clone();
+        }
         self.cancel_pending_presentation();
         self.selection_generation = self.selection_generation.wrapping_add(1);
         self.prefetch_generation = self.prefetch_generation.wrapping_add(1);
@@ -501,6 +528,7 @@ impl ImageSession {
             path: path.clone(),
             started,
             direction,
+            scope,
             rendition_swap: false,
         };
         // An image cached for another display's rendition is decoded again.
@@ -652,6 +680,7 @@ impl ImageSession {
     pub(super) fn commit_pasted(&mut self, pasted: &PastedImage) {
         self.close_image();
         self.navigation_path = None;
+        self.scope = FolderScope::Folder;
         self.navigation_generation = self.navigation_generation.wrapping_add(1);
         self.searching = None;
         self.selection_generation = self.selection_generation.wrapping_add(1);
@@ -749,6 +778,7 @@ impl ImageSession {
             path,
             started,
             direction,
+            scope,
             rendition_swap,
         } = context;
         let decode_time = cached.decode_time;
@@ -785,6 +815,9 @@ impl ImageSession {
         self.current_key = Some(key.clone());
         self.current_path = Some(path.clone());
         self.navigation_path = None;
+        if let Some(scope) = scope {
+            self.scope = scope;
+        }
         self.loaded_image = Some(summary);
         self.deleted = None;
         self.rendition_swap_failed = false;
@@ -872,6 +905,7 @@ impl ImageSession {
             generation: plan.generation,
             anchor_key: plan.anchor_key.clone(),
             anchor_path: plan.anchor_path.clone(),
+            scope: self.scope.clone(),
         })
     }
 
@@ -1026,6 +1060,7 @@ impl ImageSession {
             generation,
             target,
             source_path,
+            scope: self.scope.clone(),
         })
     }
 
@@ -1083,8 +1118,9 @@ impl ImageSession {
             }
             Ok(None) if matches!(target, FolderTarget::Adjacent(_)) => {
                 self.notify(Notice::info(format!(
-                    "No {} image in this folder",
-                    target.as_str()
+                    "No {} image in this {}",
+                    target.as_str(),
+                    self.scope.as_str()
                 )));
                 NavigationEffect::StatusChanged
             }
@@ -1320,6 +1356,10 @@ impl ImageSession {
 
     pub(super) fn current_path(&self) -> Option<&Path> {
         self.current_path.as_deref()
+    }
+
+    pub(super) const fn scope(&self) -> &FolderScope {
+        &self.scope
     }
 
     /// Whether an image is being opened or neighbors are being preloaded, also

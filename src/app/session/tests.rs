@@ -280,6 +280,7 @@ fn stale_demand_completion_is_cached_without_replacing_the_current_selection() {
         path: path.clone(),
         started: Instant::now(),
         direction: None,
+        scope: None,
         rendition_swap: false,
     });
     let stale_key = ImageKey {
@@ -1561,6 +1562,72 @@ fn navigation_continues_from_a_file_that_failed_to_open() {
     // If the failed file was deleted, continue from the shown image.
     session.navigation_path = Some(fixture_path("missing.jxl"));
     assert_eq!(start(&mut session), path);
+}
+
+#[test]
+fn a_selection_ends_only_when_another_image_is_shown() {
+    let (path, _, image) = decoded_fixture();
+    let other = fixture_path("jxl/alpha.jxl");
+    let selection = FolderScope::of_images(&[path.clone(), fixture_path("jxl/icc.jxl")]);
+    assert_ne!(selection, FolderScope::Folder);
+    let queue = FakeDecodeQueue::new(DecodeQueueDisposition::Queued);
+    let queue_state = Arc::clone(&queue.state);
+    let mut session = ImageSession::with_decode_queue(64 * 1024 * 1024, queue);
+    let start = |session: &mut ImageSession| {
+        let request = session.begin_navigation(FolderDirection::Next).unwrap();
+        (request.source_path, request.scope)
+    };
+    let selected = (path.clone(), selection.clone());
+
+    // Its first image is still opening, and then fails. Navigation goes on.
+    session.select_in_scope(path.clone(), selection.clone());
+    assert_eq!(start(&mut session), selected);
+    complete_demand(&mut session, &queue_state, Err(DecodeError::Canceled));
+    assert_eq!(start(&mut session), selected);
+
+    // Steps and reloads stay in it.
+    session.select_path(path.clone(), Some(FolderDirection::Next));
+    let effect = complete_demand(&mut session, &queue_state, Ok(Arc::clone(&image)));
+    let DecodeEffect::Install(install) = effect else {
+        panic!("the image should be ready to install");
+    };
+    session.commit_install(install, false);
+    assert_eq!(start(&mut session), selected);
+    assert_eq!(session.reload(), Some(path.clone()));
+    assert_eq!(start(&mut session), selected);
+    session.schedule_neighbor_prefetch(ImageKey::from_path(&path).unwrap(), path.clone(), None);
+    session.pending_open = None;
+    assert_eq!(session.begin_neighbor_lookup().unwrap().scope, selection);
+
+    // A dropped file ends it, but only once it is shown.
+    session.select_path(other.clone(), None);
+    assert_eq!(start(&mut session), selected);
+    complete_demand(&mut session, &queue_state, Err(DecodeError::Canceled));
+    assert_eq!(start(&mut session), selected);
+    show(&mut session, &queue_state, &other, &image);
+    assert_eq!(start(&mut session), (other, FolderScope::Folder));
+}
+
+#[test]
+fn the_end_of_a_selection_is_not_called_the_end_of_the_folder() {
+    let (path, _, _) = decoded_fixture();
+    let selection = FolderScope::of_images(&[path.clone(), fixture_path("jxl/icc.jxl")]);
+    for (scope, notice) in [
+        (FolderScope::Folder, "No next image in this folder"),
+        (selection, "No next image in this selection"),
+    ] {
+        let queue = FakeDecodeQueue::new(DecodeQueueDisposition::Queued);
+        let mut session = ImageSession::with_decode_queue(64 * 1024 * 1024, queue);
+        session.select_in_scope(path.clone(), scope);
+        let request = session.begin_navigation(FolderDirection::Next).unwrap();
+        session.handle_navigation_result(
+            request.generation,
+            request.target,
+            &request.source_path,
+            Ok(None),
+        );
+        assert_eq!(session.take_notice(), Some(Notice::info(notice)));
+    }
 }
 
 #[test]

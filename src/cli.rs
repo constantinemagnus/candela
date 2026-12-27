@@ -7,8 +7,9 @@ const DEFAULT_GPU_MEMORY_MIB: u64 = 1024;
 #[derive(Debug, Parser)]
 #[command(name = "candela", version, about)]
 pub struct Cli {
-    /// Image to open.
-    pub image: Option<PathBuf>,
+    /// Images to open. Several from one folder are browsed on their own
+    #[arg(value_name = "IMAGE")]
+    pub images: Vec<PathBuf>,
 
     /// Show a test pattern and print runtime/display diagnostics.
     #[arg(long)]
@@ -93,7 +94,7 @@ mod tests {
         assert_eq!(cli.toolbar, ToolbarMode::Auto);
         assert_eq!(cli.cache, None);
         assert_eq!(cli.gpu_memory, 1024);
-        assert!(cli.image.is_none());
+        assert_eq!(cli.images, [] as [PathBuf; 0]);
         assert!(!cli.diagnostics);
     }
 
@@ -155,7 +156,15 @@ mod tests {
         assert_eq!(cli.background, BackgroundMode::MiddleGray);
         assert_eq!(cli.cache, Some(3072));
         assert_eq!(cli.gpu_memory, 768);
-        assert_eq!(cli.image, Some(PathBuf::from("image.jxl")));
+        assert_eq!(cli.images, [PathBuf::from("image.jxl")]);
+    }
+
+    #[test]
+    fn keeps_several_image_paths_in_order() {
+        let cli = Cli::try_parse_from(["xl-view", "b.jxl", "--output", "sdr", "a.png", "b.jxl"]);
+        let cli = cli.unwrap();
+        assert_eq!(cli.images, ["b.jxl", "a.png", "b.jxl"].map(PathBuf::from));
+        assert_eq!(cli.output, OutputMode::Sdr);
     }
 
     #[test]

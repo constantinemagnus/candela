@@ -1,10 +1,12 @@
 //! Folder navigation: the images in the folder of the shown image, their
 //! order, and the ones before and after it.
 
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs::DirEntry;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use super::files::{ImageFile, io_failure_reason, is_supported_image};
 
@@ -55,6 +57,92 @@ impl FolderTarget {
 impl From<FolderDirection> for FolderTarget {
     fn from(direction: FolderDirection) -> Self {
         Self::Adjacent(direction)
+    }
+}
+
+/// The images that navigation, preloading and the strip go through.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(super) enum FolderScope {
+    /// All images in the folder of the current one, by name.
+    #[default]
+    Folder,
+    /// Two or more files of one folder, in the order in which they were passed.
+    ///
+    /// INVARIANT: a deleted file stays in here, so that its neighbors are still
+    /// found, and each lookup leaves out what is gone
+    /// (`a_selection_continues_from_a_deleted_image`).
+    Selection(Arc<[PathBuf]>),
+}
+
+impl FolderScope {
+    /// A selection of `images`, or the whole folder if they are in different ones
+    /// or are all the same file. Resolves links to folders, so it reads the disk.
+    pub(super) fn of_images(images: &[PathBuf]) -> Self {
+        let Some(folder) = images.first().and_then(|path| path.parent()) else {
+            return Self::Folder;
+        };
+        // Only looked at if the names of the folders differ, as in `a.jxl b/../c.jxl`.
+        let mut real_folder = None;
+        let mut names = HashSet::new();
+        let mut files = Vec::new();
+        for image in images {
+            let (Some(parent), Some(name)) = (image.parent(), image.file_name()) else {
+                return Self::Folder;
+            };
+            if parent != folder {
+                let real_folder = real_folder.get_or_insert_with(|| folder.canonicalize().ok());
+                if real_folder.is_none() || parent.canonicalize().ok() != *real_folder {
+                    return Self::Folder;
+                }
+            }
+            if names.insert(name) {
+                files.push(folder.join(name));
+            }
+        }
+        if files.len() < 2 {
+            return Self::Folder;
+        }
+        Self::Selection(files.into())
+    }
+
+    /// For messages.
+    pub(super) const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Folder => "folder",
+            Self::Selection(_) => "selection",
+        }
+    }
+
+    /// The images that navigation visits, in order.
+    fn images(&self, current: &Path) -> Result<Vec<PathBuf>, FolderReadError> {
+        match self {
+            Self::Folder => visible_images(current),
+            Self::Selection(files) => {
+                let files = files.iter().filter(|path| path.is_file());
+                Ok(files.cloned().collect())
+            }
+        }
+    }
+
+    /// Finds the image just before or after `current` in `paths`, which are those
+    /// of [`Self::images`]. `current` may be missing from them.
+    fn adjacent_index(
+        &self,
+        paths: &[PathBuf],
+        current: &Path,
+        direction: FolderDirection,
+    ) -> Option<usize> {
+        let Self::Selection(files) = self else {
+            return adjacent_index(paths, current, direction);
+        };
+        let place = files.iter().position(|path| path == current)?;
+        let before: HashSet<&PathBuf> = files[..place].iter().collect();
+        match direction {
+            FolderDirection::Previous => paths.iter().rposition(|path| before.contains(path)),
+            FolderDirection::Next => paths
+                .iter()
+                .position(|path| path != current && !before.contains(path)),
+        }
     }
 }
 
@@ -140,36 +228,56 @@ impl FolderReadError {
 pub(super) fn find_image(
     current: &Path,
     target: FolderTarget,
+    scope: &FolderScope,
 ) -> Result<Option<FolderPosition>, FolderReadError> {
-    let paths = visible_images(current)?;
+    let paths = scope.images(current)?;
+    let adjacent = |direction| scope.adjacent_index(&paths, current, direction);
     let index = match target {
-        FolderTarget::Adjacent(direction) => adjacent_index(&paths, current, direction),
+        FolderTarget::Adjacent(direction) => adjacent(direction),
         FolderTarget::First => (!paths.is_empty()).then_some(0),
         FolderTarget::Last => paths.len().checked_sub(1),
-        FolderTarget::Successor => adjacent_index(&paths, current, FolderDirection::Next)
-            .or_else(|| adjacent_index(&paths, current, FolderDirection::Previous)),
+        FolderTarget::Successor => {
+            adjacent(FolderDirection::Next).or_else(|| adjacent(FolderDirection::Previous))
+        }
     };
     Ok(index.map(|index| FolderPosition::new(&paths, index)))
 }
 
 /// The images before and after `current`.
-pub(super) fn neighbors(current: &Path) -> Result<NeighborPaths, FolderReadError> {
-    let paths = visible_images(current)?;
-    let neighbor =
-        |direction| adjacent_index(&paths, current, direction).map(|index| paths[index].clone());
+pub(super) fn neighbors(
+    current: &Path,
+    scope: &FolderScope,
+) -> Result<NeighborPaths, FolderReadError> {
+    let paths = scope.images(current)?;
+    let neighbor = |direction| {
+        let index = scope.adjacent_index(&paths, current, direction)?;
+        Some(paths[index].clone())
+    };
     Ok(NeighborPaths {
         previous: neighbor(FolderDirection::Previous),
         next: neighbor(FolderDirection::Next),
     })
 }
 
-pub(super) fn listing(current: &Path) -> Result<FolderListing, FolderReadError> {
+pub(super) fn listing(
+    current: &Path,
+    scope: &FolderScope,
+) -> Result<FolderListing, FolderReadError> {
     let is_current = |path: &Path| path.file_name() == current.file_name();
-    // Hidden images are left out, except the one that is shown.
-    let mut files = image_candidates(current, |path| is_current(path) || !is_hidden(path))?
-        .filter_map(|(_, path)| ImageFile::inspect(path))
-        .collect::<Vec<_>>();
-    files.sort_by_cached_key(|file| sort_key(&file.path));
+    let files = match scope {
+        FolderScope::Folder => {
+            // Hidden images are left out, except the one that is shown.
+            let mut files = image_candidates(current, |path| is_current(path) || !is_hidden(path))?
+                .filter_map(|(_, path)| ImageFile::inspect(path))
+                .collect::<Vec<_>>();
+            files.sort_by_cached_key(|file| sort_key(&file.path));
+            files
+        }
+        FolderScope::Selection(files) => {
+            let files = files.iter().cloned();
+            files.filter_map(ImageFile::inspect).collect()
+        }
+    };
     let current_index = files.iter().position(|file| is_current(&file.path));
     Ok(FolderListing {
         files,
@@ -282,11 +390,23 @@ mod tests {
         }
 
         fn adjacent(&self, name: &str, direction: FolderDirection) -> Option<FolderPosition> {
-            find_image(&self.path(name), direction.into()).unwrap()
+            find_image(&self.path(name), direction.into(), &FolderScope::Folder).unwrap()
         }
 
         fn position(&self, name: &str) -> Option<FolderPosition> {
-            listing(&self.path(name)).unwrap().position()
+            self.listing(name).position()
+        }
+
+        fn listing(&self, name: &str) -> FolderListing {
+            listing(&self.path(name), &FolderScope::Folder).unwrap()
+        }
+
+        fn neighbors(&self, name: &str) -> NeighborPaths {
+            neighbors(&self.path(name), &FolderScope::Folder).unwrap()
+        }
+
+        fn paths(&self, names: &[&str]) -> Vec<PathBuf> {
+            names.iter().map(|name| self.path(name)).collect()
         }
     }
 
@@ -304,7 +424,7 @@ mod tests {
         assert_eq!(folder.adjacent("a.jxl", Previous), None);
         assert_eq!(folder.adjacent("c.jxl", Next), None);
 
-        let prefetched = neighbors(&folder.path("b.jxl")).unwrap();
+        let prefetched = folder.neighbors("b.jxl");
         assert_eq!(prefetched.previous, Some(folder.path("a.jxl")));
         assert_eq!(prefetched.next, Some(folder.path("c.jxl")));
     }
@@ -312,7 +432,8 @@ mod tests {
     #[test]
     fn jumps_find_the_ends_of_the_folder_from_any_image() {
         let folder = TestFolder::new(&["._sidecar.jxl", "a.jxl", "b.jxl", "c.jxl"]);
-        let find = |name, target| find_image(&folder.path(name), target).unwrap();
+        let find =
+            |name, target| find_image(&folder.path(name), target, &FolderScope::Folder).unwrap();
         // The last two are a hidden image and one that was deleted.
         for name in ["a.jxl", "b.jxl", "c.jxl", "._sidecar.jxl", "missing.jxl"] {
             let first = Some(folder.place("a.jxl", 1, 3));
@@ -322,7 +443,8 @@ mod tests {
         }
         let empty = TestFolder::new(&["notes.txt"]);
         for target in [FolderTarget::First, FolderTarget::Last] {
-            assert_eq!(find_image(&empty.path("a.jxl"), target).unwrap(), None);
+            let found = find_image(&empty.path("a.jxl"), target, &FolderScope::Folder);
+            assert_eq!(found.unwrap(), None);
         }
     }
 
@@ -346,7 +468,8 @@ mod tests {
         let folder = TestFolder::new(&["a.jxl", "b.jxl", "c.jxl"]);
         let delete = |name| {
             std::fs::remove_file(folder.path(name)).unwrap();
-            find_image(&folder.path(name), FolderTarget::Successor).unwrap()
+            let (path, target) = (folder.path(name), FolderTarget::Successor);
+            find_image(&path, target, &FolderScope::Folder).unwrap()
         };
         assert_eq!(delete("b.jxl"), Some(folder.place("c.jxl", 2, 2)));
         assert_eq!(delete("c.jxl"), Some(folder.place("a.jxl", 1, 1)));
@@ -357,7 +480,7 @@ mod tests {
     fn removing_a_file_from_the_listing_keeps_the_current_one() {
         let folder = TestFolder::new(&["a.jxl", "b.jxl", "c.jxl"]);
         for (removed, current) in [("a.jxl", Some(0)), ("b.jxl", None), ("c.jxl", Some(1))] {
-            let mut listing = listing(&folder.path("b.jxl")).unwrap();
+            let mut listing = folder.listing("b.jxl");
             assert!(listing.remove(&folder.path(removed)).is_some());
             assert_eq!(listing.files.len(), 2);
             assert_eq!(listing.current_index, current, "{removed}");
@@ -373,7 +496,7 @@ mod tests {
             folder.adjacent("a.jxl", Next),
             Some(folder.place("b.jxl", 2, 2))
         );
-        assert_eq!(neighbors(&folder.path("a.jxl")).unwrap().previous, None);
+        assert_eq!(folder.neighbors("a.jxl").previous, None);
     }
 
     #[test]
@@ -427,13 +550,13 @@ mod tests {
     fn a_listing_tells_when_a_file_was_overwritten() {
         let folder = TestFolder::new(&["a.jxl"]);
         let path = folder.path("a.jxl");
-        let before = listing(&path).unwrap();
-        assert_eq!(listing(&path).unwrap(), before);
+        let before = folder.listing("a.jxl");
+        assert_eq!(folder.listing("a.jxl"), before);
         let key = ImageKey::from_path(&path).unwrap();
         assert_eq!(ImageFile::from_key(&path, &key), before.files[0]);
         // The length differs, so the test does not depend on the clock.
         std::fs::write(&path, [1]).unwrap();
-        assert_ne!(listing(&path).unwrap(), before);
+        assert_ne!(folder.listing("a.jxl"), before);
     }
 
     #[cfg(unix)]
@@ -449,7 +572,7 @@ mod tests {
 
         // Both scans agree, although only the listing reads every file's
         // metadata.
-        let listing = listing(&folder.path("a.jxl")).unwrap();
+        let listing = folder.listing("a.jxl");
         let listed: Vec<_> = listing.files.into_iter().map(|file| file.path).collect();
         assert_eq!(listed, [folder.path("a.jxl"), folder.path("e.jxl")]);
         assert_eq!(visible_images(&folder.path("a.jxl")).unwrap(), listed);
@@ -457,6 +580,83 @@ mod tests {
             folder.adjacent("a.jxl", Next),
             Some(folder.place("e.jxl", 2, 2))
         );
+    }
+
+    #[test]
+    fn a_selection_visits_only_its_files_in_their_order() {
+        // `.d.jxl` is hidden, but it was passed.
+        let folder = TestFolder::new(&["a.jxl", "b.jxl", "c.jxl", ".d.jxl", "e.jxl"]);
+        let files = folder.paths(&["c.jxl", "a.jxl", ".d.jxl"]);
+        let scope = FolderScope::of_images(&files);
+        let find = |name, target| find_image(&folder.path(name), target, &scope).unwrap();
+        for (index, name) in ["c.jxl", "a.jxl", ".d.jxl"].into_iter().enumerate() {
+            let place = |index: usize| {
+                Some(FolderPosition {
+                    path: files.get(index)?.clone(),
+                    index: index + 1,
+                    count: 3,
+                })
+            };
+            let previous = index.checked_sub(1).and_then(place);
+            assert_eq!(find(name, Previous.into()), previous, "{name}");
+            assert_eq!(find(name, Next.into()), place(index + 1), "{name}");
+            assert_eq!(find(name, FolderTarget::First), place(0), "{name}");
+            assert_eq!(find(name, FolderTarget::Last), place(2), "{name}");
+
+            let neighbors = neighbors(&files[index], &scope).unwrap();
+            assert_eq!(neighbors.previous, previous.map(|place| place.path));
+            assert_eq!(neighbors.next, files.get(index + 1).cloned());
+
+            let listing = listing(&files[index], &scope).unwrap();
+            assert_eq!(listing.current_index, Some(index));
+            let listed: Vec<_> = listing.files.into_iter().map(|file| file.path).collect();
+            assert_eq!(listed, files);
+        }
+        // Another file of the folder has no place in the selection.
+        assert_eq!(find("b.jxl", Next.into()), None);
+    }
+
+    #[test]
+    fn a_selection_continues_from_a_deleted_image() {
+        let folder = TestFolder::new(&["a.jxl", "b.jxl", "c.jxl", "d.jxl"]);
+        let scope = FolderScope::of_images(&folder.paths(&["d.jxl", "b.jxl", "a.jxl"]));
+        let delete = |name| {
+            std::fs::remove_file(folder.path(name)).unwrap();
+            find_image(&folder.path(name), FolderTarget::Successor, &scope).unwrap()
+        };
+        assert_eq!(delete("b.jxl"), Some(folder.place("a.jxl", 2, 2)));
+        let previous = find_image(&folder.path("b.jxl"), Previous.into(), &scope).unwrap();
+        assert_eq!(previous, Some(folder.place("d.jxl", 1, 2)));
+        let listing = listing(&folder.path("d.jxl"), &scope).unwrap();
+        assert_eq!(listing.files.len(), 2);
+
+        // `c.jxl` was not selected, so nothing is left after these.
+        assert_eq!(delete("a.jxl"), Some(folder.place("d.jxl", 1, 1)));
+        assert_eq!(delete("d.jxl"), None);
+    }
+
+    #[test]
+    fn a_selection_needs_two_images_of_one_folder() {
+        let folder = TestFolder::new(&["a.jxl", "b.jxl"]);
+        std::fs::create_dir(folder.path("other")).unwrap();
+        let of_images = |names: &[&str]| FolderScope::of_images(&folder.paths(names));
+        let selection = |names: &[&str]| FolderScope::Selection(folder.paths(names).into());
+
+        for names in [
+            &[][..],
+            &["a.jxl"],
+            &["a.jxl", "a.jxl"],
+            &["a.jxl", "other/../a.jxl"],
+            &["a.jxl", "other/c.jxl"],
+            &["a.jxl", "b.jxl", "other/c.jxl"],
+            &["a.jxl", "missing/c.jxl"],
+        ] {
+            assert_eq!(of_images(names), FolderScope::Folder, "{names:?}");
+        }
+        let both = selection(&["b.jxl", "a.jxl"]);
+        assert_eq!(of_images(&["b.jxl", "a.jxl", "b.jxl"]), both);
+        // One folder under two names. The first one counts.
+        assert_eq!(of_images(&["b.jxl", "other/../a.jxl", "b.jxl"]), both);
     }
 
     #[test]

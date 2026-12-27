@@ -41,6 +41,28 @@ fn unsupported_session_has_an_actionable_error() {
 }
 
 #[test]
+fn help_lists_several_images() {
+    let output = command_without_display().arg("--help").output().unwrap();
+
+    assert!(output.status.success());
+    let help = String::from_utf8(output.stdout).unwrap();
+    assert!(help.contains("[OPTIONS] [IMAGE]..."), "{help}");
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn several_images_are_accepted() {
+    let output = command_without_display()
+        .args(["first.png", "second.png", "elsewhere/third.png"])
+        .output()
+        .unwrap();
+
+    // It only fails later, for the missing display.
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("requires a native Wayland session"));
+}
+
+#[test]
 #[cfg(target_os = "linux")]
 fn fatal_error_remains_visible_when_logging_is_disabled() {
     let output = command_without_display()

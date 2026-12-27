@@ -72,11 +72,12 @@ use self::clipboard::{
 };
 use self::decoded_cache::automatic_decoded_cache_bytes;
 use self::files::{
-    FilePickerResult, ImageFile, absolute_path, dropped_file_paths, file_name, first_image_path,
-    open_failure, select_image_file,
+    FilePickerResult, ImageFile, absolute_path, choose_images, dropped_file_paths, file_name,
+    first_image_path, open_failure, select_image_file,
 };
 use self::folder::{
-    FolderDirection, FolderListing, FolderPosition, FolderReadError, FolderTarget, NeighborPaths,
+    FolderDirection, FolderListing, FolderPosition, FolderReadError, FolderScope, FolderTarget,
+    NeighborPaths,
 };
 use self::input::{
     FullscreenState, KeyboardAction, PrimaryClickTracker, RotatingArrows, image_cursor,
@@ -315,11 +316,21 @@ impl Application {
     }
 
     fn select_path(&mut self, path: PathBuf, direction: Option<FolderDirection>) {
+        let cached = self.session.select_path(path, direction);
+        self.follow_open(cached);
+    }
+
+    fn select_in_scope(&mut self, path: PathBuf, scope: FolderScope) {
+        let cached = self.session.select_in_scope(path, scope);
+        self.follow_open(cached);
+    }
+
+    fn follow_open(&mut self, cached: Option<PendingImageInstall>) {
         self.open_generation = self.open_generation.wrapping_add(1);
         // Keep the current animation running until a replacement image actually
         // commits in `install_image`, so failed opens/decodes/GPU installs
         // never permanently disable the previously displayed animation.
-        if let Some(install) = self.session.select_path(path, direction) {
+        if let Some(install) = cached {
             self.install_image(install);
         } else {
             self.update_window_title();
@@ -357,7 +368,13 @@ impl Application {
             pending_paste.take_if(|paste| paste.is_opening_file());
         }
         let retain_decoded_image = self.gpu.is_none();
+        let scope = self.session.scope().clone();
         self.session.commit_install(install, retain_decoded_image);
+        if *self.session.scope() != scope {
+            // The same image can have another place now.
+            self.folder_position = None;
+            self.navigation_position = None;
+        }
         self.gallery.scroll_to_active = true;
         self.clear_present_retry();
         self.animation.stop();
@@ -483,11 +500,12 @@ impl Application {
         let generation = request.generation;
         let anchor_key = request.anchor_key.clone();
         let anchor_path = request.anchor_path.clone();
+        let scope = request.scope.clone();
         let event_sender = self.event_sender.clone();
         let spawn = std::thread::Builder::new()
             .name("xl-view-neighbor-prefetch-lookup".to_owned())
             .spawn(move || {
-                let result = folder::neighbors(&anchor_path);
+                let result = folder::neighbors(&anchor_path, &scope);
                 event_sender.send(UserEvent::NeighborPathsComplete {
                     generation,
                     anchor_key,
@@ -541,10 +559,11 @@ impl Application {
     fn start_folder_listing(&mut self, path: PathBuf) {
         let generation = self.gallery.listing_generation.wrapping_add(1);
         let event_sender = self.event_sender.clone();
+        let scope = self.session.scope().clone();
         let spawn = std::thread::Builder::new()
             .name("xl-view-folder-position".to_owned())
             .spawn(move || {
-                let result = folder::listing(&path);
+                let result = folder::listing(&path, &scope);
                 event_sender.send(UserEvent::FolderListingComplete {
                     generation,
                     path,
@@ -1095,11 +1114,12 @@ impl Application {
         let generation = request.generation;
         let target = request.target;
         let lookup_path = request.source_path.clone();
+        let scope = request.scope.clone();
         let event_sender = self.event_sender.clone();
         let spawn = std::thread::Builder::new()
             .name("xl-view-folder-navigation".to_owned())
             .spawn(move || {
-                let result = folder::find_image(&lookup_path, target);
+                let result = folder::find_image(&lookup_path, target, &scope);
                 event_sender.send(UserEvent::FolderNavigationComplete {
                     generation,
                     target,
@@ -1614,13 +1634,31 @@ impl Application {
             self.select_path(first.clone(), None);
             return;
         }
+        self.start_image_probe(move || Some((first_image_path(&paths)?, FolderScope::Folder)));
+    }
+
+    /// One path from the command line opens like a dropped file. Several from one
+    /// folder also limit what navigation and the strip go through.
+    fn open_arguments(&mut self, mut paths: Vec<PathBuf>) {
+        if paths.len() > 1 {
+            self.start_image_probe(move || choose_images(paths));
+        } else if let Some(path) = paths.pop() {
+            self.select_path(path, None);
+        }
+    }
+
+    /// Reads files to find the one to open, which `ProbeComplete` reports.
+    fn start_image_probe(
+        &mut self,
+        probe: impl FnOnce() -> Option<(PathBuf, FolderScope)> + Send + 'static,
+    ) {
         let generation = self.open_generation;
         let sender = self.event_sender.clone();
         let spawn = std::thread::Builder::new()
             .name("candela-image-probe".to_owned())
             .spawn(move || {
-                let path = first_image_path(&paths);
-                sender.send(UserEvent::ProbeComplete { generation, path });
+                let found = probe();
+                sender.send(UserEvent::ProbeComplete { generation, found });
             });
         match spawn {
             Ok(_) => {
@@ -1698,11 +1736,11 @@ impl Application {
             UserEvent::PasteDecoded { generation, result } => {
                 self.handle_paste_decoded(generation, result);
             }
-            UserEvent::ProbeComplete { generation, path } => {
+            UserEvent::ProbeComplete { generation, found } => {
                 if generation == self.open_generation {
                     self.probe_generation = None;
-                    if let Some(path) = path {
-                        self.select_path(path, None);
+                    if let Some((path, scope)) = found {
+                        self.select_in_scope(path, scope);
                     } else {
                         self.unsupported_files();
                     }
@@ -2442,7 +2480,8 @@ enum UserEvent {
     OpenFiles(Vec<PathBuf>),
     ProbeComplete {
         generation: u64,
-        path: Option<PathBuf>,
+        /// The image to open, and what to go through from there.
+        found: Option<(PathBuf, FolderScope)>,
     },
     FolderNavigationComplete {
         generation: u64,
@@ -2879,9 +2918,8 @@ pub(super) fn run(cli: &Cli) -> Result<(), AppError> {
 
     // Only the command line can supply a relative path. The file picker,
     // drops, and folder navigation give absolute ones.
-    if let Some(path) = cli.image.as_deref() {
-        application.select_path(absolute_path(path), None);
-    }
+    let paths = cli.images.iter().map(|path| absolute_path(path));
+    application.open_arguments(paths.collect());
 
     let event_loop_result = event_loop
         .run_on_demand_ext()
@@ -2896,12 +2934,13 @@ pub(super) fn run(cli: &Cli) -> Result<(), AppError> {
 
 fn log_startup_options(cli: &Cli, decoded_cache_bytes: u64) {
     let image = cli
-        .image
-        .as_ref()
+        .images
+        .first()
         .map_or("(none)", |path| path.to_str().unwrap_or("(non-UTF-8 path)"));
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
         image,
+        image_count = cli.images.len(),
         output = cli.output.as_str(),
         background = cli.background.as_str(),
         hdr_reference_white_nits = HDR_REFERENCE_WHITE_NITS,
@@ -2909,7 +2948,7 @@ fn log_startup_options(cli: &Cli, decoded_cache_bytes: u64) {
         decoded_cache_automatic = cli.cache.is_none(),
         gpu_memory_mib = cli.gpu_memory,
         diagnostics = cli.diagnostics,
-        asynchronous_image_loading = cli.image.is_some(),
+        asynchronous_image_loading = !cli.images.is_empty(),
         "starting candela"
     );
 }

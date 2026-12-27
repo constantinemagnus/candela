@@ -76,10 +76,10 @@ cargo build --release --locked
 ## Usage
 
 ```text
-Usage: candela [OPTIONS] [IMAGE]
+Usage: candela [OPTIONS] [IMAGE]...
 
 Arguments:
-  [IMAGE]  Image to open
+  [IMAGE]...  Images to open. Several from one folder are browsed on their own
 
 Options:
       --diagnostics              Show a test pattern and print runtime/display diagnostics
@@ -92,7 +92,7 @@ Options:
   -V, --version                  Print version
 ```
 
-Pass a file path on the command line, drag and drop an image onto the window, or press `O` / `Ctrl+O` to open the file picker. Launching without arguments opens the welcome screen; `--diagnostics` renders a color-bar test pattern and prints display details instead.
+Pass one or more file paths on the command line, drag and drop an image onto the window, or press `O` / `Ctrl+O` to open the file picker. With one path, you can browse the other images in its folder. With several paths from one folder, `←` / `→`, `Home` / `End` and the thumbnail strip go through only those images, in the order given, until you open something else. If they are in different folders, the first image opens with its folder. Launching without arguments opens the welcome screen; `--diagnostics` renders a color-bar test pattern and prints display details instead.
 
 Output defaults to HDR when supported by the display environment and falls back to sRGB otherwise. Override with `--output pq` or `--output sdr`, or tune memory limits with `--cache` and `--gpu-memory`.
 

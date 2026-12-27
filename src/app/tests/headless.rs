@@ -17,6 +17,7 @@ use winit::window::Theme;
 use super::super::*;
 use crate::test_utils::TestTempDir;
 
+mod arguments;
 mod clipboard;
 mod context_menu;
 
@@ -146,6 +147,16 @@ struct Headless {
 impl Headless {
     /// Shows the first of `count` small images in a folder.
     fn open_folder(count: usize, toolbar: ToolbarMode) -> Self {
+        let mut headless = Self::beside_folder(count, toolbar);
+        headless.app.select_path(headless.paths[0].clone(), None);
+        headless.run_until("the first image and its folder", |headless| {
+            headless.app.session.has_loaded_image() && headless.app.gallery.listing.is_some()
+        });
+        headless
+    }
+
+    /// Makes a folder with `count` small images, but opens none.
+    fn beside_folder(count: usize, toolbar: ToolbarMode) -> Self {
         let folder = TestTempDir::new("candela-headless");
         // The shown image is compared by path, so it has no symbolic links.
         let root = folder.path().canonicalize().unwrap();
@@ -160,7 +171,7 @@ impl Headless {
         let (trash, trash_calls, trash_outcomes) = fake_trash();
         let mut app = application(toolbar);
         app.trash = trash;
-        let mut headless = Self {
+        Self {
             app,
             size: SIZE,
             paths,
@@ -173,12 +184,7 @@ impl Headless {
             trash_calls,
             trash_outcomes,
             _folder: folder,
-        };
-        headless.app.select_path(headless.paths[0].clone(), None);
-        headless.run_until("the first image and its folder", |headless| {
-            headless.app.session.has_loaded_image() && headless.app.gallery.listing.is_some()
-        });
-        headless
+        }
     }
 
     /// What winit does between two waits: delivers events and lets the
