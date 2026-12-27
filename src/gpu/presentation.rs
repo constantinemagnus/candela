@@ -2,10 +2,11 @@ use wgpu::util::DeviceExt;
 
 use super::output::{SurfaceCandidate, is_hdr_color_space};
 use super::tiles::TileCache;
+use super::view::WindowBounds;
 
 const PARAM_BUFFER_USAGE: wgpu::BufferUsages =
     wgpu::BufferUsages::UNIFORM.union(wgpu::BufferUsages::COPY_DST);
-const PRESENTATION_PARAM_WORD_COUNT: usize = 21;
+const PRESENTATION_PARAM_WORD_COUNT: usize = 27;
 /// The sidebar, the toolbar, the toast, the context menu and its submenu.
 /// Matches `MAX_BLUR_PANELS` in presentation.wgsl.
 pub(super) const MAX_BLUR_PANELS: usize = 5;
@@ -37,8 +38,8 @@ pub(super) struct PresentationParams {
     pub(super) viewport_height: u32,
     pub(super) image_width: u32,
     pub(super) image_height: u32,
-    pub(super) view_center_x: f32,
-    pub(super) view_center_y: f32,
+    pub(super) view_center_pixel_x: u32,
+    pub(super) view_center_pixel_y: u32,
     pub(super) view_scale: f32,
     pub(super) tiled_image: bool,
     pub(super) tile_size: u32,
@@ -46,6 +47,9 @@ pub(super) struct PresentationParams {
     pub(super) tile_gutter: u32,
     pub(super) resampled_viewport: bool,
     pub(super) quarter_turns: u32,
+    pub(super) view_center_fraction_x: f32,
+    pub(super) view_center_fraction_y: f32,
+    pub(super) covered_window: WindowBounds,
 }
 
 impl PresentationParams {
@@ -63,8 +67,8 @@ impl PresentationParams {
             self.viewport_height,
             self.image_width,
             self.image_height,
-            self.view_center_x.to_bits(),
-            self.view_center_y.to_bits(),
+            self.view_center_pixel_x,
+            self.view_center_pixel_y,
             self.view_scale.to_bits(),
             u32::from(self.tiled_image),
             self.tile_size,
@@ -72,6 +76,12 @@ impl PresentationParams {
             self.tile_gutter,
             u32::from(self.resampled_viewport),
             self.quarter_turns,
+            self.view_center_fraction_x.to_bits(),
+            self.view_center_fraction_y.to_bits(),
+            self.covered_window.left,
+            self.covered_window.top,
+            self.covered_window.right,
+            self.covered_window.bottom,
         ]
     }
 

@@ -14,8 +14,8 @@ fn distinct_parameters() -> PresentationParams {
         viewport_height: 12,
         image_width: 13,
         image_height: 14,
-        view_center_x: 15.0,
-        view_center_y: 16.0,
+        view_center_pixel_x: 15,
+        view_center_pixel_y: 16,
         view_scale: 17.0,
         tiled_image: true,
         tile_size: 22,
@@ -23,6 +23,14 @@ fn distinct_parameters() -> PresentationParams {
         tile_gutter: 24,
         resampled_viewport: true,
         quarter_turns: 25,
+        view_center_fraction_x: 26.0,
+        view_center_fraction_y: 27.0,
+        covered_window: WindowBounds {
+            left: 28,
+            top: 29,
+            right: 30,
+            bottom: 31,
+        },
     }
 }
 
@@ -43,8 +51,8 @@ fn parameters_serialize_in_wgsl_word_order() {
             12,                 // 9: viewport_height
             13,                 // 10: image_width
             14,                 // 11: image_height
-            15.0_f32.to_bits(), // 12: view_center_x
-            16.0_f32.to_bits(), // 13: view_center_y
+            15,                 // 12: view_center_pixel_x
+            16,                 // 13: view_center_pixel_y
             17.0_f32.to_bits(), // 14: view_scale
             1,                  // 15: tiled_image
             22,                 // 16: tile_size
@@ -52,6 +60,12 @@ fn parameters_serialize_in_wgsl_word_order() {
             24,                 // 18: tile_gutter
             1,                  // 19: resampled_viewport
             25,                 // 20: quarter_turns
+            26.0_f32.to_bits(), // 21: view_center_fraction_x
+            27.0_f32.to_bits(), // 22: view_center_fraction_y
+            28,                 // 23: covered_left
+            29,                 // 24: covered_top
+            30,                 // 25: covered_right
+            31,                 // 26: covered_bottom
         ]
     );
 }
@@ -157,8 +171,8 @@ fn rust_serializer_tracks_the_wgsl_field_sequence() {
             "viewport_height",
             "image_width",
             "image_height",
-            "view_center_x",
-            "view_center_y",
+            "view_center_pixel_x",
+            "view_center_pixel_y",
             "view_scale",
             "tiled_image",
             "tile_size",
@@ -166,6 +180,12 @@ fn rust_serializer_tracks_the_wgsl_field_sequence() {
             "tile_gutter",
             "resampled_viewport",
             "quarter_turns",
+            "view_center_fraction_x",
+            "view_center_fraction_y",
+            "covered_left",
+            "covered_top",
+            "covered_right",
+            "covered_bottom",
         ]
     );
 }

@@ -90,6 +90,15 @@ pub struct ImageBounds {
     pub bottom: f64,
 }
 
+/// A part of the window in physical pixels. `right` and `bottom` are outside.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct WindowBounds {
+    pub left: u32,
+    pub top: u32,
+    pub right: u32,
+    pub bottom: u32,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct ViewTransform {
     image: PhysicalSize<u32>,
@@ -211,6 +220,30 @@ impl ViewTransform {
         }
     }
 
+    /// The window pixels whose centers are inside the image. Its bounds are
+    /// half-open along its own axes: a center exactly on the left or the top
+    /// edge of the image is inside, one on the right or the bottom edge is not.
+    pub fn covered_window(self) -> WindowBounds {
+        let center = self.center();
+        let viewport = self.image_viewport();
+        let x = covered_axis(center.x, self.image.width, viewport.width, self.scale);
+        let y = covered_axis(center.y, self.image.height, viewport.height, self.scale);
+        // The same turns as in `Rotation::window_to_image`.
+        let backwards = |(start, end): (u32, u32), side: u32| (side - end, side - start);
+        let ((left, right), (top, bottom)) = match self.rotation {
+            Rotation::None => (x, y),
+            Rotation::Quarter => (backwards(y, viewport.height), x),
+            Rotation::Half => (backwards(x, viewport.width), backwards(y, viewport.height)),
+            Rotation::ThreeQuarters => (y, backwards(x, viewport.width)),
+        };
+        WindowBounds {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
     pub fn set_viewport(&mut self, viewport: PhysicalSize<u32>) {
         self.viewport = viewport;
         if self.mode == ViewMode::Fit {
@@ -309,6 +342,25 @@ impl ViewTransform {
             self.scale,
         );
     }
+}
+
+/// The first window pixel along one axis of the image that shows it, and the
+/// first one after it that does not.
+///
+/// INVARIANT: windows and zoom steps often put the center of a pixel exactly on
+/// an edge of the image, and f64 rounds that to either side. So both edges are
+/// moved towards the start by more than the rounding error and far less than
+/// anyone can see (`only_window_pixels_inside_the_image_are_covered`).
+#[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // Clamped to the u32 side of the window.
+fn covered_axis(center: f64, image: u32, viewport: u32, scale: f64) -> (u32, u32) {
+    let (image, viewport) = (f64::from(image), f64::from(viewport));
+    let rounding = 16.0 * f64::EPSILON * (viewport + image * scale);
+    // How many pixels have their center before an edge at this position.
+    let pixels_before = |edge: f64| (edge - rounding - 0.5).ceil().clamp(0.0, viewport) as u32;
+    (
+        pixels_before(viewport / 2.0 - center * scale),
+        pixels_before(viewport / 2.0 + (image - center) * scale),
+    )
 }
 
 fn clamp_axis(center: f64, image: u32, viewport: u32, scale: f64) -> f64 {
@@ -601,6 +653,115 @@ mod tests {
         view.set_one_to_one();
         assert_near(view.visible_image_bounds().top, 512.0);
         assert_near(view.visible_image_bounds().bottom, 1024.0);
+    }
+
+    /// Compares with exact fractions. An edge that is exactly on the center of a
+    /// window pixel is the case that f64 alone gets wrong.
+    #[test]
+    fn only_window_pixels_inside_the_image_are_covered() {
+        // Fitted into the first window and zoomed in so many steps of the
+        // keyboard. Then the window gets its final size, and the view is panned
+        // to the start or to the end of the image or stays in its middle.
+        let check = |image: (u32, u32), fitted: (u32, u32), steps: u32, window: (u32, u32)| {
+            let mut ties = 0;
+            for (rotation, pan) in ROTATIONS
+                .into_iter()
+                .flat_map(|rotation| [-1_i8, 0, 1].map(|pan| (rotation, pan)))
+            {
+                let [fitted, viewport] = [fitted, window].map(|size| rotation.image_sides(size));
+                let mut view = rotated(ViewTransform::fit(image.into(), fitted.into()), rotation);
+                for _ in 0..steps {
+                    let middle = (f64::from(fitted.0) / 2.0, f64::from(fitted.1) / 2.0);
+                    view.zoom_at(middle.into(), 1.25);
+                }
+                view.set_viewport(viewport.into());
+                // 1:1 is snapped to whole pixels.
+                if (view.scale() - 1.0).abs() < 1e-9 {
+                    continue;
+                }
+                // Along the image's axes, whatever the rotation.
+                let far = f64::from(pan) * 1e12;
+                view.center = PhysicalPosition::new(view.center.x + far, view.center.y + far);
+                view.clamp_center();
+
+                let covered = view.covered_window();
+                let x = (covered.left, covered.right);
+                let y = (covered.top, covered.bottom);
+                let turned = |(start, end), side| (side - end, side - start);
+                let actual = match rotation {
+                    Rotation::None => [x, y],
+                    Rotation::Quarter => [y, turned(x, viewport.0)],
+                    Rotation::Half => [turned(x, viewport.0), turned(y, viewport.1)],
+                    Rotation::ThreeQuarters => [turned(y, viewport.1), x],
+                };
+
+                // The scale is numerator / denominator.
+                let [image_x, image_y, fitted_x, fitted_y] =
+                    [image.0, image.1, fitted.0, fitted.1].map(i128::from);
+                let (fitted_x, fitted_y) = match rotation {
+                    Rotation::None | Rotation::Half => (fitted_x, fitted_y),
+                    Rotation::Quarter | Rotation::ThreeQuarters => (fitted_y, fitted_x),
+                };
+                let (numerator, denominator) = if fitted_x * image_y < fitted_y * image_x {
+                    (fitted_x, image_x)
+                } else {
+                    (fitted_y, image_y)
+                };
+                let numerator = numerator * 5_i128.pow(steps);
+                let denominator = denominator * 4_i128.pow(steps);
+                let sides = [(image_x, window.0), (image_y, window.1)];
+                for ((side, window), actual) in sides.into_iter().zip(actual) {
+                    // Twice the distance from the start of the window to the
+                    // center of its first pixel, to the image and to its end,
+                    // times the denominator.
+                    let window = i128::from(window);
+                    let free = window * denominator - side * numerator;
+                    let start = match pan {
+                        -1 if free < 0 => 0,
+                        1 if free < 0 => 2 * free,
+                        _ => free,
+                    };
+                    let expected = [start, start + 2 * side * numerator].map(|edge| {
+                        let distance = edge - denominator;
+                        let first = -(-distance).div_euclid(2 * denominator);
+                        if distance % (2 * denominator) == 0 && (0..window).contains(&first) {
+                            ties += 1;
+                        }
+                        u32::try_from(first.clamp(0, window)).unwrap()
+                    });
+                    assert_eq!(
+                        actual,
+                        expected.into(),
+                        "{image:?} fitted into {fitted:?}, {steps} steps, {viewport:?}, \
+                         {rotation:?}, {pan}"
+                    );
+                }
+            }
+            ties
+        };
+
+        let mut ties = 0;
+        // An f32 distance is rounded into the image beside its last pixel.
+        ties += check((1_000, 1_000), (1_201, 808), 0, (1_201, 808));
+        ties += check((33_554_433, 1), (512, 41), 1, (801, 41));
+        // The last window pixel is 0.00002 pixels inside.
+        ties += check((512, 509), (240, 227), 8, (1_362, 40));
+        assert!(ties >= 24, "{ties}");
+        for image_x in [1, 3, 7, 24, 100, 375, 1_000, 4_608, 8_000_000] {
+            for image_y in [1, 10, 21, 640, 1_001] {
+                for fitted in [(300, 201), (512, 512), (808, 1_201)] {
+                    for steps in 0..5 {
+                        for grown in [0, 1, 289] {
+                            // A fitted image would be fitted again.
+                            let grown = if steps == 0 { 0 } else { grown };
+                            let window = (fitted.0 + grown, fitted.1 + 2 * grown);
+                            ties += check((image_x, image_y), fitted, steps, window);
+                        }
+                    }
+                }
+            }
+        }
+        assert!(ties > 1_000, "{ties}");
     }
 
     #[test]

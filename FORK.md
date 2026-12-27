@@ -101,8 +101,8 @@ Candela is structured to keep rebases onto upstream `andrinbr/xl-view` mechanica
 - **Self-contained fork modules:** Multi-format decoders live under `src/decode/decoders/`, animation playback lives in `src/app/animation.rs` and `src/gpu/animation.rs`, the thumbnail strip lives in `src/app/thumbnails.rs` and `src/ui/strip.rs`, and the context menu lives in `src/app/context_menu.rs` and `src/ui/context_menu.rs`, wired into upstream code via minimal hooks.
 - **Sibling packaging files:** Linux desktop/AppStream files (`packaging/linux/io.github.constantinemagnus.candela.*`) and `packaging/arch/PKGBUILD` sit alongside upstream's `packaging/linux/io.github.andrinbr.xl-view.*`, keeping upstream packaging files at zero diff against `main`.
 - **Frozen upstream core files:** The following upstream files are kept strictly untouched so upstream GPU/UI/JXL improvements rebase cleanly:
-  - `src/gpu/presentation.rs` (except the view rotation and the number of blur panels, see below)
-  - `src/gpu/shaders/presentation.wgsl` (except the view rotation and the number of blur panels, see below)
+  - `src/gpu/presentation.rs` (except the view rotation, the exact view center and the number of blur panels, see below)
+  - `src/gpu/shaders/presentation.wgsl` (except the view rotation, the exact view center and the number of blur panels, see below)
   - `src/gpu/tiles.rs`
   - `src/gpu/mip.rs`
   - `src/gpu/upload.rs`
@@ -115,7 +115,7 @@ Candela is structured to keep rebases onto upstream `andrinbr/xl-view` mechanica
   - `src/decode/rows.rs`
   - `deny.toml`
   - (`src/decode/pipeline.rs` carries only the single-line `svg: None` field initializer in `DecodedImage`.)
-  - (`src/gpu/presentation.rs` and `src/gpu/shaders/presentation.wgsl` carry only two changes from Candela. The view rotation: the last uniform, `quarter_turns`, and in the shader `window_to_image`, `resampled_texel` and their one use each in `image_position_at` and `canonical_input`. The blur panels: `MAX_BLUR_PANELS` is 5 instead of 3, for the context menu and its submenu, with two more unrolled reads in `frost_coverage`. `src/gpu/presentation/tests.rs` checks both.)
+  - (`src/gpu/presentation.rs` and `src/gpu/shaders/presentation.wgsl` carry only three changes from Candela. The view rotation: the uniform `quarter_turns`, and in the shader `window_to_image`, `resampled_texel` and their one use each in `distance_from_center_pixel` and `canonical_input`. The exact view center: `view_center_pixel_x` and `_y` (`u32`) instead of upstream's `view_center_x` and `_y`, the last six uniforms, `view_center_fraction_x` and `_y` and the four of `covered_window`, and in the shader `distance_from_center_pixel`, which `image_position_at` now uses, `image_pixel_at`, and in `canonical_input` the bounds test and the tile lookup. The blur panels: `MAX_BLUR_PANELS` is 5 instead of 3, for the context menu and its submenu, with two more unrolled reads in `frost_coverage`. `src/gpu/presentation/tests.rs` checks the uniforms and the panels, `src/gpu/surface/tests.rs` and `src/gpu/view.rs` the rotation and the view center.)
 - **Candela-modified upstream files:**
   - GPU & rendering: `src/gpu.rs`, `src/gpu/resampling.rs`, `src/gpu/resampling/convolution.rs`, `src/gpu/surface.rs`, `src/gpu/surface/tests.rs`, `src/gpu/view.rs`
   - Thumbnail strip hooks: `src/ui.rs` (module), `src/ui/theme.rs` (two icons), `src/ui/runtime.rs` (texture upload, visible range), `src/ui/view.rs` (toolbar button, strip and its wider panel, toast offset above the strip). The strip shares the toolbar's panel, so it needs no blur panel of its own.

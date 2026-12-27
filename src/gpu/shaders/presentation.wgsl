@@ -45,8 +45,10 @@ struct Params {
     viewport_height: u32,
     image_width: u32,
     image_height: u32,
-    view_center_x: f32,
-    view_center_y: f32,
+    // The whole image pixels of the view's center. view_center_fraction_x and
+    // _y at the end are the rest, because an f32 cannot count far enough.
+    view_center_pixel_x: u32,
+    view_center_pixel_y: u32,
     view_scale: f32,
     tiled_image: u32,
     tile_size: u32,
@@ -55,6 +57,15 @@ struct Params {
     resampled_viewport: u32,
     // How far the image is turned clockwise, from 0 to 3.
     quarter_turns: u32,
+    // From 0 to 1, both included, because it is rounded.
+    view_center_fraction_x: f32,
+    view_center_fraction_y: f32,
+    // The window pixels that show the image, from the first two up to but
+    // without the last two.
+    covered_left: u32,
+    covered_top: u32,
+    covered_right: u32,
+    covered_bottom: u32,
 }
 
 @group(0) @binding(0) var<uniform> params: Params;
@@ -121,12 +132,52 @@ fn resampled_texel(position: vec2u) -> vec2i {
     return vec2i(floor(abs(window_to_image(half_viewport)) + offset));
 }
 
-// The point of the image that the center of a window pixel shows, in image
-// pixels.
-fn image_position_at(position: vec2u) -> vec2f {
+// How far the point of the image that the center of a window pixel shows is
+// from the corner of the pixel in the middle of the view, in image pixels.
+fn distance_from_center_pixel(position: vec2u) -> vec2f {
     let viewport_center = vec2f(f32(params.viewport_width), f32(params.viewport_height)) * 0.5;
-    return vec2f(params.view_center_x, params.view_center_y)
+    return vec2f(params.view_center_fraction_x, params.view_center_fraction_y)
         + window_to_image(vec2f(position) + vec2f(0.5) - viewport_center) / params.view_scale;
+}
+
+// That point itself. In images longer than 2^23 pixels it is not exact enough
+// to tell pixels apart, only for the coarse preview and the blur.
+fn image_position_at(position: vec2u) -> vec2f {
+    return vec2f(vec2u(params.view_center_pixel_x, params.view_center_pixel_y))
+        + distance_from_center_pixel(position);
+}
+
+struct ImagePixel {
+    index: vec2u,
+    // From 0 to 1, both included, because it is rounded.
+    position_inside: vec2f,
+}
+
+// The image pixel that a window pixel shows, from distance_from_center_pixel.
+// Only for window pixels that show the image, where no distance exceeds half of
+// a u32 side.
+//
+// INVARIANT: always a pixel of the image. The distance is rounded, so a window
+// pixel at the image's edge can seem to be outside. It shows the edge of the
+// first or the last pixel then (rounding_at_the_edges_keeps_the_edge_pixels).
+fn image_pixel_at(distance: vec2f) -> ImagePixel {
+    // From one rounding, so that both parts agree right below a pixel's edge,
+    // where the position inside it is 1.0 (long_images_are_magnified_like_short_ones).
+    let whole = floor(distance);
+    let position_inside = distance - whole;
+    // Unsigned like the limits, which may exceed i32. One of the two is 0.
+    let back = vec2u(max(-whole, vec2f(0.0)));
+    let ahead = vec2u(max(whole, vec2f(0.0)));
+    let most_back = vec2u(params.view_center_pixel_x, params.view_center_pixel_y);
+    let most_ahead = vec2u(params.image_width, params.image_height) - vec2u(1u) - most_back;
+    return ImagePixel(
+        most_back - min(back, most_back) + min(ahead, most_ahead),
+        select(
+            select(position_inside, vec2f(0.0), back > most_back),
+            vec2f(1.0),
+            ahead > most_ahead,
+        ),
+    );
 }
 
 fn canonical_input(uv: vec2f, position: vec2u) -> vec4f {
@@ -162,11 +213,11 @@ fn canonical_input(uv: vec2f, position: vec2u) -> vec4f {
         // pixel, so no second reconstruction filter is needed here.
         rgba = textureLoad(resampled_texture, resampled_texel(position), 0);
     } else {
-        // Half-open bounds, tested on the position because division is
-        // inexact on GPUs: a fragment exactly on the far edge is outside.
-        // Inside, the integer texel is below the extent, so the tile lookup
-        // below stays in range.
-        if any(image_position < vec2f(0.0)) || any(image_position >= image_extent) {
+        // INVARIANT: decided before in f64, because an f32 position on the edge
+        // may be rounded to either side (ViewTransform::covered_window,
+        // a_rounded_distance_never_adds_a_row_or_a_column).
+        if any(position < vec2u(params.covered_left, params.covered_top))
+            || any(position >= vec2u(params.covered_right, params.covered_bottom)) {
             return vec4f(0.0);
         }
         rgba = textureSampleGrad(
@@ -177,14 +228,18 @@ fn canonical_input(uv: vec2f, position: vec2u) -> vec4f {
             image_position_dy / image_extent,
         );
         if params.tiled_image == 1u {
-            let tile_position = vec2u(image_position) / params.tile_size;
+            // INVARIANT: which pixel is shown never depends on an f32 position
+            // in the image (one_to_one_is_exact_in_images_longer_than_f32_can_count).
+            let pixel = image_pixel_at(distance_from_center_pixel(position));
+            let tile_position = pixel.index / params.tile_size;
             let logical_tile = tile_position.y * params.tile_columns + tile_position.x;
             let slot = tile_slots[logical_tile];
             if slot != 0xffffffffu {
-                let tile_origin = vec2f(tile_position * params.tile_size);
+                let position_in_tile =
+                    vec2f(pixel.index - tile_position * params.tile_size) + pixel.position_inside;
                 let tile_extent = f32(params.tile_size + params.tile_gutter * 2u);
                 let tile_uv =
-                    (image_position - tile_origin + vec2f(f32(params.tile_gutter))) / tile_extent;
+                    (position_in_tile + vec2f(f32(params.tile_gutter))) / tile_extent;
                 rgba = textureSampleGrad(
                     tile_texture,
                     image_sampler,

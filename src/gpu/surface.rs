@@ -7,7 +7,7 @@ use std::fmt;
 use std::io;
 use std::sync::{Arc, Mutex};
 
-use winit::dpi::PhysicalSize;
+use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::window::Window;
 
 use super::animation::{AnimationUploadState, negotiate_animation_target_dimensions};
@@ -36,7 +36,7 @@ use super::resampling::{
 use super::tiles::maximum_capacity;
 use super::tiles::{TileCache, tile_texture_extent, working_set_capacity};
 use super::upload::upload_staging_buffer_bytes;
-use super::view::{KeptView, ViewTransform};
+use super::view::{KeptView, ViewTransform, WindowBounds};
 use super::{
     BACKEND_UNAVAILABLE_MESSAGE, FailureReporter, GpuCallbacks, GpuOptions, WorkerContext,
     lock_unpoisoned,
@@ -1769,7 +1769,22 @@ fn output_status(
     }
 }
 
-#[expect(clippy::cast_possible_truncation)] // GPU uniforms intentionally keep explicit f32 coordinates.
+/// Splits a coordinate of the view's center into the image pixel and the
+/// position inside it, from 0 to 1. Rounding makes it 1 right below the next
+/// pixel.
+///
+/// INVARIANT: an f32 holds no pixel center above 2^23, so the whole pixel stays
+/// an integer up to the shader's tile lookup, which needs a pixel of the image
+/// (`the_view_center_is_split_without_losing_a_pixel`).
+#[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // Clamped to a u32 side first. The fraction may be rounded.
+fn split_center(center: f64, side: u32) -> (u32, f32) {
+    // The center is never outside the image. `max` also turns NaN into 0.
+    let center = center.max(0.0).min(f64::from(side));
+    let pixel = center.floor().min(f64::from(side.saturating_sub(1)));
+    (pixel as u32, (center - pixel) as f32)
+}
+
+#[expect(clippy::cast_possible_truncation)] // An f32 scale is exact to a fraction of a window pixel.
 fn shader_parameters(
     selection: SurfaceSelection,
     rendering_options: RenderingOptions,
@@ -1780,9 +1795,9 @@ fn shader_parameters(
     diagnostics_pattern: bool,
 ) -> PresentationParams {
     let (image_width, image_height) = image_dimensions.unwrap_or((1, 1));
-    let center = view_transform.map_or((0.5, 0.5), |view| {
-        (view.center().x as f32, view.center().y as f32)
-    });
+    let center = view_transform.map_or(PhysicalPosition::new(0.5, 0.5), ViewTransform::center);
+    let (view_center_pixel_x, view_center_fraction_x) = split_center(center.x, image_width);
+    let (view_center_pixel_y, view_center_fraction_y) = split_center(center.y, image_height);
     let view_scale = view_transform.map_or(1.0, |view| view.scale() as f32);
     let quarter_turns = view_transform.map_or(0, |view| view.rotation().quarter_turns());
     let OutputLuminance {
@@ -1821,8 +1836,8 @@ fn shader_parameters(
         viewport_height: viewport_dimensions.1,
         image_width,
         image_height,
-        view_center_x: center.0,
-        view_center_y: center.1,
+        view_center_pixel_x,
+        view_center_pixel_y,
         view_scale,
         tiled_image: false,
         tile_size: TILE_SIZE,
@@ -1830,6 +1845,10 @@ fn shader_parameters(
         tile_gutter: TILE_GUTTER,
         resampled_viewport: false,
         quarter_turns,
+        view_center_fraction_x,
+        view_center_fraction_y,
+        covered_window: view_transform
+            .map_or_else(WindowBounds::default, ViewTransform::covered_window),
     }
 }
 

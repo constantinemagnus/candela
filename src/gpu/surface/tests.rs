@@ -1,8 +1,9 @@
 use super::*;
+use crate::gpu::presentation::MAX_BLUR_PANELS;
 use crate::gpu::test_utils::request_native_test_gpu;
 use crate::test_utils::fixture_path;
+use wgpu::util::DeviceExt as _;
 use wgpu::{SurfaceColorSpace, TextureFormat};
-use winit::dpi::PhysicalPosition;
 use xl_view::color::{
     HDR_REFERENCE_WHITE_NITS, OutputEncoding, OutputPeak, OutputTransform, SourceIntensityTarget,
     composite_linear, srgb_eotf, srgb_oetf,
@@ -285,6 +286,66 @@ fn shader_parameters_carry_exposure_as_a_uniform() {
         parameters.output_peak_pq.to_bits(),
         pq_oetf(HDR_REFERENCE_WHITE_NITS / 10_000.0).to_bits(),
     );
+}
+
+#[test]
+fn the_view_center_is_split_without_losing_a_pixel() {
+    let last = f64::from(u32::MAX);
+    for (center, expected) in [
+        (0.0, (0, 0.0)),
+        (0.5, (0, 0.5)),
+        (2_000.0, (2_000, 0.0)),
+        (16_777_217.0, (16_777_217, 0.0)),
+        (16_777_217.5, (16_777_217, 0.5)),
+        (35_000_001.25, (35_000_001, 0.25)),
+        // Right below a pixel, the position inside the one before it is
+        // rounded. The pixel itself is not.
+        (16_777_217.0 - 1e-8, (16_777_216, 1.0)),
+        (f64::from(i32::MAX) - 0.5, (2_147_483_646, 0.5)),
+        (f64::from(i32::MAX), (2_147_483_647, 0.0)),
+        (f64::from(i32::MAX) + 1.5, (2_147_483_648, 0.5)),
+        (last - 0.5, (u32::MAX - 1, 0.5)),
+        // The end of the image belongs to its last pixel.
+        (last, (u32::MAX - 1, 1.0)),
+        // No view has such a center.
+        (last + 1.5, (u32::MAX - 1, 1.0)),
+        (f64::INFINITY, (u32::MAX - 1, 1.0)),
+        (-0.0, (0, 0.0)),
+        (-0.25, (0, 0.0)),
+        (f64::NEG_INFINITY, (0, 0.0)),
+        (f64::NAN, (0, 0.0)),
+    ] {
+        assert_eq!(split_center(center, u32::MAX), expected, "{center}");
+    }
+    assert_eq!(split_center(12.0, 12), (11, 1.0));
+    assert_eq!(split_center(13.5, 12), (11, 1.0));
+}
+
+#[test]
+fn shader_parameters_keep_the_center_of_a_long_image_exact() {
+    let image = (1, 70_000_001);
+    // An odd side of the window puts its middle into the middle of a pixel.
+    for (viewport, quarter_turns, expected) in [
+        ((800, 601), 0, (0, 0.0, 35_000_001, 0.5)),
+        ((800, 601), 1, (0, 0.5, 35_000_001, 0.0)),
+        ((800, 601), 2, (0, 0.0, 35_000_001, 0.5)),
+        ((800, 601), 3, (0, 0.5, 35_000_001, 0.0)),
+        ((800, 600), 0, (0, 0.0, 35_000_001, 0.0)),
+    ] {
+        let view = ViewTransform::fit(image.into(), viewport.into());
+        let mut view = view_after_turns(view, quarter_turns);
+        view.set_one_to_one();
+        // From 35,000,000.5, which is snapped to a pixel afterwards.
+        pan_to(&mut view, (0.5, 35_000_001.25));
+        let params = LongImageTest::params(Some(image), viewport, Some(view));
+        let actual = (
+            params.view_center_pixel_x,
+            params.view_center_fraction_x,
+            params.view_center_pixel_y,
+            params.view_center_fraction_y,
+        );
+        assert_eq!(actual, expected, "{viewport:?}, {quarter_turns} turns");
+    }
 }
 
 #[test]
@@ -764,8 +825,6 @@ fn tiled_shader_matches_continuous_sampling_across_boundaries() {
 #[test]
 #[ignore = "requires a native GPU adapter for offscreen image-edge execution"]
 fn a_fragment_on_the_far_image_edge_shows_the_background() {
-    // Five tiles: above 2,048 pixels an f32 epsilon below the extent rounds
-    // back to the extent, so only a half-open test keeps the tile index valid.
     const IMAGE_WIDTH: u32 = TILE_SIZE * 5;
     const IMAGE_HEIGHT: u32 = 2;
     const SCALE: f64 = 0.25;
@@ -2287,6 +2346,17 @@ fn asymmetric_raster((width, height): (u32, u32)) -> Arc<DecodedImage> {
     decode_memory(&file, DecodeLimits::from_memory_ceiling_mib(64)).unwrap()
 }
 
+/// The first column of [`asymmetric_raster`], but as long as needed.
+fn asymmetric_column(height: u32) -> Arc<DecodedImage> {
+    let repeated: Vec<u8> = (0..12).flat_map(|y| asymmetric_color(0, y)).collect();
+    let mut file = format!("P6\n1 {height}\n255\n").into_bytes();
+    let header = file.len();
+    let height = usize::try_from(height).unwrap();
+    file.extend(repeated.repeat(height.div_ceil(12)));
+    file.truncate(header + height * 3);
+    decode_memory(&file, DecodeLimits::from_memory_ceiling_mib(256)).unwrap()
+}
+
 fn asymmetric_svg((width, height): (u32, u32)) -> Arc<DecodedImage> {
     use std::fmt::Write as _;
 
@@ -2323,20 +2393,29 @@ fn rotated_images_show_every_pixel_in_its_place() {
     const SMALL: (u32, u32) = (6, 4);
     // Too large for a full-size coarse preview, so it is shown in tiles.
     const STRIP: (u32, u32) = (4_608, 12);
+    // An f32 holds only every second pixel around the middle of its view.
+    const LONG_COLUMN: (u32, u32) = (1, (1 << 24) + 1_024);
     let test = RotationTest::new();
     let small = asymmetric_raster(SMALL);
     let svg = asymmetric_svg(SMALL);
     let strip = asymmetric_raster(STRIP);
-    // The middle of the strip's view is a border between two tiles.
+    let long_column = asymmetric_column(LONG_COLUMN.1);
+    // In the middle of the last two views is a border between two tiles.
     for (image, path, middle, viewport) in [
         (&small, SamplingPath::Coarse, (3, 2), (10, 8)),
         (&svg, SamplingPath::Resampled, (3, 2), (10, 8)),
         (&strip, SamplingPath::Tiles, (1_024, 6), (40, 24)),
+        (
+            &long_column,
+            SamplingPath::Tiles,
+            (0, (1 << 24) + 512),
+            (40, 24),
+        ),
     ] {
         let size = (image.width, image.height);
         let mut view = ViewTransform::fit(size.into(), viewport.into());
         view.set_one_to_one();
-        view.pan_by(f64::from(size.0) / 2.0 - f64::from(middle.0), 0.0);
+        pan_to(&mut view, (middle.0.into(), middle.1.into()));
         for quarter_turns in 0..4 {
             let view = view_after_turns(view, quarter_turns);
             let state = test.image_state(image, path, view, viewport);
@@ -2453,6 +2532,579 @@ fn rotated_images_are_filtered_like_upright_ones() {
                     );
                 }
             }
+        }
+    }
+}
+
+/// Shows parts of images that are too long to be held in memory. The real
+/// shader reads a tile table of the full length, but only three tiles exist.
+struct LongImageTest {
+    gpu: OffscreenTestGpu,
+    presentation: PresentationResources,
+    tile_table: wgpu::Buffer,
+    tiles: wgpu::Texture,
+    first_tile: u32,
+}
+
+impl LongImageTest {
+    const TILES: u32 = 3;
+    const FORMAT: TextureFormat = TextureFormat::Rgba8UnormSrgb;
+
+    /// `coarse` is the color of the whole preview, and `tile_count` the number
+    /// of tiles in the longest image.
+    fn new(coarse: [f32; 4], tile_count: u32) -> Self {
+        let gpu = OffscreenTestGpu::new();
+        let OffscreenTestGpu { device, queue } = &gpu;
+        let coarse_texture = create_coarse_texture(device, queue, &coarse, 1, 1).unwrap();
+        let ui_layer = EguiLayer::new(device, 1, 1);
+        let image_sampler = device.create_sampler(&image_sampler_descriptor());
+        let candidate = SurfaceCandidate {
+            color_space: SurfaceColorSpace::Srgb,
+            format: Self::FORMAT,
+        };
+        let mut presentation = PresentationResources::new(
+            device,
+            candidate,
+            false,
+            Self::params(None, (1, 1), None),
+            &PresentationBindings {
+                coarse_texture: &coarse_texture,
+                tile_cache: &TileCache::fallback(device),
+                resampled_texture: &coarse_texture,
+                ui_texture: ui_layer.texture(),
+                image_sampler: &image_sampler,
+            },
+        );
+        let missing = vec![u32::MAX; usize::try_from(tile_count).unwrap()];
+        let tile_table = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("tile table of a long image"),
+            contents: bytemuck::cast_slice(&missing),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        });
+        let extent = tile_texture_extent();
+        let tiles = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("tiles of a long image"),
+            size: wgpu::Extent3d {
+                width: extent,
+                height: extent,
+                depth_or_array_layers: Self::TILES,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let blur_panels = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("no blur panels"),
+            size: u64::try_from((4 + 8 * MAX_BLUR_PANELS) * 4).unwrap(),
+            usage: wgpu::BufferUsages::UNIFORM,
+            mapped_at_creation: false,
+        });
+        let view =
+            |texture: &wgpu::Texture| texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let coarse_view = view(&coarse_texture);
+        let entries = [
+            presentation.params_buffer.as_entire_binding(),
+            wgpu::BindingResource::TextureView(&coarse_view),
+            wgpu::BindingResource::Sampler(&image_sampler),
+            wgpu::BindingResource::TextureView(&view(ui_layer.texture())),
+            wgpu::BindingResource::TextureView(&view(&tiles)),
+            tile_table.as_entire_binding(),
+            wgpu::BindingResource::TextureView(&coarse_view),
+            blur_panels.as_entire_binding(),
+        ];
+        let entries: Vec<_> = (0..)
+            .zip(entries)
+            .map(|(binding, resource)| wgpu::BindGroupEntry { binding, resource })
+            .collect();
+        presentation.bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("presentation of a long image"),
+            layout: &presentation.pipeline.get_bind_group_layout(0),
+            entries: &entries,
+        });
+        Self {
+            gpu,
+            presentation,
+            tile_table,
+            tiles,
+            first_tile: 0,
+        }
+    }
+
+    fn params(
+        image: Option<(u32, u32)>,
+        viewport: (u32, u32),
+        view: Option<ViewTransform>,
+    ) -> PresentationParams {
+        let candidate = SurfaceCandidate {
+            color_space: SurfaceColorSpace::Srgb,
+            format: Self::FORMAT,
+        };
+        shader_parameters(
+            test_surface_selection(candidate, HDR_REFERENCE_WHITE_NITS),
+            RENDERING_OPTIONS,
+            image,
+            HDR_REFERENCE_WHITE_NITS,
+            viewport,
+            view,
+            false,
+        )
+    }
+
+    /// The sRGB gray of a pixel. It differs from that of the pixels around it
+    /// and of those a power of two away, and repeats every 12 pixels.
+    fn code(x: u32, y: u32) -> u8 {
+        u8::try_from(15 + 20 * ((x % 12 + y % 12 * 5) % 12)).unwrap()
+    }
+
+    /// Replaces the resident tiles by those of `image` from `first_tile` on,
+    /// counted along its long side.
+    fn load_tiles(&mut self, image: (u32, u32), first_tile: u32) {
+        let queue = &self.gpu.queue;
+        let set_slots = |first: u32, slots: [u32; Self::TILES as usize]| {
+            let offset = u64::from(first) * 4;
+            queue.write_buffer(&self.tile_table, offset, bytemuck::cast_slice(&slots));
+        };
+        set_slots(self.first_tile, [u32::MAX; Self::TILES as usize]);
+        set_slots(first_tile, [0, 1, 2]);
+        self.first_tile = first_tile;
+
+        let grays: Vec<_> = (0..=u8::MAX)
+            .map(|code| half::f16::from_f64(srgb_eotf(f64::from(code) / 255.0)).to_le_bytes())
+            .collect();
+        let opaque = half::f16::ONE.to_le_bytes();
+        let extent = tile_texture_extent();
+        for layer in 0..Self::TILES {
+            let origin = (first_tile + layer) * TILE_SIZE;
+            let origin = if image.0 > image.1 {
+                (origin, 0)
+            } else {
+                (0, origin)
+            };
+            let source = |origin: u32, position: u32, side: u32| {
+                (origin + position)
+                    .saturating_sub(TILE_GUTTER)
+                    .min(side - 1)
+            };
+            let mut pixels = Vec::new();
+            for y in 0..extent {
+                let y = source(origin.1, y, image.1);
+                for x in 0..extent {
+                    let gray = grays[usize::from(Self::code(source(origin.0, x, image.0), y))];
+                    for channel in [gray, gray, gray, opaque] {
+                        pixels.extend(channel);
+                    }
+                }
+            }
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.tiles,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d {
+                        x: 0,
+                        y: 0,
+                        z: layer,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &pixels,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(extent * 8),
+                    rows_per_image: Some(extent),
+                },
+                wgpu::Extent3d {
+                    width: extent,
+                    height: extent,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+    }
+
+    /// The red channel of every window pixel, as an sRGB code.
+    fn present(
+        &self,
+        image: (u32, u32),
+        viewport: (u32, u32),
+        view: ViewTransform,
+        tiled: bool,
+    ) -> Vec<Vec<f64>> {
+        let OffscreenTestGpu { device, queue } = &self.gpu;
+        let mut params = Self::params(Some(image), viewport, Some(view));
+        params.tiled_image = tiled;
+        params.tile_columns = image.0.div_ceil(TILE_SIZE);
+        queue.write_buffer(
+            &self.presentation.params_buffer,
+            0,
+            params.to_ne_bytes().as_flattened(),
+        );
+        read_presentation_rows(device, queue, &self.presentation, Self::FORMAT, viewport)
+            .into_iter()
+            .map(|row| {
+                row.into_iter()
+                    .map(|pixel| srgb_oetf(f64::from(pixel[0])) * 255.0)
+                    .collect()
+            })
+            .collect()
+    }
+}
+
+/// Pans until the image point is in the middle of the window, or as near as the
+/// image's edges allow.
+fn pan_to(view: &mut ViewTransform, point: (f64, f64)) {
+    let center = view.center();
+    let scale = view.scale();
+    let (x, y) = ((center.x - point.0) * scale, (center.y - point.1) * scale);
+    let (x, y) = match view.rotation().quarter_turns() {
+        0 => (x, y),
+        1 => (-y, x),
+        2 => (-x, -y),
+        _ => (y, -x),
+    };
+    view.pan_by(x, y);
+}
+
+/// A long image that lies or stands.
+fn long_image(long: u32, short: u32, stands: bool) -> (u32, u32) {
+    if stands { (short, long) } else { (long, short) }
+}
+
+/// An f32 holds only every second pixel above 2^24, and no pixel center above
+/// 2^23.
+#[test]
+#[ignore = "requires a native GPU adapter for offscreen 1:1 sampling execution"]
+fn one_to_one_is_exact_in_images_longer_than_f32_can_count() {
+    const LONGEST: u32 = 3_000_000_001;
+    let mut test = LongImageTest::new([0.0; 4], LONGEST.div_ceil(TILE_SIZE));
+    for long in [(1 << 24) + 1_000, i32::MAX.unsigned_abs(), LONGEST] {
+        for stands in [false, true] {
+            let image = long_image(long, 12, stands);
+            let last_tile = (long - 1) / TILE_SIZE;
+            test.load_tiles(image, last_tile - 2);
+            let border = (last_tile - 1) * TILE_SIZE;
+            for (middle, viewport, quarter_turns) in [border, long]
+                .into_iter()
+                .flat_map(|middle| [(40, 24), (39, 23)].map(|viewport| (middle, viewport)))
+                .flat_map(|(middle, viewport)| {
+                    (0..4).map(move |quarter_turns| (middle, viewport, quarter_turns))
+                })
+            {
+                let view = ViewTransform::fit(image.into(), viewport.into());
+                let mut view = view_after_turns(view, quarter_turns);
+                view.set_one_to_one();
+                let point = long_image(middle, 6, stands);
+                pan_to(&mut view, (point.0.into(), point.1.into()));
+
+                // The image pixel in the corner of the window that shows the
+                // smallest coordinates.
+                let sides = turned_sides(quarter_turns, viewport);
+                let center = view.center();
+                let corner = [(center.x, sides.0), (center.y, sides.1)].map(|(center, side)| {
+                    let first = center - f64::from(side) / 2.0;
+                    assert_eq!(first.fract(), 0.0);
+                    #[expect(clippy::cast_possible_truncation)] // A whole number.
+                    let first = first as i64;
+                    first
+                });
+                let (first, side) = if stands {
+                    (corner[1], sides.1)
+                } else {
+                    (corner[0], sides.0)
+                };
+                let end = first + i64::from(side);
+                if middle == long {
+                    assert_eq!(end, i64::from(long));
+                } else {
+                    assert!(first < i64::from(border) && i64::from(border) < end);
+                }
+
+                let frame = test.present(image, viewport, view, true);
+                for (window_y, row) in (0_u32..).zip(&frame) {
+                    for (window_x, &actual) in (0_u32..).zip(row) {
+                        let (x, y) =
+                            pixel_before_turning(quarter_turns, sides, (window_x, window_y));
+                        let x = u32::try_from(corner[0] + i64::from(x)).ok();
+                        let y = u32::try_from(corner[1] + i64::from(y)).ok();
+                        let expected = x
+                            .zip(y)
+                            .filter(|&(x, y)| x < image.0 && y < image.1)
+                            .map_or(0, |(x, y)| LongImageTest::code(x, y));
+                        assert!(
+                            (actual - f64::from(expected)).abs() <= 2.0,
+                            "{image:?} around {middle} in {viewport:?}, {quarter_turns} turns, \
+                             window pixel ({window_x}, {window_y}) shows ({x:?}, {y:?}): \
+                             expected {expected}, got {actual}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Everything about a position except its whole pixel is the same in a short
+/// image, whose positions an f32 holds with room to spare.
+#[test]
+#[ignore = "requires a native GPU adapter for offscreen magnification execution"]
+fn long_images_are_magnified_like_short_ones() {
+    // The colors repeat every 12 pixels and the tiles every 512.
+    const REPEAT: u32 = 3 * TILE_SIZE;
+    const SHORT_LENGTH: u32 = REPEAT + 1_000;
+    const LONG_LENGTH: u32 = SHORT_LENGTH + 20_000 * REPEAT;
+    let mut test = LongImageTest::new([0.0; 4], LONG_LENGTH.div_ceil(TILE_SIZE));
+    // Where the middle of the window is, from the border between two tiles.
+    // The second of each pair is so close to the first that it looks the same,
+    // but other pixels count as the one shown: the f32 position inside them is
+    // rounded to 1.0, for the view's center or for the window pixels a quarter
+    // of a pixel before it, which exist at 2x.
+    let pairs = [
+        [0.0, -(2.0_f64.powi(-27))],
+        [0.25, 0.25 - 2.0_f64.powi(-26)],
+        [-0.625, -0.625],
+    ];
+    for stands in [false, true] {
+        let [short, long] = [SHORT_LENGTH, LONG_LENGTH].map(|length| {
+            let image = long_image(length, 12, stands);
+            let last_tile = (length - 1) / TILE_SIZE;
+            test.load_tiles(image, last_tile - 2);
+            let border = f64::from((last_tile - 1) * TILE_SIZE);
+            let mut frames = Vec::new();
+            for scale in [1.5, 2.0, 3.0] {
+                for viewport in [(40, 24), (39, 23)] {
+                    for quarter_turns in 0..4 {
+                        for middle in pairs.into_iter().flatten() {
+                            let view = ViewTransform::fit(image.into(), viewport.into());
+                            let mut view = view_after_turns(view, quarter_turns);
+                            view.set_one_to_one();
+                            view.zoom_at(PhysicalPosition::new(0.0, 0.0), scale);
+                            assert_eq!(view.scale(), scale);
+                            let point = border + middle;
+                            let point = if stands { (6.0, point) } else { (point, 6.0) };
+                            pan_to(&mut view, point);
+                            let context =
+                                format!("{scale}x, {viewport:?}, {quarter_turns} turns, {middle}");
+                            frames.push((context, test.present(image, viewport, view, true)));
+                        }
+                    }
+                }
+            }
+            frames
+        });
+        let assert_same = |context: &str, actual: &[Vec<f64>], expected: &[Vec<f64>]| {
+            for (y, (actual, expected)) in actual.iter().zip(expected).enumerate() {
+                for (x, (actual, expected)) in actual.iter().zip(expected).enumerate() {
+                    assert!(
+                        (actual - expected).abs() <= 2.0,
+                        "stands: {stands}, {context}, window pixel ({x}, {y}): expected \
+                         {expected}, got {actual}"
+                    );
+                }
+            }
+        };
+        for ((context, long), (_, short)) in long.iter().zip(&short) {
+            assert_same(context, long, short);
+        }
+        for pair in short
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .chain(long.as_chunks::<2>().0)
+        {
+            let [(_, first), (context, second)] = pair;
+            assert_same(context, second, first);
+        }
+    }
+}
+
+/// In these windows, an f32 distance to a pixel that is exactly on the edge is
+/// rounded into the image.
+#[test]
+#[ignore = "requires a native GPU adapter for offscreen image-edge execution"]
+fn a_rounded_distance_never_adds_a_row_or_a_column() {
+    // The whole preview is white, so a window pixel tells whether it is inside.
+    let test = LongImageTest::new([1.0; 4], 1);
+    // The window that the image is fitted into, the zoom, the final window, and
+    // where the image starts and ends in it, all along the image's x axis. The
+    // pixels at the start and at the end are both centered on an edge.
+    for (image, fitted, zoom, window, covered) in [
+        ((1_000, 1_000), (1_201, 808), 1.0, (1_201, 808), 196..1_004),
+        ((33_554_433, 1), (512, 41), 1.25, (801, 41), 80..720),
+    ] {
+        for stands in [false, true] {
+            let turned = |(x, y): (u32, u32)| if stands { (y, x) } else { (x, y) };
+            let image = turned(image);
+            for quarter_turns in 0..4 {
+                let [fitted, viewport] =
+                    [fitted, window].map(|window| turned_sides(quarter_turns, turned(window)));
+                let view = ViewTransform::fit(image.into(), fitted.into());
+                let mut view = view_after_turns(view, quarter_turns);
+                if zoom > 1.0 {
+                    let middle = (f64::from(fitted.0) / 2.0, f64::from(fitted.1) / 2.0);
+                    view.zoom_at(middle.into(), zoom);
+                }
+                view.set_viewport(viewport.into());
+
+                let sides = turned_sides(quarter_turns, viewport);
+                let frame = test.present(image, viewport, view, false);
+                for (window_y, row) in (0_u32..).zip(&frame) {
+                    for (window_x, &actual) in (0_u32..).zip(row) {
+                        let (x, y) = turned(pixel_before_turning(
+                            quarter_turns,
+                            sides,
+                            (window_x, window_y),
+                        ));
+                        // The other side fills the window or shows in one row.
+                        let inside = covered.contains(&x) && (image.0 == image.1 || y == 20);
+                        let expected = if inside { 255.0 } else { 0.0 };
+                        assert!(
+                            (actual - expected).abs() <= 1.0,
+                            "{image:?} in {viewport:?}, {quarter_turns} turns, window pixel \
+                             ({window_x}, {window_y}): expected {expected}, got {actual}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// An f32 distance to a window pixel right inside the image is rounded past its
+/// edge. The pixel shows the edge like the one beside it.
+#[test]
+#[ignore = "requires a native GPU adapter for offscreen image-edge execution"]
+fn rounding_at_the_edges_keeps_the_edge_pixels() {
+    let mut test = LongImageTest::new([0.0; 4], LongImageTest::TILES);
+    // Along the image's x axis: the window that the image is fitted into, the
+    // steps of the keyboard zoom, the final window, the window pixel at the edge
+    // and the one beside it. The first ones are exactly on the edge, and rounded
+    // out of the image whether a GPU divides or multiplies by the reciprocal.
+    // The last one is 0.00002 window pixels inside, and pixel 512 of its image
+    // would be in a tile that does not exist.
+    for (image, fitted, steps, window, edge, beside) in [
+        ((25, 10), (106, 42), 0, (106, 42), 0, 1),
+        ((30, 10), (64, 21), 0, (64, 21), 0, 1),
+        ((60, 12), (126, 25), 0, (126, 25), 0, 1),
+        ((512, 509), (240, 227), 8, (1_362, 40), 1_361, 1_360),
+    ] {
+        for stands in [false, true] {
+            let turned = |(x, y): (u32, u32)| if stands { (y, x) } else { (x, y) };
+            let image = turned(image);
+            test.load_tiles(image, 0);
+            let missing = [u32::MAX; 2].map(u32::to_ne_bytes);
+            let queue = &test.gpu.queue;
+            queue.write_buffer(&test.tile_table, 4, missing.as_flattened());
+            for quarter_turns in 0..4 {
+                let [fitted, viewport] =
+                    [fitted, window].map(|window| turned_sides(quarter_turns, turned(window)));
+                let view = ViewTransform::fit(image.into(), fitted.into());
+                let mut view = view_after_turns(view, quarter_turns);
+                for _ in 0..steps {
+                    let middle = (f64::from(fitted.0) / 2.0, f64::from(fitted.1) / 2.0);
+                    view.zoom_at(middle.into(), 1.25);
+                }
+                view.set_viewport(viewport.into());
+
+                let sides = turned_sides(quarter_turns, viewport);
+                let frame = test.present(image, viewport, view, true);
+                let mut shown = vec![[0.0; 2]; usize::try_from(window.1).unwrap()];
+                for (window_y, row) in (0_u32..).zip(&frame) {
+                    for (window_x, &actual) in (0_u32..).zip(row) {
+                        let position = (window_x, window_y);
+                        let (x, y) = turned(pixel_before_turning(quarter_turns, sides, position));
+                        let y = usize::try_from(y).unwrap();
+                        if x == edge {
+                            shown[y][0] = actual;
+                        } else if x == beside {
+                            shown[y][1] = actual;
+                        }
+                    }
+                }
+                for (y, [edge, beside]) in shown.into_iter().enumerate() {
+                    assert!(
+                        beside > 10.0 && (edge - beside).abs() <= 2.0,
+                        "{image:?}, {quarter_turns} turns, row {y}: expected {beside}, got {edge}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Far outside the image, positions exceed what integers hold.
+#[test]
+#[ignore = "requires a native GPU adapter for offscreen image-edge execution"]
+fn a_far_larger_window_shows_a_long_image_only_once() {
+    // The whole preview is white, so a window pixel tells whether it is inside.
+    let test = LongImageTest::new([1.0; 4], 1);
+    let limit = f64::from(i32::MAX);
+    for (long, stands, quarter_turns) in [i32::MAX.unsigned_abs(), 3_000_000_001, u32::MAX]
+        .into_iter()
+        .flat_map(|long| [false, true].map(|stands| (long, stands)))
+        .flat_map(|(long, stands)| (0..4).map(move |turns| (long, stands, turns)))
+    {
+        let image = long_image(long, 1, stands);
+        // The sizes of the window, given along the image's sides.
+        let window =
+            |long: u32, short: u32| turned_sides(quarter_turns, long_image(long, short, stands));
+        let zoomed_view = |viewport: (u32, u32), zoom: f64| {
+            let view = ViewTransform::fit(image.into(), viewport.into());
+            let mut view = view_after_turns(view, quarter_turns);
+            let middle = (f64::from(viewport.0) / 2.0, f64::from(viewport.1) / 2.0);
+            view.zoom_at(middle.into(), zoom);
+            view
+        };
+
+        // The window was enlarged, so the background is beside the long side.
+        let enlarged = window(640, 41);
+        let mut beside = zoomed_view(window(100, 41), 1.5);
+        beside.set_viewport(enlarged.into());
+
+        // The end of the image, with most of the window above and below it.
+        let tall = window(64, 1_601);
+        let mut end = zoomed_view(tall, 8.0);
+        let last = (f64::from(image.0), f64::from(image.1));
+        pan_to(&mut end, last);
+        let center = if stands {
+            end.center().y
+        } else {
+            end.center().x
+        };
+        assert_eq!(center.floor() > limit, long > 3_000_000_000);
+
+        for (name, viewport, view) in [("beside", enlarged, beside), ("end", tall, end)] {
+            let sides = turned_sides(quarter_turns, viewport);
+            let center = view.center();
+            let scale = view.scale();
+            let frame = test.present(image, viewport, view, false);
+            let (mut inside_count, mut farthest) = (0, [0.0_f64; 2]);
+            for (window_y, row) in (0_u32..).zip(&frame) {
+                for (window_x, &actual) in (0_u32..).zip(row) {
+                    let (x, y) = pixel_before_turning(quarter_turns, sides, (window_x, window_y));
+                    let position = [(center.x, x, sides.0), (center.y, y, sides.1)].map(
+                        |(center, pixel, side)| {
+                            let distance = (f64::from(pixel) + 0.5 - f64::from(side) / 2.0) / scale;
+                            farthest = [farthest[0].min(distance), farthest[1].max(distance)];
+                            center + distance
+                        },
+                    );
+                    let inside = position[0] >= 0.0
+                        && position[1] >= 0.0
+                        && position[0] < f64::from(image.0)
+                        && position[1] < f64::from(image.1);
+                    inside_count += u32::from(inside);
+                    let expected = if inside { 255.0 } else { 0.0 };
+                    assert!(
+                        (actual - expected).abs() <= 1.0,
+                        "{name}, {image:?}, {quarter_turns} turns, window pixel ({window_x}, \
+                         {window_y}) at {position:?}: expected {expected}, got {actual}"
+                    );
+                }
+            }
+            assert!(inside_count >= 60, "{name}: {inside_count}");
+            assert!(farthest[0] < -limit && farthest[1] > limit, "{farthest:?}");
         }
     }
 }
