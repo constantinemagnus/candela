@@ -7,10 +7,10 @@ What must stay true across changes, and what checks it. The upstream boundary is
 - Every file is hostile. Malformed input gives a `DecodeError`, never a panic, a hang or an unbounded allocation.
 - `DecodeLimits` bounds file reads, decoded storage and scratch. Sizes from a file use checked arithmetic and `try_reserve`. ISOBMFF tables are also charged to one `MetaBudget` per container.
 - What several threads allocate at the same time counts once per thread. A single thread counts as well, because its buffers can be larger than a small frame (`frame_workers_fit_the_remaining_memory`, `a_turned_apng_counts_the_pixels_gathered_beside_its_transfer_table`). A decoder that has no such bound reads the file with one thread (`strips_with_uncounted_allocations_are_read_as_a_whole`). Buffers kept for the next job count as well (`kept_row_batches_stay_within_their_limit`).
-- The limits bound what Candela allocates, not a codec's own memory or the whole process.
+- The limits bound what Candela allocates, not a codec's own memory or the whole process. `tests/memory_budget.rs` measures the heap of each format under the smallest ceiling that it accepts, and compares it with that ceiling and with the buffers it names, up to less than one byte per pixel. A decoder that needs another buffer names it there.
 - Magic bytes choose the decoder. The extension is only a fallback.
 - SVGs load nothing from outside: no file, URL or `data:` image.
-- The `xl-view` package forbids `unsafe`. Only the two crates in `crates/` may opt in, one site at a time.
+- `src/lib.rs` and `src/main.rs` forbid `unsafe`, so no code that ships from the `xl-view` package has any. The package itself only denies it, because `tests/memory_budget.rs` needs it for its counting allocator and nothing else. Apart from that, only the two crates in `crates/` may opt in, one site at a time.
 
 ## Color and GPU
 

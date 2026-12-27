@@ -1,5 +1,7 @@
 //! Shared, display-independent XL-View data contracts.
 
+#![forbid(unsafe_code)]
+
 pub mod color;
 pub mod decode;
 pub mod memory;
