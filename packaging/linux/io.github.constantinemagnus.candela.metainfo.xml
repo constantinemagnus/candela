@@ -80,7 +80,7 @@
   <releases>
     <release version="0.4.0" date="2026-12-27">
       <description>
-        <p>Adds an image context menu, clipboard copy/paste (including in-memory pasted images), view-only 90-degree rotation, move to system trash, show in file manager, Home/End navigation, arrow key repeat, and F5 reload, plus upstream XL-View 0.8.0 improvements (macOS HDR brightness fix, JXL CMYK/spot colors, extra EXIF fields, worker panic isolation), exact 1:1 rendering for very long images, and refreshed icons.</p>
+        <p>Adds an image context menu, clipboard copy/paste (including in-memory pasted images), view-only 90-degree rotation, move to system trash, show in file manager, Home/End navigation, arrow key repeat, F5 reload, and PQ/HLG ICC v4.4 HDR profile decoding, plus upstream XL-View 0.8.0 improvements (macOS HDR brightness fix, JXL CMYK/spot colors, extra EXIF fields, worker panic isolation), exact 1:1 rendering for very long images, and refreshed icons.</p>
       </description>
     </release>
     <release version="0.3.0" date="2026-12-25">

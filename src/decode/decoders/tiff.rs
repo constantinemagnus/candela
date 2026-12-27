@@ -200,18 +200,25 @@ pub(super) fn decode(
         result = interleave_decoding_result(result, &actual_layout, width, height, channels)?;
     }
 
-    let (pixels, is_float) = if let Some(color_map) = palette {
-        (expand_palette(&result, &color_map, width, height)?, false)
+    let is_float = palette.is_none()
+        && matches!(
+            result,
+            DecodingResult::F16(_) | DecodingResult::F32(_) | DecodingResult::F64(_)
+        );
+    let color = resolve_tiff_color(icc, is_cmyk, is_float)?;
+    let pixels = if let Some(color_map) = palette {
+        expand_palette(&result, &color_map, width, height)?
     } else if is_packed_gray {
-        (
-            unpack_subbyte_gray(&result, &actual_layout, width, height, depth_bits)?,
-            false,
-        )
+        unpack_subbyte_gray(&result, &actual_layout, width, height, depth_bits)?
     } else {
-        convert_decoding_result(result, channels, limits)?
+        let narrow_channels = if color.is_narrow_range() {
+            channels - usize::from(alpha != AlphaMode::Opaque)
+        } else {
+            0
+        };
+        convert_decoding_result(result, channels, narrow_channels, limits)?
     };
 
-    let color = resolve_tiff_color(icc, is_cmyk, is_float);
     let linear_unit = is_float
         .then_some(LinearUnit {
             nits: HDR_REFERENCE_WHITE_NITS,
@@ -438,20 +445,24 @@ fn tiff_limits(limits: DecodeLimits) -> Limits {
     tiff
 }
 
-fn resolve_tiff_color(icc: Option<Vec<u8>>, is_cmyk: bool, is_float: bool) -> ColorSpec {
+fn resolve_tiff_color(
+    icc: Option<Vec<u8>>,
+    is_cmyk: bool,
+    is_float: bool,
+) -> Result<ColorSpec, DecodeError> {
     if let Some(bytes) = icc {
         let valid_cmyk_match = !is_cmyk
             || ColorProfile::new_from_slice(&bytes)
                 .is_ok_and(|profile| profile.color_space == DataColorSpace::Cmyk);
         if valid_cmyk_match {
-            return ColorSpec::Icc(bytes);
+            return Ok(ColorSpec::from_icc(bytes, false)?.0);
         }
     }
-    if is_float && !is_cmyk {
+    Ok(if is_float && !is_cmyk {
         ColorSpec::linear_rec709()
     } else {
         ColorSpec::srgb()
-    }
+    })
 }
 
 /// Checks what `tiff` allocates to parse the first directory, and returns it. Files
@@ -811,15 +822,17 @@ fn check_dual_buffer_limit(
     Ok(())
 }
 
+/// The first `narrow_channels` of each pixel are codes of a narrow range.
 #[expect(clippy::cast_possible_truncation)]
 fn convert_decoding_result(
     result: DecodingResult,
     channels: usize,
+    narrow_channels: usize,
     limits: DecodeLimits,
-) -> Result<(PixelData, bool), DecodeError> {
+) -> Result<PixelData, DecodeError> {
     match result {
-        DecodingResult::U8(samples) => Ok((PixelData::U8 { samples, channels }, false)),
-        DecodingResult::U16(samples) => Ok((PixelData::U16 { samples, channels }, false)),
+        DecodingResult::U8(samples) => Ok(PixelData::U8 { samples, channels }),
+        DecodingResult::U16(samples) => Ok(PixelData::U16 { samples, channels }),
         DecodingResult::U32(raw) => {
             check_dual_buffer_limit(
                 raw.len().saturating_mul(size_of::<u32>()),
@@ -827,10 +840,16 @@ fn convert_decoding_result(
                 limits,
             )?;
             let mut samples = allocate_vec::<f32>(raw.len(), false)?;
-            for (dst, src) in samples.iter_mut().zip(raw) {
-                *dst = (f64::from(src) / f64::from(u32::MAX)) as f32;
+            for (index, (dst, src)) in samples.iter_mut().zip(raw).enumerate() {
+                // `PixelData::narrow_range_params` expects shifted 8-bit codes.
+                let maximum = if index % channels < narrow_channels {
+                    u32::from(u8::MAX) << 24
+                } else {
+                    u32::MAX
+                };
+                *dst = (f64::from(src) / f64::from(maximum)) as f32;
             }
-            Ok((PixelData::F32 { samples, channels }, false))
+            Ok(PixelData::F32 { samples, channels })
         }
         DecodingResult::F16(raw) => {
             check_dual_buffer_limit(
@@ -842,9 +861,9 @@ fn convert_decoding_result(
             for (dst, src) in samples.iter_mut().zip(raw) {
                 *dst = src.to_f32();
             }
-            Ok((PixelData::F32 { samples, channels }, true))
+            Ok(PixelData::F32 { samples, channels })
         }
-        DecodingResult::F32(samples) => Ok((PixelData::F32 { samples, channels }, true)),
+        DecodingResult::F32(samples) => Ok(PixelData::F32 { samples, channels }),
         DecodingResult::F64(raw) => {
             check_dual_buffer_limit(
                 raw.len().saturating_mul(size_of::<f64>()),
@@ -855,7 +874,7 @@ fn convert_decoding_result(
             for (dst, src) in samples.iter_mut().zip(raw) {
                 *dst = src as f32;
             }
-            Ok((PixelData::F32 { samples, channels }, true))
+            Ok(PixelData::F32 { samples, channels })
         }
         _ => Err(unsupported_tiff("unsupported TIFF sample format")),
     }

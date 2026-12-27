@@ -435,7 +435,7 @@ pub(super) fn prepare(
 
 #[expect(clippy::too_many_arguments)]
 fn prepare_inner(
-    metadata: GainMapMetadata,
+    mut metadata: GainMapMetadata,
     decode: GainMapDecoder<'_>,
     base_color: &ColorSpec,
     base_dynamic_range: SourceDynamicRange,
@@ -448,10 +448,19 @@ fn prepare_inner(
         return Err(Reason::UnsupportedProfile);
     }
     let base_rendition = metadata.base_rendition(base_dynamic_range)?;
+    let alternate = if metadata.use_base_color_space {
+        None
+    } else {
+        metadata
+            .alternate_color
+            .take()
+            .map(resolve_hdr_alternate)
+            .transpose()?
+    };
     let space = resolve_application_space(
         base_color,
         metadata.use_base_color_space,
-        metadata.alternate_color.as_ref(),
+        alternate.as_ref(),
     )?;
     if rendition() == base_rendition {
         return Ok((
@@ -503,6 +512,21 @@ fn prepare_inner(
             headroom_stops,
         },
     ))
+}
+
+/// Replaces a PQ or HLG profile, which often has only LUTs, by the primaries that
+/// its `cicp` tag declares. Gains need nothing else of it.
+fn resolve_hdr_alternate(alternate: AlternateColor) -> Result<AlternateColor, Reason> {
+    let AlternateColor::Icc(icc) = alternate else {
+        return Ok(alternate);
+    };
+    match ColorSpec::from_icc(icc, true) {
+        Ok((ColorSpec::Enumerated { primaries, .. }, _)) => {
+            Ok(AlternateColor::Primaries(primaries))
+        }
+        Ok((ColorSpec::Icc(icc), _)) => Ok(AlternateColor::Icc(icc)),
+        Ok(_) | Err(_) => Err(Reason::UnsupportedProfile),
+    }
 }
 
 fn resolve_application_space(

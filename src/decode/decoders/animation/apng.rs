@@ -12,9 +12,9 @@ use super::{
     clamp_apng_delay, clipped_rect,
 };
 use crate::decode::decoders::pipeline::{
-    AlphaMode, CHUNK_PIXELS, FrameColorConverter, Orientation, PixelSlice, allocate_vec,
-    checked_pixel_count, extract_exif_orientation, pack_premultiplied_canvas_rgba16f,
-    validate_dimensions,
+    AlphaMode, CHUNK_PIXELS, FrameColorConverter, Orientation, PixelSlice, U16_TABLE_BYTES,
+    allocate_vec, canvas_worker_bytes, checked_pixel_count, extract_exif_orientation,
+    pack_premultiplied_canvas_rgba16f, validate_dimensions,
 };
 use crate::decode::decoders::png::{
     PngHeaderMetadata, assumed_linear_unit, extract_header_metadata, map_png_error, open_reader,
@@ -48,6 +48,8 @@ pub(super) struct ApngAnimation {
     num_frames: u32,
     next_index: u32,
     converter: FrameColorConverter,
+    /// Kept for later frames while [`Self::check_live_budget`] finds room for it.
+    u16_table: Option<Vec<f32>>,
 }
 
 impl ApngAnimation {
@@ -159,6 +161,7 @@ impl ApngAnimation {
                 num_frames,
                 next_index: 0,
                 converter,
+                u16_table: None,
             },
         )))
     }
@@ -225,6 +228,8 @@ impl ApngAnimation {
                     self.frame_buf.capacity(),
                     conversion_peak,
                 )?;
+                // The old one, already restored, must not stay beside the new one.
+                self.backup = Vec::new();
                 self.backup = allocate_vec(rect_pixels, false)?;
             }
         }
@@ -232,20 +237,27 @@ impl ApngAnimation {
         if rect.width > 0 && rect.height > 0 {
             let channels = output_info.color_type.samples();
             let wide = output_info.bit_depth == BitDepth::Sixteen;
-            let frame_slice = &self.frame_buf[..frame_slice_len];
             let rect_pixels = rect
                 .width
                 .checked_mul(rect.height)
                 .ok_or(DecodeError::SizeOverflow)?;
-            let u16_table = if wide {
-                self.converter.direct_u16_table(rect_pixels)?
-            } else {
-                None
-            };
+            let workers = composite_workers(rect_pixels, rect.height, rayon::current_num_threads());
+            let row_buffers =
+                row_buffer_bytes(&self.converter, rect.width, channels, wide, fc.blend_op)
+                    .checked_mul(workers)
+                    .ok_or(DecodeError::SizeOverflow)?;
+            let held = self.held_bytes(self.backup.capacity(), self.frame_buf.capacity())?;
+            self.check_beside(held, row_buffers, row_buffers)?;
+            if wide && self.u16_table.is_none() {
+                let (_, conversion) = self.conversion_step(self.worst_conversion_bytes()?)?;
+                let room = self.table_room(held, conversion.max(row_buffers));
+                self.u16_table = self.converter.u16_table(rect_pixels, room)?;
+            }
+            let frame_slice = &self.frame_buf[..frame_slice_len];
+            let u16_table = self.u16_table.as_deref();
             let canvas_w = usize_from_u32(self.canvas_w);
             let canvas_rect_rows =
                 &mut self.canvas[rect.top * canvas_w..(rect.top + rect.height) * canvas_w];
-            let workers = composite_workers(rect_pixels, rect.height, rayon::current_num_threads());
             if workers <= 1 {
                 let backup_rows = (effective_dispose == DisposeOp::Previous)
                     .then(|| &mut self.backup[..rect.height * rect.width]);
@@ -383,27 +395,99 @@ impl ApngAnimation {
         }
     }
 
-    fn check_live_budget(
+    /// The canvas, its backup and the encoded frame.
+    fn held_bytes(
         &self,
         backup_pixels: usize,
         frame_buf_bytes: usize,
-        conversion_bytes: usize,
     ) -> Result<usize, DecodeError> {
-        let retained = self
-            .canvas
+        self.canvas
             .len()
             .checked_add(backup_pixels)
             .and_then(|n| n.checked_mul(size_of::<[f32; 4]>()))
             .and_then(|b| b.checked_add(frame_buf_bytes))
-            .ok_or(DecodeError::SizeOverflow)?;
-        let peak = retained
-            .checked_add(conversion_bytes)
-            .ok_or(DecodeError::SizeOverflow)?;
-        check_memory_budget(peak, self.limits.memory_ceiling_bytes)?;
-        Ok(retained)
+            .ok_or(DecodeError::SizeOverflow)
     }
 
-    fn render_canvas(&self, target_w: u32, target_h: u32) -> Result<(Vec<u8>, f32), DecodeError> {
+    /// The most that [`Self::render_peak_bytes`] is for targets up to the size of
+    /// the canvas.
+    fn worst_conversion_bytes(&self) -> Result<usize, DecodeError> {
+        self.canvas
+            .len()
+            .checked_mul(CANONICAL_BYTES_PER_PIXEL)
+            .and_then(|b| b.checked_mul(2))
+            .ok_or(DecodeError::SizeOverflow)
+    }
+
+    /// What is left for the transfer table when a step needs up to `step_bytes`.
+    fn table_room(&self, held_bytes: usize, step_bytes: usize) -> usize {
+        self.limits
+            .memory_ceiling_bytes
+            .saturating_sub(held_bytes)
+            .saturating_sub(step_bytes)
+    }
+
+    /// Checks the memory for a step that needs `required_bytes`, and up to
+    /// `step_bytes` if there is room. Frees the transfer table if it does not fit
+    /// beside those, so it never makes a step fail. Returns what is held then.
+    fn check_beside(
+        &mut self,
+        held_bytes: usize,
+        required_bytes: usize,
+        step_bytes: usize,
+    ) -> Result<usize, DecodeError> {
+        let peak = held_bytes
+            .checked_add(required_bytes)
+            .ok_or(DecodeError::SizeOverflow)?;
+        check_memory_budget(peak, self.limits.memory_ceiling_bytes)?;
+        if self.table_room(held_bytes, step_bytes) < U16_TABLE_BYTES {
+            self.u16_table = None;
+        }
+        let table_bytes = self.u16_table.as_ref().map_or(0, |_| U16_TABLE_BYTES);
+        Ok(held_bytes + table_bytes)
+    }
+
+    /// What a conversion with an output of `conversion_bytes` needs, and what it
+    /// takes if there is room.
+    ///
+    /// INVARIANT: it needs the finished frame and what one thread allocates, which
+    /// is more than the frame if the canvas is small and turned
+    /// (`a_turned_apng_counts_the_pixels_gathered_beside_its_transfer_table`). More
+    /// threads may take as much as the output, and `frame_workers` limits them to
+    /// what is left.
+    fn conversion_step(&self, conversion_bytes: usize) -> Result<(usize, usize), DecodeError> {
+        let one_thread = self
+            .canvas
+            .len()
+            .checked_mul(CANONICAL_BYTES_PER_PIXEL)
+            .ok_or(DecodeError::SizeOverflow)?
+            .checked_add(canvas_worker_bytes(
+                self.orientation,
+                self.canvas_w,
+                self.canvas_h,
+            )?)
+            .ok_or(DecodeError::SizeOverflow)?;
+        let required = conversion_bytes.max(one_thread);
+        Ok((required, conversion_bytes.saturating_mul(2).max(required)))
+    }
+
+    /// [`Self::check_beside`] for a conversion (see [`Self::conversion_step`]).
+    fn check_live_budget(
+        &mut self,
+        backup_pixels: usize,
+        frame_buf_bytes: usize,
+        conversion_bytes: usize,
+    ) -> Result<usize, DecodeError> {
+        let held = self.held_bytes(backup_pixels, frame_buf_bytes)?;
+        let (required, step) = self.conversion_step(conversion_bytes)?;
+        self.check_beside(held, required, step)
+    }
+
+    fn render_canvas(
+        &mut self,
+        target_w: u32,
+        target_h: u32,
+    ) -> Result<(Vec<u8>, f32), DecodeError> {
         let conversion_peak = self.render_peak_bytes(target_w, target_h)?;
         let retained = self.check_live_budget(
             self.backup.capacity(),
@@ -460,16 +544,11 @@ impl ApngAnimation {
             .output_buffer_size()
             .ok_or(DecodeError::SizeOverflow)?;
         let frame_after = self.frame_buf.capacity().max(required_buf);
-        let worst_conversion = self
-            .canvas
-            .len()
-            .checked_mul(CANONICAL_BYTES_PER_PIXEL)
-            .and_then(|b| b.checked_mul(2))
-            .ok_or(DecodeError::SizeOverflow)?;
+        let worst_conversion = self.worst_conversion_bytes()?;
         self.check_live_budget(self.backup.capacity(), frame_after, worst_conversion)?;
         if self.frame_buf.len() < required_buf {
             self.frame_buf
-                .try_reserve(required_buf - self.frame_buf.len())
+                .try_reserve_exact(required_buf - self.frame_buf.len())
                 .map_err(|source| DecodeError::ScratchAllocation {
                     required: required_buf,
                     source,
@@ -489,15 +568,34 @@ const MIN_ROWS_PER_WORKER: usize = 8;
 
 /// How many threads composite a frame of `pixels` pixels in `rows` rows.
 ///
-/// INVARIANT: each worker holds row buffers of up to 56 bytes per column, which
-/// the memory checks don't count. With at least 8 rows per worker they fit into
-/// the 8 bytes per pixel that the checks count for the output, which doesn't
-/// exist yet (`row_buffers_fit_the_output_that_is_not_allocated_yet`).
+/// INVARIANT: each worker holds [`row_buffer_bytes`], up to 56 bytes per column.
+/// With at least 8 rows per worker they fit into the 8 bytes per pixel that were
+/// checked for the output, which doesn't exist yet
+/// (`row_buffers_fit_the_output_that_is_not_allocated_yet`). One worker for fewer
+/// rows can need more, so they are checked themselves
+/// (`row_buffers_of_a_short_apng_count_beside_its_transfer_table`).
 fn composite_workers(pixels: usize, rows: usize, threads: usize) -> usize {
     threads
         .min(pixels.div_ceil(CHUNK_PIXELS))
         .min(rows / MIN_ROWS_PER_WORKER)
         .max(1)
+}
+
+/// What each worker allocates in [`composite_apng_band`].
+fn row_buffer_bytes(
+    converter: &FrameColorConverter,
+    width: usize,
+    channels: usize,
+    wide: bool,
+    blend_op: BlendOp,
+) -> usize {
+    let words = if wide { channels * size_of::<u16>() } else { 0 };
+    let linear = if blend_op == BlendOp::Over {
+        size_of::<[f32; 4]>()
+    } else {
+        0
+    };
+    converter.linear_row_scratch_bytes(width) + width * (words + linear)
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -587,7 +685,247 @@ fn apng_err(message: &'static str) -> DecodeError {
 
 #[cfg(test)]
 mod tests {
-    use super::{CANONICAL_BYTES_PER_PIXEL, composite_workers};
+    use png::{BlendOp, DisposeOp};
+
+    use super::{
+        ApngAnimation, CANONICAL_BYTES_PER_PIXEL, DecodeError, DecodeLimits, U16_TABLE_BYTES,
+        composite_workers,
+    };
+
+    /// One row is composited by one worker, whose buffers take more than what is
+    /// checked for the output.
+    #[test]
+    fn row_buffers_of_a_short_apng_count_beside_its_transfer_table() {
+        const WIDTH: u32 = 32_768;
+        const PIXELS: usize = WIDTH as usize;
+        let steps = [
+            (DisposeOp::None, BlendOp::Source),
+            (DisposeOp::Previous, BlendOp::Over),
+            (DisposeOp::None, BlendOp::Over),
+        ];
+        let mut file = Vec::new();
+        let mut encoder = png::Encoder::new(&mut file, WIDTH, 1);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Sixteen);
+        encoder.set_animated(3, 0).expect("animated");
+        let mut writer = encoder.write_header().expect("header");
+        for (frame, (dispose, blend)) in steps.into_iter().enumerate() {
+            writer.set_dispose_op(dispose).expect("dispose");
+            writer.set_blend_op(blend).expect("blend");
+            let samples: Vec<u8> = (0..PIXELS * 8)
+                .map(|index| (index * (frame + 3) % 251).to_le_bytes()[0])
+                .collect();
+            writer.write_image_data(&samples).expect("frame");
+        }
+        writer.finish().expect("finish");
+
+        // Encoded samples, blended row, and a batch of colors with alpha.
+        let row_buffers = |blend| {
+            let linear = if blend == BlendOp::Over { 16 } else { 0 };
+            PIXELS * (8 + linear) + 1_024 * 16
+        };
+        // The pixels of each frame, and whether a table was beside them. Rendering
+        // needs less than compositing here, so it frees no table.
+        let play = |memory_ceiling_bytes: usize| {
+            let limits = DecodeLimits {
+                memory_ceiling_bytes,
+            };
+            let (_, mut stream) = ApngAnimation::open(file.clone(), limits)
+                .expect("open")
+                .expect("animated");
+            let mut frames = Vec::new();
+            let mut tables = Vec::new();
+            for (_, blend) in steps {
+                let frame = stream.next_frame(WIDTH, 1)?.expect("frame");
+                let table = stream.u16_table.as_ref();
+                let live = stream.canvas.capacity() * 16
+                    + stream.backup.capacity() * 16
+                    + stream.frame_buf.capacity()
+                    + row_buffers(blend)
+                    + table.map_or(0, |table| table.capacity() * size_of::<f32>());
+                assert!(
+                    live <= memory_ceiling_bytes,
+                    "{live} of {memory_ceiling_bytes}"
+                );
+                frames.push(frame.pixels);
+                tables.push(table.is_some());
+            }
+            Ok::<_, DecodeError>((frames, tables))
+        };
+        let (expected, tables) = play(1 << 26).expect("room for everything");
+        assert_eq!(tables, [true; 3]);
+        // The canvas, its backup, the encoded frame and the row buffers.
+        let least = PIXELS * (16 + 16 + 8) + row_buffers(BlendOp::Over);
+        for (ceiling, expected_tables) in [
+            (least, [true, false, false]),
+            (least + U16_TABLE_BYTES - 1, [true, false, false]),
+            // Then the backup stays, and a conversion could need the space.
+            (least + U16_TABLE_BYTES, [true, true, false]),
+        ] {
+            let (frames, tables) = play(ceiling).expect("enough memory");
+            assert!(frames == expected, "{ceiling}");
+            assert_eq!(tables, expected_tables, "{ceiling}");
+        }
+        assert!(matches!(
+            play(least - 1),
+            Err(DecodeError::OutputMemoryLimit { required, .. })
+                if required == crate::units::u64_from_usize(least)
+        ));
+    }
+
+    #[test]
+    fn an_apng_gives_up_its_transfer_table_when_memory_is_short() {
+        const WIDTH: u32 = 256;
+        const HEIGHT: u32 = 128;
+        const PIXELS: usize = (WIDTH * HEIGHT) as usize;
+        let mut file = Vec::new();
+        let mut encoder = png::Encoder::new(&mut file, WIDTH, HEIGHT);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Sixteen);
+        encoder.set_animated(4, 0).expect("animated");
+        encoder.set_blend_op(BlendOp::Source).expect("blend");
+        let mut writer = encoder.write_header().expect("header");
+        for (frame, dispose) in [
+            DisposeOp::None,
+            DisposeOp::None,
+            DisposeOp::Previous,
+            DisposeOp::None,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            writer.set_dispose_op(dispose).expect("dispose");
+            let samples: Vec<u8> = (0..PIXELS * 6)
+                .map(|index| (index * (frame + 3) % 251).to_le_bytes()[0])
+                .collect();
+            writer.write_image_data(&samples).expect("frame");
+        }
+        writer.finish().expect("finish");
+
+        // The canvas and the encoded frame, and twice the largest conversion.
+        let without_backup = PIXELS * (16 + 6) + PIXELS * CANONICAL_BYTES_PER_PIXEL * 4;
+        let backup = PIXELS * 16;
+        // The pixels of each frame, and whether it leaves the stream with a table.
+        let play = |memory_ceiling_bytes: usize| {
+            let limits = DecodeLimits {
+                memory_ceiling_bytes,
+            };
+            let (_, mut stream) = ApngAnimation::open(file.clone(), limits)
+                .expect("open")
+                .expect("animated");
+            let mut frames = Vec::new();
+            let mut tables = Vec::new();
+            while let Some(frame) = stream.next_frame(WIDTH, HEIGHT).expect("frame") {
+                let held = stream
+                    .held_bytes(stream.backup.capacity(), stream.frame_buf.capacity())
+                    .expect("size");
+                let table = stream.u16_table.as_ref();
+                let table_bytes = table.map_or(0, |table| table.capacity() * size_of::<f32>());
+                assert!(held + table_bytes + frame.pixels.len() <= memory_ceiling_bytes);
+                frames.push(frame.pixels);
+                tables.push(table.is_some());
+            }
+            (frames, tables)
+        };
+        let (expected, tables) = play(1 << 26);
+        assert_eq!(tables, [true; 4]);
+        // Every ceiling plays all frames, and the backup of the third one, which
+        // stays, can take the place of the table.
+        for (ceiling, expected_tables) in [
+            (without_backup, [false; 4]),
+            (without_backup + U16_TABLE_BYTES - 1, [false; 4]),
+            (without_backup + U16_TABLE_BYTES, [true, true, true, false]),
+            (without_backup + backup + U16_TABLE_BYTES, [true; 4]),
+        ] {
+            let (frames, tables) = play(ceiling);
+            assert!(frames == expected, "{ceiling}");
+            assert_eq!(tables, expected_tables, "{ceiling}");
+        }
+    }
+
+    /// One thread gathers the pixels of a turned canvas into twice the bytes of its
+    /// output, if the image is small enough for a single batch.
+    #[test]
+    fn a_turned_apng_counts_the_pixels_gathered_beside_its_transfer_table() {
+        use crate::decode::decoders::tests::build_exif_tiff;
+
+        const WIDTH: u32 = 8;
+        const HEIGHT: u32 = 4_096;
+        const PIXELS: usize = (WIDTH * HEIGHT) as usize;
+        const GATHERED: usize = PIXELS * 16;
+        let mut file = Vec::new();
+        let mut encoder = png::Encoder::new(&mut file, WIDTH, HEIGHT);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Sixteen);
+        encoder.set_animated(3, 0).expect("animated");
+        encoder.set_blend_op(BlendOp::Source).expect("blend");
+        let mut writer = encoder.write_header().expect("header");
+        writer
+            .write_chunk(png::chunk::ChunkType(*b"eXIf"), &build_exif_tiff(6, ""))
+            .expect("orientation");
+        let disposals = [DisposeOp::None, DisposeOp::Previous, DisposeOp::None];
+        for (frame, dispose) in disposals.into_iter().enumerate() {
+            writer.set_dispose_op(dispose).expect("dispose");
+            let samples: Vec<u8> = (0..PIXELS * 8)
+                .map(|index| (index * (frame + 3) % 251).to_le_bytes()[0])
+                .collect();
+            writer.write_image_data(&samples).expect("frame");
+        }
+        writer.finish().expect("finish");
+
+        // The canvas, its backup, the encoded frame, the output and the gathered pixels.
+        let least = PIXELS * (16 + 16 + 8 + CANONICAL_BYTES_PER_PIXEL) + GATHERED;
+        assert_eq!(least, 2_048 * 1_024);
+        // Also scaled, where the gathered pixels are gone before the copy is made.
+        for (target_w, target_h) in [(HEIGHT, WIDTH), (HEIGHT / 2, WIDTH / 2)] {
+            // The pixels of each frame, and whether a table was beside them.
+            let play = |memory_ceiling_bytes: usize| {
+                let limits = DecodeLimits {
+                    memory_ceiling_bytes,
+                };
+                let (info, mut stream) = ApngAnimation::open(file.clone(), limits)
+                    .expect("open")
+                    .expect("animated");
+                assert_eq!((info.source_width, info.source_height), (HEIGHT, WIDTH));
+                let mut frames = Vec::new();
+                let mut tables = Vec::new();
+                while let Some(frame) = stream.next_frame(target_w, target_h)? {
+                    let table = stream.u16_table.as_ref();
+                    let live = stream.canvas.capacity() * 16
+                        + stream.backup.capacity() * 16
+                        + stream.frame_buf.capacity()
+                        + table.map_or(0, |table| table.capacity() * size_of::<f32>())
+                        + PIXELS * CANONICAL_BYTES_PER_PIXEL
+                        + GATHERED;
+                    assert!(
+                        live <= memory_ceiling_bytes,
+                        "{live} of {memory_ceiling_bytes} in frame {}",
+                        frame.index
+                    );
+                    frames.push(frame.pixels);
+                    tables.push(table.is_some());
+                }
+                Ok::<_, DecodeError>((frames, tables))
+            };
+            let (expected, tables) = play(1 << 26).expect("room for everything");
+            assert_eq!(tables, [true; 3]);
+            for (ceiling, expected_tables) in [
+                (least, [true, false, false]),
+                (least + U16_TABLE_BYTES - 1, [true, false, false]),
+                // Then the backup stays, and a larger copy could need the space.
+                (least + U16_TABLE_BYTES, [true, true, false]),
+            ] {
+                let (frames, tables) = play(ceiling).expect("enough memory");
+                assert!(frames == expected, "{ceiling}");
+                assert_eq!(tables, expected_tables, "{ceiling}");
+            }
+            assert!(matches!(
+                play(least - 1),
+                Err(DecodeError::OutputMemoryLimit { required, .. })
+                    if required == crate::units::u64_from_usize(least)
+            ));
+        }
+    }
 
     #[test]
     fn row_buffers_fit_the_output_that_is_not_allocated_yet() {

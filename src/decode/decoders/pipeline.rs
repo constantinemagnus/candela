@@ -289,6 +289,12 @@ impl PixelData {
         }
     }
 
+    /// The offset and scale that expand a narrow range.
+    ///
+    /// INVARIANT: they fit codes of 8 and 16 bits. H.273 shifts its narrow range by
+    /// whole bits from one depth to another, so a decoder that changes the depth
+    /// must shift the codes of a narrow range, not stretch them to the maximum
+    /// (`narrow_ranges_of_other_depths_keep_their_endpoints`).
     #[inline]
     fn narrow_range_params(&self) -> (f32, f32) {
         match self {
@@ -703,6 +709,139 @@ impl ColorSpec {
             ))),
         }
     }
+
+    /// Resolves an embedded ICC profile without taking ownership if its `cicp`
+    /// tag declares PQ or HLG. Returns `Ok(None)` for any other profile so the
+    /// caller can keep or copy the bytes only when needed.
+    pub(super) fn resolve_hdr_icc(
+        bytes: &[u8],
+        range_expanded: bool,
+    ) -> Result<Option<(Self, u8)>, DecodeError> {
+        let Some([primaries, transfer, matrix, full_range]) = icc_hdr_cicp(bytes)? else {
+            return Ok(None);
+        };
+        // `from_cicp` takes unspecified primaries as sRGB, but the profile has its own.
+        if primaries == 2 {
+            return Err(profile_error(
+                "PQ/HLG ICC profile does not specify its CICP color primaries",
+            ));
+        }
+        let color = Self::from_cicp(
+            primaries,
+            transfer,
+            matrix,
+            full_range == 1 || range_expanded,
+        )?;
+        Ok(Some((color, transfer)))
+    }
+
+    /// Resolves an embedded ICC profile. One whose `cicp` tag declares PQ or HLG
+    /// becomes what [`Self::from_cicp`] makes of the tag, and its transfer code is
+    /// returned for [`resolve_hdr_intensity_target`]. Any other profile stays
+    /// [`Self::Icc`], but one with a broken `cicp` tag is an error, because it
+    /// may be such a profile.
+    ///
+    /// `range_expanded` tells that the codec already expanded a narrow range, so
+    /// the range flag of the tag must not expand it again.
+    ///
+    /// INVARIANT: the LUTs of a PQ or HLG profile are never used, because they
+    /// tone map to SDR (`hdr_icc_pngs_match_their_cicp_twins`).
+    pub(super) fn from_icc(
+        bytes: Vec<u8>,
+        range_expanded: bool,
+    ) -> Result<(Self, Option<u8>), DecodeError> {
+        if let Some((color, transfer)) = Self::resolve_hdr_icc(&bytes, range_expanded)? {
+            return Ok((color, Some(transfer)));
+        }
+        Ok((Self::Icc(bytes), None))
+    }
+
+    /// Whether the samples are codes of a narrow range that is not expanded yet.
+    pub(super) const fn is_narrow_range(&self) -> bool {
+        matches!(
+            self,
+            Self::Enumerated {
+                narrow_range: true,
+                ..
+            } | Self::CicpFallback {
+                narrow_range: true,
+                ..
+            }
+        )
+    }
+}
+
+/// The primaries, transfer, matrix and range flag in the `cicp` tag of an ICC
+/// profile, if it declares PQ or HLG. `None` also for bytes that are no profile,
+/// which `moxcms` rejects later.
+///
+/// INVARIANT: reads the bytes as ICC.1:2022 lays them out, because `moxcms` drops
+/// a tag that it finds unusable, keeps only the last of several, and takes every
+/// invalid range flag as narrow. The profile's SDR LUTs would then be used without
+/// an error (`unusable_hdr_icc_profiles_are_errors`).
+fn icc_hdr_cicp(icc: &[u8]) -> Result<Option<[u8; 4]>, DecodeError> {
+    let u32_at = |bytes: &[u8], offset: usize| {
+        let bytes = bytes.get(offset..)?.first_chunk()?;
+        Some(usize_from_u32(u32::from_be_bytes(*bytes)))
+    };
+    // The tag count follows the header of 128 bytes, then 12 bytes per tag: its
+    // signature, offset and size.
+    let tags = || {
+        let length = u32_at(icc, 128)?.checked_mul(12)?;
+        icc.get(132..)?.get(..length)
+    };
+    let Some(tags) = tags().filter(|_| icc[36..40] == *b"acsp") else {
+        return Ok(None);
+    };
+    let mut entries = tags
+        .as_chunks::<12>()
+        .0
+        .iter()
+        .filter(|entry| entry.starts_with(b"cicp"));
+    let Some(entry) = entries.next() else {
+        return Ok(None);
+    };
+    // `moxcms` ignores the size that the header declares. It matters only here,
+    // so profiles without the tag keep opening whatever they declare.
+    let tags_end = 132 + tags.len();
+    let Some(profile) = u32_at(icc, 0)
+        .filter(|&size| size >= tags_end)
+        .and_then(|size| icc.get(..size))
+    else {
+        return Err(profile_error(
+            "ICC profile with a cicp tag declares a wrong size",
+        ));
+    };
+    if entries.next().is_some() {
+        return Err(profile_error("ICC profile has several cicp tags"));
+    }
+    let tag = || {
+        let offset = u32_at(entry, 4).filter(|&offset| offset >= tags_end)?;
+        let data = profile.get(offset..)?;
+        data.get(..u32_at(entry, 8)?)?.first_chunk::<12>()
+    };
+    // The type signature and four reserved bytes come before the values.
+    let Some([b'c', b'i', b'c', b'p', _, _, _, _, cicp @ ..]) = tag() else {
+        return Err(profile_error("ICC profile has a malformed cicp tag"));
+    };
+    if !matches!(cicp[1], 16 | 18) {
+        return Ok(None);
+    }
+    if icc[16..20] != *b"RGB " {
+        return Err(profile_error("only RGB ICC profiles can declare PQ or HLG"));
+    }
+    if !matches!(&icc[12..16], b"scnr" | b"mntr") {
+        return Err(profile_error(
+            "only input and display ICC profiles can declare PQ or HLG",
+        ));
+    }
+    if cicp[3] > 1 {
+        return Err(profile_error(format!(
+            "invalid range flag {} in the cicp tag of an ICC profile",
+            cicp[3]
+        )));
+    }
+    Ok(Some(*cicp))
 }
 
 /// HLG (18) requires the mastering peak from `mDCv`. PQ (16) can fall back to `cLLi`
@@ -1015,11 +1154,23 @@ impl Conversion {
     ) -> Result<Self, DecodeError> {
         let (color_channels, is_gray) = validate_raw_pixels(raw)?;
 
+        // Before the gain map, which depends on the range and space of the base.
+        if let ColorSpec::Icc(bytes) = &mut raw.color {
+            raw.color = ColorSpec::from_icc(std::mem::take(bytes), false)?.0;
+        }
         let base_dynamic_range = match &raw.color {
             ColorSpec::Enumerated { transfer, .. } => transfer.dynamic_range(),
             ColorSpec::XyzLinear { .. } => SourceDynamicRange::Linear,
             ColorSpec::Icc(_) | ColorSpec::CicpFallback { .. } => SourceDynamicRange::Sdr,
         };
+        if raw.is_cmyk
+            && matches!(
+                base_dynamic_range,
+                SourceDynamicRange::Pq | SourceDynamicRange::Hlg
+            )
+        {
+            return Err(profile_error("CMYK image with a PQ or HLG profile"));
+        }
         let gain_map_candidate = raw.gain_map.take();
         let (gain_map, gain_map_status) = gain_map::prepare(
             gain_map_candidate,
@@ -1437,15 +1588,9 @@ impl ColorProcessor {
         cms_target_override: Option<&ColorProfile>,
     ) -> Result<ResolvedColor, DecodeError> {
         let source = ColorProfile::new_from_slice(bytes).map_err(profile_error)?;
-        if source.cicp.is_some_and(|cicp| {
-            matches!(
-                cicp.transfer_characteristics,
-                TransferCharacteristics::Smpte2084 | TransferCharacteristics::Hlg
-            )
-        }) {
-            return Err(profile_error(
-                "embedded PQ/HLG ICC profiles are not supported",
-            ));
+        // `ColorSpec::from_icc` has already replaced these.
+        if icc_hdr_cicp(bytes)?.is_some() {
+            return Err(profile_error("unresolved PQ/HLG ICC profile"));
         }
         let (input_layout, input_channels, space_label) = match source.color_space {
             DataColorSpace::Rgb => (Layout::Rgb, 3, "RGB"),
@@ -3140,9 +3285,9 @@ fn check_frame_output(
 /// How many threads convert a frame, and the memory check for it. Every thread
 /// allocates `worker_bytes`, so fewer run when memory is short.
 ///
-/// INVARIANT: the threads' memory fits beside the `out_bytes` of the frame
-/// (`frame_workers_fit_the_remaining_memory`). Only one thread may exceed it, by
-/// less than `WORKER_SCRATCH_BYTES`, and only with room for the frame twice.
+/// INVARIANT: the threads' memory fits beside the `out_bytes` of the frame, also
+/// that of a single thread, which can take more than a small frame
+/// (`frame_workers_fit_the_remaining_memory`).
 fn frame_workers(
     (out_w, out_h): (u32, u32),
     out_bytes: usize,
@@ -3150,7 +3295,7 @@ fn frame_workers(
     limit: usize,
 ) -> Result<usize, DecodeError> {
     let required = out_bytes
-        .checked_add(worker_bytes.min(out_bytes))
+        .checked_add(worker_bytes)
         .ok_or(DecodeError::SizeOverflow)?;
     validate_ceiling(
         u64_from_usize(required),
@@ -3161,8 +3306,11 @@ fn frame_workers(
     let affordable = (limit - out_bytes)
         .checked_div(worker_bytes)
         .unwrap_or(usize::MAX);
-    Ok(conversion_workers(out_w, out_h).min(affordable).max(1))
+    Ok(conversion_workers(out_w, out_h).min(affordable))
 }
+
+/// Size of [`FrameColorConverter::u16_table`].
+pub(super) const U16_TABLE_BYTES: usize = (u16::MAX as usize + 1) * size_of::<f32>();
 
 pub(super) fn estimated_memory_cost_bytes(
     width: u32,
@@ -4475,7 +4623,6 @@ pub(super) struct FrameColorConverter {
     source_dynamic_range: SourceDynamicRange,
     color_channels: usize,
     direct_u8_table: Option<[f32; 256]>,
-    direct_u16_table: OnceLock<Vec<f32>>,
     cms_u8_table: Option<[f32; 256]>,
 }
 
@@ -4490,6 +4637,10 @@ impl FrameColorConverter {
         clamp_to_nominal_range: bool,
     ) -> Result<Self, DecodeError> {
         let is_gray = color_channels == 1;
+        let color = match color {
+            ColorSpec::Icc(bytes) => ColorSpec::from_icc(bytes, false)?.0,
+            color => color,
+        };
         let shell = RawImage {
             svg: None,
             width: 1,
@@ -4561,7 +4712,6 @@ impl FrameColorConverter {
             source_dynamic_range: resolved.source_dynamic_range,
             color_channels,
             direct_u8_table,
-            direct_u16_table: OnceLock::new(),
             cms_u8_table,
         })
     }
@@ -4582,10 +4732,18 @@ impl FrameColorConverter {
             || self.processor.sanitize_non_finite
     }
 
-    pub(super) fn direct_u16_table(
+    /// The linear light of each 16-bit code, for a caller with `available_bytes`
+    /// left. `None` if it does not fit or is not worth it. Without a table, each
+    /// sample is converted on its own, with the same result.
+    ///
+    /// INVARIANT: the table counts as [`U16_TABLE_BYTES`] for as long as the caller
+    /// keeps it (`frames_make_a_transfer_table_only_where_it_fits`,
+    /// `an_apng_gives_up_its_transfer_table_when_memory_is_short`).
+    pub(super) fn u16_table(
         &self,
         pixel_count: usize,
-    ) -> Result<Option<&[f32]>, DecodeError> {
+        available_bytes: usize,
+    ) -> Result<Option<Vec<f32>>, DecodeError> {
         let ColorTransformKind::Direct {
             transfer,
             narrow_range,
@@ -4595,15 +4753,12 @@ impl FrameColorConverter {
         else {
             return Ok(None);
         };
-        if self.processor.associated {
-            return Ok(None);
-        }
         let codes = usize::from(u16::MAX) + 1;
-        if pixel_count.saturating_mul(self.color_channels.min(3)) < codes {
+        if self.processor.associated
+            || available_bytes < U16_TABLE_BYTES
+            || pixel_count.saturating_mul(self.color_channels.min(3)) < codes
+        {
             return Ok(None);
-        }
-        if let Some(table) = self.direct_u16_table.get() {
-            return Ok(Some(table.as_slice()));
         }
         let narrow_params = narrow_range.then_some((4_096.0 / 65_535.0, 65_535.0 / 56_064.0));
         let mut table = allocate_vec::<f32>(codes, false)?;
@@ -4620,8 +4775,7 @@ impl FrameColorConverter {
                     false,
                 ));
             });
-        let _ = self.direct_u16_table.set(table);
-        Ok(self.direct_u16_table.get().map(Vec::as_slice))
+        Ok(Some(table))
     }
 
     /// What each thread of [`Self::convert_frame`] allocates.
@@ -4637,6 +4791,29 @@ impl FrameColorConverter {
             }
         };
         out_count.min(batch_pixels) * floats * size_of::<f32>()
+    }
+
+    /// How many threads convert a frame, and the transfer table for its samples if
+    /// they leave room for one.
+    fn frame_resources(
+        &self,
+        (out_w, out_h): (u32, u32),
+        out_bytes: usize,
+        pixels: PixelSlice<'_>,
+        limits: DecodeLimits,
+    ) -> Result<(usize, Option<Vec<f32>>), DecodeError> {
+        let count = checked_pixel_count(out_w, out_h)?;
+        let worker_bytes = self.worker_bytes(usize_from_u32(out_w), count);
+        let limit = limits.memory_ceiling_bytes;
+        let workers = frame_workers((out_w, out_h), out_bytes, worker_bytes, limit)?;
+        let room = limit
+            .saturating_sub(out_bytes)
+            .saturating_sub(workers.saturating_mul(worker_bytes));
+        let table = match pixels {
+            PixelSlice::U16 { .. } => self.u16_table(count, room)?,
+            PixelSlice::U8 { .. } => None,
+        };
+        Ok((workers, table))
     }
 
     /// Converts one full composited frame into tightly packed little-endian
@@ -4663,21 +4840,12 @@ impl FrameColorConverter {
         let src_height = usize_from_u32(src_h);
         let opaque = self.alpha == AlphaMode::Opaque;
         let track_stats = self.tracks_peak();
-        let workers = frame_workers(
-            (out_w, out_h),
-            out_bytes,
-            self.worker_bytes(out_width, out_count),
-            limits.memory_ceiling_bytes,
-        )?;
+        let (workers, u16_table) =
+            self.frame_resources((out_w, out_h), out_bytes, pixels, limits)?;
         let rows_per_band = out_height.div_ceil(workers).max(1);
         let band_pixels = rows_per_band
             .checked_mul(out_width)
             .ok_or(DecodeError::SizeOverflow)?;
-        let u16_table = match pixels {
-            PixelSlice::U16 { .. } => self.direct_u16_table(out_count)?,
-            PixelSlice::U8 { .. } => None,
-        };
-
         if !scaling {
             let mut output = allocate_vec::<u8>(out_bytes, true)?;
             let band_bytes = band_pixels
@@ -4699,7 +4867,7 @@ impl FrameColorConverter {
                         src_height,
                         opaque,
                         track_stats,
-                        u16_table,
+                        u16_table.as_deref(),
                     )
                 })
                 .try_reduce(|| PixelStats::EMPTY, |left, right| Ok(left.merge(&right)))?;
@@ -4722,10 +4890,12 @@ impl FrameColorConverter {
                     src_height,
                     opaque,
                     track_stats,
-                    u16_table,
+                    u16_table.as_deref(),
                 )
             })
             .try_reduce(|| PixelStats::EMPTY, |left, right| Ok(left.merge(&right)))?;
+        // The scaled copy takes its place.
+        drop(u16_table);
 
         let source_peak_nits = self.frame_peak(&stats);
         let remaining_limits = DecodeLimits {
@@ -4740,6 +4910,18 @@ impl FrameColorConverter {
             remaining_limits,
         )?;
         Ok((bytes, source_peak_nits))
+    }
+
+    /// What [`Self::new_linear_row_scratch`] allocates.
+    pub(super) fn linear_row_scratch_bytes(&self, max_row_width: usize) -> usize {
+        let alpha = usize::from(self.alpha != AlphaMode::Opaque);
+        let (pixels, floats) = match &self.processor.kind {
+            ColorTransformKind::Direct { .. } => (DIRECT_BATCH_PIXELS, 3 + alpha),
+            ColorTransformKind::MoxCms { input_channels, .. } => {
+                (CHUNK_PIXELS, input_channels + 3 + alpha)
+            }
+        };
+        max_row_width.min(pixels) * floats * size_of::<f32>()
     }
 
     /// Allocates reusable scratch buffers for one worker converting rows of up
@@ -5399,6 +5581,22 @@ fn pack_canvas_band<T>(
     Ok(stats)
 }
 
+/// What each thread of [`pack_premultiplied_canvas_rgba16f`] allocates to gather
+/// the pixels of a turned or mirrored canvas. Up to twice its output if the image
+/// is small.
+pub(super) fn canvas_worker_bytes(
+    orientation: Orientation,
+    src_w: u32,
+    src_h: u32,
+) -> Result<usize, DecodeError> {
+    if orientation == Orientation::Identity {
+        return Ok(0);
+    }
+    let (out_w, out_h) = orientation.oriented_dimensions(src_w, src_h);
+    let batch_pixels = oriented_batch_pixels(orientation, usize_from_u32(out_w));
+    Ok(checked_pixel_count(out_w, out_h)?.min(batch_pixels) * size_of::<[f32; 4]>())
+}
+
 /// Packs a premultiplied linear BT.2020 `f32` RGBA canvas (as maintained by APNG)
 /// with `orientation` applied into tightly packed little-endian RGBA16F bytes at
 /// `(target_w, target_h)`, returning `(bytes, source_peak_nits)`.
@@ -5424,15 +5622,10 @@ pub(super) fn pack_premultiplied_canvas_rgba16f(
     let src_width = usize_from_u32(src_w);
     let src_height = usize_from_u32(src_h);
     let track_stats = converter.tracks_peak();
-    let worker_bytes = if orientation == Orientation::Identity {
-        0
-    } else {
-        out_count.min(oriented_batch_pixels(orientation, out_width)) * size_of::<[f32; 4]>()
-    };
     let workers = frame_workers(
         (out_w, out_h),
         out_bytes,
-        worker_bytes,
+        canvas_worker_bytes(orientation, src_w, src_h)?,
         limits.memory_ceiling_bytes,
     )?;
     let rows_per_band = out_height.div_ceil(workers).max(1);

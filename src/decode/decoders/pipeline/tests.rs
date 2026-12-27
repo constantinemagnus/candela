@@ -626,57 +626,149 @@ fn frame_workers_fit_the_remaining_memory() {
         assert_eq!(workers(limit + 99).expect("room for some"), count);
     }
     assert!(workers(1_099).is_err());
-    // One thread's memory counts as at most a second frame, which was counted before.
-    assert_eq!(frame_workers(size, 1_000, 5_000, 2_000).expect("one"), 1);
-    assert!(frame_workers(size, 1_000, 5_000, 1_999).is_err());
+    // One thread can take more than the frame, and counts as a whole.
+    assert_eq!(frame_workers(size, 1_000, 5_000, 6_000).expect("one"), 1);
+    assert!(frame_workers(size, 1_000, 5_000, 5_999).is_err());
     assert_eq!(
         frame_workers(size, 1_000, 0, 1_000).expect("no scratch"),
         most
     );
 }
 
-/// Every orientation, with and without a CMS, in as little memory as is allowed.
 #[test]
-fn frames_convert_the_same_in_little_memory() {
-    let (width, height) = (1_024_u32, 300_u32);
-    let samples: Vec<u8> = (0..width * height * 4)
-        .map(|index| index.wrapping_mul(0x9E37_79B1).to_be_bytes()[0])
+fn frames_make_a_transfer_table_only_where_it_fits() {
+    let (width, height) = (256_u32, 128_u32);
+    let count = usize_from_u32(width * height);
+    let samples: Vec<u16> = (0..width * height * 4)
+        .map(|index| {
+            let [high, low, ..] = index.wrapping_mul(0x9E37_79B1).to_be_bytes();
+            u16::from_be_bytes([high, low])
+        })
         .collect();
-    let pixels = PixelSlice::U8 {
+    let pixels = PixelSlice::U16 {
         samples: &samples,
         channels: 4,
     };
-    let frame_bytes = usize_from_u32(width * height) * CANONICAL_BYTES_PER_PIXEL;
-    let icc = || ColorSpec::Icc(ColorProfile::new_display_p3().encode().expect("ICC"));
-    let colors: [fn() -> ColorSpec; 1] = [ColorSpec::srgb];
-    for color in colors.into_iter().map(|color| color()).chain([icc()]) {
-        for orientation in ORIENTATIONS {
+    for (transfer, full_range) in [(16, true), (16, false), (18, false), (13, true)] {
+        let converter = FrameColorConverter::new(
+            ColorSpec::from_cicp(9, transfer, 0, full_range).expect("CICP"),
+            AlphaMode::Straight,
+            Orientation::Rotate90,
+            None,
+            None,
+            3,
+            true,
+        )
+        .expect("converter");
+        let table = |available| converter.u16_table(count, available).expect("table");
+        assert!(table(U16_TABLE_BYTES - 1).is_none());
+        let made = table(U16_TABLE_BYTES).expect("the table fits");
+        assert_eq!(made.capacity() * size_of::<f32>(), U16_TABLE_BYTES);
+
+        let (out_w, out_h) = converter.oriented_dimensions(width, height);
+        // Also scaled, where the table is gone before the scaled copy is made.
+        for (target_w, target_h) in [(out_w, out_h), (out_w / 2, out_h / 2)] {
+            let convert = |memory_ceiling_bytes| {
+                let limits = DecodeLimits {
+                    memory_ceiling_bytes,
+                };
+                converter.convert_frame(pixels, width, height, target_w, target_h, limits)
+            };
+            let frame_bytes = count * CANONICAL_BYTES_PER_PIXEL;
+            let worker_bytes = converter.worker_bytes(usize_from_u32(out_w), count);
+            let least = frame_bytes + worker_bytes.max(frame_bytes / 4);
+            // The frame, its threads and the table never take more than the limit.
+            let mut tables = [0; 2];
+            for memory_ceiling_bytes in (least..least + (1 << 20)).step_by(9_973) {
+                let limits = DecodeLimits {
+                    memory_ceiling_bytes,
+                };
+                let (workers, table) = converter
+                    .frame_resources((out_w, out_h), frame_bytes, pixels, limits)
+                    .expect("room for the frame");
+                let used = frame_bytes + workers * worker_bytes;
+                let fits = used + U16_TABLE_BYTES <= memory_ceiling_bytes;
+                assert_eq!(table.is_some(), fits, "{memory_ceiling_bytes}");
+                tables[usize::from(fits)] += 1;
+            }
+            assert!(tables[0] > 0 && tables[1] > 0, "{tables:?}");
+            let (without_table, few_peak) = convert(least).expect("no room for a table");
+            let (with_table, peak) = convert(1 << 30).expect("a table");
+            assert!(without_table == with_table, "{transfer} {full_range}");
+            assert_eq!(few_peak.to_bits(), peak.to_bits());
+        }
+    }
+}
+
+#[test]
+fn row_scratch_takes_the_bytes_that_are_counted() {
+    let icc = ColorSpec::Icc(ColorProfile::new_display_p3().encode().expect("ICC"));
+    for color in [ColorSpec::srgb(), icc] {
+        for alpha in [AlphaMode::Opaque, AlphaMode::Straight] {
             let converter = FrameColorConverter::new(
                 color.clone(),
-                AlphaMode::Straight,
-                orientation,
+                alpha,
+                Orientation::Identity,
                 None,
                 None,
                 3,
                 true,
             )
             .expect("converter");
-            let (out_w, out_h) = converter.oriented_dimensions(width, height);
-            let convert = |memory_ceiling_bytes| {
-                let limits = DecodeLimits {
-                    memory_ceiling_bytes,
+            for width in [1, 1_000, 5_000, 100_000] {
+                let scratch = converter.new_linear_row_scratch(width).expect("scratch");
+                let bytes = scratch.rgb.capacity() * size_of::<[f32; 3]>()
+                    + (scratch.alphas.capacity() + scratch.cms_input.capacity()) * size_of::<f32>();
+                assert_eq!(converter.linear_row_scratch_bytes(width), bytes, "{width}");
+            }
+        }
+    }
+}
+
+/// Every orientation, with and without a CMS, in as little memory as is allowed.
+#[test]
+fn frames_convert_the_same_in_little_memory() {
+    // In the second one, a thread of a turned frame takes more than the frame.
+    for (width, height) in [(1_024_u32, 300_u32), (8, 4_096)] {
+        let samples: Vec<u8> = (0..width * height * 4)
+            .map(|index| index.wrapping_mul(0x9E37_79B1).to_be_bytes()[0])
+            .collect();
+        let pixels = PixelSlice::U8 {
+            samples: &samples,
+            channels: 4,
+        };
+        let frame_bytes = usize_from_u32(width * height) * CANONICAL_BYTES_PER_PIXEL;
+        let icc = || ColorSpec::Icc(ColorProfile::new_display_p3().encode().expect("ICC"));
+        let colors: [fn() -> ColorSpec; 1] = [ColorSpec::srgb];
+        for color in colors.into_iter().map(|color| color()).chain([icc()]) {
+            for orientation in ORIENTATIONS {
+                let converter = FrameColorConverter::new(
+                    color.clone(),
+                    AlphaMode::Straight,
+                    orientation,
+                    None,
+                    None,
+                    3,
+                    true,
+                )
+                .expect("converter");
+                let (out_w, out_h) = converter.oriented_dimensions(width, height);
+                let convert = |memory_ceiling_bytes| {
+                    let limits = DecodeLimits {
+                        memory_ceiling_bytes,
+                    };
+                    converter.convert_frame(pixels, width, height, out_w, out_h, limits)
                 };
-                converter.convert_frame(pixels, width, height, out_w, out_h, limits)
-            };
-            let count = usize_from_u32(width * height);
-            let worker_bytes = converter.worker_bytes(usize_from_u32(out_w), count);
-            assert!(worker_bytes > 0);
-            let least = frame_bytes + worker_bytes.min(frame_bytes);
-            let (few, few_peak) = convert(least).expect("one thread");
-            let (many, many_peak) = convert(1 << 30).expect("all threads");
-            assert!(few == many, "{orientation:?}");
-            assert_eq!(few_peak.to_bits(), many_peak.to_bits(), "{orientation:?}");
-            assert!(convert(least - 1).is_err(), "{orientation:?}");
+                let count = usize_from_u32(width * height);
+                let worker_bytes = converter.worker_bytes(usize_from_u32(out_w), count);
+                assert!(worker_bytes > 0);
+                let least = frame_bytes + worker_bytes;
+                let (few, few_peak) = convert(least).expect("one thread");
+                let (many, many_peak) = convert(1 << 30).expect("all threads");
+                assert!(few == many, "{orientation:?}");
+                assert_eq!(few_peak.to_bits(), many_peak.to_bits(), "{orientation:?}");
+                assert!(convert(least - 1).is_err(), "{orientation:?}");
+            }
         }
     }
 }
@@ -1138,8 +1230,8 @@ fn frame_color_converter_matches_scalar_bit_for_bit() {
         }
     }
 
-    // Exercise the cached 65_536-entry U16 transfer table path (>= 65_536 samples)
-    // across two frames to verify both table construction and reuse.
+    // Exercise the 65_536-entry U16 transfer table path (>= 65_536 samples) in two
+    // frames, which each make their own table.
     let (lw, lh) = (256_u32, 128_u32);
     let large_u16 = make_u16(3, usize_from_u32(lw * lh));
     let converter = FrameColorConverter::new(

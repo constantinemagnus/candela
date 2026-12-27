@@ -16,6 +16,7 @@ use crate::decode::decoders::pipeline::{
     extract_exif_orientation, validate_dimensions,
 };
 use crate::decode::{CANONICAL_BYTES_PER_PIXEL, DecodeError, DecodeLimits};
+use crate::units::usize_from_u32;
 
 pub(super) struct WebpAnimation {
     decoder: WebPDecoder<Cursor<Vec<u8>>>,
@@ -113,13 +114,22 @@ impl WebpAnimation {
         target_w: u32,
         target_h: u32,
     ) -> Result<Option<AnimationFrame>, DecodeError> {
-        checked_webp_canvas_bytes(self.width, self.height)?;
+        let canvas_bytes = usize_from_u32(checked_webp_canvas_bytes(self.width, self.height)?);
         let duration_ms = match self.decoder.read_frame(&mut self.frame_buf) {
             Ok(duration) => duration,
             Err(DecodingError::NoMoreFrames) => return Ok(None),
             Err(error) => return Err(webp_error(error, self.limits)),
         };
 
+        // INVARIANT: the frame and the canvas that `image-webp` keeps count beside
+        // the conversion (`webp_conversion_fits_beside_the_frame_and_its_canvas`).
+        let remaining_limits = DecodeLimits {
+            memory_ceiling_bytes: self
+                .limits
+                .memory_ceiling_bytes
+                .saturating_sub(self.frame_buf.len())
+                .saturating_sub(canvas_bytes),
+        };
         let (pixels, source_peak_nits) = self.converter.convert_frame(
             PixelSlice::U8 {
                 samples: &self.frame_buf,
@@ -129,7 +139,7 @@ impl WebpAnimation {
             self.height,
             target_w,
             target_h,
-            self.limits,
+            remaining_limits,
         )?;
 
         let index = self.next_index;

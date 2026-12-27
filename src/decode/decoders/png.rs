@@ -262,9 +262,11 @@ pub(super) fn extract_header_metadata(
     }
 
     if let Some(icc) = &info.icc_profile {
+        let (color, hdr_transfer) = ColorSpec::from_icc(icc.to_vec(), false)?;
         return Ok(PngHeaderMetadata {
-            color: ColorSpec::Icc(icc.to_vec()),
-            intensity_target: None,
+            color,
+            intensity_target: hdr_transfer
+                .and_then(|transfer| png_intensity_target(info, transfer)),
             exif_raw,
             xmp_raw,
         });

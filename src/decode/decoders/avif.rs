@@ -129,15 +129,47 @@ fn decode_still_container<'a>(
         validate_memory(color_bytes.saturating_add(u64_from_usize(alpha.plane_bytes())))?;
     }
 
+    let alpha_bytes = alpha_planes
+        .as_ref()
+        .map_or(0, |alpha| u64_from_usize(alpha.plane_bytes()));
     let (container_nclx, container_icc) = container.item_color_boxes(primary.color_id);
     let resolved_cicp = resolve_cicp(container_nclx, color_planes.bitstream_cicp);
     let (color, intensity_target) = resolve_color_and_target(
         container.item_clli(primary.color_id),
         container.item_mdcv(primary.color_id),
-        container_icc,
+        container_icc.map(std::borrow::Cow::Borrowed),
         resolved_cicp,
         color_planes.clli,
         color_planes.mdcv,
+        |icc_len| {
+            let icc_u64 = u64_from_usize(icc_len);
+            let output_with_icc = output_bytes
+                .checked_add(icc_u64)
+                .ok_or(DecodeError::SizeOverflow)?;
+            // `container` still holds its parsed copy while `decode_still_avif` runs.
+            let codec_with_container_icc = color_bytes
+                .checked_add(alpha_bytes)
+                .and_then(|bytes| bytes.checked_add(icc_u64))
+                .ok_or(DecodeError::SizeOverflow)?;
+            let live_with_both_iccs = output_with_icc
+                .checked_add(codec_with_container_icc)
+                .ok_or(DecodeError::SizeOverflow)?;
+            let limit = u64_from_usize(limits.memory_ceiling_bytes);
+            if live_with_both_iccs > limit {
+                return Err(DecodeError::OutputMemoryLimit {
+                    required: live_with_both_iccs,
+                    limit,
+                });
+            }
+            target.validate_memory(
+                out_w,
+                out_h,
+                stored_channels(alpha_link.is_some()),
+                output_with_icc,
+                codec_with_container_icc,
+                limits,
+            )
+        },
     )?;
 
     let pixels = if alpha_planes.is_none()
@@ -175,8 +207,18 @@ fn decode_still_container<'a>(
         })
         .map(|raw| parse_xmp(&raw));
 
+    let max_alt_icc_bytes = limits
+        .memory_ceiling_bytes
+        .saturating_sub(usize::try_from(output_bytes).unwrap_or(usize::MAX));
     let gain_map = primary.tmap.map(|(tmap_id, gain_map_item_id)| {
-        build_tmap_candidate(container, bytes, tmap_id, gain_map_item_id, base_orient)
+        build_tmap_candidate(
+            container,
+            bytes,
+            tmap_id,
+            gain_map_item_id,
+            base_orient,
+            max_alt_icc_bytes,
+        )
     });
 
     Ok(RawImage {
@@ -284,12 +326,13 @@ fn decode_avis_first_frame<'a>(
     let (width, height) = (crop.width, crop.height);
 
     let (color, intensity_target) = resolve_color_and_target(
-        color_track.clli,
-        color_track.mdcv,
-        color_track.icc.as_deref(),
+        sequence.color_track.clli,
+        sequence.color_track.mdcv,
+        sequence.color_track.icc.take().map(std::borrow::Cow::Owned),
         resolved_cicp,
         color_planes.clli,
         color_planes.mdcv,
+        |_| Ok(()),
     )?;
 
     Ok(RawImage {
@@ -587,6 +630,7 @@ pub(super) fn resolve_primary_and_tmap(
 pub(super) fn tmap_metadata(
     container: &AvifContainer<'_>,
     tmap_id: u32,
+    max_alt_icc_bytes: usize,
 ) -> Result<GainMapMetadata, GainMapSkipReason> {
     let Ok(tmap_bytes) = container.read_item_bytes(tmap_id, 65_536) else {
         return Err(GainMapSkipReason::Malformed);
@@ -594,7 +638,25 @@ pub(super) fn tmap_metadata(
     let (alt_nclx, alt_icc) = container.item_color_boxes(tmap_id);
     let mut unsupported_alt_primaries = false;
     let alternate_color = if let Some(icc) = alt_icc {
-        Some(AlternateColor::Icc(icc.to_vec()))
+        match ColorSpec::resolve_hdr_icc(icc, true) {
+            Ok(Some((ColorSpec::Enumerated { primaries, .. }, _))) => {
+                Some(AlternateColor::Primaries(primaries))
+            }
+            Ok(Some(_)) | Err(_) => {
+                unsupported_alt_primaries = true;
+                None
+            }
+            Ok(None) => {
+                if icc.len() > max_alt_icc_bytes {
+                    return Err(GainMapSkipReason::TooLarge);
+                }
+                let mut copy = Vec::new();
+                copy.try_reserve_exact(icc.len())
+                    .map_err(|_| GainMapSkipReason::OutOfMemory)?;
+                copy.extend_from_slice(icc);
+                Some(AlternateColor::Icc(copy))
+            }
+        }
     } else if let Some(nclx) = alt_nclx {
         if nclx.primaries == 2 {
             None
@@ -623,8 +685,9 @@ fn build_tmap_candidate<'a>(
     tmap_id: u32,
     gain_map_item_id: u32,
     base_orientation: Orientation,
+    max_alt_icc_bytes: usize,
 ) -> GainMapCandidate<'a> {
-    let metadata = match tmap_metadata(container, tmap_id) {
+    let metadata = match tmap_metadata(container, tmap_id, max_alt_icc_bytes) {
         Ok(metadata) => metadata,
         Err(reason) => return GainMapCandidate::Skipped(reason),
     };
@@ -1559,21 +1622,46 @@ pub(super) fn resolve_cicp(
 pub(super) fn resolve_color_and_target(
     container_clli: Option<ContentLightLevel>,
     container_mdcv: Option<MasteringDisplay>,
-    container_icc: Option<&[u8]>,
+    container_icc: Option<std::borrow::Cow<'_, [u8]>>,
     resolved_cicp: BitstreamCicp,
     bitstream_clli: Option<ContentLightLevel>,
     bitstream_mdcv: Option<MasteringDisplay>,
+    check_icc_copy: impl FnOnce(usize) -> Result<(), DecodeError>,
 ) -> Result<(ColorSpec, Option<SourceIntensityTarget>), DecodeError> {
-    if let Some(icc_bytes) = container_icc {
-        return Ok((ColorSpec::Icc(icc_bytes.to_vec()), None));
-    }
     // YUV -> RGB already expanded limited range to full-range [0, 1].
-    let spec = ColorSpec::from_cicp(resolved_cicp.primaries, resolved_cicp.transfer, 0, true)?;
-    let target = container_hdr_target(
-        resolved_cicp.transfer,
-        container_mdcv.or(bitstream_mdcv),
-        container_clli.or(bitstream_clli),
-    );
+    let (spec, hdr_transfer) = if let Some(icc_bytes) = container_icc {
+        if let Some((spec, transfer)) = ColorSpec::resolve_hdr_icc(&icc_bytes, true)? {
+            (spec, Some(transfer))
+        } else {
+            let owned = match icc_bytes {
+                std::borrow::Cow::Owned(bytes) => bytes,
+                std::borrow::Cow::Borrowed(slice) => {
+                    check_icc_copy(slice.len())?;
+                    let mut copy = Vec::new();
+                    copy.try_reserve_exact(slice.len()).map_err(|source| {
+                        DecodeError::ScratchAllocation {
+                            required: slice.len(),
+                            source,
+                        }
+                    })?;
+                    copy.extend_from_slice(slice);
+                    copy
+                }
+            };
+            (ColorSpec::Icc(owned), None)
+        }
+    } else {
+        let transfer = resolved_cicp.transfer;
+        let spec = ColorSpec::from_cicp(resolved_cicp.primaries, transfer, 0, true)?;
+        (spec, Some(transfer))
+    };
+    let target = hdr_transfer.and_then(|transfer| {
+        container_hdr_target(
+            transfer,
+            container_mdcv.or(bitstream_mdcv),
+            container_clli.or(bitstream_clli),
+        )
+    });
     Ok((spec, target))
 }
 

@@ -1327,6 +1327,31 @@ fn webp_animation_enforces_internal_decoder_buffer_budget() {
     assert!(matches!(result, Err(DecodeError::OutputMemoryLimit { .. })));
 }
 
+#[test]
+fn webp_conversion_fits_beside_the_frame_and_its_canvas() {
+    const PIXELS: usize = 16 * 16;
+    let frame = |color: [u8; 4]| (40, color.repeat(PIXELS));
+    let bytes = build_animated_webp(16, 16, 1, &[frame([200; 4]), frame([90; 4])]);
+    let play = |memory_ceiling_bytes| {
+        let limits = DecodeLimits {
+            memory_ceiling_bytes,
+        };
+        let mut stream = AnimationStream::open_memory(bytes.clone(), limits)
+            .expect("open")
+            .expect("animated");
+        stream
+            .next_frame()
+            .map(|frame| frame.expect("frame").pixels)
+    };
+    // The frame, the canvas of `image-webp`, the output, and colors with alpha.
+    let least = PIXELS * (4 + 4 + 8 + 16);
+    assert!(play(least).expect("enough memory") == play(1 << 26).expect("room"));
+    assert!(matches!(
+        play(least - 1),
+        Err(DecodeError::OutputMemoryLimit { .. })
+    ));
+}
+
 // ---------------------------------------------------------------------------
 // Phase 4b tests: animated AVIF (`.avis` / `msf1`)
 // ---------------------------------------------------------------------------
@@ -3101,21 +3126,21 @@ fn avis_rejects_zero_timescale_and_malformed_stsc_ordering() {
     assert!(AnimationStream::open_memory(zero_ts, limits).is_err());
 }
 
-#[test]
-fn gif_display_p3_icc_matches_static_and_playback() {
-    let red = || GifTestFrame {
-        left: 0,
-        top: 0,
-        width: 1,
-        height: 1,
-        delay: 5,
-        dispose: DisposalMethod::Keep,
-        pixels: vec![[255, 0, 0, 255]],
-    };
-    let mut bytes = build_test_gif(1, 1, Repeat::Infinite, &[red(), red()]);
-    let profile = moxcms::ColorProfile::new_display_p3()
-        .encode()
-        .expect("Display P3");
+/// An animated GIF of one pixel, with an ICC profile.
+fn build_icc_gif(profile: &[u8], colors: &[[u8; 3]]) -> Vec<u8> {
+    let frames: Vec<_> = colors
+        .iter()
+        .map(|&[red, green, blue]| GifTestFrame {
+            left: 0,
+            top: 0,
+            width: 1,
+            height: 1,
+            delay: 5,
+            dispose: DisposalMethod::Keep,
+            pixels: vec![[red, green, blue, 255]],
+        })
+        .collect();
+    let mut bytes = build_test_gif(1, 1, Repeat::Infinite, &frames);
     let mut extension = b"\x21\xff\x0bICCRGBG1012".to_vec();
     for block in profile.chunks(255) {
         extension.push(u8::try_from(block.len()).expect("GIF block size"));
@@ -3124,6 +3149,48 @@ fn gif_display_p3_icc_matches_static_and_playback() {
     extension.push(0);
     let start = 13 + (6 << (bytes[10] & 7));
     bytes.splice(start..start, extension);
+    bytes
+}
+
+#[test]
+fn hdr_icc_gifs_keep_the_peak_of_each_frame() {
+    use crate::decode::decoders::tests::cicp_icc;
+
+    let limits = DecodeLimits::from_memory_ceiling_mib(64);
+    let play = |bytes: Vec<u8>| {
+        let mut stream = AnimationStream::open_memory(bytes, limits)
+            .expect("GIF")
+            .expect("animated");
+        [(); 2].map(|()| stream.next_frame().expect("decode").expect("frame"))
+    };
+    for transfer in [16, 18] {
+        let profile = cicp_icc([9, transfer, 0, 1]);
+        let mut bytes = build_icc_gif(&profile, &[[255; 3], [0, 255, 0]]);
+        // Two grays instead of white and green in the palette after the header.
+        bytes[13 + 4 * 3..][..3].fill(230);
+        bytes[13 + 2 * 3..][..3].fill(250);
+        let still = crate::decode::decode_memory(&bytes, limits).expect("GIF");
+        let [first, second] = play(bytes);
+        assert!(still.source_peak.nits() > f64::from(HDR_REFERENCE_WHITE_NITS));
+        #[expect(clippy::cast_possible_truncation)] // Peaks in nits fit f32.
+        let still_peak = still.source_peak.nits() as f32;
+        assert_eq!(first.source_peak_nits.to_bits(), still_peak.to_bits());
+        assert!(second.source_peak_nits > first.source_peak_nits);
+        let pixel = decode_rgba16f_pixel(&first.pixels, 1, 0, 0);
+        assert_rgba_approx(pixel, still.store.coarse_pixels().try_into().unwrap(), 0.01);
+    }
+    let profile = moxcms::ColorProfile::new_display_p3().encode().unwrap();
+    for frame in play(build_icc_gif(&profile, &[[255; 3], [255, 0, 0]])) {
+        assert_eq!(frame.source_peak_nits, HDR_REFERENCE_WHITE_NITS);
+    }
+}
+
+#[test]
+fn gif_display_p3_icc_matches_static_and_playback() {
+    let profile = moxcms::ColorProfile::new_display_p3()
+        .encode()
+        .expect("Display P3");
+    let bytes = build_icc_gif(&profile, &[[255, 0, 0]; 2]);
     let limits = DecodeLimits::from_memory_ceiling_mib(64);
     let still = crate::decode::decode_memory(&bytes, limits).expect("GIF");
     assert!((still.store.coarse_pixels()[0] - 0.7538).abs() < 0.001);
@@ -3178,6 +3245,52 @@ fn apng_rejects_isolated_pq_glint_without_clipping_pixels() {
         .expect("decode")
         .expect("two highlights");
     assert!((second.source_peak_nits - PQ_PEAK_NITS).abs() < 0.01);
+}
+
+#[test]
+fn hdr_icc_apngs_match_their_cicp_twins() {
+    use crate::decode::decoders::tests::{cicp_icc, iccp_chunk};
+
+    let frame = |shift: u8| ApngTestFrame {
+        width: 16,
+        height: 16,
+        x_offset: 0,
+        y_offset: 0,
+        delay_num: 1,
+        delay_den: 10,
+        dispose_op: 0,
+        blend_op: 1,
+        raw_pixels: (0..=u8::MAX)
+            .flat_map(|code| [code, code.wrapping_mul(7), code ^ shift, !code])
+            .collect(),
+    };
+    let mut mdcv = vec![0; 24];
+    mdcv[16..20].copy_from_slice(&20_000_000_u32.to_be_bytes());
+    let limits = DecodeLimits::from_memory_ceiling_mib(64);
+    for cicp in [[9, 16, 0, 1], [9, 16, 0, 0], [12, 18, 0, 1]] {
+        let frames = |color| {
+            let bytes = build_apng(&ApngTestSpec {
+                width: 16,
+                height: 16,
+                bit_depth: 8,
+                color_type: 6,
+                num_plays: 1,
+                extra_chunks: &[color, (*b"mDCV", mdcv.clone())],
+                fallback_idat: None,
+                frames: &[frame(1), frame(90)],
+            });
+            let mut stream = AnimationStream::open_memory(bytes, limits)
+                .expect("APNG")
+                .expect("animated");
+            [(); 2].map(|()| {
+                let frame = stream.next_frame().expect("decode").expect("frame");
+                (frame.pixels, frame.source_peak_nits.to_bits())
+            })
+        };
+        let actual = frames(iccp_chunk(&cicp_icc(cicp)));
+        assert!(actual == frames((*b"cICP", cicp.to_vec())), "{cicp:?}");
+        assert!(f32::from_bits(actual[0].1) > HDR_REFERENCE_WHITE_NITS);
+    }
 }
 
 /// Like `avif_previews_leave_room_for_film_grain`, for the first frame of a
@@ -3457,6 +3570,51 @@ fn growing_gif_backups_fit_the_memory_that_was_checked() {
     let limits = DecodeLimits::from_memory_ceiling_mib(1);
     let mut stream = AnimationStream::open_memory(bytes, limits)
         .expect("GIF")
+        .expect("animation");
+    for index in 0..3 {
+        let frame = stream.next_frame().expect("frame").expect("three frames");
+        assert_eq!(frame.index, index);
+    }
+}
+
+/// An ICC GIF backup that grows by a column must reserve exact capacity so it
+/// does not double past the checked memory ceiling.
+#[test]
+fn growing_icc_gif_backups_fit_the_memory_that_was_checked() {
+    let profile = moxcms::ColorProfile::new_display_p3()
+        .encode()
+        .expect("Display P3");
+    let frame = |width: u16, dispose| GifTestFrame {
+        left: 0,
+        top: 0,
+        width,
+        height: 144,
+        delay: 10,
+        dispose,
+        pixels: vec![[255, 0, 0, 255]; usize::from(width) * 144],
+    };
+    let mut bytes = build_test_gif(
+        160,
+        144,
+        Repeat::Infinite,
+        &[
+            frame(160, DisposalMethod::Keep),
+            frame(159, DisposalMethod::Previous),
+            frame(160, DisposalMethod::Previous),
+        ],
+    );
+    let mut extension = b"\x21\xff\x0bICCRGBG1012".to_vec();
+    for block in profile.chunks(255) {
+        extension.push(u8::try_from(block.len()).expect("GIF block size"));
+        extension.extend_from_slice(block);
+    }
+    extension.push(0);
+    let start = 13 + (6 << (bytes[10] & 7));
+    bytes.splice(start..start, extension);
+
+    let limits = DecodeLimits::from_memory_ceiling_mib(1);
+    let mut stream = AnimationStream::open_memory(bytes, limits)
+        .expect("ICC GIF")
         .expect("animation");
     for index in 0..3 {
         let frame = stream.next_frame().expect("frame").expect("three frames");

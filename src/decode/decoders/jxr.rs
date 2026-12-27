@@ -77,7 +77,7 @@ pub(super) fn decode(
         .decode(&request)
         .map_err(|error| map_jxr_error(error, limits))?;
 
-    let (pixels, is_hdr_linear, is_rgbe) = unpack_samples(
+    let (mut pixels, is_hdr_linear, is_rgbe) = unpack_samples(
         decoded.samples,
         width,
         height,
@@ -111,10 +111,15 @@ pub(super) fn decode(
             false,
         )
     } else {
-        let color = view
-            .icc_profile()
-            .filter(|icc| !icc.is_empty())
-            .map_or_else(ColorSpec::srgb, |icc| ColorSpec::Icc(icc.to_vec()));
+        let color = match view.icc_profile().filter(|icc| !icc.is_empty()) {
+            Some(icc) => ColorSpec::from_icc(icc.to_vec(), false)?.0,
+            None => ColorSpec::srgb(),
+        };
+        if color.is_narrow_range()
+            && info.primary.sample_format == (SampleFormat::Unsigned { bits: 10 })
+        {
+            shift_narrow_10_bit_codes(&mut pixels, plan.has_alpha);
+        }
         (color, None, false, true)
     };
 
@@ -423,6 +428,20 @@ fn unpack_samples(
             ))
         }
         DecodedSamples::Rgbe(words) => Ok((unpack_rgbe(&words, pixel_count)?, true, true)),
+    }
+}
+
+/// Turns 10-bit codes that [`unpack_samples`] stretched to 16 bits into shifted
+/// ones, as `PixelData::narrow_range_params` needs them. Alpha has a full range.
+fn shift_narrow_10_bit_codes(pixels: &mut PixelData, has_alpha: bool) {
+    let PixelData::U16 { samples, channels } = pixels else {
+        return;
+    };
+    let colors = *channels - usize::from(has_alpha);
+    for pixel in samples.chunks_exact_mut(*channels) {
+        for sample in &mut pixel[..colors] {
+            *sample &= !0x3f;
+        }
     }
 }
 

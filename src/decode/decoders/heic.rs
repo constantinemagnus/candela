@@ -159,7 +159,7 @@ pub(super) fn decode(
         if items.display_id == tmap {
             orientation = c.item_orientation(tmap);
         }
-        Some(match tmap_metadata(c, tmap) {
+        Some(match tmap_metadata(c, tmap, remaining_meta) {
             Ok(metadata) => GainMapCandidate::Deferred {
                 metadata,
                 decode: Box::new(move |budget, limits| {
@@ -736,7 +736,8 @@ fn resolve_heif_color(
     if let Some(icc_bytes) = icc
         && !icc_bytes.is_empty()
     {
-        return Ok((ColorSpec::Icc(icc_bytes), None));
+        // The range of the coded picture is that of `nclx`, not of the profile.
+        return ColorSpec::from_icc(icc_bytes, true);
     }
     if let Some(nclx) = nclx {
         let primaries = map_heif_primaries(nclx.color_primaries());

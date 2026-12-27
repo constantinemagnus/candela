@@ -753,7 +753,8 @@ impl AvisAnimation {
             (target_w, target_h) != (out_w, out_h),
         )?;
         let live_before_convert = reorder_and_suffix
-            .checked_add(planes_bytes)
+            .checked_add(self.container_icc.as_ref().map_or(0, Vec::len))
+            .and_then(|b| b.checked_add(planes_bytes))
             .and_then(|b| b.checked_add(interleaved_bytes))
             .ok_or(DecodeError::SizeOverflow)?;
         let total_peak = live_before_convert
@@ -788,10 +789,18 @@ impl AvisAnimation {
             let (color_spec, intensity_target) = resolve_color_and_target(
                 self.container_clli,
                 self.container_mdcv,
-                self.container_icc.as_deref(),
+                self.container_icc
+                    .as_deref()
+                    .map(std::borrow::Cow::Borrowed),
                 resolved_cicp,
                 color_planes.clli,
                 color_planes.mdcv,
+                |icc_len| {
+                    let peak = live_before_convert
+                        .checked_add(icc_len)
+                        .ok_or(DecodeError::SizeOverflow)?;
+                    check_memory_budget(peak, self.limits.memory_ceiling_bytes)
+                },
             )?;
             let converter = FrameColorConverter::new(
                 color_spec,

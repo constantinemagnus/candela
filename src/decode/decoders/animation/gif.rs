@@ -207,7 +207,7 @@ impl GifAnimation {
         };
         // Both advance with the canvas, before the output can fail. Otherwise the
         // next frame would keep pixels that this one disposes of.
-        let pixels = match &mut self.canvas {
+        let (pixels, source_peak_nits) = match &mut self.canvas {
             GifCanvas::Canonical { canvas, backup } => {
                 if let Some(disposal) = self.pending_disposal.take()
                     && !skip_disposal
@@ -267,7 +267,7 @@ impl GifAnimation {
                         .saturating_sub(live_retained),
                 };
 
-                if scaling {
+                let pixels = if scaling {
                     downscale_canonical_rgba16f(
                         canvas,
                         self.canvas_w,
@@ -278,7 +278,8 @@ impl GifAnimation {
                     )?
                 } else {
                     canonical_to_rgba16f_bytes(canvas, remaining_limits)?
-                }
+                };
+                (pixels, HDR_REFERENCE_WHITE_NITS)
             }
             GifCanvas::IccRgba {
                 canvas,
@@ -338,19 +339,17 @@ impl GifAnimation {
                         .saturating_sub(live_retained),
                 };
 
-                converter
-                    .convert_frame(
-                        PixelSlice::U8 {
-                            samples: canvas,
-                            channels: 4,
-                        },
-                        self.canvas_w,
-                        self.canvas_h,
-                        target_w,
-                        target_h,
-                        remaining_limits,
-                    )?
-                    .0
+                converter.convert_frame(
+                    PixelSlice::U8 {
+                        samples: canvas,
+                        channels: 4,
+                    },
+                    self.canvas_w,
+                    self.canvas_h,
+                    target_w,
+                    target_h,
+                    remaining_limits,
+                )?
             }
         };
 
@@ -359,7 +358,7 @@ impl GifAnimation {
             width: target_w,
             height: target_h,
             delay,
-            source_peak_nits: HDR_REFERENCE_WHITE_NITS,
+            source_peak_nits,
             pixels,
         }))
     }
@@ -565,9 +564,13 @@ fn save_rect_rgba(
         .checked_mul(rect.height)
         .and_then(|pixels| pixels.checked_mul(4))
         .ok_or(DecodeError::SizeOverflow)?;
+    // The memory check counts exactly this much, and never both buffers.
+    if backup.capacity() < needed {
+        *backup = Vec::new();
+    }
     backup.clear();
     backup
-        .try_reserve(needed)
+        .try_reserve_exact(needed)
         .map_err(|source| DecodeError::ScratchAllocation {
             required: needed,
             source,

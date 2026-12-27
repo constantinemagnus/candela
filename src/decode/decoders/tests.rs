@@ -259,7 +259,7 @@ fn encode_solid_blocks_jpeg<const COMPONENTS: usize>(
 }
 
 /// Builds a minimal little-endian TIFF EXIF payload with `Orientation` and `Make`.
-fn build_exif_tiff(orientation: u16, make: &str) -> Vec<u8> {
+pub(super) fn build_exif_tiff(orientation: u16, make: &str) -> Vec<u8> {
     let mut data = vec![b'I', b'I', 42, 0, 8, 0, 0, 0];
     // IFD0: 2 entries (Make 0x010F, Orientation 0x0112).
     data.extend_from_slice(&2_u16.to_le_bytes());
@@ -6964,4 +6964,751 @@ fn svg_previews_keep_the_effect_budget() {
             .is_err()
         );
     }
+}
+
+/// An RGB profile whose `cicp` tag is `[primaries, transfer, matrix, full_range]`.
+/// As in the profiles that Chromium writes for HDR, a LUT describes something
+/// else. Here it gives the same gray for every color.
+pub(super) fn cicp_icc([primaries, transfer, matrix, full_range]: [u8; 4]) -> Vec<u8> {
+    use moxcms::{CicpProfile, DataColorSpace, LutDataType, LutStore, LutType, LutWarehouse};
+
+    let mut profile = ColorProfile::new_srgb();
+    // Without colorants and curves, only the LUT is left for a CMS.
+    for colorant in [
+        &mut profile.red_colorant,
+        &mut profile.green_colorant,
+        &mut profile.blue_colorant,
+    ] {
+        *colorant = moxcms::Xyzd::default();
+    }
+    (profile.red_trc, profile.green_trc, profile.blue_trc) = (None, None, None);
+    profile.cicp = Some(CicpProfile {
+        color_primaries: primaries.try_into().expect("primaries"),
+        transfer_characteristics: transfer.try_into().expect("transfer"),
+        matrix_coefficients: matrix.try_into().expect("matrix"),
+        full_range: full_range == 1,
+    });
+    let ramps = [0, u16::MAX].repeat(3);
+    profile.pcs = DataColorSpace::Lab;
+    profile.lut_a_to_b_perceptual = Some(LutWarehouse::Lut(LutDataType {
+        num_input_channels: 3,
+        num_output_channels: 3,
+        num_clut_grid_points: 2,
+        matrix: moxcms::Matrix3d::IDENTITY,
+        num_input_table_entries: 2,
+        num_output_table_entries: 2,
+        input_table: LutStore::Store16(ramps.clone()),
+        clut_table: LutStore::Store16(vec![0x8000; 2 * 2 * 2 * 3]),
+        output_table: LutStore::Store16(ramps),
+        lut_type: LutType::Lut16,
+    }));
+    profile.encode().expect("encode ICC")
+}
+
+pub(super) fn iccp_chunk(icc: &[u8]) -> ([u8; 4], Vec<u8>) {
+    (*b"iCCP", [b"icc\0\0", &zlib_stored(icc)[..]].concat())
+}
+
+fn assert_same_image(actual: &DecodedImage, expected: &DecodedImage, name: &str) {
+    let canonical = |image: &DecodedImage| {
+        let (width, height) = image.store.dimensions();
+        let mut row = vec![0.0; width as usize * 4];
+        let mut bits = Vec::new();
+        for y in 0..height {
+            image
+                .store
+                .read_canonical_row_range_rgba_f32(y, 0, &mut row)
+                .expect("row");
+            bits.extend(row.iter().map(|value| value.to_bits()));
+        }
+        bits
+    };
+    let coarse = |image: &DecodedImage| -> Vec<u32> {
+        let pixels = image.store.coarse_pixels().iter();
+        pixels.map(|value| value.to_bits()).collect()
+    };
+    assert_eq!(
+        actual.store.dimensions(),
+        expected.store.dimensions(),
+        "{name}"
+    );
+    assert!(canonical(actual) == canonical(expected), "{name} pixels");
+    assert!(coarse(actual) == coarse(expected), "{name} preview");
+    assert_eq!(
+        actual.source_dynamic_range, expected.source_dynamic_range,
+        "{name}"
+    );
+    assert_eq!(actual.hdr_source, expected.hdr_source, "{name}");
+    assert_eq!(actual.source_peak, expected.source_peak, "{name}");
+    assert_eq!(actual.intensity_target, expected.intensity_target, "{name}");
+    assert_eq!(actual.histogram, expected.histogram, "{name}");
+    assert_eq!(actual.gain_map, expected.gain_map, "{name}");
+    // The sidebar names the encoding and the range from these.
+    assert_eq!(actual.metadata, expected.metadata, "{name}");
+}
+
+#[test]
+fn hdr_icc_pngs_match_their_cicp_twins() {
+    let samples: Vec<u8> = (0_u32..32 * 24 * 8)
+        .map(|index| index.wrapping_mul(0x9E37_79B1).to_be_bytes()[0])
+        .collect();
+    let nits = |value: u32| (value * 10_000).to_be_bytes();
+    let clli = (*b"cLLI", [nits(600), nits(200)].concat());
+    let mdcv = (
+        *b"mDCV",
+        [&[0; 16][..], &nits(1_500), &[0, 0, 0, 50]].concat(),
+    );
+    let dir = TestTempDir::new("candela-hdr-icc");
+    let path = dir.path().join("image.png");
+    for cicp in [
+        [9, 16, 0, 1],
+        [9, 16, 0, 0],
+        [12, 16, 0, 1],
+        [1, 16, 0, 1],
+        [9, 18, 0, 1],
+        [9, 18, 0, 0],
+        [12, 18, 0, 1],
+    ] {
+        let (range, label) = if cicp[1] == 16 {
+            (SourceDynamicRange::Pq, "PQ")
+        } else {
+            (SourceDynamicRange::Hlg, "HLG")
+        };
+        let pq = cicp[1] == 16;
+        for (light, target) in [
+            (vec![], None),
+            (vec![clli.clone()], pq.then_some(600.0)),
+            (vec![clli.clone(), mdcv.clone()], Some(1_500.0)),
+        ] {
+            for (color_type, depth, bytes) in [
+                (PngColorType::Rgb, BitDepth::Sixteen, 6),
+                (PngColorType::Rgba, BitDepth::Sixteen, 8),
+                (PngColorType::Rgb, BitDepth::Eight, 3),
+                (PngColorType::Grayscale, BitDepth::Eight, 1),
+            ] {
+                let name = format!("{cicp:?} {color_type:?} {depth:?} {target:?}");
+                let png = |color| {
+                    let chunks = [&[color], &light[..]].concat();
+                    let samples = &samples[..32 * 24 * bytes];
+                    encode_png(32, 24, color_type, depth, samples, &chunks)
+                };
+                let tagged = png(iccp_chunk(&cicp_icc(cicp)));
+                let actual = decode_memory(&tagged, limits()).expect(&name);
+                let twin = decode_memory(&png((*b"cICP", cicp.to_vec())), limits()).expect(&name);
+                assert_same_image(&actual, &twin, &name);
+                assert_eq!(actual.source_dynamic_range, range, "{name}");
+                assert!(actual.hdr_source, "{name}");
+                let nits = actual
+                    .intensity_target
+                    .map(crate::color::SourceIntensityTarget::nits);
+                assert_eq!(nits, target, "{name}");
+                assert!(
+                    matches!(
+                        &actual.metadata.color_encoding,
+                        SourceColorEncoding::Enumerated { transfer_function, .. }
+                            if transfer_function == label
+                    ),
+                    "{name}"
+                );
+
+                std::fs::write(&path, &tagged).expect("write PNG");
+                let preview = decode_file_preview(&path, limits(), (80, 56)).expect(&name);
+                assert_same_preview(&preview, &actual, &name);
+            }
+        }
+    }
+
+    // A valid cICP chunk goes first, and an SDR `cicp` tag leaves the profile to the CMS.
+    let decode = |chunks: &[_]| {
+        let samples = &samples[..32 * 24 * 3];
+        let png = encode_png(32, 24, PngColorType::Rgb, BitDepth::Eight, samples, chunks);
+        decode_memory(&png, limits()).expect("PNG")
+    };
+    let both = decode(&[
+        (*b"cICP", vec![1, 13, 0, 1]),
+        iccp_chunk(&cicp_icc([9, 16, 0, 1])),
+    ]);
+    assert_eq!(both.source_dynamic_range, SourceDynamicRange::Sdr);
+    let sdr = decode(&[iccp_chunk(&cicp_icc([9, 13, 0, 1])), clli]);
+    assert_eq!(sdr.source_dynamic_range, SourceDynamicRange::Sdr);
+    assert_eq!(sdr.intensity_target, None);
+    assert!(matches!(
+        sdr.metadata.color_encoding,
+        SourceColorEncoding::Icc { .. }
+    ));
+    assert_eq!(coarse_pixel(&sdr, 0, 0), coarse_pixel(&sdr, 1, 0), "LUT");
+}
+
+#[test]
+#[expect(clippy::too_many_lines)] // One table of broken profiles.
+fn unusable_hdr_icc_profiles_are_errors() {
+    use super::pipeline::ColorSpec;
+
+    let with_header = |offset: usize, value: &[u8; 4]| {
+        let mut icc = cicp_icc([9, 16, 0, 1]);
+        icc[offset..offset + 4].copy_from_slice(value);
+        icc
+    };
+    // Changes the entry of the tag in the table, or the tag itself.
+    let entry = |icc: &[u8], tag: &[u8; 4]| {
+        let entries = icc[132..].as_chunks::<12>().0;
+        132 + 12
+            * entries
+                .iter()
+                .take_while(|entry| !entry.starts_with(tag))
+                .count()
+    };
+    let with_entry = |transfer, field: usize, value: u32| {
+        let mut icc = cicp_icc([9, transfer, 0, 1]);
+        let at = entry(&icc, b"cicp") + field;
+        icc[at..at + 4].copy_from_slice(&value.to_be_bytes());
+        icc
+    };
+    let with_tag = |transfer, field: usize, value: u8| {
+        let mut icc = cicp_icc([9, transfer, 0, 1]);
+        let at = entry(&icc, b"cicp") + 4;
+        let offset = u32::from_be_bytes(icc[at..at + 4].try_into().expect("offset"));
+        icc[offset as usize + field] = value;
+        icc
+    };
+    let with_two_tags = |transfer| {
+        let mut icc = cicp_icc([9, transfer, 0, 1]);
+        let at = entry(&icc, b"wtpt");
+        icc[at..at + 4].copy_from_slice(b"cicp");
+        icc
+    };
+    let with_size = |mut icc: Vec<u8>, size: usize| {
+        let size = u32::try_from(size).expect("size");
+        icc[..4].copy_from_slice(&size.to_be_bytes());
+        icc
+    };
+    // The end of the tag table, and of the `cicp` tag.
+    let extents = |icc: &[u8]| {
+        let u32_at = |at: usize| u32::from_be_bytes(icc[at..at + 4].try_into().expect("u32"));
+        let offset = u32_at(entry(icc, b"cicp") + 4) as usize;
+        (132 + 12 * u32_at(128) as usize, offset + 12)
+    };
+    // A valid tag in the reserved bytes of the header, where none may be.
+    let in_header = |transfer| {
+        let mut icc = with_entry(transfer, 4, 100);
+        icc[100..112].copy_from_slice(&[b'c', b'i', b'c', b'p', 0, 0, 0, 0, 9, transfer, 0, 1]);
+        icc
+    };
+    let mut broken = Vec::new();
+    // Nothing tells whether a broken tag is an SDR one.
+    for transfer in [13, 16, 18] {
+        broken.extend([
+            (with_two_tags(transfer), "several cicp tags"),
+            (with_entry(transfer, 8, 11), "malformed cicp tag"),
+            (with_entry(transfer, 8, 0), "malformed cicp tag"),
+            (with_entry(transfer, 8, u32::MAX), "malformed cicp tag"),
+            (with_entry(transfer, 4, u32::MAX), "malformed cicp tag"),
+            (with_tag(transfer, 0, b'x'), "malformed cicp tag"),
+            (in_header(transfer), "malformed cicp tag"),
+        ]);
+        let icc = cicp_icc([9, transfer, 0, 1]);
+        let (table_end, tag_end) = extents(&icc);
+        broken.extend([
+            (with_entry(transfer, 4, 128), "malformed cicp tag"),
+            (
+                with_entry(transfer, 4, u32::try_from(table_end - 1).expect("offset")),
+                "malformed cicp tag",
+            ),
+            // The tag, or the table, is there but outside of the declared size.
+            (with_size(icc.clone(), tag_end - 1), "malformed cicp tag"),
+            (with_size(icc.clone(), table_end - 1), "wrong size"),
+            (with_size(icc.clone(), 131), "wrong size"),
+            (with_size(icc.clone(), 0), "wrong size"),
+            (with_size(icc.clone(), icc.len() + 1), "wrong size"),
+        ]);
+        // What follows the declared size does not matter.
+        let mut padded = with_size(icc, tag_end);
+        padded.extend([0; 7]);
+        assert!(ColorSpec::from_icc(padded, false).is_ok());
+    }
+    for (icc, message) in broken.into_iter().chain([
+        (cicp_icc([9, 16, 9, 1]), "matrix coefficients 9"),
+        (cicp_icc([9, 18, 1, 1]), "matrix coefficients 1"),
+        (cicp_icc([3, 16, 0, 1]), "color primaries"),
+        (cicp_icc([10, 18, 0, 1]), "XYZ primaries"),
+        (cicp_icc([2, 16, 0, 1]), "does not specify"),
+        (with_header(16, b"YCbr"), "only RGB"),
+        (with_header(16, b"CMYK"), "only RGB"),
+        (with_header(16, b"GRAY"), "only RGB"),
+        (with_header(12, b"prtr"), "only input and display"),
+        (with_header(12, b"spac"), "only input and display"),
+        (with_tag(16, 11, 2), "invalid range flag 2"),
+        (with_tag(18, 11, 255), "invalid range flag 255"),
+    ]) {
+        let chunks = [iccp_chunk(&icc)];
+        let png = encode_png(
+            1,
+            1,
+            PngColorType::Rgb,
+            BitDepth::Eight,
+            &[9, 9, 9],
+            &chunks,
+        );
+        for error in [
+            decode_memory(&png, limits()).expect_err(message),
+            decode_preview(&png, limits()).expect_err(message),
+        ] {
+            assert!(
+                matches!(&error, DecodeError::UnsupportedColorProfile(text) if text.contains(message)),
+                "{message}: {error}"
+            );
+        }
+    }
+
+    // SDR profiles stay as they are, whatever else is unusual about them.
+    let srgb = || {
+        let mut profile = ColorProfile::new_srgb();
+        profile.cicp = None;
+        profile.encode().expect("sRGB ICC")
+    };
+    let mut printer = cicp_icc([9, 13, 0, 1]);
+    printer[12..16].copy_from_slice(b"prtr");
+    for icc in [
+        cicp_icc([9, 13, 0, 1]),
+        cicp_icc([2, 2, 9, 0]),
+        with_tag(13, 11, 2),
+        printer,
+        ColorProfile::new_srgb().encode().expect("sRGB ICC"),
+        srgb(),
+        with_size(srgb(), 0),
+        with_size(srgb(), srgb().len() + 1),
+        b"no profile".to_vec(),
+        Vec::new(),
+    ] {
+        let resolved = ColorSpec::from_icc(icc.clone(), false).expect("SDR profile");
+        assert!(matches!(resolved, (ColorSpec::Icc(bytes), None) if bytes == icc));
+    }
+}
+
+#[test]
+fn hdr_icc_profiles_need_an_rgb_image_without_associated_alpha() {
+    use super::pipeline::{
+        AlphaMode, ColorSpec, FrameColorConverter, Orientation, PixelData, RawImage, finalize,
+    };
+
+    for transfer in [16, 18] {
+        let icc = || ColorSpec::Icc(cicp_icc([9, transfer, 0, 1]));
+        let raw = |alpha, is_cmyk| RawImage {
+            svg: None,
+            width: 1,
+            height: 1,
+            pixels: PixelData::U8 {
+                samples: vec![100; 4],
+                channels: 4,
+            },
+            alpha,
+            is_cmyk,
+            orientation: Orientation::Identity,
+            color: icc(),
+            intensity_target: None,
+            linear_unit: None,
+            exif: None,
+            xmp: None,
+            sanitize_non_finite: false,
+            clamp_to_nominal_range: true,
+            gain_map: None,
+        };
+        let decode = |raw| finalize(raw, limits(), None, &|| Rendition::Hdr);
+        decode(raw(AlphaMode::Straight, false)).expect("straight alpha");
+        assert!(matches!(
+            decode(raw(AlphaMode::Associated, false)),
+            Err(DecodeError::UnsupportedAssociatedAlphaEncoding)
+        ));
+        assert!(matches!(
+            decode(raw(AlphaMode::Opaque, true)),
+            Err(DecodeError::UnsupportedColorProfile(_))
+        ));
+        let frames = |alpha| {
+            FrameColorConverter::new(icc(), alpha, Orientation::Identity, None, None, 3, true)
+        };
+        assert!(frames(AlphaMode::Straight).is_ok());
+        assert!(matches!(
+            frames(AlphaMode::Associated),
+            Err(DecodeError::UnsupportedAssociatedAlphaEncoding)
+        ));
+    }
+}
+
+#[test]
+fn gain_maps_apply_to_hdr_icc_bases() {
+    use super::gain_map::{
+        AlternateColor, GainMapCandidate, GainMapEquation, GainMapMetadata, GainMapPixels,
+        IsoChannel,
+    };
+    use super::pipeline::{
+        AlphaMode, ColorSpec, Orientation, PixelData, Primaries, RawImage, finalize,
+    };
+
+    let p3 = ColorProfile::new_display_p3().encode().expect("P3 ICC");
+    for transfer in [16, 18] {
+        for (use_base_color_space, alternate_color) in [
+            (true, None),
+            (false, Some(AlternateColor::Primaries(Primaries::BT709))),
+            (false, Some(AlternateColor::Icc(p3.clone()))),
+        ] {
+            let decode = |color, rendition| {
+                let raw = RawImage {
+                    svg: None,
+                    width: 2,
+                    height: 1,
+                    pixels: PixelData::U8 {
+                        samples: vec![200, 150, 100, 90, 160, 210],
+                        channels: 3,
+                    },
+                    alpha: AlphaMode::Opaque,
+                    is_cmyk: false,
+                    orientation: Orientation::Identity,
+                    color,
+                    intensity_target: None,
+                    linear_unit: None,
+                    exif: None,
+                    xmp: None,
+                    sanitize_non_finite: false,
+                    clamp_to_nominal_range: true,
+                    gain_map: Some(GainMapCandidate::Deferred {
+                        metadata: GainMapMetadata {
+                            use_base_color_space,
+                            equation: GainMapEquation::Iso21496 {
+                                channels: [IsoChannel::validated(0.0, 2.0, 1.0, 0.0, 0.0)
+                                    .expect("channel");
+                                    3],
+                                base_headroom: 2.0,
+                                alternate_headroom: 0.0,
+                            },
+                            alternate_color: alternate_color.clone(),
+                        },
+                        decode: Box::new(|_, _| GainMapPixels::from_u8(2, 1, 1, &[80, 255])),
+                    }),
+                };
+                finalize(raw, limits(), None, &|| rendition).expect("gain map")
+            };
+            let icc = || ColorSpec::Icc(cicp_icc([12, transfer, 0, 1]));
+            let cicp = || ColorSpec::from_cicp(12, transfer, 0, true).expect("CICP");
+            let name = format!("{transfer} {alternate_color:?}");
+            let base = decode(icc(), Rendition::Hdr);
+            assert!(base.hdr_source, "{name}");
+            assert_same_image(&base, &decode(cicp(), Rendition::Hdr), &name);
+            let sdr = decode(icc(), Rendition::Sdr);
+            assert!(
+                matches!(sdr.gain_map, Some(GainMapStatus::Applied { base, .. }) if base == Rendition::Hdr),
+                "{name}: {:?}",
+                sdr.gain_map
+            );
+            assert_same_image(&sdr, &decode(cicp(), Rendition::Sdr), &name);
+        }
+    }
+}
+
+/// The range flag of the profile does not matter, because the YUV conversion
+/// already expanded the range of the coded picture.
+#[test]
+fn hdr_icc_avifs_match_their_nclx_twins() {
+    let clli = mp4_box(*b"clli", &[4, 176, 0, 80]);
+    for (transfer, picture, full_range, target) in [
+        (16, AV1_PQ_10BIT_LIM, false, Some(1_200.0)),
+        (16, AV1_PQ_10BIT_FULL, true, Some(1_200.0)),
+        (18, AV1_HLG_10BIT_FULL, true, None),
+    ] {
+        let decode = |icc: Option<Vec<u8>>| {
+            let mut b = TestAvifBuilder::new(1);
+            let mut props = vec![
+                b.add_prop(box_ispe(4, 4)),
+                b.add_prop(box_colr_nclx(9, u16::from(transfer), 9, full_range)),
+                b.add_prop(clli.clone()),
+            ];
+            if let Some(icc) = icc {
+                props.push(b.add_prop(mp4_box(*b"colr", &[b"prof", &icc[..]].concat())));
+            }
+            b.add_item(1, *b"av01", picture.to_vec(), props);
+            decode_memory(&b.build(), limits()).expect("AVIF")
+        };
+        let twin = decode(None);
+        assert_eq!(
+            twin.intensity_target
+                .map(crate::color::SourceIntensityTarget::nits),
+            target
+        );
+        for flag in [0, 1] {
+            let tagged = decode(Some(cicp_icc([9, transfer, 0, flag])));
+            assert_same_image(&tagged, &twin, &format!("{transfer} {flag}"));
+        }
+    }
+}
+
+#[cfg(feature = "heic")]
+#[test]
+fn hdr_icc_heics_match_their_nclx_twins() {
+    let clli = mp4_box(*b"clli", &[4, 176, 0, 80]);
+    for transfer in [16, 18] {
+        let twin = decode_memory(
+            &white_heic(u16::from(transfer), 9, vec![clli.clone()], false),
+            limits(),
+        )
+        .expect("nclx HEIC");
+        let icc = cicp_icc([9, transfer, 0, 0]);
+        let icc = mp4_box(*b"colr", &[b"prof", &icc[..]].concat());
+        let file = white_heic(u16::from(transfer), 9, vec![clli.clone(), icc], false);
+        let tagged = decode_memory(&file, limits()).expect("ICC HEIC");
+        assert_same_image(&tagged, &twin, &transfer.to_string());
+    }
+}
+
+/// The LUTs of an HDR alternate's profile are not needed, only its primaries.
+#[test]
+fn gain_maps_apply_in_the_primaries_of_an_hdr_icc_alternate() {
+    use super::gain_map::{
+        AlternateColor, GainMapCandidate, GainMapEquation, GainMapMetadata, GainMapPixels,
+        IsoChannel,
+    };
+    use super::pipeline::{
+        AlphaMode, ColorSpec, Orientation, PixelData, Primaries, RawImage, finalize,
+    };
+
+    let decode = |color, use_base_color_space, alternate, rendition| {
+        let raw = RawImage {
+            svg: None,
+            width: 2,
+            height: 1,
+            pixels: PixelData::U8 {
+                samples: vec![255, 0, 0, 90, 160, 210],
+                channels: 3,
+            },
+            alpha: AlphaMode::Opaque,
+            is_cmyk: false,
+            orientation: Orientation::Identity,
+            color,
+            intensity_target: None,
+            linear_unit: None,
+            exif: None,
+            xmp: None,
+            sanitize_non_finite: false,
+            clamp_to_nominal_range: true,
+            gain_map: Some(GainMapCandidate::Deferred {
+                metadata: GainMapMetadata {
+                    use_base_color_space,
+                    equation: GainMapEquation::Iso21496 {
+                        // Different gains make the result depend on the primaries.
+                        channels: [1.0, 2.0, 3.0].map(|maximum| {
+                            IsoChannel::validated(0.0, maximum, 1.0, 0.1, 0.1).expect("channel")
+                        }),
+                        base_headroom: 0.0,
+                        alternate_headroom: 2.0,
+                    },
+                    alternate_color: Some(alternate),
+                },
+                decode: Box::new(|_, _| GainMapPixels::from_u8(2, 1, 1, &[80, 255])),
+            }),
+        };
+        finalize(raw, limits(), None, &|| rendition).expect("the base always decodes")
+    };
+    let p3 = ColorProfile::new_display_p3().encode().expect("P3 ICC");
+    for base in [ColorSpec::srgb(), ColorSpec::Icc(p3)] {
+        for transfer in [16, 18] {
+            let [bt2020, p3] = [(9, Primaries::BT2020), (12, Primaries::DISPLAY_P3)].map(
+                |(code, primaries)| {
+                    let name = format!("{base:?} {code} {transfer}");
+                    let icc = AlternateColor::Icc(cicp_icc([code, transfer, 0, 1]));
+                    let actual = decode(base.clone(), false, icc, Rendition::Hdr);
+                    assert!(
+                        matches!(actual.gain_map, Some(GainMapStatus::Applied { base, .. }) if base == Rendition::Sdr),
+                        "{name}: {:?}",
+                        actual.gain_map
+                    );
+                    let twin = AlternateColor::Primaries(primaries);
+                    let twin = decode(base.clone(), false, twin, Rendition::Hdr);
+                    assert_same_image(&actual, &twin, &name);
+                    canonical_pixel(&actual, 0, 0)
+                },
+            );
+            assert_ne!(bt2020, p3);
+        }
+
+        // An unusable alternate costs only the gain map, and nothing if unused.
+        for cicp in [[9, 16, 9, 1], [2, 18, 0, 1]] {
+            let icc = || AlternateColor::Icc(cicp_icc(cicp));
+            for rendition in [Rendition::Sdr, Rendition::Hdr] {
+                let image = decode(base.clone(), false, icc(), rendition);
+                assert_eq!(
+                    image.gain_map,
+                    Some(GainMapStatus::NotApplied(
+                        crate::decode::GainMapSkipReason::UnsupportedProfile
+                    ))
+                );
+                assert_eq!(image.source_dynamic_range, SourceDynamicRange::Sdr);
+            }
+            let image = decode(base.clone(), true, icc(), Rendition::Hdr);
+            assert!(matches!(
+                image.gain_map,
+                Some(GainMapStatus::Applied { .. })
+            ));
+        }
+    }
+}
+
+/// Adds an ICC profile to a JPEG XR file, in a new directory at its end.
+fn with_jxr_icc(mut file: Vec<u8>, icc: &[u8]) -> Vec<u8> {
+    let u32_len = |bytes: &[u8]| u32::try_from(bytes.len()).expect("size");
+    let directory = u32::from_le_bytes(file[4..8].try_into().expect("offset")) as usize;
+    let count = u16::from_le_bytes([file[directory], file[directory + 1]]);
+    let entries = file[directory + 2..][..usize::from(count) * 12].to_vec();
+    let profile = u32_len(&file);
+    file.extend(icc);
+    file.resize(file.len().next_multiple_of(2), 0);
+    let directory = u32_len(&file);
+    file[4..8].copy_from_slice(&directory.to_le_bytes());
+    file.extend((count + 1).to_le_bytes());
+    // The tags are sorted, and all others are larger.
+    file.extend(0x8773_u16.to_le_bytes());
+    file.extend(7_u16.to_le_bytes());
+    file.extend(u32_len(icc).to_le_bytes());
+    file.extend(profile.to_le_bytes());
+    file.extend(entries);
+    file.extend([0; 4]);
+    file
+}
+
+/// Black, midtones and the peak of a narrow range, and codes beyond both ends.
+#[test]
+fn narrow_ranges_of_other_depths_keep_their_endpoints() {
+    use jxr::{EncodeRequest, PixelFormat, SourceImage, SourceSamples};
+    use tiff::encoder::colortype::RGB32;
+    use tiff::tags::{ExtraSamples, Tag};
+
+    let codes = [64_u16, 940, 502, 300, 721, 65, 0, 1_023];
+    let width = u32::try_from(codes.len()).expect("width");
+    let png = |cicp: [u8; 4]| {
+        let samples: Vec<u8> = codes
+            .iter()
+            .flat_map(|code| (code << 6).to_be_bytes().repeat(3))
+            .collect();
+        let chunks = [(*b"cICP", cicp.to_vec())];
+        let depth = BitDepth::Sixteen;
+        let png = encode_png(width, 1, PngColorType::Rgb, depth, &samples, &chunks);
+        decode_memory(&png, limits()).expect("PNG")
+    };
+    let words: Vec<u32> = codes
+        .iter()
+        .map(|&code| u32::from(code) * (1 << 20 | 1 << 10 | 1))
+        .collect();
+    let format = PixelFormat::Rgb101010;
+    let source = SourceImage::new(width, 1, format, SourceSamples::Rgb101010(&words))
+        .expect("10-bit source");
+    let jxr = jxr::encode(&source, &EncodeRequest::lossless()).expect("10-bit JXR");
+    let decode_jxr = |cicp| {
+        let file = with_jxr_icc(jxr.clone(), &cicp_icc(cicp));
+        decode_memory(&file, limits()).expect("JXR")
+    };
+    let decode_tiff = |cicp| {
+        let mut file = Cursor::new(Vec::new());
+        let mut encoder = tiff::encoder::TiffEncoder::new(&mut file).expect("TIFF");
+        let mut image = encoder.new_image::<RGB32>(width, 1).expect("image");
+        let icc = cicp_icc(cicp);
+        let tag = Tag::Unknown(34_675);
+        image.encoder().write_tag(tag, &icc[..]).expect("ICC");
+        let samples: Vec<u32> = codes
+            .iter()
+            .flat_map(|&code| [u32::from(code) << 22; 3])
+            .collect();
+        image.write_data(&samples).expect("samples");
+        decode_memory(file.get_ref(), limits()).expect("TIFF")
+    };
+
+    for transfer in [16, 18] {
+        let narrow = [9, transfer, 0, 0];
+        let expected = png(narrow);
+        assert_same_image(&decode_jxr(narrow), &expected, "10-bit JXR");
+        let tiff = decode_tiff(narrow);
+        assert_eq!(tiff.source_dynamic_range, expected.source_dynamic_range);
+        for x in 0..width {
+            let [actual, expected] = [&tiff, &expected].map(|image| canonical_pixel(image, x, 0));
+            for (actual, expected) in actual.into_iter().zip(expected) {
+                // HLG keeps codes above the peak, and all are rounded to f16.
+                assert_near(actual, expected, expected.abs() / 1_024.0, "32-bit TIFF");
+            }
+        }
+        for image in [&decode_jxr(narrow), &tiff] {
+            assert_eq!(canonical_pixel(image, 0, 0), [0.0, 0.0, 0.0, 1.0], "black");
+            let peak = if transfer == 16 {
+                PQ_PEAK_NITS
+            } else {
+                1_000.0
+            };
+            let peak = peak / HDR_REFERENCE_WHITE_NITS;
+            assert_near(canonical_pixel(image, 1, 0)[0], peak, 0.03, "peak");
+        }
+        // The largest code of a full range is still its peak.
+        let full = decode_jxr([9, transfer, 0, 1]);
+        let peak = canonical_pixel(&full, width - 1, 0)[0];
+        assert_near(
+            peak,
+            canonical_pixel(&tiff, 1, 0)[0],
+            0.03,
+            "full-range peak",
+        );
+    }
+
+    // Alpha has a full range beside narrow colors.
+    let mut file = Cursor::new(Vec::new());
+    let mut encoder = tiff::encoder::TiffEncoder::new(&mut file).expect("TIFF");
+    let mut image = encoder.new_image::<RGB32>(2, 1).expect("image");
+    image
+        .extra_samples(&[ExtraSamples::UnassociatedAlpha])
+        .expect("alpha");
+    let icc = cicp_icc([9, 16, 0, 0]);
+    let tag = Tag::Unknown(34_675);
+    image.encoder().write_tag(tag, &icc[..]).expect("ICC");
+    let peak = 235 << 24;
+    let samples = [peak, peak, peak, u32::MAX, peak, peak, peak, 1 << 31];
+    image.write_data(&samples).expect("samples");
+    let image = decode_memory(file.get_ref(), limits()).expect("TIFF with alpha");
+    assert_eq!(canonical_pixel(&image, 0, 0)[3], 1.0);
+    assert_eq!(canonical_pixel(&image, 1, 0)[3], 0.5);
+
+    // `tiff` leaves other depths packed, so they are errors and need no range.
+    let packed = build_gray_tiff_raw(4, 1, 12, 1, &[0; 6]);
+    assert!(decode_memory(&packed, limits()).is_err());
+}
+
+/// Copying a borrowed AVIF SDR ICC profile counts against `DecodeLimits`, while
+/// an HDR `cicp` profile is resolved from the borrowed slice without copying.
+#[test]
+fn avif_icc_copy_respects_memory_ceiling_and_hdr_cicp_skips_copy() {
+    let pad_profile = |mut profile: Vec<u8>, target_len: usize| {
+        profile.resize(target_len, 0);
+        let len = u32::try_from(target_len).expect("u32");
+        profile[0..4].copy_from_slice(&len.to_be_bytes());
+        profile
+    };
+    let build_avif = |icc: Vec<u8>| {
+        let mut b = TestAvifBuilder::new(1);
+        let props = vec![
+            b.add_prop(box_ispe(4, 4)),
+            b.add_prop(box_colr_nclx(9, 16, 9, true)),
+            b.add_prop(mp4_box(*b"colr", &[b"prof", &icc[..]].concat())),
+        ];
+        b.add_item(1, *b"av01", AV1_PQ_10BIT_FULL.to_vec(), props);
+        b.build()
+    };
+
+    let sdr_icc = pad_profile(
+        ColorProfile::new_display_p3().encode().expect("Display P3"),
+        600 * 1_024,
+    );
+    let hdr_icc = pad_profile(cicp_icc([9, 16, 0, 1]), 600 * 1_024);
+
+    // 1 MiB ceiling: container parsing fits a 600 KiB profile, but cloning an
+    // SDR copy while the container copy is still live exceeds 1 MiB, whereas
+    // resolving the HDR `cicp` profile from the borrowed slice succeeds.
+    let tight = DecodeLimits::from_memory_ceiling_mib(1);
+    assert!(matches!(
+        decode_memory(&build_avif(sdr_icc), tight),
+        Err(DecodeError::OutputMemoryLimit { .. })
+    ));
+    let decoded = decode_memory(&build_avif(hdr_icc), tight).expect("borrowed HDR ICC AVIF");
+    assert_eq!(decoded.source_dynamic_range, SourceDynamicRange::Pq);
 }
