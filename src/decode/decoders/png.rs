@@ -9,13 +9,13 @@ use png::{BitDepth, ColorType, Decoder, Limits, Reader, Transformations};
 
 use super::avif::remaining_bytes;
 use super::pipeline::{
-    AlphaMode, ColorSpec, DecodeTarget, PixelData, Primaries, RawImage, TransferSpec, allocate_vec,
-    extract_exif_orientation, resolve_hdr_intensity_target, stored_channels, strip_exif_prefix,
-    white_point_label,
+    AlphaMode, ColorSpec, DecodeTarget, Orientation, PixelData, Primaries, RawImage, TransferSpec,
+    allocate_vec, extract_exif_orientation, resolve_hdr_intensity_target, stored_channels,
+    strip_exif_prefix, white_point_label,
 };
 use crate::color::{HDR_REFERENCE_WHITE_NITS, SourceIntensityTarget};
 use crate::decode::{DecodeError, DecodeLimits, LinearUnit};
-use crate::metadata::{MAX_METADATA_BYTES, XmpMetadata, parse_exif, parse_xmp};
+use crate::metadata::{ExifMetadata, MAX_METADATA_BYTES, XmpMetadata, parse_exif, parse_xmp};
 use crate::units::{u64_from_usize, usize_from_u32};
 
 pub(super) fn decode(
@@ -28,11 +28,9 @@ pub(super) fn decode(
     let PngHeaderMetadata {
         color,
         intensity_target,
-        exif_raw,
+        exif,
+        orientation,
     } = extract_header_metadata(reader.info(), bytes, limits)?;
-    let orientation = exif_raw
-        .as_deref()
-        .map_or_else(Default::default, extract_exif_orientation);
 
     let (header_w, header_h) = reader
         .info()
@@ -86,17 +84,11 @@ pub(super) fn decode(
         .map_err(|error| map_png_error(error, limits))?;
     buf.truncate(output_info.buffer_size());
 
-    let live_bytes = [
-        decoded_bytes,
-        codec_bytes,
-        u64_from_usize(exif_raw.as_ref().map_or(0, Vec::len)),
-    ];
-    let xmp = read_xmp(reader.info(), bytes, remaining_bytes(limits, live_bytes));
-    // Its rows must not stay beside the copy of 16-bit samples.
+    // Its rows must not stay beside the metadata and the copy of 16-bit samples.
     drop(reader);
-    let exif = exif_raw
-        .as_deref()
-        .map(|raw| parse_exif(strip_exif_prefix(raw), 0));
+    let room = remaining_bytes(limits, [decoded_bytes]);
+    let xmp = read_xmp(bytes, room);
+    let exif = exif.map(|raw| read_exif(raw, room));
 
     let (channels, alpha) = match output_info.color_type {
         ColorType::Grayscale => (1, AlphaMode::Opaque),
@@ -234,10 +226,12 @@ fn decode_pixel_buffer(
     }
 }
 
-pub(super) struct PngHeaderMetadata {
+pub(super) struct PngHeaderMetadata<'a> {
     pub(super) color: ColorSpec,
     pub(super) intensity_target: Option<SourceIntensityTarget>,
-    pub(super) exif_raw: Option<Vec<u8>>,
+    /// Still in the file.
+    exif: Option<&'a [u8]>,
+    pub(super) orientation: Orientation,
 }
 
 /// Color channels of the decoded pixels, where a palette has become RGB.
@@ -251,12 +245,16 @@ const fn color_channels(color_type: ColorType) -> usize {
 /// Resolves PNG color encoding using strict PNG 3rd Edition precedence:
 /// `cICP` > `iCCP` > `sRGB` > `gAMA` + `cHRM` > default sRGB. An `iCCP` profile for
 /// other color channels does not count.
-pub(super) fn extract_header_metadata(
+pub(super) fn extract_header_metadata<'a>(
     info: &png::Info<'_>,
-    bytes: &[u8],
+    bytes: &'a [u8],
     limits: DecodeLimits,
-) -> Result<PngHeaderMetadata, DecodeError> {
-    let exif_raw = png_exif(info, bytes, limits);
+) -> Result<PngHeaderMetadata<'a>, DecodeError> {
+    let max_exif = limits.memory_ceiling_bytes.min(MAX_METADATA_BYTES);
+    let exif = find_exif(info, bytes, max_exif);
+    // INVARIANT: this makes a copy as well, which must be gone before the profile is read
+    // (`png_exif_counts_beside_the_profile`).
+    let orientation = exif.map_or_else(Default::default, extract_exif_orientation);
 
     let mut cicp_error = None;
     if let Some(cicp) = info.coding_independent_code_points {
@@ -270,7 +268,8 @@ pub(super) fn extract_header_metadata(
                 return Ok(PngHeaderMetadata {
                     color,
                     intensity_target: png_intensity_target(info, cicp.transfer_function),
-                    exif_raw,
+                    exif,
+                    orientation,
                 });
             }
             // A usable `iCCP` profile overrides an unsupported `cICP` tuple.
@@ -285,7 +284,8 @@ pub(super) fn extract_header_metadata(
                 color,
                 intensity_target: hdr_transfer
                     .and_then(|transfer| png_intensity_target(info, transfer)),
-                exif_raw,
+                exif,
+                orientation,
             });
         }
     }
@@ -305,7 +305,8 @@ pub(super) fn extract_header_metadata(
     Ok(PngHeaderMetadata {
         color,
         intensity_target: None,
-        exif_raw,
+        exif,
+        orientation,
     })
 }
 
@@ -316,10 +317,75 @@ pub(super) fn extract_header_metadata(
 /// out a profile above its limit without an error, which changes the colors
 /// (`images_count_every_copy_of_a_profile`, `animations_count_every_copy_of_a_profile`).
 fn read_icc_profile(bytes: &[u8], limits: DecodeLimits) -> Result<Option<Vec<u8>>, DecodeError> {
-    let limit = limits.memory_ceiling_bytes;
-    let Some(compressed) = find_icc_stream(bytes) else {
-        return Ok(None);
-    };
+    find_icc_stream(bytes).map_or(Ok(None), |compressed| {
+        inflate_whole(compressed, limits.memory_ceiling_bytes)
+    })
+}
+
+/// The zlib stream in the first `iCCP` chunk before the pixels that has a correct
+/// checksum, as `png` chooses it.
+fn find_icc_stream(bytes: &[u8]) -> Option<&[u8]> {
+    const MAX_NAME_BYTES: usize = 80;
+    let chunk = chunks(bytes)
+        .take_while(|chunk| chunk.kind != b"IDAT")
+        .find(|chunk| chunk.kind == b"iCCP" && chunk.is_intact())?;
+    let (name, stream) = split_at_nul(chunk.data)?;
+    if name.is_empty() || name.len() > MAX_NAME_BYTES {
+        return None;
+    }
+    // 0 is the only compression method.
+    stream.strip_prefix(&[0])
+}
+
+struct Chunk<'a> {
+    kind: &'a [u8; 4],
+    data: &'a [u8],
+    /// The type and the data.
+    checked: &'a [u8],
+    checksum: u32,
+}
+
+impl Chunk<'_> {
+    fn is_intact(&self) -> bool {
+        crc(self.checked) == self.checksum
+    }
+}
+
+fn crc(bytes: &[u8]) -> u32 {
+    let mut crc = Crc::new();
+    crc.update(bytes);
+    crc.sum()
+}
+
+/// The chunks of a PNG up to `IEND`, or up to the first one that is cut short.
+fn chunks(bytes: &[u8]) -> impl Iterator<Item = Chunk<'_>> {
+    let mut rest = bytes.get(8..).unwrap_or_default(); // The signature.
+    std::iter::from_fn(move || {
+        let (length, after) = rest.split_first_chunk()?;
+        let length = usize_from_u32(u32::from_be_bytes(*length));
+        let (checked, after) = after.split_at_checked(length.checked_add(4)?)?;
+        let (checksum, after) = after.split_first_chunk()?;
+        let (kind, data) = checked.split_first_chunk()?;
+        rest = after;
+        Some(Chunk {
+            kind,
+            data,
+            checked,
+            checksum: u32::from_be_bytes(*checksum),
+        })
+    })
+    .take_while(|chunk| chunk.kind != b"IEND")
+}
+
+/// What is before the first zero byte, and what is behind it.
+fn split_at_nul(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+    let mut parts = bytes.splitn(2, |&byte| byte == 0);
+    Some((parts.next()?, parts.next()?))
+}
+
+/// Decompresses a zlib stream into a buffer of the exact size, or returns an error if
+/// that is more than `limit`. `None` if the stream is broken.
+fn inflate_whole(compressed: &[u8], limit: usize) -> Result<Option<Vec<u8>>, DecodeError> {
     let mut length = 0_usize;
     let is_whole = inflate(compressed, |output| {
         length = length.saturating_add(output.len());
@@ -331,51 +397,18 @@ fn read_icc_profile(bytes: &[u8], limits: DecodeLimits) -> Result<Option<Vec<u8>
     if !is_whole {
         return Ok(None);
     }
-    let mut profile = Vec::new();
-    profile
+    let mut whole = Vec::new();
+    whole
         .try_reserve_exact(length)
         .map_err(|source| DecodeError::ScratchAllocation {
             required: length,
             source,
         })?;
     inflate(compressed, |output| {
-        profile.extend_from_slice(output);
+        whole.extend_from_slice(output);
         Ok(())
     })?;
-    Ok(Some(profile))
-}
-
-/// The zlib stream in the first `iCCP` chunk before the pixels that has a correct
-/// checksum, as `png` chooses it.
-fn find_icc_stream(bytes: &[u8]) -> Option<&[u8]> {
-    const MAX_NAME_BYTES: usize = 80;
-    let mut chunks = bytes.get(8..)?; // The signature.
-    loop {
-        let (length, rest) = chunks.split_first_chunk()?;
-        let length = usize_from_u32(u32::from_be_bytes(*length));
-        // The checksum covers the type and the data.
-        let (chunk, rest) = rest.split_at_checked(length.checked_add(4)?)?;
-        let (checksum, rest) = rest.split_first_chunk()?;
-        match chunk.split_at(4) {
-            (b"IDAT", _) => return None,
-            (b"iCCP", data) if crc(chunk) == u32::from_be_bytes(*checksum) => {
-                let mut name_and_data = data.splitn(2, |&byte| byte == 0);
-                let name = name_and_data.next()?;
-                if name.is_empty() || name.len() > MAX_NAME_BYTES {
-                    return None;
-                }
-                // 0 is the only compression method.
-                return name_and_data.next()?.strip_prefix(&[0]);
-            }
-            _ => chunks = rest,
-        }
-    }
-}
-
-fn crc(bytes: &[u8]) -> u32 {
-    let mut crc = Crc::new();
-    crc.update(bytes);
-    crc.sum()
+    Ok(Some(whole))
 }
 
 /// Hands a decompressed zlib stream to `output` in small pieces. Returns whether the
@@ -461,54 +494,61 @@ fn png_intensity_target(info: &png::Info<'_>, transfer: u8) -> Option<SourceInte
     resolve_hdr_intensity_target(transfer, mdcv_nits, clli_nits)
 }
 
-/// Reads the first XMP packet, with copies of up to `max_bytes`.
+/// Most compressed packets that [`read_xmp`] tries.
+const MAX_XMP_PACKETS: usize = 8;
+
+/// Reads the first XMP packet that is not broken. Takes up to `max_bytes`.
 ///
 /// INVARIANT: a few kilobytes can hold text of any size, so it is decompressed only up to
-/// a limit, and only once however many packets there are. One that is broken or too large
+/// a limit. A file can also have many packets that fail only at their end, so only the
+/// first [`MAX_XMP_PACKETS`] count. Without a readable one, or if one is too large, this
 /// is an error of the metadata, and the image still opens
-/// (`png_text_is_decompressed_only_as_far_as_it_fits`, `png_text_is_read_only_where_it_fits`).
-fn read_xmp(info: &png::Info<'_>, bytes: &[u8], max_bytes: usize) -> Option<XmpMetadata> {
-    let mut chunks = info.utf8_text.iter();
-    let chunk = chunks.find(|chunk| chunk.keyword == "XML:com.adobe.xmp")?;
-    // `png` does not tell how long the text is. This leaves room for a copy of it.
-    let room = max_bytes.checked_sub(longest_itxt_chunk(bytes));
-    // The buffer of `png` grows to twice its size while the old one is still there.
-    let limit = MAX_METADATA_BYTES.min(room.unwrap_or(0) / 3);
-    let text = if room.is_none() {
-        None
-    } else if chunk.compressed {
-        let mut chunk = chunk.clone();
-        let result = chunk.decompress_text_with_limit(limit);
-        result.and_then(|()| chunk.get_text()).ok()
-    } else {
-        chunk.get_text().ok()
-    };
-    Some(text.map_or_else(
-        || XmpMetadata {
-            parse_error: Some("XMP is broken or too large to decompress".to_owned()),
-            ..XmpMetadata::default()
-        },
-        |text| parse_xmp(text.as_bytes()),
-    ))
+/// (`png_text_is_decompressed_only_as_far_as_it_fits`, `png_text_is_read_only_where_it_fits`,
+/// `png_xmp_does_not_depend_on_other_chunks`).
+fn read_xmp(bytes: &[u8], max_bytes: usize) -> Option<XmpMetadata> {
+    let mut packets = chunks(bytes)
+        .take_while(|chunk| chunk.kind != b"IDAT")
+        .filter_map(|chunk| xmp_packet(&chunk))
+        .peekable();
+    packets.peek()?;
+    for (is_compressed, text) in packets.take(MAX_XMP_PACKETS) {
+        // `parse_xmp` copies a value that has references in it.
+        if !is_compressed {
+            if text.len() > max_bytes {
+                break;
+            }
+            return Some(parse_xmp(text));
+        }
+        match inflate_whole(text, MAX_METADATA_BYTES.min(max_bytes / 2)) {
+            Ok(Some(text)) if str::from_utf8(&text).is_ok() => return Some(parse_xmp(&text)),
+            Ok(_) => {} // Broken.
+            Err(_) => break,
+        }
+    }
+    Some(XmpMetadata {
+        parse_error: Some("XMP is broken or too large to read".to_owned()),
+        ..XmpMetadata::default()
+    })
 }
 
-/// Size of the largest `iTXt` chunk, which no text in one exceeds unless it is compressed.
-fn longest_itxt_chunk(bytes: &[u8]) -> usize {
-    let mut longest = 0;
-    let mut chunks = bytes.get(8..).unwrap_or_default(); // The signature.
-    while let Some((header, rest)) = chunks.split_first_chunk::<8>() {
-        let [l0, l1, l2, l3, kind @ ..] = *header;
-        let length = usize_from_u32(u32::from_be_bytes([l0, l1, l2, l3]));
-        if kind == *b"iTXt" {
-            longest = longest.max(length);
+/// The text of an XMP chunk, and whether it is compressed. `None` for other chunks, and
+/// for those that `png` leaves out.
+fn xmp_packet<'a>(chunk: &Chunk<'a>) -> Option<(bool, &'a [u8])> {
+    let text = chunk.data.strip_prefix(b"XML:com.adobe.xmp\0")?;
+    let ([flag, method], text) = text.split_first_chunk()?;
+    let (language, text) = split_at_nul(text)?;
+    let (translated_keyword, text) = split_at_nul(text)?;
+    let is_compressed = *flag == 1;
+    let is_valid = chunk.kind == b"iTXt"
+        && match flag {
+            0 => str::from_utf8(text).is_ok(),
+            1 => *method == 0,
+            _ => false,
         }
-        // The data and its checksum.
-        chunks = length
-            .checked_add(4)
-            .and_then(|end| rest.get(end..))
-            .unwrap_or_default();
-    }
-    longest
+        && language.is_ascii()
+        && str::from_utf8(translated_keyword).is_ok()
+        && chunk.is_intact();
+    is_valid.then_some((is_compressed, text))
 }
 
 pub(super) fn map_png_error(error: png::DecodingError, limits: DecodeLimits) -> DecodeError {
@@ -520,55 +560,44 @@ pub(super) fn map_png_error(error: png::DecodingError, limits: DecodeLimits) -> 
     }
 }
 
-fn png_exif(info: &png::Info<'_>, bytes: &[u8], limits: DecodeLimits) -> Option<Vec<u8>> {
-    let max_exif = limits.memory_ceiling_bytes.min(MAX_METADATA_BYTES);
-    info.exif_metadata
-        .as_deref()
-        .filter(|raw| raw.len() <= max_exif)
-        .map(Vec::from)
-        .or_else(|| find_png_exif_chunk(bytes, max_exif))
+/// The `eXIf` chunk that `png` read, and otherwise the first one of the file, which can be
+/// behind the pixels. `None` if it is larger than `max_bytes`.
+fn find_exif<'a>(info: &png::Info<'_>, bytes: &'a [u8], max_bytes: usize) -> Option<&'a [u8]> {
+    let known = info.exif_metadata.as_deref();
+    let known = known.filter(|known| known.len() <= max_bytes);
+    chunks(bytes)
+        .filter(|chunk| chunk.kind == b"eXIf")
+        .map(|chunk| chunk.data)
+        .find(|&data| known.is_none_or(|known| known == data))
+        .filter(|data| data.len() <= max_bytes)
 }
 
-/// Scans PNG chunk framing for an `eXIf` chunk (including post-IDAT `eXIf`).
-fn find_png_exif_chunk(bytes: &[u8], max_bytes: usize) -> Option<Vec<u8>> {
-    if bytes.len() < 8 || !bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
-        return None;
+/// Parses EXIF with a copy of up to `max_bytes`.
+fn read_exif(raw: &[u8], max_bytes: usize) -> ExifMetadata {
+    let tiff = strip_exif_prefix(raw);
+    if tiff.len() > max_bytes {
+        return ExifMetadata {
+            parse_error: Some("EXIF does not fit into the memory limit".to_owned()),
+            ..ExifMetadata::default()
+        };
     }
-    let mut pos = 8_usize;
-    while pos.saturating_add(12) <= bytes.len() {
-        let len = usize_from_u32(u32::from_be_bytes([
-            bytes[pos],
-            bytes[pos + 1],
-            bytes[pos + 2],
-            bytes[pos + 3],
-        ]));
-        let chunk_type = &bytes[pos + 4..pos + 8];
-        let data_start = pos + 8;
-        let data_end = data_start.checked_add(len)?;
-        let next_pos = data_end.checked_add(4)?;
-        if next_pos > bytes.len() {
-            return None;
-        }
-        if chunk_type == b"eXIf" {
-            if len > max_bytes {
-                return None;
-            }
-            return Some(bytes[data_start..data_end].to_vec());
-        }
-        if chunk_type == b"IEND" {
-            break;
-        }
-        pos = next_pos;
-    }
-    None
+    parse_exif(tiff, 0)
 }
 
 #[test]
 fn trailing_exif_obeys_chunk_bounds_and_budget() {
     let png = b"\x89PNG\r\n\x1a\n\0\0\0\0IDAT\0\0\0\0\0\0\0\x04eXIfdata\0\0\0\0";
-    assert_eq!(find_png_exif_chunk(png, 4), Some(b"data".to_vec()));
-    assert_eq!(find_png_exif_chunk(png, 3), None);
-    assert_eq!(find_png_exif_chunk(&png[..png.len() - 1], 4), None);
+    let info = png::Info::default();
+    assert_eq!(find_exif(&info, png, 4), Some(&b"data"[..]));
+    assert_eq!(find_exif(&info, png, 3), None);
+    assert_eq!(find_exif(&info, &png[..png.len() - 1], 4), None);
+
+    // What `png` read comes first, unless it is too large.
+    let mut info = info;
+    info.exif_metadata = Some(b"large".into());
+    let file = [&png[..], b"\0\0\0\x05eXIflarge\0\0\0\0"].concat();
+    assert_eq!(find_exif(&info, &file, 5), Some(&b"large"[..]));
+    assert_eq!(find_exif(&info, &file, 4), Some(&b"data"[..]));
 }
 
 /// Only beside images of more than 100 MB does the ceiling leave less room than a text
@@ -586,37 +615,173 @@ fn png_text_is_read_only_where_it_fits() {
         writer.write_text_chunk(&text).expect("text");
         writer.write_image_data(&[0]).expect("pixel");
         writer.finish().expect("end");
-        let reader = Decoder::new(Cursor::new(&file)).read_info().expect("PNG");
-        let read = |room| read_xmp(reader.info(), &file, room).expect("XMP");
+        let read = |room| read_xmp(&file, room).expect("XMP");
 
-        let chunk = longest_itxt_chunk(&file);
-        let copies = if compressed { 3 * packet.len() } else { 0 };
-        assert!(chunk > 22, "{chunk}");
-        assert_eq!(read(chunk + copies).rating, Some(4.0));
-        let cut = read(chunk + copies - 1);
+        // The text, if it is not in the file, and a copy of a value in it.
+        let copies = if compressed { 2 } else { 1 } * packet.len();
+        assert_eq!(read(copies).rating, Some(4.0));
+        let cut = read(copies - 1);
         assert!(cut.rating.is_none() && cut.parse_error.is_some());
     }
 }
 
-/// [`read_icc_profile`] and `png` agree about which profiles are broken.
-#[test]
-fn png_profiles_are_read_like_png_reads_them() {
-    let chunk = |kind: &[u8; 4], data: &[u8]| {
-        let chunk = [kind, data].concat();
-        let length = u32::try_from(data.len())
-            .expect("small chunk")
-            .to_be_bytes();
-        [&length, &chunk[..], &crc(&chunk).to_be_bytes()].concat()
-    };
+/// A 1 x 1 PNG with `before` in front of the pixel, `behind` it, and `after_end`.
+#[cfg(test)]
+fn png_with_chunks(before: &[u8], behind: &[u8], after_end: &[u8]) -> Vec<u8> {
     let mut image = Vec::new();
     let mut writer = png::Encoder::new(&mut image, 1, 1)
         .write_header()
         .expect("header");
     writer.write_image_data(&[0]).expect("pixel");
     writer.finish().expect("end");
-    // Behind the header, or behind the pixel, which takes 22 to 24 bytes.
-    let end = image.len() - 12;
-    let insert = |at: usize, chunks: &[u8]| [&image[..at], chunks, &image[at..]].concat();
+    let (header, pixel) = image.split_at(33);
+    let (pixel, end) = pixel.split_at(pixel.len() - 12);
+    [header, before, pixel, behind, end, after_end].concat()
+}
+
+#[cfg(test)]
+fn png_chunk(kind: [u8; 4], data: &[u8]) -> Vec<u8> {
+    let chunk = [&kind, data].concat();
+    let length = u32::try_from(data.len()).expect("small chunk");
+    [
+        &length.to_be_bytes(),
+        &chunk[..],
+        &crc(&chunk).to_be_bytes(),
+    ]
+    .concat()
+}
+
+#[cfg(test)]
+fn zlib(data: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+    encoder.write_all(data).expect("compress");
+    encoder.finish().expect("compress")
+}
+
+#[test]
+fn png_xmp_does_not_depend_on_other_chunks() {
+    const PACKET: &[u8] = br#"<a xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="4"/>"#;
+    let limits = DecodeLimits::from_memory_ceiling_mib(1);
+    let read = |before: &[Vec<u8>], behind: &[u8], after_end: &[u8]| {
+        let file = png_with_chunks(&before.concat(), behind, after_end);
+        let target = DecodeTarget::Image {
+            maximum_retained_bytes: None,
+        };
+        decode(&file, limits, target).expect("PNG").xmp
+    };
+    let itxt = |fields: &[u8], text: &[u8]| png_chunk(*b"iTXt", &[fields, text].concat());
+    let compressed = |stream: &[u8]| itxt(b"XML:com.adobe.xmp\0\x01\0\0\0", stream);
+    let is_read = |xmp: Option<XmpMetadata>| {
+        let xmp = xmp.expect("XMP");
+        assert_eq!(xmp.rating.is_some(), xmp.parse_error.is_none());
+        xmp.rating == Some(4.0)
+    };
+
+    let stream = zlib(PACKET);
+    let plain = itxt(b"XML:com.adobe.xmp\0\0\0\0\0", PACKET);
+    let good = compressed(&stream);
+    let large_text = itxt(b"Comment\0\0\0\0\0", &vec![b' '; 1_000 << 10]);
+    for packet in [&plain, &good] {
+        let packet = std::slice::from_ref(packet);
+        assert!(is_read(read(packet, b"", b"")));
+        assert!(is_read(read(packet, b"", b"\x7f\xff\xff\xffiTXt")), "tail");
+        assert!(is_read(read(packet, b"", &large_text)), "text behind IEND");
+        assert!(is_read(read(packet, &large_text, b"")), "unrelated text");
+    }
+
+    // A broken packet does not hide a later one.
+    let cut = compressed(&stream[..stream.len() - 1]);
+    let not_text = compressed(&zlib(b"\xff"));
+    for broken in [&cut, &not_text] {
+        assert!(is_read(read(&[broken.clone(), good.clone()], b"", b"")));
+        assert!(!is_read(read(std::slice::from_ref(broken), b"", b"")));
+    }
+    // One that is only too large must not be replaced by another.
+    let too_large = compressed(&zlib(&vec![b' '; 1 << 20]));
+    assert!(!is_read(read(&[too_large, good.clone()], b"", b"")));
+    // Broken ones can take long, so only some of them are tried.
+    let tried = |broken| {
+        let mut packets = vec![cut.clone(); broken];
+        packets.push(good.clone());
+        is_read(read(&packets, b"", b""))
+    };
+    assert!(tried(7));
+    assert!(!tried(8));
+
+    // `png` decides which chunks hold text, and leaves out these.
+    let mut wrong_checksum = good.clone();
+    *wrong_checksum.last_mut().expect("checksum") ^= 1;
+    for ignored in [
+        wrong_checksum,
+        png_chunk(*b"tEXt", &[b"XML:com.adobe.xmp\0", PACKET].concat()),
+        itxt(b"XML:com.adobe.xmp", b""),
+        itxt(b"XML:com.adobe.xmp\0\0", b""),
+        itxt(b"XML:com.adobe.xmp\0\0\0\0", b""),
+        itxt(b"XML:com.adobe.xmp\0\x02\0\0\0", PACKET),
+        itxt(b"XML:com.adobe.xmp\0\x01\x01\0\0", &stream),
+        itxt(b"XML:com.adobe.xmp\0\0\0\xff\0\0", PACKET),
+        itxt(b"XML:com.adobe.xmp\0\0\0\0\xff\0", PACKET),
+        itxt(b"XML:com.adobe.xmp\0\0\0\0\0", b"\xff"),
+        itxt(b"XML:com.adobe.xmp2\0\0\0\0\0", PACKET),
+    ] {
+        assert_eq!(read(std::slice::from_ref(&ignored), b"", b""), None);
+        assert!(is_read(read(&[ignored, good.clone()], b"", b"")));
+    }
+    // It ignores the compression method of text that is not compressed.
+    let unused_method = itxt(b"XML:com.adobe.xmp\0\0\x01en\0XMP\0", PACKET);
+    assert!(is_read(read(&[unused_method], b"", b"")));
+    assert_eq!(read(&[], &plain, b""), None);
+}
+
+/// The first one in front of the pixels that `png` accepts, and otherwise the first
+/// one of all, whatever its checksum is.
+#[test]
+fn png_exif_is_chosen_like_png_chooses_it() {
+    use super::tests::build_exif_tiff;
+
+    let limits = DecodeLimits::from_memory_ceiling_mib(1);
+    let orientation = |before: &[&[u8]], behind: &[&[u8]], after_end: &[u8]| {
+        let file = png_with_chunks(&before.concat(), &behind.concat(), after_end);
+        let target = DecodeTarget::Image {
+            maximum_retained_bytes: None,
+        };
+        let image = decode(&file, limits, target).expect("PNG");
+        let exif = image
+            .exif
+            .map(|exif| exif.orientation.expect("orientation"));
+        assert_eq!(
+            image.orientation,
+            exif.map_or_else(Default::default, |value| {
+                super::pipeline::Orientation::from_exif(u16::try_from(value).expect("1 to 8"))
+            })
+        );
+        exif
+    };
+    let exif = |value| png_chunk(*b"eXIf", &build_exif_tiff(value, ""));
+    let (three, six, eight) = (exif(3), exif(6), exif(8));
+    let mut broken = three.clone();
+    *broken.last_mut().expect("checksum") ^= 1;
+
+    assert_eq!(orientation(&[], &[], b""), None);
+    assert_eq!(orientation(&[], &[], &six), None);
+    assert_eq!(orientation(&[&six], &[&eight], b""), Some(6));
+    assert_eq!(orientation(&[&six, &eight], &[], b""), Some(6));
+    assert_eq!(orientation(&[], &[&eight], b""), Some(8));
+    assert_eq!(orientation(&[&broken, &six], &[], b""), Some(6));
+    assert_eq!(orientation(&[&broken], &[&six], b""), Some(3));
+    let prefixed = [&b"Exif\0\0"[..], &build_exif_tiff(6, "")].concat();
+    assert_eq!(
+        orientation(&[&png_chunk(*b"eXIf", &prefixed)], &[], b""),
+        Some(6)
+    );
+}
+
+/// [`read_icc_profile`] and `png` agree about which profiles are broken.
+#[test]
+fn png_profiles_are_read_like_png_reads_them() {
+    // Behind the header, or behind the pixel.
+    let insert = |before: &[u8], behind: &[u8]| png_with_chunks(before, behind, b"");
     let limits = DecodeLimits::from_memory_ceiling_mib(1);
     let check = |file: &[u8]| {
         let reader = Decoder::new(Cursor::new(file)).read_info().expect("PNG");
@@ -629,27 +794,25 @@ fn png_profiles_are_read_like_png_reads_them() {
     let icc = moxcms::ColorProfile::new_display_p3()
         .encode()
         .expect("profile");
-    let compress = |data: &[u8]| {
-        use std::io::Write;
-        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
-        encoder.write_all(data).expect("compress");
-        encoder.finish().expect("compress")
-    };
-    let stream = compress(&icc);
+    let stream = zlib(&icc);
     let named = |name: &[u8], method: u8, stream: &[u8]| {
-        chunk(b"iCCP", &[name, &[0, method], stream].concat())
+        png_chunk(*b"iCCP", &[name, &[0, method], stream].concat())
     };
     let valid = named(b"P3", 0, &stream);
     let broken = named(b"P3", 0, &stream[..stream.len() - 1]);
     let mut wrong_checksum = valid.clone();
     *wrong_checksum.last_mut().expect("checksum") ^= 1;
 
-    let found = |chunks: &[&[u8]]| check(&insert(33, &chunks.concat())).is_some();
-    assert_eq!(check(&insert(33, &valid)).as_deref(), Some(&icc[..]));
-    assert!(found(&[&chunk(b"tEXt", b"a\0b"), &wrong_checksum, &valid]));
+    let found = |chunks: &[&[u8]]| check(&insert(&chunks.concat(), b"")).is_some();
+    assert_eq!(check(&insert(&valid, b"")).as_deref(), Some(&icc[..]));
+    assert!(found(&[
+        &png_chunk(*b"tEXt", b"a\0b"),
+        &wrong_checksum,
+        &valid
+    ]));
     assert!(found(&[&named(&[b'a'; 80], 0, &stream)]));
     assert!(found(&[&named(b"P3", 0, &[&stream[..], b"rest"].concat())]));
-    assert!(found(&[&named(b"P3", 0, &compress(b""))]));
+    assert!(found(&[&named(b"P3", 0, &zlib(b""))]));
     assert!(!found(&[]));
     assert!(!found(&[&wrong_checksum]));
     assert!(!found(&[&broken, &valid]));
@@ -657,15 +820,15 @@ fn png_profiles_are_read_like_png_reads_them() {
     assert!(!found(&[&named(&[b'a'; 81], 0, &stream)]));
     assert!(!found(&[&named(b"P3", 1, &stream)]));
     for data in [&b""[..], b"P3", b"P3\0", b"P3\0\0"] {
-        assert!(!found(&[&chunk(b"iCCP", data)]));
+        assert!(!found(&[&png_chunk(*b"iCCP", data)]));
     }
-    assert!(check(&insert(end, &valid)).is_none());
+    assert!(check(&insert(b"", &valid)).is_none());
 
     let tight = DecodeLimits {
         memory_ceiling_bytes: icc.len() - 1,
     };
     assert!(matches!(
-        read_icc_profile(&insert(33, &valid), tight),
+        read_icc_profile(&insert(&valid, b""), tight),
         Err(DecodeError::DecoderMemoryLimit { limit }) if limit == icc.len() - 1
     ));
 }

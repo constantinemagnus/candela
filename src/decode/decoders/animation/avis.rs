@@ -77,28 +77,6 @@ fn picture_plane_bytes(pic: &Picture) -> Result<usize, DecodeError> {
     Ok(total)
 }
 
-fn extract_emitted_planes(
-    emitted: &EmittedPicture,
-    expected_extents: Option<(u32, u32)>,
-    base_retained_bytes: usize,
-    limits: DecodeLimits,
-) -> Result<DecodedPlanes, DecodeError> {
-    let copy_peak = base_retained_bytes
-        .checked_add(
-            emitted
-                .plane_bytes
-                .checked_mul(2)
-                .ok_or(DecodeError::SizeOverflow)?,
-        )
-        .ok_or(DecodeError::SizeOverflow)?;
-    if copy_peak > limits.memory_ceiling_bytes {
-        return Err(DecodeError::DecoderMemoryLimit {
-            limit: limits.memory_ceiling_bytes,
-        });
-    }
-    extract_picture_planes(&emitted.picture, expected_extents, limits)
-}
-
 struct TrackDecoder {
     bytes: Arc<Vec<u8>>,
     samples: Vec<TrackSample>,
@@ -196,6 +174,11 @@ impl TrackDecoder {
         self.retained_bytes = 0;
     }
 
+    /// Keeps a picture until its turn.
+    ///
+    /// INVARIANT: this counts the picture beside everything else that is decoded, once.
+    /// [`extract_picture_planes`] and all planes share it instead of copying it
+    /// (`avis_images_count_their_picture_once`).
     fn push_emitted(
         &mut self,
         pic: Picture,
@@ -620,17 +603,8 @@ impl AvisAnimation {
             return Ok(None);
         };
 
-        let color_base = self
-            .color_decoder
-            .retained_bytes()
-            .checked_add(alpha_retained)
-            .ok_or(DecodeError::SizeOverflow)?;
-        let color_planes = extract_emitted_planes(
-            &color_emitted,
-            self.expected_extents,
-            color_base,
-            self.limits,
-        )?;
+        let color_planes =
+            extract_picture_planes(&color_emitted.picture, self.expected_extents, self.limits)?;
         let color_pts = color_emitted.pts;
         let color_duration = color_emitted.duration;
         drop(color_emitted);
@@ -642,13 +616,9 @@ impl AvisAnimation {
             .ok_or(DecodeError::SizeOverflow)?;
         let (alpha_planes, alpha_full_range) = if let Some(alpha) = &mut self.alpha_stream {
             let alpha_emitted = alpha.pair_for_color(color_pts, self.timescale, color_retained)?;
-            let alpha_base = color_retained
-                .checked_add(alpha.retained_bytes())
-                .ok_or(DecodeError::SizeOverflow)?;
-            let planes = extract_emitted_planes(
-                &alpha_emitted,
+            let planes = extract_picture_planes(
+                &alpha_emitted.picture,
                 alpha.expected_extents,
-                alpha_base,
                 self.limits,
             )?;
             drop(alpha_emitted);
@@ -899,11 +869,7 @@ pub(in crate::decode::decoders) fn decode_avis_first_frame_planes(
     let color_emitted = color_decoder
         .next_picture(reserved_bytes)?
         .ok_or_else(|| avis_err("AVIS sequence produced no visible frames"))?;
-    let color_base = reserved_bytes
-        .checked_add(color_decoder.retained_bytes())
-        .ok_or(DecodeError::SizeOverflow)?;
-    let color_planes =
-        extract_emitted_planes(&color_emitted, expected_extents, color_base, limits)?;
+    let color_planes = extract_picture_planes(&color_emitted.picture, expected_extents, limits)?;
     let color_pts = color_emitted.pts;
     drop(color_emitted);
     drop(color_decoder);
@@ -934,10 +900,7 @@ pub(in crate::decode::decoders) fn decode_avis_first_frame_planes(
             held: None,
         };
         let alpha_emitted = alpha_state.pair_for_color(color_pts, color_timescale, reserved)?;
-        let alpha_base = reserved
-            .checked_add(alpha_state.retained_bytes())
-            .ok_or(DecodeError::SizeOverflow)?;
-        let planes = extract_emitted_planes(&alpha_emitted, alpha_extents, alpha_base, limits)?;
+        let planes = extract_picture_planes(&alpha_emitted.picture, alpha_extents, limits)?;
         if planes.width != color_planes.width || planes.height != color_planes.height {
             return Err(avis_err(
                 "AVIS alpha frame dimensions do not match color frame",

@@ -13,8 +13,8 @@ use super::{
 };
 use crate::decode::decoders::pipeline::{
     AlphaMode, CHUNK_PIXELS, FrameColorConverter, Orientation, PixelSlice, U16_TABLE_BYTES,
-    allocate_vec, canvas_worker_bytes, checked_pixel_count, extract_exif_orientation,
-    pack_premultiplied_canvas_rgba16f, validate_dimensions,
+    allocate_vec, canvas_worker_bytes, checked_pixel_count, pack_premultiplied_canvas_rgba16f,
+    validate_dimensions,
 };
 use crate::decode::decoders::png::{
     PngHeaderMetadata, assumed_linear_unit, extract_header_metadata, map_png_error, open_reader,
@@ -80,12 +80,9 @@ impl ApngAnimation {
         let PngHeaderMetadata {
             color,
             intensity_target,
-            exif_raw,
+            orientation,
             ..
         } = extract_header_metadata(reader.info(), bytes.as_ref(), limits)?;
-        let orientation = exif_raw
-            .as_deref()
-            .map_or_else(Default::default, extract_exif_orientation);
 
         let (color_type, bit_depth) = reader.output_color_type();
         let is_gray = matches!(color_type, ColorType::Grayscale | ColorType::GrayscaleAlpha);

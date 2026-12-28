@@ -305,12 +305,28 @@ fn read_bytes(path: &Path) -> usize {
     usize::try_from(path.metadata().unwrap().len()).unwrap() + READ_CHUNK
 }
 
-/// The bytes per pixel in `budget` are those of the decoded pixels and of the
-/// strips of the converted image. In small images, the strips are all of it.
-fn assert_preview_fits(measuring: &Measuring, name: &str, path: &Path, mut budget: Budget) {
-    budget.read = read_bytes(path);
-    assert_fits(measuring, name, budget, &|limits| {
-        preview_bytes(path, limits)
+/// Checks a preview of an image with 8-bit samples.
+///
+/// One thread makes it, so exactly one strip of the converted image is in memory. If
+/// the budget allowed for more strips than there are, a file could hide in the rest.
+fn assert_preview_fits(
+    measuring: &Measuring,
+    name: &str,
+    path: &Path,
+    pixels: usize,
+    channels: usize,
+) {
+    const STRIP_PIXELS: usize = 65_536;
+    let budget = Budget {
+        pixels,
+        read: read_bytes(path),
+        buffers: (pixels + STRIP_PIXELS * size_of::<u16>()) * channels,
+        ..Budget::default()
+    };
+    thread_pool(1).install(|| {
+        assert_fits(measuring, name, budget, &|limits| {
+            preview_bytes(path, limits)
+        });
     });
 }
 
@@ -551,6 +567,10 @@ fn decoded_pixels_count_beside_the_converted_ones() {
     let size = (1_024, 640);
     // Without the size of a screen, only the second check counts the canvas.
     let mut gif = gif(size, &[1_024]);
+    // Here the frame takes more than the converted image needs for everything, so the
+    // canvas fits only if the check counts both.
+    let mut large_frame = gif.clone();
+    large_frame[6..10].copy_from_slice(&[200, 0, 200, 0]);
     gif[6..10].fill(0);
     let files = [
         ("BMP", bmp(size)),
@@ -558,6 +578,7 @@ fn decoded_pixels_count_beside_the_converted_ones() {
         ("QOI", qoi(size)),
         ("Radiance HDR", radiance(size)),
         ("GIF without a screen", gif),
+        ("GIF with a frame larger than its screen", large_frame),
     ];
     thread_pool(1).install(|| {
         for (name, file) in &files {
@@ -640,23 +661,19 @@ fn previews_fit_their_budget() {
     let measuring = start_measuring();
     let png = png(SIZE, png::ColorType::Rgb, png::BitDepth::Eight, 1);
     let tiff = tiff(SIZE, Compression::Lzw, 16);
-    for (name, path, buffers) in [
-        ("PNG", write_file("preview.png", &png), 3 + 6),
-        ("TIFF", write_file("preview.tiff", &tiff), 3 + 6),
-        ("WebP", write_file("preview.webp", &webp(SIZE, &[])), 4 + 8),
-        ("GIF", write_file("preview.gif", &gif(SIZE, &[512])), 4 + 8),
-        ("AVIF", fixture_path("gradient.avif"), 3 + 6),
+    for (name, path, channels) in [
+        ("PNG", write_file("preview.png", &png), 3),
+        ("TIFF", write_file("preview.tiff", &tiff), 3),
+        ("WebP", write_file("preview.webp", &webp(SIZE, &[])), 4),
+        ("GIF", write_file("preview.gif", &gif(SIZE, &[512])), 4),
+        ("AVIF", fixture_path("gradient.avif"), 3),
         #[cfg(feature = "heic")]
-        ("HEIC", fixture_path("gradient.heic"), 3 + 6),
+        ("HEIC", fixture_path("gradient.heic"), 3),
     ] {
-        assert_preview_fits(&measuring, name, &path, bytes_per_pixel(buffers));
+        assert_preview_fits(&measuring, name, &path, PIXELS, channels);
     }
-    let budget = Budget {
-        pixels: JPEG_PIXELS,
-        buffers: JPEG_PIXELS * (3 + 6),
-        ..Budget::default()
-    };
-    assert_preview_fits(&measuring, "JPEG", &fixture_path("zone-plate.jpg"), budget);
+    let path = fixture_path("zone-plate.jpg");
+    assert_preview_fits(&measuring, "JPEG", &path, JPEG_PIXELS, 3);
 }
 
 /// The strips of a large image are only a part of it.
@@ -729,16 +746,17 @@ fn files_are_freed_before_the_conversion() {
         assert_fits(&measuring, name, budget, &|limits| {
             decode_file(&path, limits).map(|image| image.memory_cost_bytes)
         });
-        assert_preview_fits(&measuring, name, &path, bytes_per_pixel(3 + 6));
+        assert_preview_fits(&measuring, name, &path, PIXELS, 3);
     }
 }
 
 /// `png` keeps several rows, and here a row is the whole image.
 ///
-/// KNOWN EXCEPTION: under the smallest ceilings, this takes up to a row more than they
-/// allow. The buffer of `png` holds its old copy while it grows, and that is not
-/// counted where the preview is allowed because the whole image is. Every ceiling that
-/// is half as large again holds.
+/// KNOWN EXCEPTION: under the smallest ceiling, this takes more than it allows. The row
+/// buffer of `png` holds its old copy while it grows, and that is not counted where the
+/// preview is allowed because the whole image is. For this image, it is less than a row
+/// and 64 KiB. The buffer doubles, so wider images can take more, and one row is no
+/// general bound. Here, the larger ceilings hold, from one half as large again.
 #[test]
 fn previews_of_a_very_wide_png_count_the_rows_of_the_codec() {
     const ROW: usize = 262_144 * 4 * 2;
@@ -791,14 +809,17 @@ fn gifs_with_a_profile_count_the_memory_of_each_thread() {
 ///
 /// The image is 16384 x 16. Its groups of 256 x 16 pixels keep the buffers of
 /// `jxl` smaller than those of the conversion, which takes 65,536 pixels at once.
+/// Four threads therefore have a part each. Their alpha takes 1 MiB, and `jxl` less
+/// than 600 KiB. With more threads, it would take more and could hide the alpha.
 #[test]
 fn jxl_animations_count_the_alpha_of_each_thread() {
     let measuring = start_measuring();
     let file = fixture("gradient-long-alpha.jxl");
-    let codec = 512 * KIB + rayon::current_num_threads() * 48 * KIB;
-    let beside = file.len() + codec;
-    assert_ceilings_hold(&measuring, "JPEG XL with alpha", beside, &|limits| {
-        animation_bytes(&file, 1, limits)
+    let beside = file.len() + 640 * KIB;
+    thread_pool(4).install(|| {
+        assert_ceilings_hold(&measuring, "JPEG XL with alpha", beside, &|limits| {
+            animation_bytes(&file, 1, limits)
+        });
     });
 }
 
@@ -832,11 +853,13 @@ fn png_with_profile(mut file: Vec<u8>, profile: &[u8]) -> Vec<u8> {
     file
 }
 
-/// A rating of 4 behind white space, `length` bytes long.
+/// A rating of 4 before white space, `length` bytes long. The reference in it makes the
+/// parser copy the value.
 fn png_with_xmp(mut file: Vec<u8>, length: usize, is_compressed: bool) -> Vec<u8> {
-    const PACKET: &[u8] = br#"<a xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="4"/>"#;
-    let mut xmp = vec![b' '; length - PACKET.len()];
-    xmp.extend(PACKET);
+    const START: &[u8] = br#"<a xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="&#52;"#;
+    let mut xmp = START.to_vec();
+    xmp.resize(length - 3, b' ');
+    xmp.extend(b"\"/>");
     let mut chunk = b"iTXtXML:com.adobe.xmp\0".to_vec();
     chunk.extend([u8::from(is_compressed), 0, 0, 0]);
     if is_compressed {
@@ -869,6 +892,20 @@ fn gif_with_profile(size: (u32, u32), widths: &[u16], profile: &[u8]) -> Vec<u8>
     // After the header and the palette.
     let start = 13 + 256 * 3;
     file.splice(start..start, extension);
+    file
+}
+
+/// `gradient-animation.webp` with a profile of an even length.
+fn animated_webp_with_profile(profile: &[u8]) -> Vec<u8> {
+    let mut file = fixture("gradient-animation.webp");
+    let length = u32::try_from(profile.len()).unwrap();
+    // The size of the whole file, and the flag for a profile in its `VP8X` chunk.
+    let total = u32::from_le_bytes(*file[4..].first_chunk().unwrap()) + 8 + length;
+    file[4..8].copy_from_slice(&total.to_le_bytes());
+    file[20] |= 0x20;
+    let chunk = [b"ICCP", &length.to_le_bytes()[..], profile].concat();
+    // After the `VP8X` chunk.
+    file.splice(30..30, chunk);
     file
 }
 
@@ -967,6 +1004,7 @@ fn animations_count_every_copy_of_a_profile() {
         // The decompressors of `png` and of the profile take about 100 KiB.
         ("APNG", png_with_profile(apng, &profile), 128 * KIB),
         ("GIF", gif_with_profile(size, &[120, 128, 128], &profile), 0),
+        ("WebP", animated_webp_with_profile(&profile), 0),
     ];
     drop(profile);
     for (name, file, codec) in files {
@@ -1244,9 +1282,9 @@ fn png_text_is_decompressed_only_as_far_as_it_fits() {
     let file = png_with_xmp(image(1), 17 * MIB, true);
     let (cut, peak) = peak_of(&measuring, || xmp(&file, ceiling(512 * MIB)));
     assert!(cut.rating.is_none() && cut.parse_error.is_some());
-    assert!(peak < 3 * 16 * MIB + MIB, "{peak} bytes");
+    assert!(peak < MIB, "{peak} bytes");
 
-    // Text that is not compressed is copied. `png` holds it twice itself.
+    // Of text that is not compressed, only the value is copied. `png` holds the text twice.
     let file = png_with_xmp(image(1), MIB, false);
     let codec = 2 * file.len();
     assert_ceilings_hold(&measuring, "PNG with XMP", codec, &|limits| {
@@ -1265,6 +1303,37 @@ fn png_text_is_decompressed_only_as_far_as_it_fits() {
     let file = png_with_xmp(plain.clone(), 8 * MIB, true);
     let (without, with) = (play(&plain), play(&file));
     assert!(with < without + MIB, "{with} bytes, not {without}");
+}
+
+/// The image is turned, whatever is left out of its metadata.
+#[test]
+fn png_exif_counts_beside_the_profile() {
+    let measuring = start_measuring();
+    // A TIFF directory with the orientation 6.
+    let mut exif = b"eXIfII\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0".to_vec();
+    exif.resize(700 * KIB, 0);
+    let image = png((128, 96), png::ColorType::Rgb, png::BitDepth::Eight, 1);
+    let mut file = png_with_profile(image, &color_profile(700 * KIB));
+    // `png` does not read what comes behind the pixels.
+    let end = file.len() - 12;
+    file.splice(end..end, png_chunk(&exif));
+    drop(exif);
+    let decode = |limits| {
+        let image = decode_memory(&file, limits)?;
+        assert_uses_profile(&image, 700 * KIB);
+        assert_eq!(image.store.dimensions(), (96, 128));
+        Ok(image)
+    };
+    let exif = |bytes| decode(ceiling(bytes)).unwrap().metadata.exif.clone();
+
+    let whole = exif(512 * MIB).unwrap();
+    assert_eq!((whole.orientation, whole.parse_error), (Some(6), None));
+    let bytes = |limits| decode(limits).map(|image| image.memory_cost_bytes);
+    assert_ceilings_hold(&measuring, "PNG with EXIF", 0, &bytes);
+    let left_out = exif(MIB * 11 / 8).unwrap();
+    assert!(left_out.orientation.is_none() && left_out.parse_error.is_some());
+    let ceilings = (11..24).map(|eighths| eighths * MIB / 8);
+    assert_peaks_fit(&measuring, "PNG with EXIF", 0, ceilings, &bytes);
 }
 
 /// `gradient-animation.avif` with a profile in its track and without the still
@@ -1311,6 +1380,26 @@ fn avis_images_count_the_profile_of_the_track() {
             });
         });
     }
+}
+
+/// `dav1d` shares its picture, so nothing copies the planes.
+#[test]
+fn avis_images_count_their_picture_once() {
+    let measuring = start_measuring();
+    let length = 8 * MIB;
+    let file = avis_with_profile(&color_profile(length));
+    // The copy of the file, the profile, and three bytes for every two pixels.
+    let picture = PIXELS * 3 / 2;
+    let one_picture = file.len() + length + picture;
+    thread_pool(1).install(|| {
+        for bytes in [one_picture + FIXED, one_picture + picture - FIXED] {
+            let (image, peak) = peak_of(&measuring, || decode_memory(&file, ceiling(bytes)));
+            assert_uses_profile(&image.unwrap(), length);
+            assert!(peak <= bytes, "{peak} bytes with a ceiling of {bytes}");
+        }
+        let error = image_bytes(&file, ceiling(one_picture)).unwrap_err();
+        assert!(is_limit_error(&error), "{error}");
+    });
 }
 
 /// `gradient.heic` with a profile.

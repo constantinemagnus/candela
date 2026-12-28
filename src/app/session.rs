@@ -129,10 +129,13 @@ pub(super) struct ImageSession {
     rendition_swap_failed: bool,
     /// What navigation goes through from `navigation_path` or `current_path`.
     ///
-    /// INVARIANT: it changes together with where navigation starts. A dropped file
-    /// that fails to open, or that is still opening, leaves both as they are
+    /// INVARIANT: it changes only together with where navigation starts. A dropped file
+    /// that fails to open, or that is still opening, leaves a selection as it is
     /// (`a_selection_ends_only_when_another_image_is_shown`), also while no image is
-    /// shown (`a_failed_open_keeps_a_selection_that_shows_nothing`).
+    /// shown, unless no file is left to start from
+    /// (`a_failed_open_keeps_a_selection_that_shows_nothing`). But while an image is
+    /// shown, the next step then starts from it again, even if navigation had moved on to
+    /// a file that failed or is still opening.
     scope: FolderScope,
     searching: Option<FolderTarget>,
     selection_generation: u64,

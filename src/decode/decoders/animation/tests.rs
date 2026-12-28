@@ -2752,6 +2752,33 @@ fn avis_non_reordering_ctts_durations_and_reorder_memory_limit() {
     );
 }
 
+/// `dav1d` shares its pictures, so each of them is in memory once.
+#[test]
+fn avis_first_frame_counts_the_color_and_the_alpha_picture_once() {
+    use super::avis::decode_avis_first_frame_planes;
+    use crate::decode::decoders::isobmff::AvisSequence;
+
+    let color = AvisTestTrack::color(1, 4, 2, 1_000, vec![(AV1_QUADRANTS_4X2, 40)]);
+    let alpha = AvisTestTrack::alpha(2, 1, 4, 2, 1_000, vec![(AV1_ALPHA_4X2_HALF, 40)]);
+    let bytes = build_avis(&[color, alpha], &[]);
+    let picture_bytes = |memory_ceiling_bytes| {
+        let roomy = DecodeLimits::from_memory_ceiling_mib(1);
+        let mut sequence = AvisSequence::parse(&bytes, roomy).unwrap().unwrap();
+        let limits = DecodeLimits {
+            memory_ceiling_bytes,
+        };
+        let (color, alpha) = decode_avis_first_frame_planes(&bytes, &mut sequence, limits)?;
+        Ok::<_, DecodeError>(color.plane_bytes() + alpha.unwrap().plane_bytes())
+    };
+    // Beside them are a copy of the file and the time of the only alpha sample.
+    let required = bytes.len() + picture_bytes(1 << 20).unwrap() + size_of::<i64>();
+    picture_bytes(required).unwrap();
+    assert!(matches!(
+        picture_bytes(required - 1),
+        Err(DecodeError::DecoderMemoryLimit { limit }) if limit == required - 1
+    ));
+}
+
 #[test]
 fn avis_elst_v1_empty_edits_and_aux_urn_budget_cap() {
     let limits = DecodeLimits::from_memory_ceiling_mib(64);

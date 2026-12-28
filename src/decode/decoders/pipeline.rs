@@ -1070,9 +1070,10 @@ impl DecodeTarget {
     /// buffer that grows with the image (`previews_charge_codec_buffers`).
     ///
     /// KNOWN EXCEPTION: a preview of an extremely wide PNG that only the check for the
-    /// whole image allows can take up to a row more than the ceiling, because the row
-    /// buffer of `png` holds its old copy while it grows
-    /// (`previews_of_a_very_wide_png_count_the_rows_of_the_codec`).
+    /// whole image allows can take more than the ceiling, because the row buffer of
+    /// `png` holds its old copy while it grows. It was about a row in the one image that
+    /// is measured (`previews_of_a_very_wide_png_count_the_rows_of_the_codec`). The
+    /// buffer doubles, so wider images can take more, and one row is no general bound.
     pub(super) fn validate_memory(
         self,
         width: u32,
