@@ -306,6 +306,26 @@ fn push_normalized(
     false
 }
 
+/// Keeps what is written to it like [`normalize_text`] does, and drops the rest.
+#[derive(Default)]
+struct ShortText {
+    text: String,
+    chars: usize,
+    pending_space: bool,
+}
+
+impl std::fmt::Write for ShortText {
+    fn write_str(&mut self, part: &str) -> std::fmt::Result {
+        push_normalized(
+            &mut self.text,
+            &mut self.chars,
+            &mut self.pending_space,
+            part,
+        );
+        Ok(())
+    }
+}
+
 /// Text from a file, made safe to display: control characters become
 /// spaces, whitespace runs collapse, byte order marks are dropped and the
 /// result is capped at 256 characters. `None` if it has no letter or digit,
@@ -379,6 +399,26 @@ pub fn parse_xmp(raw_payload: &[u8]) -> XmpMetadata {
     }
 }
 
+/// Most bytes that [`parse_xmp`] takes beside `text`, apart from small buffers.
+///
+/// INVARIANT: these numbers follow from the source of `quick-xml` 0.42.0. All of its
+/// buffers double, and hold their old copy while they grow
+/// (`broken_png_xmp_counts_what_the_parser_takes`, `png_text_is_read_only_where_it_fits`).
+/// - Three copies of the text: the names of the open elements (`opened_buffer`) and the
+///   namespaces (`NamespaceResolver`) while they grow. Once they have grown, they take
+///   two. An unescaped value or the names in an error then add no more than the third.
+/// - 24 bytes for an element: its place in that buffer (`opened_starts`) takes 8.
+/// - 66 bytes for an attribute, to find duplicates: its range (`keys`) takes 16, and its
+///   hash (`key_hashes`) up to 18 when `keys` grows.
+pub(crate) fn xmp_parser_bytes(text: &[u8]) -> u64 {
+    let bytes = text.iter().map(|byte| match byte {
+        b'<' => 3 + 24,
+        b'=' => 3 + 66,
+        _ => 3,
+    });
+    bytes.sum()
+}
+
 /// A streaming reader for an XMP packet within the size limit.
 fn xmp_reader(raw_payload: &[u8]) -> Result<NsReader<&[u8]>, String> {
     if raw_payload.len() > MAX_METADATA_BYTES {
@@ -429,8 +469,13 @@ fn parse_xmp_rating(raw_payload: &[u8]) -> Result<Option<f64>, String> {
     }
 }
 
+/// INVARIANT: an error can contain names of any length from the file, and its text stays
+/// with the image. So it is cut while it is written, not after
+/// (`xmp_errors_are_cut_to_a_short_text`, `broken_png_xmp_counts_what_the_parser_takes`).
 fn invalid_xml(error: impl std::fmt::Display) -> String {
-    format!("invalid XMP XML: {error}")
+    let mut message = ShortText::default();
+    write!(message, "invalid XMP XML: {error}").unwrap();
+    message.text
 }
 
 /// Whether a resolved name is `Rating` in the XMP namespace.
@@ -749,6 +794,28 @@ mod tests {
         let oversized = parse_xmp(&oversized_payload);
         assert_eq!(oversized.rating, None);
         assert!(oversized.parse_error.is_some());
+    }
+
+    #[test]
+    fn xmp_errors_are_cut_to_a_short_text() {
+        // Two bytes for each character, so a cut between bytes would panic.
+        let name = "é".repeat(10_000);
+        for xml in [
+            format!("</{name}>"),
+            format!("<{name}></a>"),
+            format!("<a></{name}>"),
+            format!(r#"<a xmlns:xml="{name}"/>"#),
+            format!(r#"<a xmlns:x="http://ns.adobe.com/xap/1.0/" x:Rating="&{name};"/>"#),
+        ] {
+            for error in [
+                parse_xmp(xml.as_bytes()).parse_error.unwrap(),
+                xmp_properties(xml.as_bytes(), XMP_BASIC_NAMESPACE).unwrap_err(),
+            ] {
+                assert!(error.starts_with("invalid XMP XML: "), "{error}");
+                assert!(error.contains("éé"), "{error}");
+                assert_eq!(error.chars().count(), MAX_TEXT_CHARACTERS);
+            }
+        }
     }
 
     #[test]

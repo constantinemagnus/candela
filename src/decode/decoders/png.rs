@@ -2,6 +2,7 @@
 //! iCCP, sRGB, gAMA+cHRM, eXIf, iTXt XMP, 16-bit samples, and APNG first-frame
 //! decoding.
 
+use std::borrow::Cow;
 use std::io::{self, BufRead, Cursor, Read, Seek, SeekFrom};
 
 use flate2::{Crc, Decompress, FlushDecompress, Status};
@@ -15,7 +16,9 @@ use super::pipeline::{
 };
 use crate::color::{HDR_REFERENCE_WHITE_NITS, SourceIntensityTarget};
 use crate::decode::{DecodeError, DecodeLimits, LinearUnit};
-use crate::metadata::{ExifMetadata, MAX_METADATA_BYTES, XmpMetadata, parse_exif, parse_xmp};
+use crate::metadata::{
+    ExifMetadata, MAX_METADATA_BYTES, XmpMetadata, parse_exif, parse_xmp, xmp_parser_bytes,
+};
 use crate::units::{u64_from_usize, usize_from_u32};
 
 pub(super) fn decode(
@@ -494,16 +497,17 @@ fn png_intensity_target(info: &png::Info<'_>, transfer: u8) -> Option<SourceInte
     resolve_hdr_intensity_target(transfer, mdcv_nits, clli_nits)
 }
 
-/// Most compressed packets that [`read_xmp`] tries.
+/// Most packets that [`read_xmp`] tries, compressed or not.
 const MAX_XMP_PACKETS: usize = 8;
 
 /// Reads the first XMP packet that is not broken. Takes up to `max_bytes`.
 ///
 /// INVARIANT: a few kilobytes can hold text of any size, so it is decompressed only up to
-/// a limit. A file can also have many packets that fail only at their end, so only the
-/// first [`MAX_XMP_PACKETS`] count. Without a readable one, or if one is too large, this
-/// is an error of the metadata, and the image still opens
-/// (`png_text_is_decompressed_only_as_far_as_it_fits`, `png_text_is_read_only_where_it_fits`,
+/// a limit, and parsed only if what the parser takes fits beside it. A file can also have
+/// many packets that fail only at their end, so only the first [`MAX_XMP_PACKETS`] of any
+/// kind are tried. Without a readable one, or if one is too large, this is an error of the
+/// metadata, and the image still opens (`png_text_is_decompressed_only_as_far_as_it_fits`,
+/// `broken_png_xmp_counts_what_the_parser_takes`, `png_text_is_read_only_where_it_fits`,
 /// `png_xmp_does_not_depend_on_other_chunks`).
 fn read_xmp(bytes: &[u8], max_bytes: usize) -> Option<XmpMetadata> {
     let mut packets = chunks(bytes)
@@ -512,18 +516,22 @@ fn read_xmp(bytes: &[u8], max_bytes: usize) -> Option<XmpMetadata> {
         .peekable();
     packets.peek()?;
     for (is_compressed, text) in packets.take(MAX_XMP_PACKETS) {
-        // `parse_xmp` copies a value that has references in it.
-        if !is_compressed {
-            if text.len() > max_bytes {
-                break;
+        let (text, text_bytes) = if is_compressed {
+            match inflate_whole(text, MAX_METADATA_BYTES.min(max_bytes)) {
+                Ok(Some(text)) if str::from_utf8(&text).is_ok() => {
+                    let text_bytes = u64_from_usize(text.len());
+                    (Cow::Owned(text), text_bytes)
+                }
+                Ok(_) => continue, // Broken.
+                Err(_) => break,
             }
-            return Some(parse_xmp(text));
+        } else {
+            (Cow::Borrowed(text), 0) // Still in the file.
+        };
+        if text_bytes + xmp_parser_bytes(&text) > u64_from_usize(max_bytes) {
+            break;
         }
-        match inflate_whole(text, MAX_METADATA_BYTES.min(max_bytes / 2)) {
-            Ok(Some(text)) if str::from_utf8(&text).is_ok() => return Some(parse_xmp(&text)),
-            Ok(_) => {} // Broken.
-            Err(_) => break,
-        }
+        return Some(parse_xmp(&text));
     }
     Some(XmpMetadata {
         parse_error: Some("XMP is broken or too large to read".to_owned()),
@@ -617,10 +625,12 @@ fn png_text_is_read_only_where_it_fits() {
         writer.finish().expect("end");
         let read = |room| read_xmp(&file, room).expect("XMP");
 
-        // The text, if it is not in the file, and a copy of a value in it.
-        let copies = if compressed { 2 } else { 1 } * packet.len();
-        assert_eq!(read(copies).rating, Some(4.0));
-        let cut = read(copies - 1);
+        // The text, if it is not in the file, and what the parser takes for three copies,
+        // one element and two attributes.
+        let copies = if compressed { 4 } else { 3 };
+        let needed = copies * packet.len() + 24 + 2 * 66;
+        assert_eq!(read(needed).rating, Some(4.0));
+        let cut = read(needed - 1);
         assert!(cut.rating.is_none() && cut.parse_error.is_some());
     }
 }

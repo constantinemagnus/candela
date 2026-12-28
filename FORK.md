@@ -120,7 +120,7 @@ Candela is structured to keep rebases onto upstream `andrinbr/xl-view` mechanica
   - GPU & rendering: `src/gpu.rs`, `src/gpu/resampling.rs`, `src/gpu/resampling/convolution.rs`, `src/gpu/surface.rs`, `src/gpu/surface/tests.rs`, `src/gpu/view.rs`
   - Thumbnail strip hooks: `src/ui.rs` (module), `src/ui/theme.rs` (two icons), `src/ui/runtime.rs` (texture upload, visible range), `src/ui/view.rs` (toolbar button, strip and its wider panel, toast offset above the strip). The strip shares the toolbar's panel, so it needs no blur panel of its own.
   - Context menu hooks: `src/ui.rs` (module), `src/ui/view.rs` (`Screen::WithMenu` with its arm in `show`, `Action::Menu`, and `redo_pass_if_resized` visible to the module). `src/ui/runtime.rs` and `src/ui/theme.rs` need none.
-  - App & decode integration: `src/app.rs`, `src/app/decoded_cache.rs`, `src/app/files.rs`, `src/app/folder.rs`, `src/app/info.rs`, `src/app/input.rs`, `src/app/session.rs`, `src/app/session/tests.rs`, `src/app/tests.rs` (with the fork's own `src/app/tests/headless.rs`), `src/decode.rs`
+  - App & decode integration: `src/app.rs`, `src/app/decoded_cache.rs`, `src/app/files.rs`, `src/app/folder.rs`, `src/app/info.rs`, `src/app/input.rs`, `src/app/session.rs`, `src/app/session/tests.rs`, `src/app/tests.rs` (with the fork's own `src/app/tests/headless.rs`), `src/decode.rs`, `src/metadata.rs`
   - Branding, build, legal & CI: `src/lib.rs` (only `#![forbid(unsafe_code)]`), `src/main.rs`, `src/cli.rs`, `src/app_icon.rs`, `src/diagnostics.rs`, `src/error.rs`, `tests/cli.rs`, `Cargo.toml`, `about.toml`, `build.rs`, `README.md`, `COPYRIGHT`, `docs/legal/*`, `.github/workflows/ci.yml`
 
 ## Modification notice

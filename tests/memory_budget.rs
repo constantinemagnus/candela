@@ -754,9 +754,10 @@ fn files_are_freed_before_the_conversion() {
 ///
 /// KNOWN EXCEPTION: under the smallest ceiling, this takes more than it allows. The row
 /// buffer of `png` holds its old copy while it grows, and that is not counted where the
-/// preview is allowed because the whole image is. For this image, it is less than a row
-/// and 64 KiB. The buffer doubles, so wider images can take more, and one row is no
-/// general bound. Here, the larger ceilings hold, from one half as large again.
+/// preview is allowed because the whole image is. For this image, the excess over the
+/// ceiling, the file and `FIXED` is less than a row and 64 KiB. The buffer doubles, so
+/// wider images can take more, and one row is no general bound. Here, the larger ceilings
+/// hold, from one half as large again.
 #[test]
 fn previews_of_a_very_wide_png_count_the_rows_of_the_codec() {
     const ROW: usize = 262_144 * 4 * 2;
@@ -855,16 +856,20 @@ fn png_with_profile(mut file: Vec<u8>, profile: &[u8]) -> Vec<u8> {
 
 /// A rating of 4 before white space, `length` bytes long. The reference in it makes the
 /// parser copy the value.
-fn png_with_xmp(mut file: Vec<u8>, length: usize, is_compressed: bool) -> Vec<u8> {
+fn png_with_xmp(file: Vec<u8>, length: usize, is_compressed: bool) -> Vec<u8> {
     const START: &[u8] = br#"<a xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="&#52;"#;
     let mut xmp = START.to_vec();
     xmp.resize(length - 3, b' ');
     xmp.extend(b"\"/>");
+    png_with_xmp_text(file, &xmp, is_compressed)
+}
+
+fn png_with_xmp_text(mut file: Vec<u8>, xmp: &[u8], is_compressed: bool) -> Vec<u8> {
     let mut chunk = b"iTXtXML:com.adobe.xmp\0".to_vec();
     chunk.extend([u8::from(is_compressed), 0, 0, 0]);
     if is_compressed {
         let mut encoder = flate2::write::ZlibEncoder::new(&mut chunk, flate2::Compression::fast());
-        encoder.write_all(&xmp).unwrap();
+        encoder.write_all(xmp).unwrap();
         encoder.finish().unwrap();
     } else {
         chunk.extend(xmp);
@@ -1303,6 +1308,45 @@ fn png_text_is_decompressed_only_as_far_as_it_fits() {
     let file = png_with_xmp(plain.clone(), 8 * MIB, true);
     let (without, with) = (play(&plain), play(&file));
     assert!(with < without + MIB, "{with} bytes, not {without}");
+}
+
+/// The parser copies the names of elements, also into its errors, and keeps tables of
+/// elements and attributes. The error stays while EXIF is copied.
+#[test]
+fn broken_png_xmp_counts_what_the_parser_takes() {
+    let measuring = start_measuring();
+    let [a, b] = ["a", "b"].map(|letter| letter.repeat(400 * KIB));
+    let attributes = (0..17_000).map(|index| format!("{index:x}=''"));
+    let attributes = attributes.collect::<Vec<_>>().concat();
+    let mut exif = b"eXIfII\x2a\0\x08\0\0\0\0\0\0\0\0\0".to_vec();
+    exif.resize(700 * KIB, 0);
+    let exif = png_chunk(&exif);
+    for (name, xmp) in [
+        ("an unmatched end", format!("</{a}>")),
+        ("a mismatched end", format!("<{a}></{b}>")),
+        ("a long name before another", format!("<{a}><b>")),
+        ("many elements", format!("<{a}>{}", "<>".repeat(33_000))),
+        ("many attributes", format!("<a {attributes}>")),
+    ] {
+        for (is_compressed, has_exif) in [(true, false), (true, true), (false, false)] {
+            let name = format!("{name}, compressed: {is_compressed}, EXIF: {has_exif}");
+            let image = png((128, 128), png::ColorType::Rgb, png::BitDepth::Eight, 1);
+            let mut file = png_with_xmp_text(image, xmp.as_bytes(), is_compressed);
+            // `png` holds the chunk twice.
+            let codec = 2 * file.len();
+            if has_exif {
+                let end = file.len() - 12;
+                file.splice(end..end, exif.iter().copied());
+            }
+            let decode = |limits| image_bytes(&file, limits);
+            assert_ceilings_hold(&measuring, &name, codec, &decode);
+
+            let image = decode_memory(&file, ceiling(512 * MIB)).expect(&name);
+            let error = image.metadata.xmp.clone().unwrap().parse_error.unwrap();
+            assert!(error.starts_with("invalid XMP XML: "), "{name}: {error}");
+            assert!(error.len() < KIB, "{name}: {} bytes", error.len());
+        }
+    }
 }
 
 /// The image is turned, whatever is left out of its metadata.

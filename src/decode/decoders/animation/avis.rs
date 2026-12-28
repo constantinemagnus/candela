@@ -176,9 +176,12 @@ impl TrackDecoder {
 
     /// Keeps a picture until its turn.
     ///
-    /// INVARIANT: this counts the picture beside everything else that is decoded, once.
-    /// [`extract_picture_planes`] and all planes share it instead of copying it
-    /// (`avis_images_count_their_picture_once`).
+    /// INVARIANT: this counts each picture once, beside the other pictures, the suffix table
+    /// and what the caller reserves. [`extract_picture_planes`] and all planes share the
+    /// picture instead of copying it (`avis_images_count_their_picture_once`).
+    ///
+    /// Two gaps are still open: the table of samples (`samples`) is not counted here, and
+    /// neither is the color profile of the track in an animation.
     fn push_emitted(
         &mut self,
         pic: Picture,
