@@ -213,10 +213,11 @@ fn extract_jpeg_gain_map<'a>(
     segments: &Segments<'a>,
     room: usize,
 ) -> Option<GainMapCandidate<'a>> {
-    let gcontainer = segments
-        .xmp
-        .filter(|xmp| xmp_fits(xmp, room))
-        .and_then(parse_gcontainer_gain_map);
+    let (xmp, large_xmp) = match segments.xmp {
+        Some(xmp) if !xmp_fits(xmp, room) => (None, Some(xmp)),
+        xmp => (xmp, None),
+    };
+    let gcontainer = xmp.and_then(parse_gcontainer_gain_map);
     let advertised = segments.iso_gain_map.is_some() || gcontainer.is_some();
 
     let mut secondary_slices: Vec<&'a [u8]> = Vec::new();
@@ -245,6 +246,10 @@ fn extract_jpeg_gain_map<'a>(
     }
 
     if secondary_slices.is_empty() {
+        // It can be what tells of a gain map (`a_jpeg_gain_map_is_reported_if_its_xmp_does_not_fit`).
+        if large_xmp.is_some_and(|xmp| xmp.windows(7).any(|name| name == b"GainMap")) {
+            return Some(GainMapCandidate::Skipped(GainMapSkipReason::TooLarge));
+        }
         return advertised.then_some(GainMapCandidate::Skipped(GainMapSkipReason::Malformed));
     }
 
@@ -259,6 +264,11 @@ fn extract_jpeg_gain_map<'a>(
             }
             Ok(SecondaryInspect::NoOwnMetadata { alternate_icc }) => {
                 fallback_candidate.get_or_insert((slice, alternate_icc));
+            }
+            // This is the gain map, and no other image can stand in for it
+            // (`no_other_image_replaces_a_jpeg_gain_map_that_does_not_fit`).
+            Err(reason @ (GainMapSkipReason::TooLarge | GainMapSkipReason::OutOfMemory)) => {
+                return Some(GainMapCandidate::Skipped(reason));
             }
             Err(reason) => {
                 first_error.get_or_insert(reason);
@@ -289,7 +299,7 @@ fn extract_jpeg_gain_map<'a>(
 }
 
 fn deferred_gain_map(metadata: GainMapMetadata, slice: &[u8]) -> GainMapCandidate<'_> {
-    let decode = Box::new(move |_budget: usize, limits| decode_gain_map_jpeg(slice, limits));
+    let decode = Box::new(move |budget, limits| decode_gain_map_jpeg(slice, budget, limits));
     GainMapCandidate::Deferred { metadata, decode }
 }
 
@@ -386,11 +396,12 @@ fn parse_primary_gain_map_fallback(
 }
 
 /// `limits` is what the pixels and the profile of the base image leave. The 8-bit samples are
-/// free before the conversion, so only the 16-bit ones count beside it, which
-/// [`super::gain_map::prepare`] checks
-/// (`jpeg_gain_maps_need_room_only_for_the_samples_that_stay`).
+/// free before the conversion, so only the 16-bit ones count beside it, which leaves
+/// `budget` (`jpeg_gain_maps_need_room_only_for_the_samples_that_stay`).
+/// [`super::gain_map::prepare`] checks that as well, but only once they are decoded.
 fn decode_gain_map_jpeg(
     jpeg_bytes: &[u8],
+    budget: usize,
     limits: DecodeLimits,
 ) -> Result<GainMapPixels, GainMapSkipReason> {
     let segments = RefCell::default();
@@ -415,7 +426,9 @@ fn decode_gain_map_jpeg(
     let u16_bytes = sample_count
         .checked_mul(size_of::<u16>())
         .ok_or(GainMapSkipReason::TooLarge)?;
-    if sample_count.saturating_add(u16_bytes) > limits.memory_ceiling_bytes {
+    let fits = u16_bytes <= budget
+        && sample_count.saturating_add(u16_bytes) <= limits.memory_ceiling_bytes;
+    if !fits {
         return Err(GainMapSkipReason::TooLarge);
     }
 

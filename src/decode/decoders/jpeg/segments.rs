@@ -152,6 +152,10 @@ impl<'a, 's> SegmentReader<'a, 's> {
     }
 
     /// Looks for metadata in what was just read.
+    ///
+    /// INVARIANT: only the body of a segment is read in parts longer than
+    /// [`LONGEST_PIXEL_READ`]. Anything shorter can be pixels, so it is never changed, and it
+    /// says nothing about where a segment ends (`jpeg_pixels_never_hide_a_segment`).
     #[cold]
     fn inspect(&mut self, buffer: &mut [u8]) -> Result<(), ZByteIoError> {
         let end = usize::try_from(self.cursor.z_position()?)?;
@@ -168,11 +172,14 @@ impl<'a, 's> SegmentReader<'a, 's> {
         let Some(body) = rest.get(..length) else {
             return Ok(()); // Cut off, which is an error.
         };
-        self.segment_end = start + length;
-        // Pixels are never changed. A list of images can be as short, but then its copy is.
-        if self.segments.borrow_mut().add(marker, start, body) && buffer.len() > LONGEST_PIXEL_READ
-        {
-            buffer[0] = 0;
+        if buffer.len() > LONGEST_PIXEL_READ {
+            self.segment_end = start + length;
+            if self.segments.borrow_mut().add(marker, start, body) {
+                buffer[0] = 0;
+            }
+        } else if length == buffer.len() {
+            // A list of images can be as short, but then its copy is, too.
+            self.segments.borrow_mut().add(marker, start, body);
         }
         Ok(())
     }
@@ -247,6 +254,10 @@ mod tests {
 
     /// One gray block, whose only code is one bit long, with `header` in front of it.
     fn jpeg(header: &[u8], behind: &[u8]) -> Vec<u8> {
+        jpeg_with_pixels(header, &[0b0011_1111], behind)
+    }
+
+    fn jpeg_with_pixels(header: &[u8], pixels: &[u8], behind: &[u8]) -> Vec<u8> {
         let codes = |table: u8| segment(&(0xC4, [&[table, 1][..], &[0; 16]].concat()));
         [
             &[0xFF, 0xD8],
@@ -256,7 +267,7 @@ mod tests {
             &codes(0),
             &codes(0x10),
             &segment(&(0xDA, vec![1, 1, 0, 0, 63, 0])),
-            &[0b0011_1111],
+            pixels,
             behind,
             &[0xFF, 0xD9],
         ]
@@ -304,8 +315,11 @@ mod tests {
         assert!(actual.icc_profile().is_none(), "{name}");
 
         let results = [expected.decode(), actual.decode()];
-        let [expected, actual] = results.map(|pixels| pixels.map_err(|error| format!("{error:?}")));
-        assert_eq!(actual, expected, "{name}");
+        let [expected, pixels] = results.map(|pixels| pixels.map_err(|error| format!("{error:?}")));
+        assert_eq!(pixels, expected, "{name}");
+        // Nor what comes behind the header.
+        assert!(actual.icc_profile().is_none(), "{name}");
+        assert!(actual.exif().is_none(), "{name}");
     }
 
     fn icc_chunk(number: u8, count: u8, data: &[u8]) -> Segment {
@@ -371,6 +385,22 @@ mod tests {
             }
             let zeros = [&[0xFF, 0, 0], &whole[1..]].concat();
             assert_same_metadata(&format!("segment {index} behind zeros"), &jpeg(&zeros, &[]));
+        }
+    }
+
+    /// Pixels can look like a list of images, behind what looks like a length.
+    #[test]
+    fn jpeg_pixels_never_hide_a_segment() {
+        let mut all: Vec<_> = metadata().iter().flat_map(segment).collect();
+        // The header ends with 0x3F00, which would be the length.
+        all.extend(segment(&(0xFE, vec![0; 0x4000])));
+        for padding in 0..8 {
+            for end in [&b""[..], &[0], b"MPF\0MPF\0"] {
+                let pixels = [&vec![0; padding][..], b"MPF\0\x01\x02\x03", end].concat();
+                let name = format!("{padding} bytes before the list, {end:?} behind it");
+                assert_same_metadata(&name, &jpeg_with_pixels(&[], &pixels, &all));
+                assert_same_metadata(&name, &jpeg_with_pixels(&all, &pixels, &all));
+            }
         }
     }
 

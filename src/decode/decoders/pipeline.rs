@@ -1928,6 +1928,20 @@ impl ColorProcessor {
     }
 }
 
+/// The highest code of the samples, if the image has enough of them for a table.
+fn transfer_table_max(raw: &RawImage<'_>, color_channels: usize) -> Option<u16> {
+    let max = match &raw.pixels {
+        PixelData::PlanarRgb16(planes) => planes.max_code(),
+        PixelData::U8 { .. } => u16::from(u8::MAX),
+        PixelData::U16 { .. } => u16::MAX,
+        PixelData::F32 { .. } => return None,
+    };
+    let samples = checked_pixel_count(raw.width, raw.height)
+        .ok()?
+        .saturating_mul(color_channels.min(3));
+    (samples > usize::from(max)).then_some(max)
+}
+
 /// The linear value that [`DirectReader::linear_pixel`] computes for each integer
 /// code, without interpolation. `None` when the value also depends on alpha or
 /// on other channels, or when the image has fewer samples than codes.
@@ -1953,16 +1967,10 @@ fn integer_transfer_table(
     if processor.unpremultiplies(gain_map) {
         return Ok(None);
     }
-    let max = match &raw.pixels {
-        PixelData::PlanarRgb16(planes) => planes.max_code(),
-        PixelData::U8 { .. } => u16::from(u8::MAX),
-        PixelData::U16 { .. } => u16::MAX,
-        PixelData::F32 { .. } => return Ok(None),
+    let Some(max) = transfer_table_max(raw, color_channels) else {
+        return Ok(None);
     };
     let codes = usize::from(max) + 1;
-    if checked_pixel_count(raw.width, raw.height)?.saturating_mul(color_channels.min(3)) < codes {
-        return Ok(None);
-    }
     let narrow_params = narrow_range.then(|| raw.pixels.narrow_range_params());
     let mut table = allocate_vec(codes, false)?;
     table
@@ -3500,12 +3508,8 @@ fn known_scratch_bytes(
     let (width, height) = raw.orientation.oriented_dimensions(raw.width, raw.height);
     let (batch, table_bytes) = match &raw.color {
         ColorSpec::Enumerated { .. } | ColorSpec::XyzLinear { .. } => {
-            let codes = match &raw.pixels {
-                PixelData::PlanarRgb16(planes) => usize::from(planes.max_code()) + 1,
-                PixelData::U8 { .. } => usize::from(u8::MAX) + 1,
-                PixelData::U16 { .. } => usize::from(u16::MAX) + 1,
-                PixelData::F32 { .. } => 0,
-            };
+            let codes =
+                transfer_table_max(raw, color_channels).map_or(0, |max| usize::from(max) + 1);
             let batch = if raw.orientation.swaps_axes() {
                 usize_from_u32(width)
                     .saturating_mul(TRANSPOSED_ROWS)
@@ -3531,8 +3535,11 @@ fn known_scratch_bytes(
         usize_from_u32(width.div_ceil(downsample)) * size_of::<[f64; 4]>()
     };
     let pixel_bytes = size_of::<[f32; 3]>() + size_of::<f32>();
-    let worker_bytes = batch * pixel_bytes + row;
-    u64_from_usize(worker_bytes * conversion_workers(width, height) + table_bytes)
+    let workers = conversion_workers(width, height);
+    // No worker reads more pixels at once than it has.
+    let pixels = checked_pixel_count(width, height).unwrap_or(usize::MAX);
+    let batches = (batch * workers).min(pixels);
+    u64_from_usize(batches * pixel_bytes + row * workers + table_bytes)
 }
 
 /// Size of a coarse preview, its conversion scratch, and one strip per worker

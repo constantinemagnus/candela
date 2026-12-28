@@ -2569,10 +2569,18 @@ fn jpeg_gain_maps_are_kept_where_they_fit() {
         // Rows of 8,192 pixels, eight of which are read together.
         (
             "a turned image",
-            vec![(0xE1, turned)],
+            vec![(0xE1, turned.clone())],
             (16, 8_192),
             (512, 512),
             3,
+        ),
+        // Fewer pixels than are read together.
+        (
+            "a small turned image",
+            vec![(0xE1, turned)],
+            (4, 8_192),
+            (256, 128),
+            1,
         ),
         (
             "a profile",
@@ -2626,6 +2634,55 @@ fn assert_gain_maps_are_kept_where_they_fit(measuring: &Measuring, name: &str, f
         kept <= accepted + KIB || kept <= peak + FIXED,
         "{name}: needs {kept} bytes and takes {peak}"
     );
+}
+
+/// A thumbnail without metadata comes before a gain map that does not fit. It must not be
+/// taken for the gain map, whose metadata the image has as well.
+#[test]
+fn no_other_image_replaces_a_jpeg_gain_map_that_does_not_fit() {
+    let thumbnail = jpeg((8, 8), 1, &[], &[]);
+    let mut segments = jpeg_profile(&color_profile(4 * MIB));
+    segments.push(jpeg_gain_map_metadata(true));
+    let gain_map = jpeg((8, 8), 1, &segments, &[]);
+    let image = jpeg((128, 128), 3, &[jpeg_gain_map_metadata(false)], &[]);
+    let file = jpeg_with_images(&image, &[thumbnail, gain_map]);
+    let status = |bytes| decode_memory(&file, ceiling(bytes)).unwrap().gain_map;
+    let refused = status(2 * MIB);
+    assert!(
+        matches!(
+            refused,
+            Some(GainMapStatus::NotApplied(GainMapSkipReason::TooLarge))
+        ),
+        "{refused:?}"
+    );
+    let applied = status(32 * MIB);
+    assert!(
+        matches!(applied, Some(GainMapStatus::Applied { .. })),
+        "{applied:?}"
+    );
+}
+
+/// Only XMP tells of such a gain map, so XMP that does not fit must not hide that there is one.
+#[test]
+fn a_jpeg_gain_map_is_reported_if_its_xmp_does_not_fit() {
+    let status = |semantic: &str| {
+        let attributes =
+            (0..6_000).fold(String::new(), |all, index| all + &format!(" a{index}=''"));
+        let xmp = format!(
+            "<a{attributes}><Directory><Item Semantic='{semantic}' Length='9'/></Directory></a>"
+        );
+        let file = jpeg((8, 8), 3, &[jpeg_xmp(xmp.as_bytes())], &[]);
+        decode_memory(&file, ceiling(256 * KIB)).unwrap().gain_map
+    };
+    let reported = status("GainMap");
+    assert!(
+        matches!(
+            reported,
+            Some(GainMapStatus::NotApplied(GainMapSkipReason::TooLarge))
+        ),
+        "{reported:?}"
+    );
+    assert!(status("Depth").is_none());
 }
 
 /// Only the first of them can be needed later.

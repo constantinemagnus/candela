@@ -749,13 +749,21 @@ fn build_tmap_candidate<'a>(
     // apply `gm_orient` first, then undo `base_orient`.
     let gm_orientation = container.item_orientation(gain_map_item_id);
     let align_orientation = gm_orientation.then(base_orientation.inverse());
-    let decode = Box::new(move |_budget: usize, limits: DecodeLimits| {
-        decode_avif_gain_map(file_bytes, gain_map_item_id, align_orientation, limits)
+    let decode = Box::new(move |budget, limits| {
+        decode_avif_gain_map(
+            file_bytes,
+            gain_map_item_id,
+            align_orientation,
+            budget,
+            limits,
+        )
     });
     GainMapCandidate::Deferred { metadata, decode }
 }
 
-/// `limits` is what the base image leaves while the gain map is decoded.
+/// `limits` is what the base image leaves while the gain map is decoded, and `budget` what it
+/// leaves for the samples. [`super::gain_map::prepare`] checks that as well, but only once they
+/// are made.
 ///
 /// INVARIANT: this reads the container again, so its tables and copies of all profiles count
 /// beside the item and its planes, and what is made of them is counted before each step
@@ -764,6 +772,7 @@ fn decode_avif_gain_map(
     file_bytes: &[u8],
     gain_map_item_id: u32,
     align_orientation: Orientation,
+    budget: usize,
     limits: DecodeLimits,
 ) -> Result<GainMapPixels, GainMapSkipReason> {
     let check_fits = |live_bytes: [u64; 3]| {
@@ -785,6 +794,7 @@ fn decode_avif_gain_map(
     let sample_bytes = usize_from_u32(planes.width)
         .checked_mul(usize_from_u32(planes.height))
         .and_then(|p| p.checked_mul(planes.color_channels() * size_of::<u16>()))
+        .filter(|&bytes| bytes <= budget)
         .ok_or(GainMapSkipReason::TooLarge)?;
     let plane_bytes = u64_from_usize(planes.plane_bytes());
     check_fits([container_bytes, plane_bytes, pixel_bytes])?;
