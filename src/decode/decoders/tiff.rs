@@ -465,7 +465,9 @@ fn resolve_tiff_color(
 }
 
 /// Checks what `tiff` allocates to parse the first directory, and returns it. Files
-/// that `tiff` rejects anyway count as 0.
+/// that `tiff` rejects anyway count as 0, but a table that cannot be checked, because it
+/// is cut short or its size overflows, is refused
+/// (`tiff_ifd0_precheck_refuses_a_table_that_is_cut_short`).
 fn precheck_ifd0(bytes: &[u8], limits: DecodeLimits) -> Result<u64, DecodeError> {
     let le = match bytes.get(0..2) {
         Some(b"II") => true,
@@ -529,15 +531,11 @@ fn precheck_ifd0(bytes: &[u8], limits: DecodeLimits) -> Result<u64, DecodeError>
     let Ok(count_usize) = usize::try_from(entry_count) else {
         return Err(over_limit());
     };
-    let Some(table_bytes) = count_usize.checked_mul(raw_entry_bytes) else {
-        return Ok(0);
-    };
-    let Some(table) = entries_start
-        .checked_add(table_bytes)
+    let table = count_usize
+        .checked_mul(raw_entry_bytes)
+        .and_then(|table_bytes| entries_start.checked_add(table_bytes))
         .and_then(|end| bytes.get(entries_start..end))
-    else {
-        return Ok(0);
-    };
+        .ok_or_else(over_limit)?;
 
     for entry in table.chunks_exact(raw_entry_bytes) {
         let tag = read_u16(entry, 0, le).unwrap_or(0);

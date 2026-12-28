@@ -20,6 +20,8 @@ use xl_view::decode::{
 };
 use xl_view::units::{mib_to_usize_bytes, u64_from_usize};
 
+use crate::diagnostics::panic_payload_message;
+
 use super::files::{dropped_file_path, is_selectable_image_path, open_failure};
 use super::session::decode_failure_reason;
 
@@ -180,7 +182,8 @@ impl BackgroundTask {
     }
 
     /// Supersede earlier jobs. Call [`Self::finish`] for every delivered result,
-    /// including `None` after a panic.
+    /// including `None` after a panic, which is logged here. The caller tells the user
+    /// (`a_paste_that_crashes_is_reported_and_the_next_one_works`, `a_failed_copy_is_reported`).
     pub(super) fn start<T>(
         &mut self,
         work: impl FnOnce(&Canceled) -> T + Send + 'static,
@@ -189,12 +192,20 @@ impl BackgroundTask {
         self.cancel();
         let generation = self.generation;
         let canceled = Canceled::default();
+        let thread_name = self.thread_name;
         self.current = Some(canceled.clone());
         let job = Box::new(move || {
             if canceled.is_set() {
                 return;
             }
-            let result = panic::catch_unwind(AssertUnwindSafe(|| work(&canceled))).ok();
+            let result = match panic::catch_unwind(AssertUnwindSafe(|| work(&canceled))) {
+                Ok(result) => Some(result),
+                Err(payload) => {
+                    let message = panic_payload_message(&*payload);
+                    tracing::error!(task = thread_name, panic_message = %message, "background work crashed");
+                    None
+                }
+            };
             if !canceled.is_set() {
                 deliver(generation, result);
             }

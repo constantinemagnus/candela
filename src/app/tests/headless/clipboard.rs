@@ -55,6 +55,9 @@ struct FakeData {
     content: Result<Vec<u8>, io::ErrorKind>,
 }
 
+/// Reading data with this error panics.
+const CRASH: io::ErrorKind = io::ErrorKind::Other;
+
 /// Data of any size, or of a program that hangs, must not block the UI.
 fn assert_not_on_the_ui_thread() {
     assert_eq!(std::thread::current().name(), Some("candela-paste"));
@@ -67,12 +70,14 @@ impl TypedData for FakeData {
 
     fn try_read(&self) -> Option<Box<dyn io::BufRead>> {
         assert_not_on_the_ui_thread();
+        assert_ne!(self.content, Err(CRASH), "a bug while reading");
         let content = self.content.clone().ok()?;
         Some(Box::new(io::Cursor::new(content)))
     }
 
     fn try_as_bytes(&self) -> io::Result<Vec<u8>> {
         assert_not_on_the_ui_thread();
+        assert_ne!(self.content, Err(CRASH), "a bug while reading");
         self.content.clone().map_err(io::Error::from)
     }
 
@@ -1102,6 +1107,26 @@ fn a_failed_paste_keeps_the_image() {
     assert_kept(&headless);
     // The image can still be deleted.
     assert_eq!(headless.start_delete(), first);
+}
+
+#[test]
+fn a_paste_that_crashes_is_reported_and_the_next_one_works() {
+    let mut headless = Headless::open_folder(1, ToolbarMode::Pinned);
+    let first = headless.paths[0].clone();
+    for (data_type, expected) in [
+        (IMAGE_PNG, "Failed to paste the image: the decoder crashed"),
+        (URI_LIST, UNREADABLE_CLIPBOARD),
+    ] {
+        offer(&[(data_type, b"")]);
+        FakeClipboard::with(|clipboard| clipboard.content[0].content = Err(CRASH));
+        headless.paste_image();
+        assert_eq!(headless.error(), expected);
+        assert_eq!(headless.shown(), first);
+        assert!(!headless.app.clipboard.paste.is_running());
+    }
+    offer(&[(IMAGE_PNG, &gray_png(5))]);
+    headless.paste_image();
+    assert!(headless.shows_pasted(5));
 }
 
 #[test]

@@ -4737,6 +4737,33 @@ fn white_heic_with(
     b.build()
 }
 
+/// `libheif` reads the file as well, but the limits must hold for both. It still opens
+/// files whose boxes only our parser finds broken.
+#[cfg(feature = "heic")]
+#[test]
+fn heic_reports_a_container_above_the_limit() {
+    let small = white_heic(1, 1, vec![], false);
+    // Each profile fits, and only our parser keeps both.
+    let mut profile = moxcms::ColorProfile::new_display_p3()
+        .encode()
+        .expect("profile");
+    profile.resize(300 * 1024, 0);
+    let length = u32::try_from(profile.len()).expect("small profile");
+    profile[..4].copy_from_slice(&length.to_be_bytes());
+    let property = mp4_box(*b"colr", &[b"prof", &profile[..]].concat());
+    let file = white_heic(1, 1, vec![property; 2], false);
+    decode_memory(&file, limits()).expect("HEIC");
+    let ceiling = DecodeLimits {
+        memory_ceiling_bytes: 512 * 1024,
+    };
+    decode_memory(&small, ceiling).expect("small HEIC");
+    let error = decode_memory(&file, ceiling).expect_err("large container");
+    assert!(
+        matches!(error, DecodeError::DecoderMemoryLimit { limit } if limit == 512 * 1024),
+        "{error}"
+    );
+}
+
 #[cfg(feature = "heic")]
 #[test]
 fn heic_preserves_pq_and_hlg() {
@@ -5234,6 +5261,21 @@ fn tiff_ifd0_precheck_rejects_oversized_entries_and_strip_tables() {
         err,
         DecodeError::DecoderMemoryLimit { limit: 4_096 }
     ));
+}
+
+/// Such a table cannot be checked against the limit.
+#[test]
+fn tiff_ifd0_precheck_refuses_a_table_that_is_cut_short() {
+    let file = build_gray_tiff_raw(2, 1, 8, 1, &[0, 255]);
+    decode_memory(&file, limits()).expect("whole TIFF");
+    // The table has 10 entries behind the header and their count.
+    for length in [10, 11, 10 + 10 * 12 - 1] {
+        let error = decode_memory(&file[..length], limits()).expect_err("cut table");
+        assert!(
+            matches!(error, DecodeError::DecoderMemoryLimit { .. }),
+            "{length} bytes: {error}"
+        );
+    }
 }
 
 #[test]

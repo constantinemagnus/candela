@@ -60,7 +60,22 @@ pub(super) fn decode(
         rayon::current_num_threads().clamp(DEFAULT_TILE_THREADS, MAX_TILE_THREADS),
     )
     .map_err(heif_err)?;
-    let container = AvifContainer::parse(bytes, limits).ok();
+    let container = match AvifContainer::parse(bytes, limits) {
+        Ok(container) => Some(container),
+        // The limits hold for this parser as well (`heic_reports_a_container_above_the_limit`).
+        Err(
+            error @ (DecodeError::DecoderMemoryLimit { .. }
+            | DecodeError::OutputMemoryLimit { .. }
+            | DecodeError::ScratchAllocation { .. }
+            | DecodeError::SizeOverflow),
+        ) => return Err(error),
+        // `libheif` has already accepted the file, which then opens without what only the
+        // container tells.
+        Err(error) => {
+            tracing::debug!(%error, "failed to parse the HEIF container");
+            None
+        }
+    };
     let primary = container
         .as_ref()
         .and_then(|c| resolve_primary_and_tmap(c).ok());
