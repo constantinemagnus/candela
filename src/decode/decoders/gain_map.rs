@@ -277,7 +277,10 @@ fn checked_gain_map_samples(width: u32, height: u32, channels: u8) -> Result<usi
 }
 
 /// Deferred gain-map decode callback; only invoked if `rendition()` asks for
-/// the reconstructed image.
+/// the reconstructed image. The samples may take the first argument, which is what the
+/// conversion of the base image leaves for them and which [`prepare`] checks as well.
+/// Decoding them happens before that and may take the second one, which is what the pixels
+/// and the profile of the base image leave.
 pub(super) type GainMapDecoder<'a> =
     Box<dyn FnOnce(usize, DecodeLimits) -> Result<GainMapPixels, Reason> + Send + Sync + 'a>;
 
@@ -449,15 +452,11 @@ fn prepare_inner(
         return Err(Reason::UnsupportedProfile);
     }
     let base_rendition = metadata.base_rendition(base_dynamic_range)?;
-    let alternate = if metadata.use_base_color_space {
-        None
-    } else {
-        metadata
-            .alternate_color
-            .take()
-            .map(resolve_hdr_alternate)
-            .transpose()?
-    };
+    let alternate = metadata.alternate_color.take();
+    let alternate = alternate
+        .filter(|_| !metadata.use_base_color_space)
+        .map(resolve_hdr_alternate)
+        .transpose()?;
     let space = resolve_application_space(
         base_color,
         metadata.use_base_color_space,
@@ -471,6 +470,8 @@ fn prepare_inner(
             },
         ));
     }
+    // It can hold a profile, which `limits` does not count.
+    drop(alternate);
     let pixels = decode(budget, limits)?;
     let storage_bytes = pixels
         .samples

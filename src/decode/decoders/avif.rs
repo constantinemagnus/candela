@@ -24,15 +24,15 @@ use super::isobmff::{
 };
 use super::pipeline::{
     AlphaMode, CHUNK_PIXELS, ColorSpec, DecodeTarget, Orientation, PixelData, Primaries, RawImage,
-    allocate_vec, checked_pixel_count, icc_is_mismatched, resolve_hdr_intensity_target,
-    stored_channels, validate_ceiling,
+    allocate_vec, checked_pixel_count, icc_is_mismatched, remaining_bytes,
+    resolve_hdr_intensity_target, stored_channels, validate_ceiling,
 };
 use super::yuv::{
     AlphaPlane, PlaneRef, YuvFrame, YuvLayout, YuvMatrix, yuv_region, yuv_to_pixel_data,
 };
 use crate::color::SourceIntensityTarget;
 use crate::decode::{DecodeError, DecodeLimits, GainMapSkipReason};
-use crate::metadata::{parse_exif, parse_xmp};
+use crate::metadata::{parse_exif, parse_xmp, xmp_parser_bytes};
 use crate::units::{u64_from_usize, usize_from_u32};
 
 pub(super) struct PrimaryAvifItems {
@@ -90,7 +90,14 @@ fn decode_still_container<'a>(
         target,
     )?;
 
-    let color_planes = decode_image_item(container, primary.color_id, limits)?;
+    // INVARIANT: `container` stays until the end of this function, with its tables and its
+    // copy of every profile, also of those that no color comes from. So it counts beside
+    // all that is read, decoded and copied here
+    // (`avif_items_count_beside_what_the_container_holds`,
+    // `avif_images_count_every_copy_of_a_profile`,
+    // `avif_images_count_profiles_that_are_not_copied`).
+    let container_bytes = u64_from_usize(container.held_bytes());
+    let color_planes = decode_image_item(container, primary.color_id, container_bytes, limits)?;
     let width = color_planes.width;
     let height = color_planes.height;
     let crop = Crop::resolve(width, height, container.item_clap(primary.color_id));
@@ -105,7 +112,7 @@ fn decode_still_container<'a>(
         alpha_link.is_some(),
     )?;
     // An alpha item always makes the image non-opaque, see `decode_optional_alpha`.
-    let validate_memory = |plane_bytes| {
+    let validate_memory = |output_bytes, plane_bytes| {
         target.validate_memory(
             out_w,
             out_h,
@@ -122,17 +129,27 @@ fn decode_still_container<'a>(
     } else {
         0
     };
-    validate_memory(color_bytes.saturating_add(estimated_alpha_bytes))?;
+    validate_memory(
+        output_bytes,
+        color_bytes.saturating_add(estimated_alpha_bytes),
+    )?;
 
-    let (alpha_planes, alpha_mode, alpha_full_range) =
-        decode_optional_alpha(container, alpha_link, width, height, limits)?;
-    if let Some(alpha) = &alpha_planes {
-        validate_memory(color_bytes.saturating_add(u64_from_usize(alpha.plane_bytes())))?;
-    }
-
+    let (alpha_planes, alpha_mode, alpha_full_range) = decode_optional_alpha(
+        container,
+        alpha_link,
+        width,
+        height,
+        container_bytes.saturating_add(color_bytes),
+        limits,
+    )?;
     let alpha_bytes = alpha_planes
         .as_ref()
         .map_or(0, |alpha| u64_from_usize(alpha.plane_bytes()));
+    // Only now, the depth of the alpha is known.
+    let output_bytes = pixel_bytes((width, height), &color_planes, alpha_planes.as_ref())?;
+    if alpha_planes.is_some() {
+        validate_memory(output_bytes, color_bytes.saturating_add(alpha_bytes))?;
+    }
     let (container_nclx, container_icc) = container.item_color_boxes(primary.color_id);
     let resolved_cicp = resolve_cicp(container_nclx, color_planes.bitstream_cicp);
     let keeps_planes = alpha_planes.is_none()
@@ -140,26 +157,20 @@ fn decode_still_container<'a>(
         && container_icc.is_none()
         && orientation == Orientation::Identity
         && color_planes.can_keep_planar(crop, resolved_cicp, output_bytes);
-    // INVARIANT: `container` still holds its copy of every profile while the pixels are
-    // made, also of those that no color comes from
-    // (`avif_images_count_every_copy_of_a_profile`,
-    // `avif_images_count_profiles_that_are_not_copied`).
-    let container_icc_bytes = u64_from_usize(container.icc_bytes());
     let pixel_bytes = if keeps_planes {
         0
     } else {
-        region_bytes(crop, &color_planes, alpha_planes.as_ref())?
+        let size = (crop.width, crop.height);
+        pixel_bytes(size, &color_planes, alpha_planes.as_ref())?
     };
-    let validate_profiles = |copied_bytes: u64| {
-        let live_bytes = [color_bytes, alpha_bytes, container_icc_bytes, pixel_bytes];
+    let validate_live = |copied_bytes: u64| {
+        let live_bytes = [color_bytes, alpha_bytes, container_bytes, pixel_bytes];
         let required = live_bytes
             .into_iter()
             .fold(copied_bytes, u64::saturating_add);
         validate_ceiling(required, limits)
     };
-    if container_icc_bytes > 0 {
-        validate_profiles(0)?;
-    }
+    validate_live(0)?;
     let (color, intensity_target) = resolve_color_and_target(
         container.item_clli(primary.color_id),
         container.item_mdcv(primary.color_id),
@@ -170,7 +181,7 @@ fn decode_still_container<'a>(
         color_planes.color_channels(),
         |icc_len| {
             let icc_bytes = u64_from_usize(icc_len);
-            validate_profiles(icc_bytes)?;
+            validate_live(icc_bytes)?;
             // The copy stays until the pixels are converted.
             target.validate_memory(
                 out_w,
@@ -205,19 +216,32 @@ fn decode_still_container<'a>(
         if keeps_planes { 0 } else { color_bytes },
         alpha_bytes,
         u64_from_usize(pixels.byte_len()),
-        container_icc_bytes,
+        container_bytes,
         u64_from_usize(color.icc_bytes()),
     ];
     let remaining = remaining_bytes(limits, live_bytes);
 
     // MIAF/AVIF uses `irot`/`imir` exclusively; parse EXIF only for display metadata.
+    // An image without its metadata is better than none, but the log says why.
     let (exif_id, xmp_id) = container.find_metadata_items(primary.color_id);
+    let read_metadata = |id| {
+        let raw = container.read_item_bytes(id, remaining);
+        raw.inspect_err(|error| tracing::debug!(%error, "left out metadata of an AVIF"))
+            .ok()
+    };
     let exif = exif_id
-        .and_then(|id| container.read_item_bytes(id, remaining).ok())
+        .and_then(read_metadata)
         .and_then(|raw| strip_isobmff_exif_header(&raw).map(|tiff| parse_exif(tiff, 0)));
-    let xmp = xmp_id
-        .and_then(|id| container.read_item_bytes(id, remaining).ok())
-        .map(|raw| parse_xmp(&raw));
+    let xmp = xmp_id.and_then(read_metadata).and_then(|raw| {
+        // INVARIANT: the parser takes this beside the text
+        // (`avif_xmp_counts_what_the_parser_takes`).
+        let parser_bytes = xmp_parser_bytes(&raw);
+        let fits = parser_bytes <= u64_from_usize(remaining - raw.len());
+        if !fits {
+            tracing::debug!(parser_bytes, "left out XMP that is too large to parse");
+        }
+        fits.then(|| parse_xmp(&raw))
+    });
 
     let gain_map = primary.tmap.map(|(tmap_id, gain_map_item_id)| {
         build_tmap_candidate(
@@ -249,7 +273,6 @@ fn decode_still_container<'a>(
     })
 }
 
-#[expect(clippy::too_many_lines)] // Top-level orchestration of the first color and alpha frames.
 fn decode_avis_first_frame<'a>(
     bytes: &'a [u8],
     sequence: &mut AvisSequence,
@@ -293,13 +316,7 @@ fn decode_avis_first_frame<'a>(
     let height = color_planes.height;
     let crop = Crop::resolve(width, height, color_track.clap);
     let (out_w, out_h) = orientation.oriented_dimensions(crop.width, crop.height);
-    let output_bytes = estimated_output_bytes(
-        width,
-        height,
-        color_planes.bit_depth,
-        color_planes.layout,
-        alpha_planes.is_some(),
-    )?;
+    let output_bytes = pixel_bytes((width, height), &color_planes, alpha_planes.as_ref())?;
     let (alpha_mode, alpha_full_range) = match (&sequence.alpha_track, &alpha_planes) {
         (Some(alpha_track), Some(a)) => {
             let full_range = alpha_track
@@ -537,22 +554,19 @@ fn estimated_output_bytes(
         .ok_or(DecodeError::SizeOverflow)
 }
 
-/// What [`DecodedPlanes::region_pixels`] allocates for `crop`.
-fn region_bytes(
-    crop: Crop,
+/// What [`DecodedPlanes::region_pixels`] allocates for so many pixels.
+///
+/// INVARIANT: if the color or the alpha has more than 8 bits, all samples take 16
+/// (`avif_images_count_the_larger_depth_of_color_and_alpha`).
+fn pixel_bytes(
+    (width, height): (u32, u32),
     color: &DecodedPlanes,
     alpha: Option<&DecodedPlanes>,
 ) -> Result<u64, DecodeError> {
     let bit_depth = alpha.map_or(color.bit_depth, |alpha| {
         color.bit_depth.max(alpha.bit_depth)
     });
-    estimated_output_bytes(
-        crop.width,
-        crop.height,
-        bit_depth,
-        color.layout,
-        alpha.is_some(),
-    )
+    estimated_output_bytes(width, height, bit_depth, color.layout, alpha.is_some())
 }
 
 fn decode_optional_alpha(
@@ -560,12 +574,13 @@ fn decode_optional_alpha(
     alpha_link: Option<(u32, bool)>,
     width: u32,
     height: u32,
+    held_bytes: u64,
     limits: DecodeLimits,
 ) -> Result<(Option<DecodedPlanes>, AlphaMode, bool), DecodeError> {
     let Some((alpha_id, premultiplied)) = alpha_link else {
         return Ok((None, AlphaMode::Opaque, true));
     };
-    let decoded_alpha = decode_image_item(container, alpha_id, limits)?;
+    let decoded_alpha = decode_image_item(container, alpha_id, held_bytes, limits)?;
     if decoded_alpha.width != width || decoded_alpha.height != height {
         return Err(avif_err("AVIF alpha plane dimensions do not match primary"));
     }
@@ -664,17 +679,6 @@ pub(super) fn resolve_primary_and_tmap(
     })
 }
 
-/// What `live_bytes` leave of the memory limit.
-pub(super) fn remaining_bytes(
-    limits: DecodeLimits,
-    live_bytes: impl IntoIterator<Item = u64>,
-) -> usize {
-    let live = live_bytes.into_iter().fold(0, u64::saturating_add);
-    limits
-        .memory_ceiling_bytes
-        .saturating_sub(usize::try_from(live).unwrap_or(usize::MAX))
-}
-
 /// `max_alt_icc_bytes` is what the metadata of `tmap_id` and a copy of its ICC profile
 /// may take together.
 pub(super) fn tmap_metadata(
@@ -752,65 +756,50 @@ fn build_tmap_candidate<'a>(
     // apply `gm_orient` first, then undo `base_orient`.
     let gm_orientation = container.item_orientation(gain_map_item_id);
     let align_orientation = gm_orientation.then(base_orientation.inverse());
-    let decode = Box::new(move |budget: usize, decode_limits: DecodeLimits| {
-        decode_avif_gain_map(
-            file_bytes,
-            gain_map_item_id,
-            align_orientation,
-            budget,
-            decode_limits,
-        )
+    let decode = Box::new(move |_budget: usize, limits: DecodeLimits| {
+        decode_avif_gain_map(file_bytes, gain_map_item_id, align_orientation, limits)
     });
     GainMapCandidate::Deferred { metadata, decode }
 }
 
+/// `limits` is what the base image leaves while the gain map is decoded.
+///
+/// INVARIANT: this reads the container again, so its tables and copies of all profiles count
+/// beside the item and its planes, and what is made of them is counted before each step
+/// (`avif_gain_maps_count_beside_the_base_image`).
 fn decode_avif_gain_map(
     file_bytes: &[u8],
     gain_map_item_id: u32,
     align_orientation: Orientation,
-    budget: usize,
     limits: DecodeLimits,
 ) -> Result<GainMapPixels, GainMapSkipReason> {
-    let gm_limits = DecodeLimits {
-        memory_ceiling_bytes: budget.min(limits.memory_ceiling_bytes),
+    let check_fits = |live_bytes: [u64; 3]| {
+        let live_bytes = live_bytes.into_iter().fold(0, u64::saturating_add);
+        validate_ceiling(live_bytes, limits).map_err(|error| gain_map_skip_reason(&error))
     };
-    let container = AvifContainer::parse(file_bytes, gm_limits).map_err(|err| match err {
-        DecodeError::DecoderMemoryLimit { .. } | DecodeError::OutputMemoryLimit { .. } => {
-            GainMapSkipReason::TooLarge
-        }
-        _ => GainMapSkipReason::Malformed,
-    })?;
+    let container =
+        AvifContainer::parse(file_bytes, limits).map_err(|error| gain_map_skip_reason(&error))?;
+    let container_bytes = u64_from_usize(container.held_bytes());
     if let Ok(Some((w, h))) = declared_item_dimensions(&container, gain_map_item_id) {
-        let est = usize_from_u32(w)
-            .checked_mul(usize_from_u32(h))
-            .and_then(|p| p.checked_mul(6))
-            .ok_or(GainMapSkipReason::TooLarge)?;
-        if est > budget {
-            return Err(GainMapSkipReason::TooLarge);
-        }
+        let pixels = u64::from(w) * u64::from(h);
+        check_fits([pixels.saturating_mul(6), 0, 0])?;
     }
-    let planes =
-        decode_image_item(&container, gain_map_item_id, gm_limits).map_err(|err| match err {
-            DecodeError::DecoderMemoryLimit { .. }
-            | DecodeError::OutputMemoryLimit { .. }
-            | DecodeError::SizeOverflow => GainMapSkipReason::TooLarge,
-            DecodeError::OutputAllocation { .. } | DecodeError::ScratchAllocation { .. } => {
-                GainMapSkipReason::OutOfMemory
-            }
-            _ => GainMapSkipReason::Malformed,
-        })?;
-    let channels = if planes.layout == YuvLayout::Monochrome {
-        1_usize
-    } else {
-        3_usize
-    };
-    let u16_bytes = usize_from_u32(planes.width)
+    let planes = decode_image_item(&container, gain_map_item_id, container_bytes, limits)
+        .map_err(|error| gain_map_skip_reason(&error))?;
+    let size = (planes.width, planes.height);
+    let pixel_bytes =
+        pixel_bytes(size, &planes, None).map_err(|error| gain_map_skip_reason(&error))?;
+    let sample_bytes = usize_from_u32(planes.width)
         .checked_mul(usize_from_u32(planes.height))
-        .and_then(|p| p.checked_mul(channels))
-        .and_then(|s| s.checked_mul(size_of::<u16>()))
+        .and_then(|p| p.checked_mul(planes.color_channels() * size_of::<u16>()))
         .ok_or(GainMapSkipReason::TooLarge)?;
-    if u16_bytes > budget {
-        return Err(GainMapSkipReason::TooLarge);
+    let plane_bytes = u64_from_usize(planes.plane_bytes());
+    check_fits([container_bytes, plane_bytes, pixel_bytes])?;
+    // The samples come after the planes, and turning them takes a second copy.
+    let sample_bytes = u64_from_usize(sample_bytes);
+    check_fits([pixel_bytes, sample_bytes, 0])?;
+    if align_orientation != Orientation::Identity {
+        check_fits([sample_bytes, sample_bytes, 0])?;
     }
     let (container_nclx, _) = container.item_color_boxes(gain_map_item_id);
     let cicp = resolve_cicp(container_nclx, planes.bitstream_cicp);
@@ -834,8 +823,21 @@ fn decode_avif_gain_map(
         v: planes.v_ref(),
         alpha: None,
     };
-    let pixel_data = yuv_to_pixel_data(&frame).map_err(|_| GainMapSkipReason::Malformed)?;
-    gain_pixels(planes.width, planes.height, pixel_data)?.apply_orientation(align_orientation)
+    let pixel_data = yuv_to_pixel_data(&frame).map_err(|error| gain_map_skip_reason(&error))?;
+    drop((planes, container));
+    gain_pixels(size.0, size.1, pixel_data)?.apply_orientation(align_orientation)
+}
+
+const fn gain_map_skip_reason(error: &DecodeError) -> GainMapSkipReason {
+    match error {
+        DecodeError::DecoderMemoryLimit { .. }
+        | DecodeError::OutputMemoryLimit { .. }
+        | DecodeError::SizeOverflow => GainMapSkipReason::TooLarge,
+        DecodeError::OutputAllocation { .. } | DecodeError::ScratchAllocation { .. } => {
+            GainMapSkipReason::OutOfMemory
+        }
+        _ => GainMapSkipReason::Malformed,
+    }
 }
 
 pub(super) fn gain_pixels(
@@ -1090,9 +1092,31 @@ impl DecodedPlanes {
     }
 }
 
+/// Reads the compressed picture of an item within `max_bytes`, which is a part of `limits`.
+///
+/// INVARIANT: the size comes from the file and has nothing to do with the size of the picture.
+/// The file can also list the same bytes many times
+/// (`avif_items_count_beside_what_the_container_holds`).
+fn read_coded_item(
+    container: &AvifContainer<'_>,
+    item_id: u32,
+    max_bytes: usize,
+    limits: DecodeLimits,
+) -> Result<Vec<u8>, DecodeError> {
+    let coded = container.read_item_bytes(item_id, max_bytes);
+    coded.map_err(|error| match error {
+        DecodeError::DecoderMemoryLimit { .. } => DecodeError::DecoderMemoryLimit {
+            limit: limits.memory_ceiling_bytes,
+        },
+        error => error,
+    })
+}
+
+/// `held_bytes` is what is in memory beside the item: `container` and other pictures.
 fn decode_image_item(
     container: &AvifContainer<'_>,
     item_id: u32,
+    held_bytes: u64,
     limits: DecodeLimits,
 ) -> Result<DecodedPlanes, DecodeError> {
     let info = container
@@ -1100,12 +1124,13 @@ fn decode_image_item(
         .ok_or_else(|| avif_err(format!("AVIF item {item_id} missing from iinf")))?;
     match &info.item_type {
         b"av01" => {
-            let obu = container.read_item_bytes(item_id, limits.memory_ceiling_bytes)?;
+            let max_bytes = remaining_bytes(limits, [held_bytes]);
+            let obu = read_coded_item(container, item_id, max_bytes, limits)?;
             let picture = decode_av1_frame(obu, limits)?;
             let expected = container.item_extents(item_id);
             extract_picture_planes(&picture, expected, limits)
         }
-        b"grid" => decode_grid_item(container, item_id, limits),
+        b"grid" => decode_grid_item(container, item_id, held_bytes, limits),
         other => Err(avif_err(format!(
             "unsupported AVIF item type '{}'",
             String::from_utf8_lossy(other)
@@ -1136,6 +1161,7 @@ impl GridCanvas {
         grid: super::isobmff::GridDescriptor,
         target_w: u32,
         target_h: u32,
+        held_bytes: u64,
         limits: DecodeLimits,
     ) -> Result<Self, DecodeError> {
         let tile_w = first_pic.width();
@@ -1183,12 +1209,8 @@ impl GridCanvas {
         let total_plane_bytes = y_bytes
             .checked_add(uv_bytes.saturating_mul(2))
             .ok_or(DecodeError::SizeOverflow)?;
-        if total_plane_bytes > limits.memory_ceiling_bytes {
-            return Err(DecodeError::OutputMemoryLimit {
-                required: u64_from_usize(total_plane_bytes),
-                limit: u64_from_usize(limits.memory_ceiling_bytes),
-            });
-        }
+        let total_plane_bytes = u64_from_usize(total_plane_bytes);
+        validate_ceiling(held_bytes.saturating_add(total_plane_bytes), limits)?;
         Ok(Self {
             target_w,
             target_h,
@@ -1232,6 +1254,7 @@ impl GridCanvas {
 fn decode_grid_item(
     container: &AvifContainer<'_>,
     grid_id: u32,
+    held_bytes: u64,
     limits: DecodeLimits,
 ) -> Result<DecodedPlanes, DecodeError> {
     let (grid, tile_ids) = container.parse_grid(grid_id)?;
@@ -1251,13 +1274,15 @@ fn decode_grid_item(
         });
     }
 
-    let first_obu = container.read_item_bytes(tile_ids[0], limits.memory_ceiling_bytes)?;
+    let max_bytes = remaining_bytes(limits, [held_bytes]);
+    let first_obu = read_coded_item(container, tile_ids[0], max_bytes, limits)?;
     let first_pic = decode_av1_frame(first_obu, limits)?;
     let bitstream_cicp = picture_cicp(&first_pic);
     let clli = picture_clli(&first_pic);
     let mdcv = picture_mdcv(&first_pic);
 
-    let mut canvas = GridCanvas::allocate(&first_pic, grid, target_w, target_h, limits)?;
+    let mut canvas =
+        GridCanvas::allocate(&first_pic, grid, target_w, target_h, held_bytes, limits)?;
     canvas.blit_tile(&first_pic, 0, 0);
 
     drop(first_pic);
@@ -1267,6 +1292,7 @@ fn decode_grid_item(
             &tile_ids[1..],
             usize_from_u32(grid.columns),
             &mut canvas,
+            held_bytes,
             limits,
         )?;
     }
@@ -1294,13 +1320,14 @@ fn decode_remaining_tiles(
     tile_ids: &[u32],
     columns: usize,
     canvas: &mut GridCanvas,
+    held_bytes: u64,
     limits: DecodeLimits,
 ) -> Result<(), DecodeError> {
     // Bound the number of live decoders independently of Rayon's work splitting.
     // Reserve room for a padded 12-bit 4:4:4 picture and compressed input per
     // worker. Keep the original single-decoder limits for tight budgets.
     let canvas_bytes = canvas.y_buf.len() + canvas.u_buf.len() + canvas.v_buf.len();
-    let available = limits.memory_ceiling_bytes.saturating_sub(canvas_bytes);
+    let available = remaining_bytes(limits, [held_bytes, u64_from_usize(canvas_bytes)]);
     let tile_bytes = usize_from_u32(canvas.tile_w)
         .next_multiple_of(128)
         .saturating_mul(usize_from_u32(canvas.tile_h).next_multiple_of(128))
@@ -1312,12 +1339,14 @@ fn decode_remaining_tiles(
     let canvas = Mutex::new(canvas);
     let run = |workers: usize| {
         let chunk_len = tile_ids.len().div_ceil(workers);
-        let worker_limits = if workers == 1 {
-            limits
+        let (worker_limits, max_bytes) = if workers == 1 {
+            (limits, available)
         } else {
-            DecodeLimits {
-                memory_ceiling_bytes: available / workers / 2,
-            }
+            let memory_ceiling_bytes = available / workers / 2;
+            let limits = DecodeLimits {
+                memory_ceiling_bytes,
+            };
+            (limits, memory_ceiling_bytes)
         };
         tile_ids
             .par_chunks(chunk_len)
@@ -1333,7 +1362,7 @@ fn decode_remaining_tiles(
                         u32::try_from(index / columns).map_err(|_| DecodeError::SizeOverflow)?;
                     let col =
                         u32::try_from(index % columns).map_err(|_| DecodeError::SizeOverflow)?;
-                    let obu = container.read_item_bytes(id, worker_limits.memory_ceiling_bytes)?;
+                    let obu = read_coded_item(container, id, max_bytes, limits)?;
                     let pic = decode_av1_with_decoder(&mut decoder, obu)?;
                     // Serialize only the short row copies, never AV1 decoding.
                     let mut canvas = canvas.lock().expect("grid canvas lock poisoned");

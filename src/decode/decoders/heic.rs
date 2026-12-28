@@ -10,16 +10,14 @@ use libheif_rs::{
     HeifContext, Image, ImageHandle, LibHeif, RgbChroma, SecurityLimits, TransferCharacteristics,
 };
 
-use super::avif::{
-    container_hdr_target, gain_pixels, remaining_bytes, resolve_primary_and_tmap, tmap_metadata,
-};
+use super::avif::{container_hdr_target, gain_pixels, resolve_primary_and_tmap, tmap_metadata};
 use super::gain_map::{
     GainMapCandidate, GainMapEquation, GainMapMetadata, GainMapPixels, parse_apple_hdr_headroom,
 };
 use super::isobmff::{ALPHA_AUX_URN, AvifContainer, strip_isobmff_exif_header};
 use super::pipeline::{
     AlphaMode, ColorSpec, DecodeTarget, Orientation, PixelData, RawImage, allocate_vec,
-    stored_channels, validate_ceiling,
+    remaining_bytes, stored_channels, validate_ceiling,
 };
 use super::yuv::{
     AlphaPlane, PlaneRef, YuvFrame, YuvLayout, YuvMatrix, validate_plane_bounds, yuv_to_pixel_data,

@@ -965,6 +965,12 @@ pub(super) struct RawImage<'a> {
 }
 
 impl RawImage<'_> {
+    /// The pixels and the profile, which stay until the image is converted.
+    fn held_bytes(&self) -> u64 {
+        u64_from_usize(self.pixels.byte_len())
+            .saturating_add(u64_from_usize(self.color.icc_bytes()))
+    }
+
     /// Detaches the image from the file's bytes, so they can be freed. Returns
     /// it unchanged if its gain map is still to be decoded from them.
     #[expect(clippy::result_large_err)] // `Err` holds the image, moved once per decode.
@@ -1116,6 +1122,17 @@ pub(super) fn validate_ceiling(required: u64, limits: DecodeLimits) -> Result<()
     Ok(())
 }
 
+/// What `live_bytes` leave of the memory limit.
+pub(super) fn remaining_bytes(
+    limits: DecodeLimits,
+    live_bytes: impl IntoIterator<Item = u64>,
+) -> usize {
+    let live = live_bytes.into_iter().fold(0, u64::saturating_add);
+    limits
+        .memory_ceiling_bytes
+        .saturating_sub(usize::try_from(live).unwrap_or(usize::MAX))
+}
+
 /// Validates that the decoded intermediate buffer (if any), canonical storage
 /// of `stored_channels` (see [`AlphaMode::stored_channels`]), coarse preview,
 /// and conversion scratch fit within `limits` and `maximum_retained_bytes`.
@@ -1205,7 +1222,8 @@ struct Conversion {
 
 impl Conversion {
     /// Checks the pixels, decodes the gain map if `rendition` needs it, and
-    /// resolves the color profile.
+    /// resolves the color profile. `gain_map_budget` is what the samples of the gain map
+    /// may take beside everything that the conversion needs.
     fn prepare(
         raw: &mut RawImage<'_>,
         gain_map_budget: usize,
@@ -1232,6 +1250,9 @@ impl Conversion {
         {
             return Err(profile_error("CMYK image with a PQ or HLG profile"));
         }
+        let decode_limits = DecodeLimits {
+            memory_ceiling_bytes: remaining_bytes(limits, [raw.held_bytes()]),
+        };
         let gain_map_candidate = raw.gain_map.take();
         let (gain_map, gain_map_status) = gain_map::prepare(
             gain_map_candidate,
@@ -1239,7 +1260,7 @@ impl Conversion {
             base_dynamic_range,
             is_gray || raw.is_cmyk,
             gain_map_budget,
-            limits,
+            decode_limits,
             rendition,
         );
 
@@ -1296,10 +1317,9 @@ pub(super) fn finalize(
         .saturating_add(u64_from_usize(tree_bytes));
     validate_retained_bytes(retained, maximum_retained_bytes)?;
     let scratch = estimated_conversion_scratch_bytes(out_w, out_h)?;
-    let image_bytes = retained.saturating_add(scratch);
-    let gain_map_budget =
-        usize::try_from(u64_from_usize(limits.memory_ceiling_bytes).saturating_sub(image_bytes))
-            .unwrap_or(usize::MAX);
+    // INVARIANT: the gain map stays beside all of this until the image is converted
+    // (`avif_gain_maps_count_beside_the_base_image`).
+    let gain_map_budget = remaining_bytes(limits, [retained, scratch, raw.held_bytes()]);
 
     let Conversion {
         processor,
@@ -1383,8 +1403,6 @@ pub(super) fn finalize_preview(
         .saturating_add(u64_from_usize(raw.pixels.byte_len()))
         .saturating_add(u64_from_usize(tree_bytes));
     // The whole image keeps its pixels out of this sum, so either can be smaller.
-    // Where the whole image fits, it decides how large a gain map may be, or the
-    // colors would differ.
     let whole_image = estimated_memory_cost_bytes(out_w, out_h, raw.alpha.stored_channels())?
         .saturating_add(estimated_conversion_scratch_bytes(out_w, out_h)?)
         .saturating_add(u64_from_usize(tree_bytes));
@@ -1395,7 +1413,15 @@ pub(super) fn finalize_preview(
         required
     };
     validate_ceiling(counted, limits)?;
-    let gain_map_budget = usize::try_from(limit - counted).unwrap_or(usize::MAX);
+    // Where the whole image fits with its pixels, it decides how large a gain map may be, or
+    // the colors would differ.
+    let whole_image = whole_image.saturating_add(raw.held_bytes());
+    let counted = if whole_image <= limit {
+        whole_image
+    } else {
+        required
+    };
+    let gain_map_budget = remaining_bytes(limits, [counted]);
     let conversion = Conversion::prepare(&mut raw, gain_map_budget, limits, &|| Rendition::Sdr)?;
 
     let (width, height, pixels, stats) = convert_preview(&raw, out_w, out_h, &conversion)?;

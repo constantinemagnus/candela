@@ -209,6 +209,7 @@ pub(super) struct AvifContainer<'a> {
     references: HashMap<([u8; 4], u32), Vec<u32>>,
     /// `altr` entity groups from `grpl`.
     pub(super) alt_groups: Vec<Vec<u32>>,
+    held_bytes: usize,
 }
 
 impl<'a> AvifContainer<'a> {
@@ -269,6 +270,7 @@ impl<'a> AvifContainer<'a> {
             property_map,
             references,
             alt_groups,
+            held_bytes: budget.used,
         };
         Ok(container)
     }
@@ -346,6 +348,11 @@ impl<'a> AvifContainer<'a> {
             }
         }
         (nclx, icc)
+    }
+
+    /// What the container takes: its tables, and a copy of every ICC profile.
+    pub(super) const fn held_bytes(&self) -> usize {
+        self.held_bytes
     }
 
     /// Size of every ICC profile that the container holds a copy of.

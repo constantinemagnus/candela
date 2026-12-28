@@ -8,11 +8,10 @@ use std::io::{self, BufRead, Cursor, Read, Seek, SeekFrom};
 use flate2::{Crc, Decompress, FlushDecompress, Status};
 use png::{BitDepth, ColorType, Decoder, Limits, Reader, Transformations};
 
-use super::avif::remaining_bytes;
 use super::pipeline::{
     AlphaMode, ColorSpec, DecodeTarget, Orientation, PixelData, Primaries, RawImage, TransferSpec,
-    allocate_vec, extract_exif_orientation, resolve_hdr_intensity_target, stored_channels,
-    strip_exif_prefix, white_point_label,
+    allocate_vec, extract_exif_orientation, remaining_bytes, resolve_hdr_intensity_target,
+    stored_channels, strip_exif_prefix, white_point_label,
 };
 use crate::color::{HDR_REFERENCE_WHITE_NITS, SourceIntensityTarget};
 use crate::decode::{DecodeError, DecodeLimits, LinearUnit};
