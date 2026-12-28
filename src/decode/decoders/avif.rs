@@ -831,7 +831,7 @@ fn decode_avif_gain_map(
     gain_pixels(size.0, size.1, pixel_data)?.apply_orientation(align_orientation)
 }
 
-const fn gain_map_skip_reason(error: &DecodeError) -> GainMapSkipReason {
+pub(super) const fn gain_map_skip_reason(error: &DecodeError) -> GainMapSkipReason {
     match error {
         DecodeError::DecoderMemoryLimit { .. }
         | DecodeError::OutputMemoryLimit { .. }

@@ -7,14 +7,20 @@ use std::sync::OnceLock;
 
 use libheif_rs::{
     AuxiliaryImagesFilter, Chroma, ColorPrimaries, ColorProfileNCLX, ColorSpace, DecodingOptions,
-    HeifContext, Image, ImageHandle, LibHeif, RgbChroma, SecurityLimits, TransferCharacteristics,
+    HeifContext, HeifError, HeifErrorCode, HeifErrorSubCode, Image, ImageHandle, LibHeif,
+    RgbChroma, SecurityLimits, TransferCharacteristics,
 };
 
-use super::avif::{container_hdr_target, gain_pixels, resolve_primary_and_tmap, tmap_metadata};
+use super::avif::{
+    container_hdr_target, gain_map_skip_reason, gain_pixels, resolve_primary_and_tmap,
+    tmap_metadata,
+};
 use super::gain_map::{
     GainMapCandidate, GainMapEquation, GainMapMetadata, GainMapPixels, parse_apple_hdr_headroom,
 };
-use super::isobmff::{ALPHA_AUX_URN, AvifContainer, strip_isobmff_exif_header};
+use super::isobmff::{
+    ALPHA_AUX_URN, AvifContainer, ColorBox, ItemProperty, strip_isobmff_exif_header,
+};
 use super::pipeline::{
     AlphaMode, ColorSpec, DecodeTarget, Orientation, PixelData, RawImage, allocate_vec,
     remaining_bytes, stored_channels, validate_ceiling,
@@ -23,12 +29,14 @@ use super::yuv::{
     AlphaPlane, PlaneRef, YuvFrame, YuvLayout, YuvMatrix, validate_plane_bounds, yuv_to_pixel_data,
 };
 use crate::decode::{DecodeError, DecodeLimits, GainMapSkipReason};
-use crate::metadata::{MAX_METADATA_BYTES, parse_exif, parse_xmp};
+use crate::metadata::{MAX_METADATA_BYTES, parse_exif, parse_xmp_within, xmp_parser_bytes};
 use crate::units::{u64_from_usize, usize_from_u32};
 
 const APPLE_HDR_GAIN_MAP_URN: &str = "urn:com:apple:photo:2020:aux:hdrgainmap";
 const HEVC_ALPHA_AUX_URN: &str = "urn:mpeg:hevc:2015:auxid:1";
 const MAX_METADATA_BLOCKS: usize = 1_024;
+/// `libheif` refuses files with more.
+const MAX_LIBHEIF_ITEMS: usize = 1_000;
 const MAX_CODEC_THREADS: usize = 12;
 const CODEC_DEFAULT_THREADS: u32 = 0;
 const MAX_TILE_THREADS: usize = 8;
@@ -50,14 +58,8 @@ pub(super) fn decode(
     target: DecodeTarget,
 ) -> Result<RawImage<'_>, DecodeError> {
     let lib_heif = lib_heif();
-    let max_pixels = u64_from_usize(limits.memory_ceiling_bytes) / 4;
-    let ctx = open_heif_context(
-        bytes,
-        limits.memory_ceiling_bytes,
-        Some(max_pixels),
-        rayon::current_num_threads().clamp(DEFAULT_TILE_THREADS, MAX_TILE_THREADS),
-    )
-    .map_err(heif_err)?;
+    // Before `libheif`, which reports a profile above the limit like a broken file
+    // (`heic_images_count_every_copy_of_a_profile`).
     let container = match AvifContainer::parse(bytes, limits) {
         Ok(container) => Some(container),
         // The limits hold for this parser as well (`heic_reports_a_container_above_the_limit`).
@@ -67,13 +69,20 @@ pub(super) fn decode(
             | DecodeError::ScratchAllocation { .. }
             | DecodeError::SizeOverflow),
         ) => return Err(error),
-        // `libheif` has already accepted the file, which then opens without what only the
-        // container tells.
+        // If `libheif` accepts the file, it opens without what only the container tells.
         Err(error) => {
             tracing::debug!(%error, "failed to parse the HEIF container");
             None
         }
     };
+    let max_pixels = u64_from_usize(limits.memory_ceiling_bytes) / 4;
+    let ctx = open_heif_context(
+        bytes,
+        limits.memory_ceiling_bytes,
+        Some(max_pixels),
+        rayon::current_num_threads().clamp(DEFAULT_TILE_THREADS, MAX_TILE_THREADS),
+    )
+    .map_err(heif_err)?;
     let primary = container
         .as_ref()
         .and_then(|c| resolve_primary_and_tmap(c).ok());
@@ -105,7 +114,7 @@ pub(super) fn decode(
     // planes without silently converting PQ/HLG HDR inputs to sRGB.
     // `libheif` applies `irot`/`imir`/`clap` by default (`ignore_transformations == false`).
     let codec_threads = codec_threads(container.as_ref(), id, has_alpha);
-    let image = decode_native(lib_heif, &handle, codec_threads)?;
+    let image = decode_native(lib_heif, &handle, codec_threads).map_err(heif_err)?;
     let dec_w = image.width();
     let dec_h = image.height();
     let (plane_w, plane_h, channels, max_bpc) = decoded_output_spec(&image)?;
@@ -132,24 +141,23 @@ pub(super) fn decode(
         )?;
     }
 
-    let meta_budget = limits.memory_ceiling_bytes.min(MAX_METADATA_BYTES);
     let nclx = image
         .color_profile_nclx()
         .or_else(|| handle.color_profile_nclx());
-    // INVARIANT: the planes and the profiles of `container` are in memory beside the copy
-    // of the profile and the pixels (`heic_images_count_every_copy_of_a_profile`).
-    let container_icc_bytes = container.as_ref().map_or(0, AvifContainer::icc_bytes);
-    let live_bytes = plane_bytes
-        .saturating_add(u64_from_usize(container_icc_bytes))
-        .saturating_add(actual_extra_bytes);
-    let raw_icc = read_bounded_icc(
-        container.as_ref(),
-        id,
-        &handle,
-        &image,
-        meta_budget,
-        |icc_len| validate_ceiling(live_bytes.saturating_add(u64_from_usize(icc_len)), limits),
-    )?;
+    // INVARIANT: `container` stays until the end of this function, with its tables and its
+    // copy of every profile, also of those that no color comes from. So it counts beside all
+    // that is made here (`heic_images_count_every_copy_of_a_profile`,
+    // `heic_images_count_profiles_that_are_not_copied`).
+    let container_bytes = container
+        .as_ref()
+        .map_or(0, |container| u64_from_usize(container.held_bytes()));
+    let raw_icc = read_icc(container.as_ref(), &handle, &image, |icc_len| {
+        let live_bytes = [container_bytes, plane_bytes, actual_extra_bytes];
+        let required = live_bytes
+            .into_iter()
+            .fold(u64_from_usize(icc_len), u64::saturating_add);
+        validate_ceiling(required, limits)
+    })?;
 
     let (pixels, actual_has_alpha) = extract_heif_pixels(&image, nclx.as_ref())?;
     let alpha = if actual_has_alpha || has_alpha && pixels.channels() % 2 == 0 {
@@ -161,11 +169,11 @@ pub(super) fn decode(
     } else {
         AlphaMode::Opaque
     };
+    drop(image);
 
     // Without the alpha that an even number of channels ends with.
     let color_channels = if pixels.channels() <= 2 { 1 } else { 3 };
-    let (color, transfer_code) =
-        resolve_heif_color(raw_icc.map(|p| p.data), nclx.as_ref(), color_channels)?;
+    let (color, transfer_code) = resolve_heif_color(raw_icc, nclx.as_ref(), color_channels)?;
     if color.icc_bytes() > 0 {
         // The profile stays until the pixels are converted.
         target.validate_memory(
@@ -190,11 +198,39 @@ pub(super) fn decode(
     // Extract EXIF and XMP metadata blocks for display metadata and Apple HDR
     // headroom fallback. Do NOT re-apply EXIF orientation because `libheif`
     // already applied container `irot`/`imir`/`clap`.
-    let mut remaining_meta = meta_budget;
-    let (primary_exif_tiff, primary_xmp_raw) =
-        extract_metadata_blocks(&handle, &mut remaining_meta);
-    let exif = primary_exif_tiff.as_deref().map(|tiff| parse_exif(tiff, 0));
-    let xmp = primary_xmp_raw.as_deref().map(parse_xmp);
+    //
+    // INVARIANT: all of it stays beside the pixels, the profile and `container` until the
+    // gain map is known, and the XML parser takes memory beside its text
+    // (`heic_metadata_is_left_out_where_it_does_not_fit`,
+    // `heic_xmp_counts_what_the_parser_takes`).
+    let mut metadata_budget = MAX_METADATA_BYTES;
+    let mut room = remaining_bytes(
+        limits,
+        [
+            container_bytes,
+            u64_from_usize(pixels.byte_len()),
+            u64_from_usize(color.icc_bytes()),
+        ],
+    );
+    let raw_exif = read_metadata(
+        &handle,
+        container.as_ref(),
+        *b"Exif",
+        &mut metadata_budget,
+        &mut room,
+    );
+    let raw_xmp = read_metadata(
+        &handle,
+        container.as_ref(),
+        *b"mime",
+        &mut metadata_budget,
+        &mut room,
+    );
+    let exif = raw_exif.as_deref().ok().map(|tiff| parse_exif(tiff, 0));
+    let xmp = raw_xmp
+        .as_deref()
+        .ok()
+        .and_then(|text| parse_xmp_within(text, room));
 
     let mut orientation = Orientation::Identity;
     let gain_map = if let (Some(c), Some(items)) = (&container, primary)
@@ -203,21 +239,11 @@ pub(super) fn decode(
         if items.display_id == tmap {
             orientation = c.item_orientation(tmap);
         }
-        // `image` and the profiles are still in memory, and so is the raw metadata.
-        let live_bytes = [
-            plane_bytes,
-            u64_from_usize(pixels.byte_len()),
-            u64_from_usize(c.icc_bytes()),
-            u64_from_usize(color.icc_bytes()),
-            u64_from_usize(primary_exif_tiff.as_ref().map_or(0, Vec::len)),
-            u64_from_usize(primary_xmp_raw.as_ref().map_or(0, Vec::len)),
-        ];
-        let max_alt_icc_bytes = remaining_meta.min(remaining_bytes(limits, live_bytes));
-        Some(match tmap_metadata(c, tmap, max_alt_icc_bytes) {
+        Some(match tmap_metadata(c, tmap, metadata_budget.min(room)) {
             Ok(metadata) => GainMapCandidate::Deferred {
                 metadata,
                 decode: Box::new(move |budget, limits| {
-                    decode_iso_gain_map(bytes, aux, budget.min(limits.memory_ceiling_bytes))
+                    decode_iso_gain_map(bytes, aux, budget, limits)
                 }),
             },
             Err(reason) => GainMapCandidate::Skipped(reason),
@@ -225,11 +251,11 @@ pub(super) fn decode(
     } else {
         extract_apple_gain_map(
             bytes,
+            container.as_ref(),
             &handle,
-            primary_xmp_raw.as_deref(),
-            primary_exif_tiff.as_deref(),
-            remaining_meta,
-            limits,
+            [&raw_xmp, &raw_exif],
+            metadata_budget,
+            room,
         )
     };
 
@@ -292,198 +318,233 @@ fn decode_native(
     lib: &LibHeif,
     handle: &ImageHandle,
     codec_threads: u32,
-) -> Result<Image, DecodeError> {
-    let mut options =
-        DecodingOptions::new().ok_or_else(|| heif_msg("HEIC options allocation failed"))?;
+) -> libheif_rs::Result<Image> {
+    let mut options = DecodingOptions::new().ok_or_else(|| HeifError {
+        code: HeifErrorCode::MemoryAllocationError,
+        sub_code: HeifErrorSubCode::Unspecified,
+        message: "HEIC options allocation failed".to_owned(),
+    })?;
     options.set_num_codec_threads(codec_threads);
     options.set_output_image_nclx_profile_passthrough(true);
     lib.decode(handle, ColorSpace::Undefined, Some(options))
-        .map_err(heif_err)
 }
 
+fn gain_map_sample_bytes(width: u32, height: u32, channels: u64) -> u64 {
+    (u64::from(width) * u64::from(height)).saturating_mul(channels * 2)
+}
+
+/// `limits` is what the base image leaves while the gain map is decoded, and `budget` what it
+/// leaves for the samples. [`super::gain_map::prepare`] checks that as well, but only once they
+/// are made.
+///
+/// INVARIANT: the samples are made beside the pixels
+/// (`heic_gain_maps_count_beside_the_base_image`), and nothing that a gain map does not take
+/// keeps it out (`heic_gain_maps_are_kept_where_they_fit`). One that is too large for `budget`
+/// is not decoded first (`heic_gain_maps_that_do_not_fit_are_reported_as_such`).
 fn decode_iso_gain_map(
     bytes: &[u8],
     id: u32,
     budget: usize,
+    limits: DecodeLimits,
 ) -> Result<GainMapPixels, GainMapSkipReason> {
-    let lib = lib_heif();
-    let max_pixels = u64_from_usize(budget);
-    let ctx = open_heif_context(bytes, budget, Some(max_pixels), DEFAULT_TILE_THREADS)
-        .map_err(|_| GainMapSkipReason::Malformed)?;
+    let ctx = open_gain_map_context(bytes, limits)?;
     let handle = ctx
         .image_handle(id)
-        .map_err(|_| GainMapSkipReason::Malformed)?;
-    let check_size = |w, h, bpp: usize| {
-        let needed = usize_from_u32(w)
-            .checked_mul(usize_from_u32(h))
-            .and_then(|pixels| pixels.checked_mul(bpp));
-        if needed.is_none_or(|size| size > budget) {
-            return Err(GainMapSkipReason::TooLarge);
-        }
-        Ok(())
+        .map_err(|error| heif_skip_reason(&error))?;
+    let channels = match handle.preferred_decoding_colorspace() {
+        Ok(ColorSpace::YCbCr(_) | ColorSpace::Rgb(_)) => 3,
+        _ => 1,
     };
-    check_size(handle.width(), handle.height(), 6)?;
-    check_ispe_budget(handle.ispe_width(), handle.ispe_height(), 6, budget)?;
-    let image = decode_native(lib, &handle, CODEC_DEFAULT_THREADS)
-        .map_err(|_| GainMapSkipReason::Malformed)?;
+    if gain_map_sample_bytes(handle.width(), handle.height(), channels) > u64_from_usize(budget) {
+        return Err(GainMapSkipReason::TooLarge);
+    }
+    let image = decode_native(lib_heif(), &handle, CODEC_DEFAULT_THREADS)
+        .map_err(|error| heif_skip_reason(&error))?;
     let (plane_w, plane_h, channels, max_bpc) =
         decoded_output_spec(&image).map_err(|_| GainMapSkipReason::Malformed)?;
-    let bps = if max_bpc > 8 { 2_usize } else { 1_usize };
-    check_size(plane_w, plane_h, channels.saturating_mul(bps))?;
-    check_size(image.width(), image.height(), channels.saturating_mul(bps))?;
+    let (width, height) = (image.width(), image.height());
+    // Only the padding of a very narrow gain map can make its planes larger than the samples,
+    // and `libheif` keeps them within `limits`. They are free before the samples are made.
+    let sample_bytes = gain_map_sample_bytes(width, height, u64_from_usize(channels));
+    output_storage_bytes(plane_w, plane_h, channels, max_bpc)
+        .and_then(|bytes| validate_ceiling(bytes.saturating_add(sample_bytes), limits))
+        .map_err(|error| gain_map_skip_reason(&error))?;
     let nclx = image
         .color_profile_nclx()
         .or_else(|| handle.color_profile_nclx());
-    let (pixels, _) = extract_heif_pixels(&image, nclx.as_ref()).map_err(|err| match err {
+    let (pixels, _) = extract_heif_pixels(&image, nclx.as_ref()).map_err(|error| match error {
         DecodeError::UnsupportedColorProfile(_) => GainMapSkipReason::Unsupported,
-        _ => GainMapSkipReason::Malformed,
+        error => gain_map_skip_reason(&error),
     })?;
+    drop(image);
     // ISO tmap combines transformed items. libheif already applied each
     // item's irot/imir, so the gain map is in the same space as the base.
-    gain_pixels(image.width(), image.height(), pixels)
+    gain_pixels(width, height, pixels)
 }
 
+/// `metadata` is the XMP and the EXIF of the main image, which can tell the headroom.
 fn extract_apple_gain_map<'a>(
     file_bytes: &'a [u8],
-    primary_handle: &ImageHandle,
-    primary_xmp: Option<&[u8]>,
-    primary_exif_tiff: Option<&[u8]>,
-    mut remaining_meta: usize,
-    limits: DecodeLimits,
+    container: Option<&AvifContainer<'_>>,
+    primary: &ImageHandle,
+    metadata: [&MetadataBlock; 2],
+    mut metadata_budget: usize,
+    mut room: usize,
 ) -> Option<GainMapCandidate<'a>> {
-    let aux_handles =
-        primary_handle.auxiliary_images(AuxiliaryImagesFilter::OMIT_ALPHA.omit_depth());
-    let gm_handle = aux_handles.into_iter().find(|h| {
-        h.auxiliary_type()
-            .is_ok_and(|urn| urn == APPLE_HDR_GAIN_MAP_URN)
-    })?;
+    // INVARIANT: `auxiliary_type` copies a text of any length, so it is asked only if the
+    // container does not tell the type, and if the longest that the file can have fits
+    // (`heic_types_of_auxiliary_images_are_not_copied`).
+    let is_gain_map = |aux: &ImageHandle| match container {
+        Some(container) => container.item_aux_urn(aux.item_id()) == Some(APPLE_HDR_GAIN_MAP_URN),
+        None => {
+            file_bytes.len() <= room
+                && aux
+                    .auxiliary_type()
+                    .is_ok_and(|urn| urn == APPLE_HDR_GAIN_MAP_URN)
+        }
+    };
+    let aux_handles = primary.auxiliary_images(AuxiliaryImagesFilter::OMIT_ALPHA.omit_depth());
+    let gain_map = aux_handles.into_iter().find(is_gain_map)?;
 
-    let (_, aux_xmp) = extract_metadata_blocks(&gm_handle, &mut remaining_meta);
-    let Some(headroom) =
-        parse_apple_hdr_headroom(aux_xmp.as_deref(), primary_xmp, primary_exif_tiff)
-    else {
-        return Some(GainMapCandidate::Skipped(GainMapSkipReason::Malformed));
+    let aux_xmp = read_metadata(
+        &gain_map,
+        container,
+        *b"mime",
+        &mut metadata_budget,
+        &mut room,
+    );
+    let headroom = match apple_headroom(&aux_xmp, metadata, room) {
+        Ok(headroom) => headroom,
+        Err(reason) => return Some(GainMapCandidate::Skipped(reason)),
     };
 
-    // Verify whether `libheif` already rotated the auxiliary gain map to match
-    // the decoded primary, or whether the primary and aux have differing
-    // container `irot`/`imir` transforms.
-    let align_orientation = compute_aux_alignment(file_bytes, primary_handle, &gm_handle, limits);
+    // `libheif` applies the container's `irot`/`imir` of each item. Undo those of the gain
+    // map and apply those of the main image to align them.
+    let align_orientation = container.map_or(Orientation::Identity, |container| {
+        let [gain_map, primary] =
+            [&gain_map, primary].map(|image| container.item_orientation(image.item_id()));
+        gain_map.inverse().then(primary)
+    });
 
     let metadata = GainMapMetadata {
         use_base_color_space: true,
         equation: GainMapEquation::AppleLinear { headroom },
         alternate_color: None,
     };
-
-    let decode = Box::new(move |budget: usize, _limits: DecodeLimits| {
-        decode_apple_gain_map_pixels(file_bytes, align_orientation, budget)
+    let id = gain_map.item_id();
+    let decode = Box::new(move |budget, limits| {
+        decode_apple_gain_map_pixels(file_bytes, id, align_orientation, budget, limits)
     });
     Some(GainMapCandidate::Deferred { metadata, decode })
 }
 
-fn compute_aux_alignment(
-    file_bytes: &[u8],
-    primary: &ImageHandle,
-    aux: &ImageHandle,
-    limits: DecodeLimits,
-) -> Orientation {
-    let Ok(container) = AvifContainer::parse(file_bytes, limits) else {
-        return Orientation::Identity;
+/// Looks into the XMP of the gain map, then into the XMP and the EXIF of the main image.
+///
+/// INVARIANT: where one of them does not fit, the next one could give another headroom, and
+/// so other colors (`apple_gain_maps_do_not_change_where_metadata_does_not_fit`).
+fn apple_headroom(
+    aux_xmp: &MetadataBlock,
+    [xmp, exif]: [&MetadataBlock; 2],
+    room: usize,
+) -> Result<f32, GainMapSkipReason> {
+    let read = |block: &MetadataBlock| match block {
+        Err(MissingMetadata::DoesNotFit) => Err(GainMapSkipReason::TooLarge),
+        _ => Ok(()),
     };
-    let primary_orient = container.item_orientation(primary.item_id());
-    let aux_orient = container.item_orientation(aux.item_id());
-    // `libheif` already applied `aux_orient` to aux and `primary_orient` to primary;
-    // undo `aux_orient` and apply `primary_orient` to align them.
-    aux_orient.inverse().then(primary_orient)
+    for xmp in [aux_xmp, xmp] {
+        read(xmp)?;
+        let Ok(text) = xmp else { continue };
+        if xmp_parser_bytes(text) > u64_from_usize(room) {
+            return Err(GainMapSkipReason::TooLarge);
+        }
+        if let Some(headroom) = parse_apple_hdr_headroom(Some(text), None, None) {
+            return Ok(headroom);
+        }
+    }
+    read(exif)?;
+    parse_apple_hdr_headroom(None, None, exif.as_deref().ok()).ok_or(GainMapSkipReason::Malformed)
 }
 
+/// `budget` and `limits` are those of [`decode_iso_gain_map`].
+///
+/// INVARIANT: the samples are made beside the planes, and turning them takes a second copy
+/// (`turned_apple_gain_maps_count_twice`).
 fn decode_apple_gain_map_pixels(
     file_bytes: &[u8],
+    id: u32,
     align_orientation: Orientation,
     budget: usize,
+    limits: DecodeLimits,
 ) -> Result<GainMapPixels, GainMapSkipReason> {
     let lib_heif = lib_heif();
-    let max_pixels = u64_from_usize(budget);
-    let ctx = open_heif_context(file_bytes, budget, Some(max_pixels), DEFAULT_TILE_THREADS)
-        .map_err(|_| GainMapSkipReason::Malformed)?;
-    let primary = ctx
-        .primary_image_handle()
-        .map_err(|_| GainMapSkipReason::Malformed)?;
-    let aux_handle = primary
-        .auxiliary_images(AuxiliaryImagesFilter::OMIT_ALPHA.omit_depth())
-        .into_iter()
-        .find(|h| {
-            h.auxiliary_type()
-                .is_ok_and(|urn| urn == APPLE_HDR_GAIN_MAP_URN)
-        })
-        .ok_or(GainMapSkipReason::Malformed)?;
-
-    let w = aux_handle.width();
-    let h = aux_handle.height();
-    let est_bytes = usize_from_u32(w)
-        .checked_mul(usize_from_u32(h))
-        .and_then(|p| p.checked_mul(size_of::<u16>()))
-        .ok_or(GainMapSkipReason::TooLarge)?;
-    if est_bytes > budget {
+    let ctx = open_gain_map_context(file_bytes, limits)?;
+    let handle = ctx
+        .image_handle(id)
+        .map_err(|error| heif_skip_reason(&error))?;
+    if gain_map_sample_bytes(handle.width(), handle.height(), 1) > u64_from_usize(budget) {
         return Err(GainMapSkipReason::TooLarge);
     }
-    check_ispe_budget(
-        aux_handle.ispe_width(),
-        aux_handle.ispe_height(),
-        size_of::<u16>(),
-        budget,
-    )?;
-
     let image = lib_heif
-        .decode(&aux_handle, ColorSpace::Monochrome, None)
-        .or_else(|_| lib_heif.decode(&aux_handle, ColorSpace::Undefined, None))
-        .map_err(|_| GainMapSkipReason::Malformed)?;
+        .decode(&handle, ColorSpace::Monochrome, None)
+        .or_else(|_| lib_heif.decode(&handle, ColorSpace::Undefined, None))
+        .map_err(|error| heif_skip_reason(&error))?;
     let planes = image.planes();
     let y_plane = planes.y.or(planes.r).ok_or(GainMapSkipReason::Malformed)?;
-    let gw = y_plane.width;
-    let gh = y_plane.height;
-    let bpc = y_plane.bits_per_pixel.max(8);
-    let bps = if bpc > 8 { 2_usize } else { 1_usize };
-    validate_plane_bounds(gw, gh, y_plane.stride, bps, y_plane.data.len(), "HEIC")
-        .map_err(|_| GainMapSkipReason::Malformed)?;
-    let count = usize_from_u32(gw)
-        .checked_mul(usize_from_u32(gh))
-        .ok_or(GainMapSkipReason::TooLarge)?;
-    if count.saturating_mul(size_of::<u16>()) > budget {
-        return Err(GainMapSkipReason::TooLarge);
-    }
-
-    let pixels = if bpc > 8 {
-        let mut raw_u16 = Vec::new();
-        raw_u16
-            .try_reserve(count)
-            .map_err(|_| GainMapSkipReason::OutOfMemory)?;
-        for row in 0..usize_from_u32(gh) {
-            let start = row * y_plane.stride;
-            for col in 0..usize_from_u32(gw) {
-                let off = start + col * 2;
-                let sample = u16::from_ne_bytes([y_plane.data[off], y_plane.data[off + 1]]);
-                raw_u16.push(sample);
-            }
-        }
-        GainMapPixels::from_u16_bit_depth(gw, gh, 1, &raw_u16, bpc)?
+    let (width, height) = (y_plane.width, y_plane.height);
+    let bit_depth = checked_plane_depth(&y_plane).map_err(|_| GainMapSkipReason::Malformed)?;
+    let sample_bytes = gain_map_sample_bytes(width, height, 1);
+    let turned_bytes = if align_orientation == Orientation::Identity {
+        0
     } else {
-        let mut raw_u8 = Vec::new();
-        raw_u8
-            .try_reserve(count)
-            .map_err(|_| GainMapSkipReason::OutOfMemory)?;
-        for row in 0..usize_from_u32(gh) {
-            let start = row * y_plane.stride;
-            let row_slice = y_plane
-                .data
-                .get(start..start + usize_from_u32(gw))
-                .ok_or(GainMapSkipReason::Malformed)?;
-            raw_u8.extend_from_slice(row_slice);
+        sample_bytes
+    };
+    let beside = plane_bytes(&image).max(turned_bytes);
+    validate_ceiling(sample_bytes.saturating_add(beside), limits)
+        .map_err(|error| gain_map_skip_reason(&error))?;
+
+    let bytes_per_sample = if bit_depth > 8 { 2 } else { 1 };
+    let row_bytes = usize_from_u32(width) * bytes_per_sample;
+    let mut samples = Vec::new();
+    samples
+        .try_reserve_exact(usize_from_u32(width) * usize_from_u32(height))
+        .map_err(|_| GainMapSkipReason::OutOfMemory)?;
+    for row in 0..usize_from_u32(height) {
+        let start = row * y_plane.stride;
+        let row = &y_plane.data[start..start + row_bytes];
+        if bit_depth > 8 {
+            let codes = row.as_chunks::<2>().0.iter();
+            samples
+                .extend(codes.map(|&code| scale_bpc_to_u16(u16::from_ne_bytes(code), bit_depth)));
+        } else {
+            samples.extend(row.iter().map(|&code| u16::from(code) * 257));
         }
-        GainMapPixels::from_u8(gw, gh, 1, &raw_u8)?
+    }
+    drop(image);
+    let pixels = GainMapPixels {
+        width,
+        height,
+        channels: 1,
+        samples,
     };
     pixels.apply_orientation(align_orientation)
+}
+
+fn open_gain_map_context(
+    bytes: &[u8],
+    limits: DecodeLimits,
+) -> Result<HeifContext<'_>, GainMapSkipReason> {
+    let max_bytes = limits.memory_ceiling_bytes;
+    let max_pixels = Some(u64_from_usize(max_bytes));
+    open_heif_context(bytes, max_bytes, max_pixels, DEFAULT_TILE_THREADS)
+        .map_err(|error| heif_skip_reason(&error))
+}
+
+fn heif_skip_reason(error: &HeifError) -> GainMapSkipReason {
+    match (error.sub_code, error.code) {
+        (HeifErrorSubCode::SecurityLimitExceeded, _) => GainMapSkipReason::TooLarge,
+        (_, HeifErrorCode::MemoryAllocationError) => GainMapSkipReason::OutOfMemory,
+        _ => GainMapSkipReason::Malformed,
+    }
 }
 
 fn extract_heif_pixels(
@@ -892,26 +953,6 @@ pub(super) fn check_heic_preflight(
     target.validate_memory(width, height, stored_channels, planes, planes, limits)
 }
 
-fn check_ispe_budget(
-    ispe_width: i32,
-    ispe_height: i32,
-    bytes_per_px: usize,
-    budget: usize,
-) -> Result<(), GainMapSkipReason> {
-    if ispe_width <= 0 || ispe_height <= 0 {
-        return Ok(());
-    }
-    let iw = u32::try_from(ispe_width).map_err(|_| GainMapSkipReason::TooLarge)?;
-    let ih = u32::try_from(ispe_height).map_err(|_| GainMapSkipReason::TooLarge)?;
-    let needed = usize_from_u32(iw)
-        .checked_mul(usize_from_u32(ih))
-        .and_then(|p| p.checked_mul(bytes_per_px));
-    if needed.is_none_or(|size| size > budget) {
-        return Err(GainMapSkipReason::TooLarge);
-    }
-    Ok(())
-}
-
 /// Computes the actual interleaved output buffer byte count from decoded plane
 /// dimensions, channel count, and maximum participating plane bit depth.
 pub(super) fn output_storage_bytes(
@@ -1007,30 +1048,43 @@ fn decoded_output_spec(image: &Image) -> Result<(u32, u32, usize, u8), DecodeErr
     }
 }
 
-/// `check_copy` gets the size of the profile before it is copied, if the container
-/// tells it, and what the copy has in any case.
-fn read_bounded_icc(
+/// `check_fits` gets the size of the profile before it is copied, which only the container
+/// tells, and what the copy really has.
+fn read_icc(
     container: Option<&AvifContainer<'_>>,
-    item_id: u32,
     handle: &ImageHandle,
     image: &Image,
-    meta_budget: usize,
-    check_copy: impl Fn(usize) -> Result<(), DecodeError>,
-) -> Result<Option<libheif_rs::ColorProfileRaw>, DecodeError> {
-    if let Some(icc) = container.and_then(|c| c.item_color_boxes(item_id).1) {
-        if icc.len() > meta_budget {
-            return Ok(None);
-        }
-        check_copy(icc.len())?;
-    }
+    check_fits: impl Fn(usize) -> Result<(), DecodeError>,
+) -> Result<Option<Vec<u8>>, DecodeError> {
+    let expected = container.and_then(|container| icc_of_item(container, handle.item_id()));
+    check_fits(expected.map_or(0, <[u8]>::len))?;
     let profile = handle
         .color_profile_raw()
         .or_else(|| image.color_profile_raw())
-        .filter(|profile| profile.data.len() <= meta_budget);
-    if let Some(profile) = &profile {
-        check_copy(profile.data.len())?;
-    }
+        .map(|profile| profile.data);
+    check_fits(profile.as_ref().map_or(0, Vec::len))?;
     Ok(profile)
+}
+
+/// The profile that `libheif` uses for an item: the last one that it has, or else that of the
+/// first item which it is made of.
+fn icc_of_item<'a>(container: &'a AvifContainer<'_>, item_id: u32) -> Option<&'a [u8]> {
+    let source = |&id: &u32| {
+        let kind = container.item_info(id)?.item_type;
+        let sources = container.references_from(*b"dimg", id);
+        matches!(&kind, b"grid" | b"iden").then(|| sources.first().copied())?
+    };
+    // Broken items can be made of each other.
+    std::iter::successors(Some(item_id), source)
+        .take(MAX_LIBHEIF_ITEMS)
+        .find_map(|id| {
+            let properties = container.item_properties(id);
+            let profiles = properties.filter_map(|property| match property {
+                ItemProperty::Color(ColorBox::Icc(bytes)) => Some(bytes.as_slice()),
+                _ => None,
+            });
+            profiles.last()
+        })
 }
 
 fn list_metadata_ids(handle: &ImageHandle, filter: [u8; 4]) -> Vec<u32> {
@@ -1051,51 +1105,58 @@ fn list_metadata_ids(handle: &ImageHandle, filter: [u8; 4]) -> Vec<u32> {
     ids
 }
 
-fn extract_metadata_blocks(
+#[derive(Clone, Copy, Debug)]
+enum MissingMetadata {
+    NotFound,
+    DoesNotFit,
+}
+
+type MetadataBlock = Result<Vec<u8>, MissingMetadata>;
+
+/// Reads the first EXIF or XMP of an image if it fits into `room`, and takes it from there.
+/// All that is read shares `budget`. An image without its metadata is better than none, but
+/// the log says why.
+fn read_metadata(
     handle: &ImageHandle,
-    remaining_budget: &mut usize,
-) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
-    let mut exif_tiff = None;
-    for meta_id in list_metadata_ids(handle, *b"Exif") {
-        let size = handle.metadata_size(meta_id);
-        if size == 0 || size > *remaining_budget {
+    container: Option<&AvifContainer<'_>>,
+    kind: [u8; 4],
+    budget: &mut usize,
+    room: &mut usize,
+) -> MetadataBlock {
+    for id in list_metadata_ids(handle, kind) {
+        let is_xmp = |kind: &str| kind.eq_ignore_ascii_case("application/rdf+xml");
+        if kind == *b"mime" && !handle.metadata_content_type(id).is_some_and(is_xmp) {
             continue;
         }
-        let Ok(mut raw) = handle.metadata(meta_id) else {
+        let size = match handle.metadata_size(id) {
+            // `libheif` reports what is above the memory limit like an empty item.
+            0 => container.map_or(0, |container| container.item_len(id)),
+            size => size,
+        };
+        if size > *budget {
+            tracing::debug!(size, budget, "left out metadata of a HEIC");
+            continue;
+        }
+        if size > *room {
+            tracing::debug!(size, room, "left out metadata of a HEIC that does not fit");
+            return Err(MissingMetadata::DoesNotFit);
+        }
+        let Ok(mut raw) = handle.metadata(id) else {
             continue;
         };
-        *remaining_budget = remaining_budget.saturating_sub(raw.len());
-        let Some(tiff_offset) =
-            strip_isobmff_exif_header(&raw).map(|tiff| raw.len().saturating_sub(tiff.len()))
-        else {
-            continue;
-        };
-        raw.drain(..tiff_offset);
-        exif_tiff = Some(raw);
-        break;
+        *budget -= raw.len();
+        if kind == *b"Exif" {
+            let Some(tiff) = strip_isobmff_exif_header(&raw) else {
+                continue;
+            };
+            let start = raw.len() - tiff.len();
+            raw.drain(..start);
+        }
+        // Without what comes before the EXIF, the copy is as large as before.
+        *room -= raw.capacity();
+        return Ok(raw);
     }
-
-    let mut xmp = None;
-    for meta_id in list_metadata_ids(handle, *b"mime") {
-        if !handle
-            .metadata_content_type(meta_id)
-            .is_some_and(|ct| ct.eq_ignore_ascii_case("application/rdf+xml"))
-        {
-            continue;
-        }
-        let size = handle.metadata_size(meta_id);
-        if size == 0 || size > *remaining_budget {
-            continue;
-        }
-        let Ok(raw) = handle.metadata(meta_id) else {
-            continue;
-        };
-        *remaining_budget = remaining_budget.saturating_sub(raw.len());
-        xmp = Some(raw);
-        break;
-    }
-
-    (exif_tiff, xmp)
+    Err(MissingMetadata::NotFound)
 }
 
 const fn map_heif_primaries(p: ColorPrimaries) -> u8 {

@@ -4868,6 +4868,46 @@ fn heic_iso_gain_map_item_orientation() {
     }
 }
 
+/// `libheif` turns the image, but not the gain map, which has no property for that.
+#[cfg(feature = "heic")]
+#[test]
+fn heic_apple_gain_maps_turn_with_the_image() {
+    // Black left half, white right half, encoded with heif-enc -q 100.
+    let split = vec![
+        0, 0, 0, 27, 40, 1, 175, 6, 184, 99, 226, 155, 73, 255, 181, 192, 152, 248, 3, 111, 243,
+        188, 33, 136, 199, 164, 171, 255, 58, 25, 120,
+    ];
+    let white = vec![
+        0, 0, 0, 18, 40, 1, 175, 6, 184, 99, 226, 155, 20, 255, 181, 20, 89, 31, 17, 22, 131, 248,
+    ];
+    for image_turns in [0, 1] {
+        for gain_map_turns in [0, 1] {
+            let mut b = TestAvifBuilder::new(1);
+            let ispe = b.add_prop(box_ispe(64, 64));
+            let config = b.add_prop(heic_config_64x64());
+            let color = b.add_prop(box_colr_nclx(9, 13, 9, true));
+            let turns = [image_turns, gain_map_turns].map(|turns| b.add_prop(box_irot(turns)));
+            let kind = b.add_prop(box_auxc("urn:com:apple:photo:2020:aux:hdrgainmap"));
+            let image = vec![ispe, config, color, turns[0]];
+            b.add_item(1, *b"hvc1", white.clone(), image);
+            let gain_map = vec![ispe, config, turns[1], kind];
+            b.add_item(2, *b"hvc1", split.clone(), gain_map);
+            let xmp = br#"<a HDRGainMapHeadroom="4"/>"#.to_vec();
+            b.add_item(3, *b"mime", xmp, vec![]);
+            b.add_iref(*b"auxl", 2, vec![1]);
+            b.add_iref(*b"cdsc", 3, vec![2]);
+            let image = decode_memory(&b.build(), limits()).expect("HEIC");
+            for (x, y) in [(16, 16), (48, 16), (16, 48), (48, 48)] {
+                // A quarter turn to the left brings the right half to the top.
+                let is_brighter = if image_turns == 0 { x > 32 } else { y < 32 };
+                let expected = if is_brighter { 4.0 } else { 1.0 };
+                let name = format!("{image_turns}, {gain_map_turns}: {x}, {y}");
+                assert_near(coarse_pixel(&image, x, y)[0], expected, 0.02, &name);
+            }
+        }
+    }
+}
+
 #[cfg(feature = "heic")]
 #[test]
 fn heic_rejects_unsupported_matrices() {
@@ -8352,12 +8392,15 @@ fn alternate_heic_profiles_fit_beside_everything_in_memory() {
         alternate_profile_ceiling(&b.build())
     };
     let plain = ceiling(false, false, false);
-    // The planes have at least one and a half bytes per pixel.
-    assert!(
-        plain >= 2 * ALTERNATE + 3 * PIXELS + PIXELS * 3 / 2,
-        "{plain}"
-    );
-    assert_eq!(ceiling(true, false, false), plain + 2 * BASE);
-    assert_eq!(ceiling(false, true, false), plain + exif_tiff.len());
-    assert_eq!(ceiling(false, false, true), plain + xmp_item.len());
+    // The planes are free by then.
+    assert!(plain >= 2 * ALTERNATE + 3 * PIXELS, "{plain}");
+    // The tables of the container can be larger as well.
+    for (ceiling, more) in [
+        (ceiling(true, false, false), 2 * BASE),
+        (ceiling(false, true, false), exif_item.len()),
+        (ceiling(false, false, true), xmp_item.len()),
+    ] {
+        let expected = plain + more;
+        assert!((expected..expected + 1024).contains(&ceiling), "{ceiling}");
+    }
 }

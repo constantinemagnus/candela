@@ -1213,43 +1213,56 @@ impl Avif<'_> {
             }
         }
 
-        let count = u8::try_from(items.len()).unwrap();
-        let mut types = vec![0, count];
-        let mut locations = vec![0x44, 0, 0, count];
-        let mut associations = vec![0, 0, 0, count];
-        let mut data = Vec::new();
-        for (id, (kind, item, properties)) in (1_u8..).zip(items) {
-            let mut entry = [&[0, id, 0, 0], &kind[..], &[0]].concat();
-            if kind == *b"mime" {
-                entry.extend(b"application/rdf+xml\0");
-            }
-            types.extend(avif_full_box(*b"infe", 2, &entry));
-            locations.extend([0, id, 0, 1, 0, 0]);
-            let copies = if id == 1 { self.copies } else { 1 };
-            locations.extend(copies.to_be_bytes());
-            let range = [data.len(), item.len()].map(|value| u32::try_from(value).unwrap());
-            let range = range.map(u32::to_be_bytes);
-            locations.extend(range.as_flattened().repeat(copies.into()));
-            data.extend(item);
-            associations.extend([0, id, u8::try_from(properties.len()).unwrap()]);
-            associations.extend(properties);
-        }
-        let properties = [
+        let boxes = [
             avif_box(*b"ipco", &properties.concat()),
-            avif_full_box(*b"ipma", 0, &associations),
-        ];
-        let meta = [
-            avif_full_box(*b"pitm", 0, &[0, 1]),
-            avif_full_box(*b"iinf", 0, &types),
-            avif_full_box(*b"iloc", 1, &locations),
-            avif_box(*b"iprp", &properties.concat()),
             avif_full_box(*b"iref", 0, &references),
             avif_box(*b"grpl", &groups),
-            avif_box(*b"idat", &data),
         ];
-        let brands = avif_box(*b"ftyp", b"avif\0\0\0\0mif1miafavif");
-        [brands, avif_full_box(*b"meta", 0, &meta.concat())].concat()
+        avif_file(*b"avif", items, self.copies, boxes)
     }
+}
+
+/// `copies` is how often the first item lists its data, and `boxes` have the properties, the
+/// references and the entity groups.
+fn avif_file(brand: [u8; 4], items: Vec<AvifItem>, copies: u16, boxes: [Vec<u8>; 3]) -> Vec<u8> {
+    let count = u8::try_from(items.len()).unwrap();
+    let mut types = vec![0, count];
+    let mut locations = vec![0x44, 0, 0, count];
+    let mut associations = vec![0, 0, 0, count];
+    let mut data = Vec::new();
+    for (id, (kind, item, properties)) in (1_u8..).zip(items) {
+        let mut entry = [&[0, id, 0, 0], &kind[..], &[0]].concat();
+        if kind == *b"mime" {
+            entry.extend(b"application/rdf+xml\0");
+        }
+        types.extend(avif_full_box(*b"infe", 2, &entry));
+        locations.extend([0, id, 0, 1, 0, 0]);
+        let copies = if id == 1 { copies } else { 1 };
+        locations.extend(copies.to_be_bytes());
+        let range = [data.len(), item.len()].map(|value| u32::try_from(value).unwrap());
+        let range = range.map(u32::to_be_bytes);
+        locations.extend(range.as_flattened().repeat(copies.into()));
+        data.extend(item);
+        associations.extend([0, id, u8::try_from(properties.len()).unwrap()]);
+        associations.extend(properties);
+    }
+    let [properties, references, groups] = boxes;
+    let properties = [properties, avif_full_box(*b"ipma", 0, &associations)];
+    // `libheif` needs it.
+    let handler = [&[0; 4], &b"pict"[..], &[0; 13]].concat();
+    let meta = [
+        avif_full_box(*b"hdlr", 0, &handler),
+        avif_full_box(*b"pitm", 0, &[0, 1]),
+        avif_full_box(*b"iinf", 0, &types),
+        avif_full_box(*b"iloc", 1, &locations),
+        avif_box(*b"iprp", &properties.concat()),
+        references,
+        groups,
+        avif_box(*b"idat", &data),
+    ];
+    let brands = [&brand[..], &[0; 4], b"mif1miaf", &brand].concat();
+    let brands = avif_box(*b"ftyp", &brands);
+    [brands, avif_full_box(*b"meta", 0, &meta.concat())].concat()
 }
 
 /// ISO 21496-1 metadata of a gain map of up to two stops.
@@ -2290,6 +2303,189 @@ fn avis_images_count_their_picture_once() {
     });
 }
 
+/// A coded picture. `config` is what its `hvcC` box has.
+#[cfg(feature = "heic")]
+#[derive(Clone, Copy)]
+struct HeicPicture {
+    config: &'static [u8],
+    data: &'static [u8],
+    size: (u32, u32),
+}
+
+/// White, encoded with `heif-enc -q 100`.
+#[cfg(feature = "heic")]
+const HEIC_64X64: HeicPicture = HeicPicture {
+    config: &[
+        1, 3, 112, 0, 0, 0, 144, 0, 0, 0, 0, 0, 30, 240, 0, 252, 253, 248, 248, 0, 0, 15, 3, 96, 0,
+        1, 0, 24, 64, 1, 12, 1, 255, 255, 3, 112, 0, 0, 3, 0, 144, 0, 0, 3, 0, 0, 3, 0, 30, 186, 2,
+        64, 97, 0, 1, 0, 43, 66, 1, 1, 3, 112, 0, 0, 3, 0, 144, 0, 0, 3, 0, 0, 3, 0, 30, 160, 32,
+        129, 5, 150, 234, 73, 41, 174, 110, 2, 26, 12, 8, 0, 0, 3, 0, 200, 0, 0, 3, 0, 8, 64, 98,
+        0, 1, 0, 7, 68, 1, 193, 114, 176, 34, 64,
+    ],
+    data: &[
+        0, 0, 0, 18, 40, 1, 175, 6, 184, 99, 226, 155, 20, 255, 181, 20, 89, 31, 17, 22, 131, 248,
+    ],
+    size: (64, 64),
+};
+
+/// One color, encoded with `heif-enc -q 90`.
+#[cfg(feature = "heic")]
+const HEIC_COLOR: HeicPicture = HeicPicture {
+    config: &[
+        1, 3, 112, 0, 0, 0, 144, 0, 0, 0, 0, 0, 63, 240, 0, 252, 253, 248, 248, 0, 0, 15, 3, 96, 0,
+        1, 0, 24, 64, 1, 12, 1, 255, 255, 3, 112, 0, 0, 3, 0, 144, 0, 0, 3, 0, 0, 3, 0, 63, 186, 2,
+        64, 97, 0, 1, 0, 44, 66, 1, 1, 3, 112, 0, 0, 3, 0, 144, 0, 0, 3, 0, 0, 3, 0, 63, 160, 4, 2,
+        1, 129, 101, 186, 146, 74, 107, 155, 128, 134, 131, 2, 0, 0, 3, 0, 50, 0, 0, 3, 0, 2, 16,
+        98, 0, 1, 0, 7, 68, 1, 193, 114, 176, 98, 64,
+    ],
+    data: &[
+        0, 0, 0, 182, 40, 1, 175, 6, 51, 26, 247, 154, 89, 88, 90, 252, 253, 55, 245, 119, 191,
+        255, 254, 65, 31, 161, 248, 67, 138, 175, 16, 152, 251, 188, 157, 90, 188, 219, 137, 184,
+        22, 112, 224, 0, 0, 3, 0, 0, 3, 0, 0, 3, 0, 0, 3, 0, 0, 3, 0, 0, 145, 128, 25, 110, 5, 156,
+        235, 0, 0, 3, 0, 0, 3, 0, 0, 3, 0, 0, 3, 0, 0, 3, 0, 0, 3, 0, 0, 3, 0, 0, 3, 3, 50, 0, 0,
+        3, 0, 206, 0, 0, 3, 0, 0, 3, 0, 0, 3, 0, 0, 3, 0, 0, 3, 0, 0, 3, 0, 0, 50, 96, 0, 0, 19,
+        128, 0, 0, 3, 0, 0, 3, 0, 0, 3, 0, 0, 3, 0, 0, 3, 0, 0, 16, 112, 0, 0, 92, 128, 0, 0, 3, 0,
+        0, 3, 0, 0, 3, 0, 0, 3, 0, 0, 3, 0, 17, 176, 0, 0, 222, 0, 0, 3, 0, 0, 3, 0, 0, 3, 0, 0, 3,
+        0, 0, 3, 0, 2, 14,
+    ],
+    size: SIZE,
+};
+
+/// One gray without color planes, encoded with `heif-enc -q 90`.
+#[cfg(feature = "heic")]
+const HEIC_GRAY: HeicPicture = HeicPicture {
+    config: &[
+        1, 4, 8, 0, 0, 0, 159, 248, 0, 0, 0, 0, 63, 240, 0, 252, 252, 248, 248, 0, 0, 15, 3, 96, 0,
+        1, 0, 23, 64, 1, 12, 1, 255, 255, 4, 8, 0, 0, 3, 0, 159, 248, 0, 0, 3, 0, 0, 63, 186, 2,
+        64, 97, 0, 1, 0, 40, 66, 1, 1, 4, 8, 0, 0, 3, 0, 159, 248, 0, 0, 3, 0, 0, 63, 192, 16, 8,
+        6, 5, 150, 234, 73, 41, 174, 108, 8, 0, 0, 3, 0, 200, 0, 0, 3, 0, 8, 64, 98, 0, 1, 0, 7,
+        68, 1, 193, 114, 176, 98, 64,
+    ],
+    data: &[
+        0, 0, 0, 94, 40, 1, 174, 12, 102, 45, 222, 213, 166, 117, 5, 229, 191, 229, 141, 72, 167,
+        100, 213, 136, 54, 236, 84, 160, 0, 0, 3, 0, 0, 3, 0, 7, 44, 40, 224, 182, 128, 0, 0, 3, 0,
+        0, 3, 0, 0, 3, 0, 9, 120, 0, 0, 3, 0, 0, 3, 0, 0, 3, 0, 0, 3, 1, 15, 0, 0, 3, 0, 0, 3, 0,
+        0, 3, 0, 30, 208, 0, 0, 3, 0, 0, 3, 0, 0, 30, 48, 0, 0, 3, 0, 0, 3, 0, 3, 190,
+    ],
+    size: SIZE,
+};
+
+#[cfg(feature = "heic")]
+impl HeicPicture {
+    fn properties(self) -> [Vec<u8>; 2] {
+        let size = [self.size.0, self.size.1].map(u32::to_be_bytes);
+        [
+            avif_full_box(*b"ispe", 0, size.as_flattened()),
+            avif_box(*b"hvcC", self.config),
+        ]
+    }
+}
+
+/// What a HEIC file consists of.
+#[cfg(feature = "heic")]
+#[derive(Clone, Copy)]
+struct Heic<'a> {
+    picture: HeicPicture,
+    profile: Option<&'a [u8]>,
+    /// A profile that no item has.
+    unused_profile: &'a [u8],
+    gain_map: Option<HeicPicture>,
+    /// Quarter turns of the gain map.
+    gain_map_turns: u8,
+    /// The type of an auxiliary image, which is then the gain map. Otherwise, it is one of
+    /// ISO 21496-1.
+    auxiliary_type: &'a [u8],
+    /// Of the auxiliary image.
+    gain_map_xmp: &'a [u8],
+    exif: &'a [u8],
+    xmp: &'a [u8],
+}
+
+#[cfg(feature = "heic")]
+const APPLE_GAIN_MAP: &[u8] = b"urn:com:apple:photo:2020:aux:hdrgainmap";
+
+#[cfg(feature = "heic")]
+impl Heic<'_> {
+    /// 64 x 64 pixels and nothing else.
+    const SMALL: Self = Self {
+        picture: HEIC_64X64,
+        profile: None,
+        unused_profile: &[],
+        gain_map: None,
+        gain_map_turns: 0,
+        auxiliary_type: &[],
+        gain_map_xmp: &[],
+        exif: &[],
+        xmp: &[],
+    };
+
+    /// With a headroom of two stops, but without the gain map.
+    const APPLE: Self = Self {
+        auxiliary_type: APPLE_GAIN_MAP,
+        gain_map_xmp: br#"<a HDRGainMapHeadroom="4"/>"#,
+        ..Self::SMALL
+    };
+
+    fn encode(self) -> Vec<u8> {
+        fn add(properties: &mut Vec<Vec<u8>>, property: Vec<u8>) -> u8 {
+            properties.push(property);
+            u8::try_from(properties.len()).unwrap()
+        }
+        let color = |profile: &[u8]| avif_box(*b"colr", &[b"prof", profile].concat());
+        let mut properties = Vec::new();
+        let mut picture = |picture: HeicPicture| {
+            let associated = picture
+                .properties()
+                .map(|property| add(&mut properties, property));
+            (*b"hvc1", picture.data.to_vec(), associated.to_vec())
+        };
+        let mut items = vec![picture(self.picture)];
+        let mut references = Vec::new();
+        let mut groups = Vec::new();
+        let gain_map = self.gain_map.map(&mut picture);
+        if let Some(profile) = self.profile {
+            items[0].2.push(add(&mut properties, color(profile)));
+        }
+        if !self.unused_profile.is_empty() {
+            add(&mut properties, color(self.unused_profile));
+        }
+        if let Some(mut gain_map) = gain_map {
+            let turns = avif_box(*b"irot", &[self.gain_map_turns]);
+            gain_map.2.push(add(&mut properties, turns));
+            if self.auxiliary_type.is_empty() {
+                add_avif_item(&mut items, gain_map);
+                let metadata = [vec![0], iso_gain_map(false)].concat();
+                add_avif_item(&mut items, (*b"tmap", metadata, vec![1]));
+                references.extend(avif_box(*b"dimg", &[0, 3, 0, 2, 0, 1, 0, 2]));
+                let group = [0, 0, 0, 9, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 1];
+                groups.extend(avif_full_box(*b"altr", 0, &group));
+            } else {
+                let kind = [self.auxiliary_type, &[0]].concat();
+                let kind = avif_full_box(*b"auxC", 0, &kind);
+                gain_map.2.push(add(&mut properties, kind));
+                add_avif_item(&mut items, gain_map);
+                references.extend(avif_box(*b"auxl", &[0, 2, 0, 1, 0, 1]));
+            }
+        }
+        for (kind, data, image) in [
+            (*b"Exif", self.exif, 1),
+            (*b"mime", self.xmp, 1),
+            (*b"mime", self.gain_map_xmp, 2),
+        ] {
+            if !data.is_empty() {
+                let id = add_avif_item(&mut items, (kind, data.to_vec(), Vec::new()));
+                references.extend(avif_box(*b"cdsc", &[0, id, 0, 1, 0, image]));
+            }
+        }
+        let boxes = [
+            avif_box(*b"ipco", &properties.concat()),
+            avif_full_box(*b"iref", 0, &references),
+            avif_box(*b"grpl", &groups),
+        ];
+        avif_file(*b"heic", items, 1, boxes)
+    }
+}
+
 /// `gradient.heic` with a profile.
 #[cfg(feature = "heic")]
 fn heic_with_profile(profile: &[u8]) -> Vec<u8> {
@@ -2309,33 +2505,402 @@ fn heic_with_profile(profile: &[u8]) -> Vec<u8> {
 }
 
 #[cfg(feature = "heic")]
+fn assert_heic_with_profile_fits(length: usize) {
+    let measuring = start_measuring();
+    let profile = color_profile(length);
+    let file = heic_with_profile(&profile);
+    drop(profile);
+    thread_pool(1).install(|| {
+        assert_all_ceilings_hold(&measuring, "HEIC with a profile", 0, &|limits| {
+            let image = decode_memory(&file, limits)?;
+            assert_uses_profile(&image, length);
+            Ok(image.memory_cost_bytes)
+        });
+    });
+}
+
+#[cfg(feature = "heic")]
 #[test]
 fn heic_images_count_every_copy_of_a_profile() {
+    assert_heic_with_profile_fits(PROFILES_AROUND_AN_IMAGE[0]);
+}
+
+#[cfg(feature = "heic")]
+#[test]
+fn heic_images_count_every_copy_of_a_large_profile() {
+    assert_heic_with_profile_fits(PROFILES_AROUND_AN_IMAGE[1]);
+}
+
+/// Makes a file that `libheif` opens and our parser does not, because it has fewer
+/// associations than it announces.
+#[cfg(feature = "heic")]
+fn heic_for_libheif(mut file: Vec<u8>) -> Vec<u8> {
+    let ipma = file.windows(4).position(|kind| kind == b"ipma").unwrap();
+    change_u32(&mut file, ipma + 8, |entries| entries + 1);
+    file
+}
+
+/// The size of the profile is known only once it is copied.
+#[cfg(feature = "heic")]
+#[test]
+fn heic_profiles_count_without_the_container() {
     let measuring = start_measuring();
     let pool = thread_pool(1);
-    for length in PROFILES_AROUND_AN_IMAGE {
-        let profile = color_profile(length);
-        let file = heic_with_profile(&profile);
-        drop(profile);
-        let mut opened = 0;
-        // `libheif` reports its limit as another error, but only below the profile's size.
-        for bytes in (1..12).map(|mib| length + mib * MIB) {
-            let (image, peak) = peak_of(&measuring, || {
-                pool.install(|| decode_memory(&file, ceiling(bytes)))
-            });
-            match &image {
-                Ok(image) => {
-                    assert_uses_profile(image, length);
-                    opened += 1;
-                }
-                Err(error) => assert!(is_limit_error(error), "{error}"),
-            }
-            assert!(
-                peak <= bytes + FIXED,
-                "{peak} bytes with a ceiling of {bytes}"
-            );
+    let file = Heic {
+        picture: HEIC_COLOR,
+        profile: Some(&color_profile(7 * MIB)),
+        ..Heic::SMALL
+    };
+    let file = heic_for_libheif(file.encode());
+    // `libheif` reports a profile above the limit as another error.
+    for bytes in (15..28).map(|halves| halves * MIB / 2) {
+        let (image, peak) = peak_of(&measuring, || {
+            pool.install(|| decode_memory(&file, ceiling(bytes)))
+        });
+        match image {
+            Ok(image) => assert_uses_profile(&image, 7 * MIB),
+            Err(error) => assert!(is_limit_error(&error), "{error}"),
         }
-        assert!((1..11).contains(&opened), "{opened}");
+        assert!(
+            peak <= bytes + FIXED,
+            "{peak} bytes with a ceiling of {bytes}"
+        );
+    }
+}
+
+/// Whatever the memory limit is. `libheif` refuses larger profiles, also those that nothing
+/// uses.
+#[cfg(feature = "heic")]
+#[test]
+fn heic_profiles_and_metadata_have_a_fixed_limit() {
+    let _measuring = start_measuring();
+    let decode = |file: Heic<'_>| decode_memory(&file.encode(), ceiling(512 * MIB));
+    let small = Heic::SMALL;
+    let long = color_profile(17 * MIB);
+    let used = Heic {
+        profile: Some(&long),
+        ..small
+    };
+    let unused = Heic {
+        unused_profile: &long,
+        ..small
+    };
+    for file in [used, unused] {
+        assert!(matches!(decode(file), Err(DecodeError::Decoder(_))));
+    }
+    // All metadata counts together.
+    let block = |mib| [&b"\0\0\0\0II\x2a\0\x08"[..], &vec![0; mib * MIB]].concat();
+    for (exif, xmp, kept) in [(17, 1, [false, true]), (9, 9, [true, false])] {
+        let file = Heic {
+            exif: &block(exif),
+            xmp: &block(xmp),
+            ..small
+        };
+        let metadata = &decode(file).unwrap().metadata;
+        assert_eq!([metadata.exif.is_some(), metadata.xmp.is_some()], kept);
+    }
+}
+
+/// The container keeps a copy of the profile, and needs more room with the pixels than the
+/// converted image does.
+#[cfg(feature = "heic")]
+#[test]
+fn heic_images_count_profiles_that_are_not_copied() {
+    const LENGTH: usize = 6_700 * KIB;
+    let measuring = start_measuring();
+    let file = Heic {
+        picture: HEIC_COLOR,
+        unused_profile: &color_profile(LENGTH),
+        ..Heic::SMALL
+    };
+    let file = file.encode();
+    let name = "HEIC with an unused profile";
+    let decode = |limits| image_bytes(&file, limits);
+    thread_pool(1).install(|| {
+        assert_all_ceilings_hold(&measuring, name, 0, &decode);
+        // The planes, which `libheif` has, take three bytes for every two pixels.
+        let accepted = tightest_ceiling(name, &decode);
+        assert!(accepted >= LENGTH + PIXELS * 3 + PIXELS * 3 / 2);
+    });
+}
+
+/// `libheif` takes the last profile of an item, and that of another item if there is none.
+#[cfg(feature = "heic")]
+#[test]
+fn heic_images_count_the_profile_that_libheif_uses() {
+    const LENGTH: usize = 700 * KIB;
+    let measuring = start_measuring();
+    let color = |length| avif_box(*b"colr", &[b"prof", &color_profile(length)[..]].concat());
+    let [size, config] = HEIC_64X64.properties();
+    let properties = [size, config, color(0), color(LENGTH)].concat();
+    let picture = |id: u8| {
+        let mut associated = vec![1, 2, 3, 4];
+        if id == 2 {
+            associated.remove(2);
+        }
+        (*b"hvc1", HEIC_64X64.data.to_vec(), associated)
+    };
+    let one_tile = vec![0, 0, 0, 0, 0, 64, 0, 64];
+    for (name, items) in [
+        ("two profiles", vec![picture(1)]),
+        ("a grid", vec![(*b"grid", one_tile, vec![1]), picture(2)]),
+        ("a copy", vec![(*b"iden", Vec::new(), vec![1]), picture(2)]),
+    ] {
+        let reference = match items.len() {
+            1 => Vec::new(),
+            _ => avif_box(*b"dimg", &[0, 1, 0, 1, 0, 2]),
+        };
+        let boxes = [
+            avif_box(*b"ipco", &properties),
+            avif_full_box(*b"iref", 0, &reference),
+            Vec::new(),
+        ];
+        let file = avif_file(*b"heic", items, 1, boxes);
+        assert_all_ceilings_hold(&measuring, name, 0, &|limits| {
+            let image = decode_memory(&file, limits)?;
+            assert_uses_profile(&image, LENGTH);
+            Ok(image.memory_cost_bytes)
+        });
+    }
+}
+
+/// An image without its metadata is better than none.
+#[cfg(feature = "heic")]
+#[test]
+fn heic_metadata_is_left_out_where_it_does_not_fit() {
+    let measuring = start_measuring();
+    let mut exif = b"\0\0\0\0II\x2a\0\x08\0\0\0\0\0\0\0\0\0".to_vec();
+    exif.resize(MIB, 0);
+    // The header is at the end, but the copy keeps what comes before it.
+    let mut late_exif = u32::try_from(MIB - 18).unwrap().to_be_bytes().to_vec();
+    late_exif.resize(MIB - 14, 0);
+    late_exif.extend(&exif[4..18]);
+    let mut xmp = b"<a/>".to_vec();
+    xmp.resize(MIB, b' ');
+    for (name, exif, xmp, enough) in [
+        ("HEIC with EXIF", &exif[..], &[][..], MIB * 5 / 2),
+        ("HEIC with XMP", &[][..], &xmp[..], MIB * 11 / 2),
+        ("HEIC with both", &late_exif[..], &xmp[..], MIB * 13 / 2),
+    ] {
+        let file = Heic {
+            profile: Some(&color_profile(MIB / 2)),
+            exif,
+            xmp,
+            ..Heic::SMALL
+        };
+        let file = file.encode();
+        let metadata = |limits| {
+            let metadata = &decode_memory(&file, limits).expect(name).metadata;
+            [metadata.exif.is_some(), metadata.xmp.is_some()]
+        };
+        let expected = [!exif.is_empty(), !xmp.is_empty()];
+        assert_eq!(metadata(ceiling(enough)), expected, "{name}");
+        assert_eq!(metadata(ceiling(MIB * 5 / 4)), [false; 2], "{name}");
+        let decode = |limits| image_bytes(&file, limits);
+        assert_all_ceilings_hold(&measuring, name, 0, &decode);
+        let ceilings = (10..56).map(|eighths| eighths * MIB / 8);
+        assert_peaks_fit(&measuring, name, 0, ceilings, &decode);
+    }
+}
+
+/// The reference in the value makes the parser copy it.
+#[cfg(feature = "heic")]
+#[test]
+fn heic_xmp_counts_what_the_parser_takes() {
+    let measuring = start_measuring();
+    let xmp = xmp_with_rating(500 * KIB);
+    let file = Heic {
+        xmp: &xmp,
+        ..Heic::SMALL
+    };
+    let file = file.encode();
+    let name = "HEIC with XMP";
+    let decode = |limits| image_bytes(&file, limits);
+    assert_all_ceilings_hold(&measuring, name, 0, &decode);
+    let ceilings = (4..48).map(|sixteenths| sixteenths * MIB / 16);
+    assert_peaks_fit(&measuring, name, 0, ceilings, &decode);
+
+    let xmp = |limits| decode_memory(&file, limits).unwrap().metadata.xmp.clone();
+    assert_eq!(xmp(ceiling(3 * MIB)).unwrap().rating, Some(4.0));
+    assert!(xmp(ceiling(MIB)).is_none());
+}
+
+#[cfg(feature = "heic")]
+#[test]
+fn heic_gain_maps_count_beside_the_base_image() {
+    let measuring = start_measuring();
+    let file = Heic {
+        gain_map: Some(HEIC_COLOR),
+        profile: Some(&color_profile(500 * KIB)),
+        ..Heic::SMALL
+    };
+    let name = "HEIC with a gain map";
+    assert!(assert_gain_map_file_fits(&measuring, name, &file.encode(), 0) > 0);
+}
+
+/// What a gain map takes depends on its channels, and nothing else may keep it out.
+#[cfg(feature = "heic")]
+#[test]
+fn heic_gain_maps_are_kept_where_they_fit() {
+    let measuring = start_measuring();
+    for (name, gain_map) in [("in color", HEIC_COLOR), ("in gray", HEIC_GRAY)] {
+        let file = Heic {
+            gain_map: Some(gain_map),
+            profile: Some(&color_profile(100 * KIB)),
+            ..Heic::SMALL
+        };
+        let file = file.encode();
+        thread_pool(1).install(|| {
+            assert_gain_maps_are_kept_where_they_fit(&measuring, name, &file);
+        });
+    }
+}
+
+/// Broken ones as well, which shows that they are not decoded first.
+#[cfg(feature = "heic")]
+#[test]
+fn heic_gain_maps_that_do_not_fit_are_reported_as_such() {
+    let _measuring = start_measuring();
+    // A long unit of a type that no decoder reads comes behind the picture.
+    let mut long = HEIC_64X64.data.to_vec();
+    long.extend(u32::try_from(MIB).unwrap().to_be_bytes());
+    long.extend([62 << 1, 1]);
+    long.resize(long.len() + MIB - 2, 0xFF);
+    let long = HeicPicture {
+        data: long.leak(),
+        ..HEIC_64X64
+    };
+    let broken = HeicPicture {
+        data: &[0, 0, 0, 1, 0],
+        ..HEIC_COLOR
+    };
+    for start in [Heic::SMALL, Heic::APPLE] {
+        for (gain_map, is_broken) in [(broken, true), (long, false)] {
+            let file = Heic {
+                gain_map: Some(gain_map),
+                ..start
+            };
+            let file = file.encode();
+            let status = |bytes| decode_memory(&file, ceiling(bytes)).unwrap().gain_map;
+            let small = status(MIB / 2 - 32 * KIB);
+            assert!(
+                matches!(
+                    small,
+                    Some(GainMapStatus::NotApplied(GainMapSkipReason::TooLarge))
+                ),
+                "{small:?}"
+            );
+            match status(8 * MIB) {
+                Some(GainMapStatus::NotApplied(GainMapSkipReason::Malformed)) if is_broken => {}
+                Some(GainMapStatus::Applied { .. }) if !is_broken => {}
+                status => panic!("{status:?}"),
+            }
+        }
+    }
+}
+
+/// The samples of such a gain map are made beside the planes, and turned into a second copy.
+#[cfg(feature = "heic")]
+#[test]
+fn turned_apple_gain_maps_count_twice() {
+    let measuring = start_measuring();
+    let smallest_ceiling = |gain_map_turns| {
+        let file = Heic {
+            gain_map: Some(HEIC_GRAY),
+            gain_map_turns,
+            unused_profile: &color_profile(300 * KIB),
+            ..Heic::APPLE
+        };
+        let name = "HEIC with a gain map by Apple";
+        let file = file.encode();
+        let missing = assert_gain_map_file_fits(&measuring, name, &file, 0);
+        thread_pool(1).install(|| missing + tightest_ceiling(name, &|l| image_bytes(&file, l)))
+    };
+    // One byte per pixel in the plane, and two in each copy of the samples.
+    assert!(smallest_ceiling(0) >= PIXELS * 3);
+    assert!(smallest_ceiling(1) >= PIXELS * 4);
+}
+
+/// XMP and EXIF that are left out must not turn into a gain map with another headroom.
+#[cfg(feature = "heic")]
+#[test]
+fn apple_gain_maps_do_not_change_where_metadata_does_not_fit() {
+    let measuring = start_measuring();
+    let xmp = |headroom: u8, length| {
+        // The parser copies a value with a reference.
+        let mut xmp = format!("<a HDRGainMapHeadroom=\"&#{};", b'0' + headroom).into_bytes();
+        xmp.resize(length - 3, b' ');
+        xmp.extend(b"\"/>");
+        xmp
+    };
+    // The EXIF directory and the note of the camera in it, which stands for 8 times as bright.
+    let mut exif = [0; 4].to_vec();
+    exif.extend(exif_block(&[(0x8769, 4, 1, 26)], (0, 0, 0, 0), 26));
+    exif.extend(&exif_block(&[(0x927C, 7, 32, 44)], (0, 0, 0, 0), 26)[8..]);
+    exif.extend(b"Apple iOS\0\0\x01II\x01\0\x21\0\x04\0\x01\0\0\0\x01\0\0\0\0\0\0\0");
+    let mut long_exif = exif.clone();
+    long_exif.resize(400 * KIB, 0);
+    let [short, long, last] = [xmp(2, 100), xmp(4, 400 * KIB), xmp(4, 100)];
+    for (name, gain_map_xmp, xmp, exif, stops) in [
+        ("XMP of the gain map", &long[..], &short[..], &exif[..], 2.0),
+        ("XMP of the image", &[], &long, &exif, 2.0),
+        ("XMP that is not needed", &last, &long, &exif, 2.0),
+        ("EXIF", &[], &[], &long_exif, 3.0),
+    ] {
+        let file = Heic {
+            gain_map: Some(HEIC_64X64),
+            gain_map_xmp,
+            xmp,
+            exif,
+            ..Heic::APPLE
+        };
+        let file = file.encode();
+        let decode = |limits| image_bytes(&file, limits);
+        let ceilings = || (4..40).map(|sixteenths| sixteenths * MIB / 16);
+        assert_all_ceilings_hold(&measuring, name, 0, &decode);
+        assert_peaks_fit(&measuring, name, 0, ceilings(), &decode);
+        let mut applied = 0;
+        for bytes in ceilings() {
+            match decode_memory(&file, ceiling(bytes)).unwrap().gain_map {
+                Some(GainMapStatus::Applied { headroom_stops, .. }) => {
+                    assert!((headroom_stops - stops).abs() < 1e-6, "{name}, {bytes}");
+                    applied += 1;
+                }
+                Some(GainMapStatus::NotApplied(GainMapSkipReason::TooLarge)) => {}
+                status => panic!("{name}, {bytes}: {status:?}"),
+            }
+        }
+        assert!(applied > 0, "{name}");
+    }
+}
+
+/// `libheif-rs` copies the type, which can be as long as the file.
+#[cfg(feature = "heic")]
+#[test]
+fn heic_types_of_auxiliary_images_are_not_copied() {
+    let measuring = start_measuring();
+    let file = Heic {
+        gain_map: Some(HEIC_64X64),
+        auxiliary_type: &[APPLE_GAIN_MAP, &vec![b'x'; MIB]].concat(),
+        ..Heic::APPLE
+    };
+    let file = file.encode();
+    let decode = |limits| image_bytes(&file, limits);
+    assert_all_ceilings_hold(&measuring, "a long type", 0, &decode);
+    let broken = heic_for_libheif(file.clone());
+    let decode = |limits| image_bytes(&broken, limits);
+    assert_all_ceilings_hold(&measuring, "a long type without a container", 0, &decode);
+
+    let file = Heic {
+        gain_map: Some(HEIC_64X64),
+        ..Heic::APPLE
+    };
+    for file in [file.encode(), heic_for_libheif(file.encode())] {
+        let status = &decode_memory(&file, ceiling(MIB)).unwrap().gain_map;
+        assert!(
+            matches!(status, Some(GainMapStatus::Applied { .. })),
+            "{status:?}"
+        );
     }
 }
 

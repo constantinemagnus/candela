@@ -351,17 +351,6 @@ impl<'a> AvifContainer<'a> {
         self.held_bytes
     }
 
-    /// Size of every ICC profile that the container holds a copy of.
-    pub(super) fn icc_bytes(&self) -> usize {
-        self.properties
-            .iter()
-            .map(|property| match property {
-                ItemProperty::Color(ColorBox::Icc(bytes)) => bytes.len(),
-                _ => 0,
-            })
-            .sum()
-    }
-
     pub(super) fn item_clli(&self, item_id: u32) -> Option<ContentLightLevel> {
         self.item_properties(item_id).find_map(|prop| {
             if let ItemProperty::ContentLightLevel(clli) = *prop {
@@ -475,6 +464,14 @@ impl<'a> AvifContainer<'a> {
         source
             .get(start..)?
             .get(..usize::try_from(extent.length).ok()?)
+    }
+
+    /// The length that `iloc` gives an item.
+    #[cfg_attr(not(feature = "heic"), allow(dead_code))]
+    pub(super) fn item_len(&self, item_id: u32) -> usize {
+        let extents = self.locations.get(&item_id).map(|item| &item.extents);
+        let lengths = extents.into_iter().flatten().map(|extent| extent.length);
+        usize::try_from(lengths.fold(0, u64::saturating_add)).unwrap_or(usize::MAX)
     }
 
     pub(super) const fn file_len(&self) -> usize {
