@@ -40,7 +40,7 @@ const MAX_COARSE_BYTES: u64 = mib_to_bytes(64);
 const MAX_COARSE_DIMENSION: u32 = 4_096;
 const HLG_SIGNAL_MIN: f32 = half::f16::from_f32_const(-0.074).to_f32_const();
 const HLG_SIGNAL_MAX: f32 = half::f16::from_f32_const(1.1).to_f32_const();
-// Conversion input (up to 4 channels for CMYK) + output (3 channels).
+// Conversion input and output (3 channels each) and alpha. For CMYK, see `cmyk_scratch_bytes`.
 const CONVERSION_FLOATS_PER_PIXEL: usize = 7;
 const WORKER_SCRATCH_BYTES: usize = CHUNK_PIXELS * CONVERSION_FLOATS_PER_PIXEL * size_of::<f32>()
     + MAX_COARSE_DIMENSION as usize * size_of::<[f64; 4]>();
@@ -3491,6 +3491,17 @@ fn estimated_conversion_scratch_bytes(width: u32, height: u32) -> Result<u64, De
     ))
 }
 
+/// What the conversion of an image with a CMYK profile takes beside
+/// [`estimated_conversion_scratch_bytes`], which counts seven numbers for each pixel. The CMS
+/// gets four and gives three, and alpha is one more
+/// (`cmyk_images_count_the_scratch_memory_of_the_cms`).
+pub(super) fn cmyk_scratch_bytes(has_cmyk_profile: bool, width: u32, height: u32) -> u64 {
+    let pixels = checked_pixel_count(width, height).unwrap_or(usize::MAX);
+    let batches = CHUNK_PIXELS * conversion_workers(width, height);
+    let bytes = u64_from_usize(batches.min(pixels) * size_of::<f32>());
+    if has_cmyk_profile { bytes } else { 0 }
+}
+
 /// What the conversion takes beside the image if that is less than
 /// [`estimated_conversion_scratch_bytes`], and otherwise `u64::MAX`. A gain map gets the
 /// rest, and would be left out for memory that nothing takes. `cms_target` is the space in
@@ -3536,9 +3547,13 @@ fn known_scratch_bytes(
     };
     let pixel_bytes = size_of::<[f32; 3]>() + size_of::<f32>();
     let workers = conversion_workers(width, height);
-    // No worker reads more pixels at once than it has.
-    let pixels = checked_pixel_count(width, height).unwrap_or(usize::MAX);
-    let batches = (batch * workers).min(pixels);
+    // No worker reads more pixels at once than it has, and the last one can have fewer rows
+    // (`known_scratch_memory_is_that_of_each_worker`).
+    let rows =
+        usize_from_u32(height.div_ceil(downsample)).div_ceil(workers) * usize_from_u32(downsample);
+    let pixels = |rows: usize| rows.saturating_mul(usize_from_u32(width)).min(batch);
+    let height = usize_from_u32(height);
+    let batches = (height / rows) * pixels(rows) + pixels(height % rows);
     u64_from_usize(batches * pixel_bytes + row * workers + table_bytes)
 }
 

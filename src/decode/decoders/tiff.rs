@@ -13,7 +13,7 @@ use tiff::{ColorType, TiffError};
 
 use super::pipeline::{
     AlphaMode, ColorSpec, Orientation, PixelData, RawImage, SERIAL_CLEAR_BYTES, allocate_vec,
-    icc_is_mismatched, remaining_bytes, validate_image_memory,
+    cmyk_scratch_bytes, icc_is_mismatched, remaining_bytes, validate_image_memory,
 };
 use crate::color::HDR_REFERENCE_WHITE_NITS;
 use crate::decode::{DecodeError, DecodeLimits, LinearUnit};
@@ -22,10 +22,17 @@ use crate::units::{u64_from_usize, usize_from_u32};
 
 const TAG_XMP: u16 = 700;
 const TAG_ICC_PROFILE: u16 = 34_675;
-// Conservative in-memory size of one parsed `tiff` IFD directory entry.
-const IFD_ENTRY_MEM_BYTES: u64 = 32;
-/// What `tiff` takes for each number of a tag while it reads the tag.
-const TAG_VALUE_BYTES: u64 = 32;
+/// More than one parsed directory entry takes in `tiff`. It keeps them in a `BTreeMap`, whose
+/// nodes of 304 bytes hold six entries if they come in order.
+const IFD_ENTRY_MEM_BYTES: u64 = 64;
+/// What `tiff` takes for each number of a tag while it reads the tag: 32 bytes for a value of
+/// any type, and 8 for the number that it becomes.
+const TAG_READ_BYTES: u64 = 40;
+/// The tags that `tiff` reads to open an image, and the orientation, which [`decode`] reads.
+const TAGS_READ_ON_OPENING: [u16; 20] = [
+    256, 257, 258, 259, 262, 273, 274, 277, 278, 279, 284, 317, 322, 323, 324, 325, 338, 339, 347,
+    530,
+];
 /// More than the codec of a strip allocates: 32 KiB of input, and the 32 KiB
 /// window and tables of Deflate or the 4,096-entry dictionary of LZW.
 const STRIP_CODEC_BYTES: u64 = 256 * 1024;
@@ -59,7 +66,9 @@ pub(super) fn decode(
         .and_then(|value| u16::try_from(value).ok())
         .map_or(Orientation::Identity, Orientation::from_exif);
 
+    // Only the first one matters, and whether there are more.
     let extra_samples = decoder.get_tag_u32_vec(Tag::ExtraSamples).ok();
+    let extra_samples = extra_samples.map(|samples| samples[..samples.len().min(2)].to_vec());
     let color_type = grayscale_alpha_layout(color_type, extra_samples.as_deref(), &mut decoder);
     let alpha_kind = if matches!(extra_samples.as_deref(), Some([1, ..])) {
         AlphaMode::Associated
@@ -159,6 +168,9 @@ pub(super) fn decode(
         let decode_bytes = u64_from_usize(estimated_decode_bytes)
             .checked_add(u64_from_usize(icc_bytes))
             .and_then(|bytes| bytes.checked_add(extra_bytes))
+            .and_then(|bytes| {
+                bytes.checked_add(cmyk_scratch_bytes(is_cmyk && icc_bytes > 0, out_w, out_h))
+            })
             .ok_or(DecodeError::SizeOverflow)?;
         let channels = alpha.stored_channels();
         validate_image_memory(
@@ -194,6 +206,9 @@ pub(super) fn decode(
                 .map_err(|error| tiff_error(error, limits))?;
             (result, actual_layout)
         };
+    // Its tables must not stay beside the copy of the profile
+    // (`tiff_images_do_not_keep_tables_beside_a_profile`).
+    drop(decoder);
     if result.as_buffer(0).as_bytes().len() < actual_layout.complete_len {
         return Err(DecodeError::DecoderMemoryLimit {
             limit: limits.memory_ceiling_bytes,
@@ -512,24 +527,52 @@ impl FirstDirectory {
         })
     }
 
-    const fn entry_bytes(self) -> usize {
-        if self.bigtiff { 20 } else { 12 }
+    /// The entries that `tiff` keeps, which are those of a known type. The last item is `None`
+    /// if the table is cut short.
+    fn entries(self, bytes: &[u8]) -> impl Iterator<Item = Option<&[u8]>> {
+        let entry_bytes = if self.bigtiff { 20 } else { 12 };
+        let mut start = Some(self.entries_start);
+        (0..self.entry_count)
+            .map_while(move |_| {
+                let from = start?;
+                let entry = from
+                    .checked_add(entry_bytes)
+                    .and_then(|end| bytes.get(from..end));
+                let is_known = entry
+                    .and_then(|entry| read_u16(entry, 2, self.le))
+                    .is_some_and(|kind| raw_type_byte_size(kind) > 0);
+                // `tiff` skips 12 bytes of an entry with an unknown type, also in a BigTIFF.
+                start = entry.map(|_| from + if is_known { entry_bytes } else { 12 });
+                Some((entry, is_known))
+            })
+            .filter(|(entry, is_known)| entry.is_none() || *is_known)
+            .map(|(entry, _)| entry)
     }
 
     /// The last entry of a tag, which is the one that `tiff` uses.
     fn entry(self, bytes: &[u8], tag: u16) -> Option<&[u8]> {
         let mut found = None;
-        let mut start = self.entries_start;
-        for _ in 0..self.entry_count {
-            let entry = bytes.get(start..start.checked_add(self.entry_bytes())?)?;
-            let is_known = raw_type_byte_size(read_u16(entry, 2, self.le)?) > 0;
-            if is_known && read_u16(entry, 0, self.le)? == tag {
+        for entry in self.entries(bytes) {
+            let entry = entry?;
+            if read_u16(entry, 0, self.le) == Some(tag) {
                 found = Some(entry);
             }
-            // `tiff` skips 12 bytes of an entry with an unknown type, also in a BigTIFF.
-            start += if is_known { entry.len() } else { 12 };
         }
         found
+    }
+
+    /// How many values an entry has.
+    fn count(self, entry: &[u8]) -> Option<u64> {
+        if self.bigtiff {
+            read_u64(entry, 4, self.le)
+        } else {
+            read_u32(entry, 4, self.le).map(u64::from)
+        }
+    }
+
+    /// The value of an entry, or its offset.
+    fn value(self, entry: &[u8]) -> &[u8] {
+        &entry[if self.bigtiff { 12 } else { 8 }..]
     }
 }
 
@@ -542,12 +585,8 @@ fn find_bytes(bytes: &[u8], tag: u16) -> Option<&[u8]> {
     let directory = FirstDirectory::find(bytes)?;
     let entry = directory.entry(bytes, tag)?;
     let le = directory.le;
-    let (count, value) = if directory.bigtiff {
-        (read_u64(entry, 4, le)?, &entry[12..])
-    } else {
-        (read_u32(entry, 4, le)?.into(), &entry[8..])
-    };
-    let count = usize::try_from(count).ok()?;
+    let value = directory.value(entry);
+    let count = usize::try_from(directory.count(entry)?).ok()?;
     let is_inline = count <= value.len();
     let field_type = Type::from_u16(read_u16(entry, 2, le)?)?;
     let is_read = match field_type {
@@ -581,62 +620,57 @@ fn precheck_ifd0(bytes: &[u8], limits: DecodeLimits) -> Result<u64, DecodeError>
     let Some(directory) = FirstDirectory::find(bytes) else {
         return Ok(0);
     };
-    let FirstDirectory {
-        le,
-        bigtiff,
-        entry_count,
-        entries_start,
-    } = directory;
-    let raw_entry_bytes = directory.entry_bytes();
-
     let ceiling = u64_from_usize(limits.memory_ceiling_bytes);
     let over_limit = || DecodeError::DecoderMemoryLimit {
         limit: limits.memory_ceiling_bytes,
     };
-    let mut total_mem = entry_count
+    let mut total_mem = directory
+        .entry_count
         .checked_mul(IFD_ENTRY_MEM_BYTES)
-        .ok_or_else(over_limit)?;
-    if total_mem > ceiling {
-        return Err(over_limit());
-    }
-
-    let Ok(count_usize) = usize::try_from(entry_count) else {
-        return Err(over_limit());
-    };
-    let table = count_usize
-        .checked_mul(raw_entry_bytes)
-        .and_then(|table_bytes| entries_start.checked_add(table_bytes))
-        .and_then(|end| bytes.get(entries_start..end))
+        .filter(|&bytes| bytes <= ceiling)
         .ok_or_else(over_limit)?;
 
-    let mut largest_count = 0;
-    for entry in table.chunks_exact(raw_entry_bytes) {
-        let tag = read_u16(entry, 0, le).unwrap_or(0);
-        let field_type = read_u16(entry, 2, le).unwrap_or(0);
-        let count = if bigtiff {
-            read_u64(entry, 4, le).unwrap_or(0)
-        } else {
-            u64::from(read_u32(entry, 4, le).unwrap_or(0))
-        };
-        // Tags eagerly materialized into `Vec`s by `tiff`'s `Image::from_reader`.
-        let elem_bytes = match tag {
-            // StripOffsets, StripByteCounts, TileOffsets, TileByteCounts -> `Vec<u64>`.
-            273 | 279 | 324 | 325 => raw_type_byte_size(field_type).max(8),
-            // BitsPerSample, ExtraSamples, SampleFormat, JPEGTables, ChromaSubsampling.
-            258 | 338 | 339 | 347 | 530 => raw_type_byte_size(field_type),
-            _ => 0,
-        };
-        if elem_bytes > 0 {
-            let tag_bytes = count.checked_mul(elem_bytes).ok_or_else(over_limit)?;
-            total_mem = total_mem.checked_add(tag_bytes).ok_or_else(over_limit)?;
-            largest_count = largest_count.max(count);
+    let mut read_entries = [None; TAGS_READ_ON_OPENING.len()];
+    for entry in directory.entries(bytes) {
+        let entry = entry.ok_or_else(over_limit)?;
+        let tag = read_u16(entry, 0, directory.le);
+        if let Some(index) = TAGS_READ_ON_OPENING
+            .iter()
+            .position(|&read| Some(read) == tag)
+        {
+            read_entries[index] = Some(entry);
         }
     }
+    let compression = TAGS_READ_ON_OPENING.iter().zip(&read_entries);
+    let compression = compression
+        .filter(|&(&tag, _)| tag == Tag::Compression.to_u16())
+        .find_map(|(_, entry)| read_u16(directory.value((*entry)?), 0, directory.le));
+    let is_jpeg = compression == Some(CompressionMethod::ModernJPEG.to_u16());
+
+    let mut largest_read = 0;
+    for (&tag, entry) in TAGS_READ_ON_OPENING.iter().zip(&read_entries) {
+        let Some(entry) = entry else { continue };
+        let kind = read_u16(entry, 2, directory.le).unwrap_or(0);
+        let kept_bytes = match tag {
+            // StripOffsets, StripByteCounts, TileOffsets, TileByteCounts -> `Vec<u64>`.
+            273 | 279 | 324 | 325 => 8,
+            // Read only for that compression, whatever its byte order says.
+            347 if !is_jpeg => continue,
+            // BitsPerSample, ExtraSamples, SampleFormat, JPEGTables, ChromaSubsampling.
+            258 | 338 | 339 | 347 | 530 => raw_type_byte_size(kind),
+            // Only one number is kept.
+            _ => 0,
+        };
+        let count = directory.count(entry).ok_or_else(over_limit)?;
+        let tag_bytes = count.checked_mul(kept_bytes).ok_or_else(over_limit)?;
+        total_mem = total_mem.checked_add(tag_bytes).ok_or_else(over_limit)?;
+        let read_bytes = count.checked_mul(TAG_READ_BYTES - kept_bytes);
+        largest_read = largest_read.max(read_bytes.ok_or_else(over_limit)?);
+    }
     // INVARIANT: `tiff` reads one tag after the other, and the last one can be the largest
-    // (`tiff_images_count_what_their_tables_of_strips_take`).
-    let required = largest_count
-        .checked_mul(TAG_VALUE_BYTES)
-        .and_then(|bytes| bytes.checked_add(total_mem));
+    // (`tiff_images_count_what_their_tables_of_strips_take`,
+    // `tiff_precheck_counts_what_opening_a_file_reads`).
+    let required = total_mem.checked_add(largest_read);
     if required.is_none_or(|required| required > ceiling) {
         return Err(over_limit());
     }
@@ -1076,7 +1110,7 @@ mod tests {
         let mut found = 0;
         for (le, bigtiff) in [(true, false), (false, false), (true, true), (false, true)] {
             let number = |value: usize, bytes: usize| {
-                let mut number = value.to_le_bytes()[..bytes].to_vec();
+                let mut number = (value as u64).to_le_bytes()[..bytes].to_vec();
                 if !le {
                     number.reverse();
                 }
@@ -1138,6 +1172,65 @@ mod tests {
             }
         }
         assert!(found > 40, "{found}");
+    }
+
+    /// A little-endian file with nothing but such entries of a tag, a type, and a count.
+    fn directory(bigtiff: bool, entries: &[(u16, u16, u32)]) -> Vec<u8> {
+        let mut file = if bigtiff {
+            b"II\x2b\0\x08\0\0\0\x10\0\0\0\0\0\0\0".to_vec()
+        } else {
+            b"II\x2a\0\x08\0\0\0".to_vec()
+        };
+        let count = u16::try_from(entries.len()).expect("entries").to_le_bytes();
+        file.extend(count);
+        file.extend(vec![0; if bigtiff { 6 } else { 0 }]);
+        for &(tag, kind, count) in entries {
+            file.extend([tag, kind].map(u16::to_le_bytes).as_flattened());
+            file.extend(count.to_le_bytes());
+            file.extend(vec![0; if bigtiff { 12 } else { 4 }]);
+        }
+        file
+    }
+
+    #[test]
+    fn tiff_precheck_counts_what_opening_a_file_reads() {
+        const COUNT: u32 = 1 << 20;
+        let fits = |file: &[u8], mib| {
+            precheck_ifd0(file, DecodeLimits::from_memory_ceiling_mib(mib)).is_ok()
+        };
+        for bigtiff in [false, true] {
+            // Also numbers of which there can be only one, since `tiff` reads all of them first.
+            for tag in [
+                256, 257, 258, 259, 262, 273, 274, 277, 278, 284, 317, 322, 339,
+            ] {
+                let file = directory(bigtiff, &[(tag, 3, COUNT)]);
+                assert!(!fits(&file, 39), "{tag}");
+                assert!(fits(&file, 50), "{tag}");
+                // The last entry of a tag counts.
+                assert!(fits(
+                    &directory(bigtiff, &[(tag, 3, COUNT), (tag, 3, 1)]),
+                    1
+                ));
+                assert!(!fits(
+                    &directory(bigtiff, &[(tag, 3, 1), (tag, 3, COUNT)]),
+                    1
+                ));
+            }
+            // `tiff` reads the tables of a JPEG only for that compression.
+            let mut tables = directory(bigtiff, &[(259, 3, 1), (347, 7, COUNT)]);
+            assert!(fits(&tables, 1));
+            let value = if bigtiff { 16 + 8 + 12 } else { 8 + 2 + 8 };
+            tables[value] = 7;
+            assert!(!fits(&tables, 1));
+        }
+
+        // `tiff` skips only 12 bytes of an entry with an unknown type in a BigTIFF.
+        let mut file = directory(true, &[(1, 99, 0), (1, 1, 1), (1, 1, 1)]);
+        let hidden = 16 + 8 + 12;
+        file[hidden..hidden + 2].copy_from_slice(&273_u16.to_le_bytes());
+        file[hidden + 2..hidden + 4].copy_from_slice(&4_u16.to_le_bytes());
+        file[hidden + 4..hidden + 12].copy_from_slice(&u64::from(COUNT).to_le_bytes());
+        assert!(!fits(&file, 1));
     }
 
     #[test]

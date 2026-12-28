@@ -20,8 +20,8 @@ use jxr::{
 };
 
 use super::pipeline::{
-    AlphaMode, ColorSpec, Orientation, PixelData, RawImage, allocate_vec, stored_channels,
-    validate_image_memory,
+    AlphaMode, ColorSpec, Orientation, PixelData, RawImage, allocate_vec, cmyk_scratch_bytes,
+    stored_channels, validate_image_memory,
 };
 use crate::color::HDR_REFERENCE_WHITE_NITS;
 use crate::decode::{DecodeError, DecodeLimits, LinearUnit};
@@ -30,6 +30,7 @@ use crate::units::{u64_from_usize, usize_from_u32};
 /// Windows scRGB linear reference white (`1.0` equals 80 nits).
 const SCRGB_REFERENCE_WHITE_NITS: f32 = 80.0;
 
+#[expect(clippy::too_many_lines)] // Top-level orchestration of the checks and the conversion.
 pub(super) fn decode(
     bytes: &[u8],
     limits: DecodeLimits,
@@ -64,7 +65,13 @@ pub(super) fn decode(
         out_w,
         out_h,
         stored_channels(plan.has_alpha),
-        u64_from_usize(extra_bytes),
+        u64_from_usize(extra_bytes)
+            .checked_add(cmyk_scratch_bytes(
+                plan.is_cmyk && icc_bytes > 0,
+                out_w,
+                out_h,
+            ))
+            .ok_or(DecodeError::SizeOverflow)?,
         limits,
         maximum_retained_bytes,
     )?;

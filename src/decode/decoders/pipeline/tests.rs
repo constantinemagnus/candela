@@ -558,6 +558,33 @@ fn conversion_buffers_fit_the_memory_estimate() {
     assert!(u64_from_usize(buffers) <= estimate, "channel tables");
 }
 
+/// Two workers get eight rows and one row of the turned image, and read eight at once.
+#[test]
+fn known_scratch_memory_is_that_of_each_worker() {
+    let (width, height) = (9, 14_336);
+    let pixels = PixelData::U8 {
+        samples: vec![120; 9 * 14_336 * 3],
+        channels: 3,
+    };
+    let raw = RawImage {
+        orientation: Orientation::Rotate90,
+        ..raw_image(
+            (width, height),
+            pixels,
+            AlphaMode::Opaque,
+            ColorSpec::srgb(),
+        )
+    };
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build();
+    let known = pool
+        .expect("threads")
+        .install(|| known_scratch_bytes(&raw, 3, false, None));
+    let row = coarse_dimensions(height, width).0;
+    let rows = 2 * u64::from(row) * u64_from_usize(size_of::<[f64; 4]>());
+    let table = 256 * 4;
+    assert_eq!(known, (65_536 + 14_336) * 16 + rows + table);
+}
+
 /// A gain map that is dropped for lack of memory changes the thumbnail's colors.
 #[test]
 fn previews_give_gain_maps_the_memory_that_the_image_gives() {

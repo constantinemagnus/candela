@@ -813,14 +813,11 @@ fn parse_iinf(
         } else {
             None
         };
-        if !items.contains_key(&item_id) {
-            reserve_map_entry(items, budget)?;
-        }
         let info = ItemInfo {
             item_type,
             content_type,
         };
-        if let Some(replaced) = items.insert(item_id, info) {
+        if let Some(replaced) = insert_charged(items, item_id, info, budget)? {
             budget.refund(replaced.content_type.map_or(0, |text| text.capacity()));
         }
     }
@@ -920,6 +917,23 @@ fn reserve_map_entry<K: Eq + std::hash::Hash, V>(
         budget.charge(more)?;
     }
     Ok(())
+}
+
+/// Inserts an entry and returns the one that it replaces.
+///
+/// INVARIANT: `HashMap::insert` grows a full map also for a key that it has, so such an entry is
+/// replaced in its place (`a_full_container_table_does_not_grow_for_a_known_item`).
+fn insert_charged<K: Eq + std::hash::Hash, V>(
+    map: &mut HashMap<K, V>,
+    key: K,
+    value: V,
+    budget: &mut MetaBudget,
+) -> Result<Option<V>, DecodeError> {
+    if let Some(known) = map.get_mut(&key) {
+        return Ok(Some(std::mem::replace(known, value)));
+    }
+    reserve_map_entry(map, budget)?;
+    Ok(map.insert(key, value))
 }
 
 /// `hashbrown` stores `(K, V)` and a control tag of one byte in each slot.
@@ -1038,15 +1052,12 @@ fn parse_iloc(
             let length = c.uint_n(length_size)?;
             extents.push(ItemExtent { offset, length });
         }
-        if !locations.contains_key(&item_id) {
-            reserve_map_entry(locations, budget)?;
-        }
         let location = ItemLocation {
             construction_method,
             base_offset,
             extents,
         };
-        if let Some(replaced) = locations.insert(item_id, location) {
+        if let Some(replaced) = insert_charged(locations, item_id, location, budget)? {
             budget.refund(size_of_val(replaced.extents.as_slice()));
         }
     }
@@ -2695,4 +2706,43 @@ fn replaced_container_tables_are_not_counted() {
     let tables = map_bytes(&items) + map_bytes(&locations);
     let held = tables + text + 200 * size_of::<ItemExtent>();
     assert_eq!(used, [held; 3]);
+}
+
+/// A map with no empty place grows for a new entry, but not for one that it has.
+#[test]
+fn a_full_container_table_does_not_grow_for_a_known_item() {
+    const ITEMS: u16 = 28_672;
+    let locations_of = |ids: &[u16]| {
+        let count = u16::try_from(ids.len()).expect("items");
+        let mut payload = vec![0, 0, 0, 0, 0, 0];
+        payload.extend(count.to_be_bytes());
+        for id in ids {
+            payload.extend([id.to_be_bytes(), [0; 2], [0; 2]].as_flattened());
+        }
+        payload
+    };
+    let info_of = |id: u16| {
+        let mut entry = vec![2, 0, 0, 0];
+        entry.extend(id.to_be_bytes());
+        entry.extend(b"\0\0av01\0");
+        let length = u32::try_from(entry.len() + 8).expect("length");
+        [&length.to_be_bytes()[..], b"infe", &entry].concat()
+    };
+    let ids: Vec<_> = (0..ITEMS).collect();
+    let infos: Vec<_> = ids.iter().flat_map(|&id| info_of(id)).collect();
+    let mut budget = MetaBudget::new(1 << 30);
+    let (mut items, mut locations) = (HashMap::new(), HashMap::new());
+    parse_iloc(&locations_of(&ids), &mut locations, &mut budget).expect("iloc");
+    parse_iinf(&[&[0; 6][..], &infos].concat(), &mut items, &mut budget).expect("iinf");
+    let full = usize::from(ITEMS);
+    assert_eq!([locations.capacity(), items.capacity()], [full; 2]);
+    parse_iloc(&locations_of(&[7]), &mut locations, &mut budget).expect("iloc");
+    parse_iinf(
+        &[&[0; 6][..], &info_of(7)].concat(),
+        &mut items,
+        &mut budget,
+    )
+    .expect("iinf");
+    assert_eq!([locations.capacity(), items.capacity()], [full; 2]);
+    assert_eq!(budget.used, map_bytes(&items) + map_bytes(&locations));
 }

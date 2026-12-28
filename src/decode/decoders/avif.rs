@@ -6,7 +6,6 @@
 //! orientation per MIAF), `auxl`+`prem` alpha, ICC, `clli`/`mdcv`, EXIF/XMP,
 //! and ISO 21496-1 `tmap` HDR gain maps.
 
-use std::collections::BTreeSet;
 use std::io;
 use std::sync::Mutex;
 
@@ -486,14 +485,13 @@ fn pictures_held(container: &AvifContainer<'_>, item_id: u32, unread_bytes: &mut
         .item_info(item_id)
         .is_some_and(|item| item.item_type == *b"grid")
     {
-        // Equal tiles can share one item. A grid with more tiles is refused later.
-        let tiles: BTreeSet<_> = container
-            .references_from(*b"dimg", item_id)
-            .iter()
-            .copied()
-            .take(MAX_GRID_TILES)
-            .collect();
-        2 + u64::from(tiles.into_iter().any(grain_exceeds_estimate))
+        // A grid with more tiles is refused later. Equal tiles can share one item, which counts
+        // only once. They are not collected, because nothing would count the list.
+        let tiles = container.references_from(*b"dimg", item_id);
+        let tiles = &tiles[..tiles.len().min(MAX_GRID_TILES)];
+        let mut first_uses =
+            (0..tiles.len()).filter(|&index| !tiles[..index].contains(&tiles[index]));
+        2 + u64::from(first_uses.any(|index| grain_exceeds_estimate(tiles[index])))
     } else {
         1 + u64::from(grain_exceeds_estimate(item_id))
     }
@@ -785,6 +783,10 @@ fn decode_avif_gain_map(
     if let Ok(Some((w, h))) = declared_item_dimensions(&container, gain_map_item_id) {
         let pixels = u64::from(w) * u64::from(h);
         check_fits([pixels.saturating_mul(6), 0, 0])?;
+        // Each pixel keeps at least one sample.
+        if pixels.saturating_mul(2) > u64_from_usize(budget) {
+            return Err(GainMapSkipReason::TooLarge);
+        }
     }
     let planes = decode_image_item(&container, gain_map_item_id, container_bytes, limits)
         .map_err(|error| gain_map_skip_reason(&error))?;

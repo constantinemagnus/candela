@@ -20,8 +20,8 @@ use super::gain_map::{
 };
 use super::pipeline::{
     AlphaMode, ColorSpec, DecodeTarget, PREVIEW_OVERSAMPLING, PixelData, RawImage, allocate_vec,
-    coarse_dimensions, extract_exif_orientation, remaining_bytes, strip_exif_prefix,
-    validate_ceiling, validate_image_memory,
+    cmyk_scratch_bytes, coarse_dimensions, extract_exif_orientation, remaining_bytes,
+    strip_exif_prefix, validate_ceiling, validate_image_memory,
 };
 use crate::decode::{DecodeError, DecodeLimits, GainMapSkipReason};
 use crate::metadata::{parse_exif, parse_xmp_within, xmp_parser_bytes};
@@ -104,6 +104,7 @@ pub(super) fn decode(
         AlphaMode::Opaque.stored_channels(),
         u64_from_usize(decode_samples)
             .checked_add(icc_bytes)
+            .and_then(|bytes| bytes.checked_add(cmyk_scratch_bytes(is_cmyk, out_w, out_h)))
             .ok_or(DecodeError::SizeOverflow)?,
         limits,
         target.maximum_retained_bytes(),
@@ -247,7 +248,7 @@ fn extract_jpeg_gain_map<'a>(
 
     if secondary_slices.is_empty() {
         // It can be what tells of a gain map (`a_jpeg_gain_map_is_reported_if_its_xmp_does_not_fit`).
-        if large_xmp.is_some_and(|xmp| xmp.windows(7).any(|name| name == b"GainMap")) {
+        if large_xmp.is_some_and(|xmp| mentions(xmp, b"Directory") && mentions(xmp, b"GainMap")) {
             return Some(GainMapCandidate::Skipped(GainMapSkipReason::TooLarge));
         }
         return advertised.then_some(GainMapCandidate::Skipped(GainMapSkipReason::Malformed));
@@ -322,9 +323,21 @@ fn parse_hdrgm_xmp_within(
     room: usize,
 ) -> Result<Option<GainMapMetadata>, GainMapSkipReason> {
     if !xmp_fits(xmp, room) {
-        return Err(GainMapSkipReason::TooLarge);
+        // Other images can have XMP as well
+        // (`large_xmp_of_a_thumbnail_does_not_hide_a_jpeg_gain_map`).
+        return if mentions(xmp, b"hdrgm") || mentions(xmp, b"hdr-gain-map") {
+            Err(GainMapSkipReason::TooLarge)
+        } else {
+            Ok(None)
+        };
     }
     parse_hdrgm_xmp(xmp)
+}
+
+/// Whether XMP that is too large to parse has a name in it.
+fn mentions(xmp: &[u8], name: &[u8]) -> bool {
+    xmp.windows(name.len())
+        .any(|text| text.eq_ignore_ascii_case(name))
 }
 
 /// Parses ISO 21496-1 metadata, and copies the profile of the alternate image if the gain map

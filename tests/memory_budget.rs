@@ -3239,15 +3239,106 @@ fn a_jpeg_gain_map_is_reported_if_its_xmp_does_not_fit() {
         let file = jpeg((8, 8), 3, &[jpeg_xmp(xmp.as_bytes())], &[]);
         decode_memory(&file, ceiling(256 * KIB)).unwrap().gain_map
     };
-    let reported = status("GainMap");
+    for semantic in ["GainMap", "gainmap"] {
+        let reported = status(semantic);
+        assert!(
+            matches!(
+                reported,
+                Some(GainMapStatus::NotApplied(GainMapSkipReason::TooLarge))
+            ),
+            "{semantic}: {reported:?}"
+        );
+    }
+    assert!(status("Depth").is_none());
+    // A text about gain maps is none.
+    let file = jpeg((8, 8), 3, &[large_jpeg_xmp("GainMap")], &[]);
+    let image = decode_memory(&file, ceiling(256 * KIB)).unwrap();
+    assert!(image.gain_map.is_none());
+}
+
+/// XMP that says nothing but `text`, and takes 0.4 MB to parse.
+fn large_jpeg_xmp(text: &str) -> JpegSegment {
+    let attributes = (0..6_000).fold(String::new(), |all, index| all + &format!(" a{index}=''"));
+    jpeg_xmp(format!("<a{attributes}>{text}</a>").as_bytes())
+}
+
+/// Another image in the file can have more XMP than fits.
+#[test]
+fn large_xmp_of_a_thumbnail_does_not_hide_a_jpeg_gain_map() {
+    let thumbnail = jpeg((8, 8), 1, &[large_jpeg_xmp("a thumbnail")], &[]);
+    let gain_map = jpeg((8, 8), 1, &[jpeg_gain_map_metadata(false)], &[]);
+    let file = jpeg_with_images(&jpeg((8, 8), 3, &[], &[]), &[thumbnail, gain_map]);
+    let status = decode_memory(&file, ceiling(256 * KIB)).unwrap().gain_map;
+    assert!(
+        matches!(status, Some(GainMapStatus::Applied { .. })),
+        "{status:?}"
+    );
+}
+
+/// XMP that is the metadata of a gain map does, so no other image stands in for that one.
+#[test]
+fn a_jpeg_gain_map_with_large_xmp_is_not_replaced() {
+    let thumbnail = jpeg((8, 8), 1, &[], &[]);
+    let gain_map = jpeg((8, 8), 1, &[large_jpeg_xmp("<hdrgm:Gamma/>")], &[]);
+    let image = jpeg((8, 8), 3, &[jpeg_gain_map_metadata(false)], &[]);
+    let file = jpeg_with_images(&image, &[thumbnail, gain_map]);
+    let status = decode_memory(&file, ceiling(256 * KIB)).unwrap().gain_map;
     assert!(
         matches!(
-            reported,
+            status,
             Some(GainMapStatus::NotApplied(GainMapSkipReason::TooLarge))
         ),
-        "{reported:?}"
+        "{status:?}"
     );
-    assert!(status("Depth").is_none());
+}
+
+/// A profile with nothing but a LUT, in which only black makes a difference.
+fn cmyk_profile() -> Vec<u8> {
+    use moxcms::{DataColorSpace, LutDataType, LutStore, LutType, LutWarehouse, Xyzd};
+    // The first channel varies slowest. Lab has its zero in the middle of `a` and `b`.
+    let clut = [[65_280, 32_768, 32_768], [0, 32_768, 32_768]]
+        .concat()
+        .repeat(8);
+    let ramps = |count| LutStore::Store16([0, u16::MAX].repeat(count));
+    let mut profile = moxcms::ColorProfile::new_srgb();
+    for colorant in [
+        &mut profile.red_colorant,
+        &mut profile.green_colorant,
+        &mut profile.blue_colorant,
+    ] {
+        *colorant = Xyzd::default();
+    }
+    (profile.red_trc, profile.green_trc, profile.blue_trc) = (None, None, None);
+    profile.cicp = None;
+    profile.color_space = DataColorSpace::Cmyk;
+    profile.pcs = DataColorSpace::Lab;
+    profile.lut_a_to_b_perceptual = Some(LutWarehouse::Lut(LutDataType {
+        num_input_channels: 4,
+        num_output_channels: 3,
+        num_clut_grid_points: 2,
+        matrix: moxcms::Matrix3d::IDENTITY,
+        num_input_table_entries: 2,
+        num_output_table_entries: 2,
+        input_table: ramps(4),
+        clut_table: LutStore::Store16(clut),
+        output_table: ramps(3),
+        lut_type: LutType::Lut16,
+    }));
+    profile.encode().unwrap()
+}
+
+/// The CMS gets four numbers for each pixel and gives three, and alpha is one more.
+#[test]
+fn cmyk_images_count_the_scratch_memory_of_the_cms() {
+    /// `moxcms` makes a table of about this size for four inks, whatever the image is.
+    const CMS_TABLE: usize = 2 * MIB;
+    let measuring = start_measuring();
+    let file = jpeg((256, 256), 4, &jpeg_profile(&cmyk_profile()), &[]);
+    let decode = |limits| image_bytes(&file, limits);
+    thread_pool(1).install(|| {
+        let codecs = JPEG_SEGMENT + CMS_TABLE;
+        assert_ceilings_hold(&measuring, "CMYK JPEG", codecs, &decode);
+    });
 }
 
 /// Only the first of them can be needed later.
@@ -3282,6 +3373,36 @@ fn tiff_images_count_every_copy_of_a_profile() {
         Ok(image.memory_cost_bytes)
     });
     assert_preview_with_profile_fits(&measuring, "profile.tif", &file, 0);
+}
+
+/// The tables of `tiff` are free before the profile is copied.
+#[test]
+fn tiff_images_do_not_keep_tables_beside_a_profile() {
+    const STRIPS: u32 = 230_000;
+    let measuring = start_measuring();
+    let mut profile = moxcms::ColorProfile::new_gray_with_gamma(2.2)
+        .encode()
+        .unwrap();
+    profile.resize(8 * MIB, 0);
+    let length = u32::try_from(profile.len()).unwrap();
+    profile[..4].copy_from_slice(&length.to_be_bytes());
+    let mut file = Cursor::new(Vec::new());
+    let mut encoder = tiff::encoder::TiffEncoder::new(&mut file).unwrap();
+    let mut image = encoder
+        .new_image::<tiff::encoder::colortype::Gray8>(1, STRIPS)
+        .unwrap();
+    image.rows_per_strip(1).unwrap();
+    let tag = tiff::tags::Tag::Unknown(34_675);
+    image.encoder().write_tag(tag, &profile[..]).unwrap();
+    image.write_data(&vec![7; STRIPS as usize]).unwrap();
+    let file = file.into_inner();
+    let name = "TIFF with many strips and a profile";
+    let decode = |limits| image_bytes(&file, limits);
+    thread_pool(1).install(|| {
+        decode(ceiling(512 * MIB)).unwrap();
+        let accepted = tightest_ceiling(name, &decode);
+        assert_peaks_fit(&measuring, name, 0, [accepted], &decode);
+    });
 }
 
 /// `tiff` turns each number of the two tables into 32 bytes while it opens the file.
