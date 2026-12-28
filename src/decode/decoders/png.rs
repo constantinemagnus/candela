@@ -16,9 +16,7 @@ use super::pipeline::{
 };
 use crate::color::{HDR_REFERENCE_WHITE_NITS, SourceIntensityTarget};
 use crate::decode::{DecodeError, DecodeLimits, LinearUnit};
-use crate::metadata::{
-    ExifMetadata, MAX_METADATA_BYTES, XmpMetadata, parse_exif, parse_xmp, xmp_parser_bytes,
-};
+use crate::metadata::{MAX_METADATA_BYTES, XmpMetadata, parse_exif, parse_xmp, xmp_parser_bytes};
 use crate::units::{u64_from_usize, usize_from_u32};
 
 pub(super) fn decode(
@@ -91,7 +89,7 @@ pub(super) fn decode(
     drop(reader);
     let room = remaining_bytes(limits, [decoded_bytes]);
     let xmp = read_xmp(bytes, room);
-    let exif = exif.map(|raw| read_exif(raw, room));
+    let exif = exif.map(|raw| parse_exif(strip_exif_prefix(raw), 0));
 
     let (channels, alpha) = match output_info.color_type {
         ColorType::Grayscale => (1, AlphaMode::Opaque),
@@ -255,8 +253,6 @@ pub(super) fn extract_header_metadata<'a>(
 ) -> Result<PngHeaderMetadata<'a>, DecodeError> {
     let max_exif = limits.memory_ceiling_bytes.min(MAX_METADATA_BYTES);
     let exif = find_exif(info, bytes, max_exif);
-    // INVARIANT: this makes a copy as well, which must be gone before the profile is read
-    // (`png_exif_counts_beside_the_profile`).
     let orientation = exif.map_or_else(Default::default, extract_exif_orientation);
 
     let mut cicp_error = None;
@@ -580,18 +576,6 @@ fn find_exif<'a>(info: &png::Info<'_>, bytes: &'a [u8], max_bytes: usize) -> Opt
         .filter(|data| data.len() <= max_bytes)
 }
 
-/// Parses EXIF with a copy of up to `max_bytes`.
-fn read_exif(raw: &[u8], max_bytes: usize) -> ExifMetadata {
-    let tiff = strip_exif_prefix(raw);
-    if tiff.len() > max_bytes {
-        return ExifMetadata {
-            parse_error: Some("EXIF does not fit into the memory limit".to_owned()),
-            ..ExifMetadata::default()
-        };
-    }
-    parse_exif(tiff, 0)
-}
-
 #[test]
 fn trailing_exif_obeys_chunk_bounds_and_budget() {
     let png = b"\x89PNG\r\n\x1a\n\0\0\0\0IDAT\0\0\0\0\0\0\0\x04eXIfdata\0\0\0\0";
@@ -785,6 +769,15 @@ fn png_exif_is_chosen_like_png_chooses_it() {
         orientation(&[&png_chunk(*b"eXIf", &prefixed)], &[], b""),
         Some(6)
     );
+    // As large as the memory limit, and larger.
+    for (length, expected) in [(1 << 20, Some(6)), ((1 << 20) + 1, None)] {
+        let mut large = build_exif_tiff(6, "");
+        large.resize(length, 0);
+        assert_eq!(
+            orientation(&[], &[&png_chunk(*b"eXIf", &large)], b""),
+            expected
+        );
+    }
 }
 
 /// [`read_icc_profile`] and `png` agree about which profiles are broken.

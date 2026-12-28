@@ -1250,7 +1250,7 @@ fn avif_metadata_is_left_out_where_it_does_not_fit() {
             let metadata = &decode_memory(&file, limits).expect(name).metadata;
             metadata.exif.is_some() || metadata.xmp.is_some()
         };
-        assert!(has_metadata(ceiling(4 * MIB)), "{name}");
+        assert!(has_metadata(ceiling(MIB * 5 / 2)), "{name}");
         assert!(!has_metadata(ceiling(MIB * 5 / 4)), "{name}");
         let decode = |limits| image_bytes(&file, limits);
         assert_ceilings_hold(&measuring, name, 0, &decode);
@@ -1311,7 +1311,7 @@ fn png_text_is_decompressed_only_as_far_as_it_fits() {
 }
 
 /// The parser copies the names of elements, also into its errors, and keeps tables of
-/// elements and attributes. The error stays while EXIF is copied.
+/// elements and attributes. The error stays while EXIF is read.
 #[test]
 fn broken_png_xmp_counts_what_the_parser_takes() {
     let measuring = start_measuring();
@@ -1349,9 +1349,9 @@ fn broken_png_xmp_counts_what_the_parser_takes() {
     }
 }
 
-/// The image is turned, whatever is left out of its metadata.
+/// So it does not matter how little the profile leaves.
 #[test]
-fn png_exif_counts_beside_the_profile() {
+fn png_exif_is_read_without_a_copy() {
     let measuring = start_measuring();
     // A TIFF directory with the orientation 6.
     let mut exif = b"eXIfII\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0".to_vec();
@@ -1366,18 +1366,133 @@ fn png_exif_counts_beside_the_profile() {
         let image = decode_memory(&file, limits)?;
         assert_uses_profile(&image, 700 * KIB);
         assert_eq!(image.store.dimensions(), (96, 128));
-        Ok(image)
+        let exif = image.metadata.exif.clone().unwrap();
+        assert_eq!((exif.orientation, exif.parse_error), (Some(6), None));
+        Ok(image.memory_cost_bytes)
     };
-    let exif = |bytes| decode(ceiling(bytes)).unwrap().metadata.exif.clone();
-
-    let whole = exif(512 * MIB).unwrap();
-    assert_eq!((whole.orientation, whole.parse_error), (Some(6), None));
-    let bytes = |limits| decode(limits).map(|image| image.memory_cost_bytes);
-    assert_ceilings_hold(&measuring, "PNG with EXIF", 0, &bytes);
-    let left_out = exif(MIB * 11 / 8).unwrap();
-    assert!(left_out.orientation.is_none() && left_out.parse_error.is_some());
+    assert_ceilings_hold(&measuring, "PNG with EXIF", 0, &decode);
     let ceilings = (11..24).map(|eighths| eighths * MIB / 8);
-    assert_peaks_fit(&measuring, "PNG with EXIF", 0, ceilings, &bytes);
+    assert_peaks_fit(&measuring, "PNG with EXIF", 0, ceilings, &decode);
+}
+
+/// The tag, the type, the number of values, and the value or its offset.
+type ExifEntry = (u16, u16, u32, u32);
+
+/// EXIF with a directory of `entries`, filled up to `length` bytes with copies of `fill`.
+fn exif_block(entries: &[ExifEntry], fill: ExifEntry, length: usize) -> Vec<u8> {
+    let bytes = |(tag, kind, count, value): ExifEntry| {
+        let mut entry = [tag, kind].map(u16::to_le_bytes).as_flattened().to_vec();
+        entry.extend([count, value].map(u32::to_le_bytes).as_flattened());
+        entry
+    };
+    let mut exif = b"II\x2a\0\x08\0\0\0".to_vec();
+    exif.extend(u16::try_from(entries.len()).unwrap().to_le_bytes());
+    exif.extend(entries.iter().flat_map(|&entry| bytes(entry)));
+    exif.extend([0; 4]);
+    let missing = length - exif.len();
+    exif.extend(bytes(fill).into_iter().cycle().take(missing));
+    exif
+}
+
+/// EXIF that lists far more than fits into it. All directories and values lie on top of
+/// each other.
+fn crafted_exif(length: usize) -> [(&'static str, Vec<u8>); 5] {
+    const POINTERS: u32 = 100;
+    // Behind the header, the directory and the offset of the next one.
+    let filled = |entries: u32| 8 + 2 + entries * 12 + 4;
+    // Each directory starts with the end of a copy of `fill`, which says 3,840 entries.
+    let directories = |fill| {
+        let starts = (1..=POINTERS).map(|index| filled(POINTERS) + index * 12 - 2);
+        let entries: Vec<_> = starts.map(|start| (0x8769, 4, 1, start)).collect();
+        exif_block(&entries, fill, length)
+    };
+    // The maker, the model, the software, the artist and the copyright.
+    let texts = |fill| {
+        let start = filled(5);
+        let count = u32::try_from(length).unwrap() - start;
+        let entries = [0x010F, 0x0110, 0x0131, 0x013B, 0x8298].map(|tag| (tag, 2, count, start));
+        exif_block(&entries, fill, length)
+    };
+    let start = filled(POINTERS);
+    let count = (u32::try_from(length).unwrap() - start) / 4;
+    let long_pointers = [(0x8769, 4, count, start); POINTERS as usize];
+    let letters = u32::from_le_bytes(*b"aaaa");
+    [
+        ("directories", directories((0x0100, 3, 1, 0x0F00_0000))),
+        ("errors", directories((0x0100, 4, u32::MAX, 0x0F00_0000))),
+        ("pointers", exif_block(&long_pointers, (0, 0, 0, 0), length)),
+        ("empty texts", texts((0, 0, 0, 0))),
+        ("texts", texts((0x6161, 0x6161, letters, letters))),
+    ]
+}
+
+/// 8 x 8 gray pixels with EXIF.
+fn jpeg_with_exif(exif: &[u8]) -> Vec<u8> {
+    let segment = |marker: u8, data: &[u8]| {
+        let length = u16::try_from(data.len() + 2).unwrap().to_be_bytes();
+        [&[0xFF, marker], &length[..], data].concat()
+    };
+    // The only code is one bit long and means 0.
+    let codes = |table: u8| segment(0xC4, &[&[table, 1][..], &[0; 16]].concat());
+    [
+        vec![0xFF, 0xD8],
+        segment(0xE1, &[b"Exif\0\0", exif].concat()),
+        segment(0xDB, &[&[0][..], &[1; 64]].concat()),
+        segment(0xC0, &[8, 0, 8, 0, 8, 1, 1, 0x11, 0]),
+        codes(0),
+        codes(0x10),
+        segment(0xDA, &[1, 1, 0, 0, 63, 0]),
+        vec![0b0011_1111, 0xFF, 0xD9],
+    ]
+    .concat()
+}
+
+/// Reading EXIF copies nothing, however often the block refers to the same bytes.
+#[test]
+fn crafted_exif_takes_no_memory() {
+    const JPEG_EXIF: usize = 65_527; // As much as fits.
+    let measuring = start_measuring();
+    let png = png((128, 96), png::ColorType::Rgb, png::BitDepth::Eight, 1);
+    let png_with_exif = |exif: &[u8]| {
+        // `png` does not read what comes behind the pixels.
+        let (image, end) = png.split_at(png.len() - 12);
+        [image, &png_chunk(&[b"eXIf", exif].concat()), end].concat()
+    };
+    let pngs = crafted_exif(700 * KIB).map(|(name, exif)| (name, png_with_exif(&exif)));
+    let jpegs = crafted_exif(JPEG_EXIF).map(|(name, exif)| (name, jpeg_with_exif(&exif)));
+    // `zune-jpeg` copies the block, whatever is in it.
+    let plain_jpeg = jpeg_with_exif(&exif_block(&[], (0, 0, 0, 0), JPEG_EXIF));
+    let decode = |file: &[u8]| {
+        peak_of(&measuring, || {
+            decode_memory(file, ceiling(512 * MIB)).unwrap()
+        })
+    };
+    thread_pool(1).install(|| {
+        for (format, plain, crafted) in [("PNG", &png, pngs), ("JPEG", &plain_jpeg, jpegs)] {
+            // The first decode also makes what the process keeps.
+            decode(plain);
+            let (_, expected) = decode(plain);
+            for (name, file) in crafted {
+                let (image, peak) = decode(&file);
+                let exif = image.metadata.exif.as_ref().expect(name);
+                let is_whole = exif.parse_error.is_none();
+                assert_eq!(
+                    is_whole,
+                    name.contains("texts"),
+                    "{format}, {name}: {exif:?}"
+                );
+                assert_eq!(
+                    exif.copyright.is_some(),
+                    name == "texts",
+                    "{format}, {name}"
+                );
+                assert!(
+                    peak <= expected + 8 * KIB,
+                    "{format}, {name}: {peak} bytes, {expected} without them"
+                );
+            }
+        }
+    });
 }
 
 /// `gradient-animation.avif` with a profile in its track and without the still

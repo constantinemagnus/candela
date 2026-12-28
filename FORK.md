@@ -98,7 +98,7 @@ makepkg -si
 Candela is structured to keep rebases onto upstream `andrinbr/xl-view` mechanical and low-conflict:
 
 - **Library vs. binary split:** `[lib] name = "xl_view"` in [Cargo.toml](Cargo.toml) stays untouched so every `use xl_view::` import remains identical to upstream, while `[[bin]] name = "candela"` builds the `candela` executable with Wayland `app_id = "io.github.constantinemagnus.candela"`.
-- **Self-contained fork modules:** Multi-format decoders live under `src/decode/decoders/`, animation playback lives in `src/app/animation.rs` and `src/gpu/animation.rs`, the thumbnail strip lives in `src/app/thumbnails.rs` and `src/ui/strip.rs`, and the context menu lives in `src/app/context_menu.rs` and `src/ui/context_menu.rs`, wired into upstream code via minimal hooks.
+- **Self-contained fork modules:** Multi-format decoders live under `src/decode/decoders/`, animation playback lives in `src/app/animation.rs` and `src/gpu/animation.rs`, EXIF is read by `src/metadata/exif_block.rs`, the thumbnail strip lives in `src/app/thumbnails.rs` and `src/ui/strip.rs`, and the context menu lives in `src/app/context_menu.rs` and `src/ui/context_menu.rs`, wired into upstream code via minimal hooks.
 - **Sibling packaging files:** Linux desktop/AppStream files (`packaging/linux/io.github.constantinemagnus.candela.*`) and `packaging/arch/PKGBUILD` sit alongside upstream's `packaging/linux/io.github.andrinbr.xl-view.*`, keeping upstream packaging files at zero diff against `main`.
 - **Frozen upstream core files:** The following upstream files are kept strictly untouched so upstream GPU/UI/JXL improvements rebase cleanly:
   - `src/gpu/presentation.rs` (except the view rotation, the exact view center and the number of blur panels, see below)

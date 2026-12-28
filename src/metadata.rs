@@ -2,13 +2,18 @@
 
 use std::fmt::Write as _;
 
-use exif::{Error as ExifError, In, Tag, Value};
+use exif::Tag;
 use quick_xml::NsReader;
 use quick_xml::escape::unescape;
 use quick_xml::events::Event;
 use quick_xml::name::{LocalName, Namespace, ResolveResult};
 
 use crate::units::mib_to_usize_bytes;
+
+mod exif_block;
+
+pub(crate) use exif_block::ExifBlock;
+use exif_block::ExifValue;
 
 const MAX_TEXT_CHARACTERS: usize = 256;
 /// Largest EXIF or XMP payload parsed. XMP can embed images, such as the
@@ -128,29 +133,49 @@ fn parse_exif_fields(
         .get(header_offset..)
         .ok_or_else(|| "TIFF header offset is outside the EXIF payload".to_owned())?;
 
-    let mut reader = exif::Reader::new();
-    reader.continue_on_error(true);
-    let exif = match reader.read_raw(tiff.to_vec()) {
-        Ok(exif) => exif,
-        Err(ExifError::PartialResult(partial)) => {
-            let (exif, errors) = partial.into_inner();
-            metadata.parse_error = Some(format_partial_errors(&errors));
-            exif
-        }
-        Err(error) => return Err(error.to_string()),
-    };
-
-    read_exif_fields(metadata, |tag| {
-        exif.get_field(tag, In::PRIMARY).map(|field| &field.value)
-    });
+    let block = ExifBlock::read(tiff, &FIELD_TAGS)?;
+    metadata.parse_error = block.errors();
+    read_exif_fields(metadata, |tag| block.value(tag));
     Ok(())
 }
 
+/// Every tag that [`read_exif_fields`] asks for.
+const FIELD_TAGS: [Tag; 31] = [
+    Tag::Make,
+    Tag::Model,
+    Tag::Software,
+    Tag::Artist,
+    Tag::Copyright,
+    Tag::DateTimeOriginal,
+    Tag::OffsetTimeOriginal,
+    Tag::ExposureTime,
+    Tag::FNumber,
+    Tag::PhotographicSensitivity,
+    Tag::RecommendedExposureIndex,
+    Tag::StandardOutputSensitivity,
+    Tag::ISOSpeed,
+    Tag::ExposureBiasValue,
+    Tag::ExposureProgram,
+    Tag::MeteringMode,
+    Tag::WhiteBalance,
+    Tag::Flash,
+    Tag::FocalLength,
+    Tag::FocalLengthIn35mmFilm,
+    Tag::LensMake,
+    Tag::LensModel,
+    Tag::Orientation,
+    Tag::GPSLatitude,
+    Tag::GPSLatitudeRef,
+    Tag::GPSLongitude,
+    Tag::GPSLongitudeRef,
+    Tag::GPSAltitudeRef,
+    Tag::GPSAltitude,
+    Tag::GPSImgDirectionRef,
+    Tag::GPSImgDirection,
+];
+
 /// Fills `metadata` from the values that `field` finds.
-pub(crate) fn read_exif_fields<'a>(
-    metadata: &mut ExifMetadata,
-    mut field: impl FnMut(Tag) -> Option<&'a Value>,
-) {
+fn read_exif_fields<'a>(metadata: &mut ExifMetadata, field: impl Fn(Tag) -> Option<ExifValue<'a>>) {
     metadata.camera_make = ascii(field(Tag::Make));
     metadata.camera_model = ascii(field(Tag::Model));
     metadata.software = ascii(field(Tag::Software));
@@ -187,7 +212,7 @@ pub(crate) fn read_exif_fields<'a>(
     metadata.location = read_location(field);
 }
 
-fn read_location<'a>(mut field: impl FnMut(Tag) -> Option<&'a Value>) -> Option<Location> {
+fn read_location<'a>(field: impl Fn(Tag) -> Option<ExifValue<'a>>) -> Option<Location> {
     let latitude = coordinate(
         field(Tag::GPSLatitude),
         field(Tag::GPSLatitudeRef),
@@ -212,18 +237,18 @@ fn read_location<'a>(mut field: impl FnMut(Tag) -> Option<&'a Value>) -> Option<
 /// Converts degrees, minutes and seconds to decimal degrees, which are negative
 /// in the south and west.
 fn coordinate(
-    value: Option<&Value>,
-    reference: Option<&Value>,
+    value: Option<ExifValue>,
+    reference: Option<ExifValue>,
     [positive, negative]: [&str; 2],
 ) -> Option<f64> {
-    let Value::Rational(values) = value? else {
-        return None;
-    };
-    let [degrees, minutes, seconds] = values.as_slice() else {
-        return None;
-    };
     // `Location::new` rejects the result of a zero denominator.
-    let degrees = degrees.to_f64() + minutes.to_f64() / 60.0 + seconds.to_f64() / 3600.0;
+    let fractions = value?.rationals()?;
+    let mut parts = fractions.map(|(part, whole)| f64::from(part) / f64::from(whole));
+    let (degrees, minutes, seconds) = (parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some() {
+        return None;
+    }
+    let degrees = degrees + minutes / 60.0 + seconds / 3600.0;
     let reference = ascii(reference)?;
     if reference == positive {
         Some(degrees)
@@ -234,35 +259,22 @@ fn coordinate(
     }
 }
 
-fn ascii(value: Option<&Value>) -> Option<String> {
-    let Value::Ascii(values) = value? else {
-        return None;
-    };
+fn ascii(value: Option<ExifValue>) -> Option<String> {
     let mut normalized = String::new();
     let mut chars = 0;
     let mut pending_space = false;
-    for part in values {
-        if chars > 0 {
-            pending_space = true;
-        }
-        for chunk in part.utf8_chunks() {
-            if push_normalized(
-                &mut normalized,
-                &mut chars,
-                &mut pending_space,
-                chunk.valid(),
-            ) {
-                return normalized
-                    .contains(char::is_alphanumeric)
-                    .then_some(normalized);
-            }
-            if !chunk.invalid().is_empty()
-                && push_normalized(&mut normalized, &mut chars, &mut pending_space, "\u{fffd}")
-            {
-                return normalized
-                    .contains(char::is_alphanumeric)
-                    .then_some(normalized);
-            }
+    // The zero bytes between several texts become spaces, like all control characters.
+    for chunk in value?.text()?.utf8_chunks() {
+        let replacement = if chunk.invalid().is_empty() {
+            ""
+        } else {
+            "\u{fffd}"
+        };
+        if [chunk.valid(), replacement]
+            .into_iter()
+            .any(|part| push_normalized(&mut normalized, &mut chars, &mut pending_space, part))
+        {
+            break;
         }
     }
     normalized
@@ -340,41 +352,18 @@ pub(crate) fn normalize_text(text: &str) -> Option<String> {
         .then_some(normalized)
 }
 
-fn unsigned(value: Option<&Value>) -> Option<u32> {
-    value?.get_uint(0)
+fn unsigned(value: Option<ExifValue>) -> Option<u32> {
+    value?.unsigned()
 }
 
-fn unsigned_rational(value: Option<&Value>) -> Option<f64> {
-    let Value::Rational(values) = value? else {
-        return None;
-    };
-    let value = values.first()?;
-    (value.denom != 0).then(|| value.to_f64())
+fn unsigned_rational(value: Option<ExifValue>) -> Option<f64> {
+    let (numerator, denominator) = value?.rationals()?.next()?;
+    (denominator != 0).then(|| f64::from(numerator) / f64::from(denominator))
 }
 
-fn signed_rational(value: Option<&Value>) -> Option<f64> {
-    let Value::SRational(values) = value? else {
-        return None;
-    };
-    let value = values.first()?;
-    (value.denom != 0).then(|| value.to_f64())
-}
-
-fn format_partial_errors(errors: &[ExifError]) -> String {
-    let mut details = errors
-        .iter()
-        .take(3)
-        .map(ToString::to_string)
-        .collect::<Vec<_>>()
-        .join(", ");
-    if errors.len() > 3 {
-        write!(details, ", and {} more", errors.len() - 3).unwrap();
-    }
-    if details.is_empty() {
-        "partially parsed EXIF".to_owned()
-    } else {
-        format!("partially parsed EXIF: {details}")
-    }
+fn signed_rational(value: Option<ExifValue>) -> Option<f64> {
+    let (numerator, denominator) = value?.signed_rationals()?.next()?;
+    (denominator != 0).then(|| f64::from(numerator) / f64::from(denominator))
 }
 
 /// Parses supported fields from an XMP packet.
@@ -589,6 +578,11 @@ fn parse_rating_value(value: &str) -> Result<f64, String> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Cursor;
+
+    use exif::experimental::Writer;
+    use exif::{Field, In, Value};
+
     use super::*;
 
     #[test]
@@ -937,13 +931,22 @@ mod tests {
     }
 
     fn parse_fields(fields: &[(Tag, Value)]) -> ExifMetadata {
-        let mut metadata = ExifMetadata::default();
-        read_exif_fields(&mut metadata, |tag| {
-            fields
-                .iter()
-                .find(|(other, _)| *other == tag)
-                .map(|(_, value)| value)
-        });
+        let fields: Vec<_> = fields
+            .iter()
+            .map(|(tag, value)| Field {
+                tag: *tag,
+                ifd_num: In::PRIMARY,
+                value: value.clone(),
+            })
+            .collect();
+        let mut writer = Writer::new();
+        for field in &fields {
+            writer.push_field(field);
+        }
+        let mut payload = Cursor::new(Vec::new());
+        writer.write(&mut payload, true).unwrap();
+        let metadata = parse_exif(payload.get_ref(), 0);
+        assert_eq!(metadata.parse_error, None);
         metadata
     }
 

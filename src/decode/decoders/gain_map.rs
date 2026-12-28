@@ -19,6 +19,7 @@ use super::pipeline::{
 };
 use crate::color::SourceDynamicRange;
 use crate::decode::{DecodeLimits, GainMapSkipReason, GainMapStatus, MAX_FINITE_F16, Rendition};
+use crate::metadata::ExifBlock;
 use crate::units::usize_from_u32;
 
 const FLAG_MULTICHANNEL: u8 = 0x80;
@@ -1211,7 +1212,7 @@ pub(super) fn parse_apple_hdr_headroom(
     }
     let exif_tiff = exif_tiff?;
     let makernote = extract_exif_makernote(exif_tiff)?;
-    parse_apple_makernote_headroom(&makernote)
+    parse_apple_makernote_headroom(makernote)
 }
 
 #[cfg_attr(not(any(feature = "heic", test)), allow(dead_code))]
@@ -1267,20 +1268,10 @@ fn parse_positive_headroom(text: &str) -> Option<f32> {
 }
 
 #[cfg_attr(not(any(feature = "heic", test)), allow(dead_code))]
-fn extract_exif_makernote(raw_tiff: &[u8]) -> Option<Vec<u8>> {
+fn extract_exif_makernote(raw_tiff: &[u8]) -> Option<&[u8]> {
     let tiff = super::pipeline::strip_exif_prefix(raw_tiff);
-    let mut reader = exif::Reader::new();
-    reader.continue_on_error(true);
-    let exif_data = match reader.read_raw(tiff.to_vec()) {
-        Ok(data) => data,
-        Err(exif::Error::PartialResult(partial)) => partial.into_inner().0,
-        Err(_) => return None,
-    };
-    let field = exif_data.get_field(exif::Tag::MakerNote, exif::In::PRIMARY)?;
-    match &field.value {
-        exif::Value::Undefined(bytes, _) | exif::Value::Byte(bytes) => Some(bytes.clone()),
-        _ => None,
-    }
+    let block = ExifBlock::read(tiff, &[exif::Tag::MakerNote]).ok()?;
+    block.value(exif::Tag::MakerNote)?.opaque()
 }
 
 /// Parses Apple's `MakerNote` IFD (`b"Apple iOS\0\x00\x01MM..."`) and computes

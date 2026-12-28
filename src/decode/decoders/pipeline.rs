@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::ops::{Range, RangeInclusive};
 use std::sync::{Arc, LazyLock, OnceLock};
 
-use exif::{In, Tag};
+use exif::Tag;
 use half::prelude::{HalfBitsSliceExt, HalfFloatSliceExt};
 use moxcms::{
     BarycentricWeightScale, CicpColorPrimaries, CicpProfile, ColorProfile, DataColorSpace, Layout,
@@ -31,7 +31,7 @@ use crate::decode::{
     HISTOGRAM_BINS_PER_STOP, HISTOGRAM_REFERENCE_WHITE_BIN, Histogram, ImageMetadata, LinearUnit,
     MAX_FINITE_F16, Rendition, SourceColorEncoding, ToneMappingMetadata,
 };
-use crate::metadata::{ExifMetadata, XmpMetadata, normalize_text};
+use crate::metadata::{ExifBlock, ExifMetadata, XmpMetadata, normalize_text};
 use crate::units::{mib_to_bytes, mib_to_usize_bytes, u64_from_usize, usize_from_u32};
 
 pub(super) const CHUNK_PIXELS: usize = 65_536;
@@ -1002,17 +1002,9 @@ pub(super) fn strip_exif_prefix(bytes: &[u8]) -> &[u8] {
 
 /// Extracts EXIF `Tag::Orientation` (1..=8) from raw TIFF bytes.
 pub(super) fn extract_exif_orientation(raw_tiff: &[u8]) -> Orientation {
-    let raw_tiff = strip_exif_prefix(raw_tiff);
-    let mut reader = exif::Reader::new();
-    reader.continue_on_error(true);
-    let exif_data = match reader.read_raw(raw_tiff.to_vec()) {
-        Ok(exif_data) => exif_data,
-        Err(exif::Error::PartialResult(partial)) => partial.into_inner().0,
-        Err(_) => return Orientation::Identity,
-    };
-    exif_data
-        .get_field(Tag::Orientation, In::PRIMARY)
-        .and_then(|field| field.value.get_uint(0))
+    ExifBlock::read(strip_exif_prefix(raw_tiff), &[Tag::Orientation])
+        .ok()
+        .and_then(|block| block.value(Tag::Orientation)?.unsigned())
         .and_then(|value| u16::try_from(value).ok())
         .map_or(Orientation::Identity, Orientation::from_exif)
 }

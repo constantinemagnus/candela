@@ -213,8 +213,7 @@ fn decode_still_container<'a>(
     // MIAF/AVIF uses `irot`/`imir` exclusively; parse EXIF only for display metadata.
     let (exif_id, xmp_id) = container.find_metadata_items(primary.color_id);
     let exif = exif_id
-        // `parse_exif` makes a copy.
-        .and_then(|id| container.read_item_bytes(id, remaining / 2).ok())
+        .and_then(|id| container.read_item_bytes(id, remaining).ok())
         .and_then(|raw| strip_isobmff_exif_header(&raw).map(|tiff| parse_exif(tiff, 0)));
     let xmp = xmp_id
         .and_then(|id| container.read_item_bytes(id, remaining).ok())
