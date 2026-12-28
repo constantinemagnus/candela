@@ -49,8 +49,16 @@ pub(super) fn decode(
         .map_err(|error| map_jxr_error(error, limits))?
         .checked_mul(usize_from_u32(height))
         .ok_or(DecodeError::SizeOverflow)?;
+    // It stays in the file. Images in linear light do not use it.
+    let icc = view
+        .icc_profile()
+        .filter(|icc| !icc.is_empty() && !plan.is_linear());
+    // INVARIANT: the only copy of the profile is made beside the pixels and stays until they
+    // are converted (`jxr_images_count_the_copy_of_a_profile`).
+    let icc_bytes = icc.map_or(0, ColorSpec::copied_icc_bytes);
     let extra_bytes = decode_bytes
         .checked_add(plan.conversion_extra_bytes(width, height)?)
+        .and_then(|bytes| bytes.checked_add(icc_bytes))
         .ok_or(DecodeError::SizeOverflow)?;
     validate_image_memory(
         out_w,
@@ -111,10 +119,7 @@ pub(super) fn decode(
             false,
         )
     } else {
-        let color = match view.icc_profile().filter(|icc| !icc.is_empty()) {
-            Some(icc) => ColorSpec::from_icc(icc.to_vec(), false)?.0,
-            None => ColorSpec::srgb(),
-        };
+        let color = icc.map_or_else(|| Ok(ColorSpec::srgb()), ColorSpec::from_borrowed_icc)?;
         if color.is_narrow_range()
             && info.primary.sample_format == (SampleFormat::Unsigned { bits: 10 })
         {
@@ -150,6 +155,18 @@ struct OutputPlan {
 }
 
 impl OutputPlan {
+    /// Whether [`unpack_samples`] gives linear light.
+    const fn is_linear(&self) -> bool {
+        matches!(
+            self.pixel_format,
+            PixelFormat::F16(_)
+                | PixelFormat::F32(_)
+                | PixelFormat::I16(_)
+                | PixelFormat::I32(_)
+                | PixelFormat::Rgbe
+        )
+    }
+
     fn conversion_extra_bytes(&self, width: u32, height: u32) -> Result<usize, DecodeError> {
         let pixels = usize_from_u32(width)
             .checked_mul(usize_from_u32(height))

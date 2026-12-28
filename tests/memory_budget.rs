@@ -2535,3 +2535,138 @@ fn jpegs_keep_no_profiles_of_further_images() {
     let decode = |limits| image_bytes(&file, limits);
     assert_all_ceilings_hold(&measuring, "JPEG with many images", JPEG_SEGMENT, &decode);
 }
+
+fn tiff_with_tag(tag: u16, bytes: &[u8]) -> Vec<u8> {
+    let mut file = Cursor::new(Vec::new());
+    let mut encoder = tiff::encoder::TiffEncoder::new(&mut file).unwrap();
+    let mut image = encoder
+        .new_image::<tiff::encoder::colortype::RGB8>(128, 128)
+        .unwrap();
+    let tag = tiff::tags::Tag::Unknown(tag);
+    image.encoder().write_tag(tag, bytes).unwrap();
+    image.write_data(&samples(128 * 128 * 3)).unwrap();
+    file.into_inner()
+}
+
+#[test]
+fn tiff_images_count_every_copy_of_a_profile() {
+    let measuring = start_measuring();
+    let file = tiff_with_tag(34_675, &color_profile(MIB));
+    assert_all_ceilings_hold(&measuring, "TIFF with a profile", 0, &|limits| {
+        let image = decode_memory(&file, limits)?;
+        assert_uses_profile(&image, MIB);
+        Ok(image.memory_cost_bytes)
+    });
+    assert_preview_with_profile_fits(&measuring, "profile.tif", &file, 0);
+}
+
+/// `tiff` turns each number of the two tables into 32 bytes while it opens the file.
+#[test]
+fn tiff_images_count_what_their_tables_of_strips_take() {
+    const STRIPS: u32 = 20_000;
+    let measuring = start_measuring();
+    let mut file = Cursor::new(Vec::new());
+    let mut encoder = tiff::encoder::TiffEncoder::new(&mut file).unwrap();
+    let mut image = encoder
+        .new_image::<tiff::encoder::colortype::Gray8>(1, STRIPS)
+        .unwrap();
+    image.rows_per_strip(1).unwrap();
+    image.write_data(&vec![7; STRIPS as usize]).unwrap();
+    let file = file.into_inner();
+    let decode = |limits| image_bytes(&file, limits);
+    thread_pool(1).install(|| {
+        assert_all_ceilings_hold(&measuring, "TIFF with many strips", 0, &decode);
+    });
+}
+
+/// The parser copies a value with a reference, and keeps a table of attributes.
+fn assert_large_xmp_fits(measuring: &Measuring, name: &str, with_xmp: impl Fn(&[u8]) -> Vec<u8>) {
+    let attributes = (0..70_000).map(|index| format!("{index:x}=''"));
+    let attributes = format!("<a {}>", attributes.collect::<Vec<_>>().concat());
+    for xmp in [xmp_with_rating(MIB), attributes.into_bytes()] {
+        let file = with_xmp(&xmp);
+        let decode = |limits| image_bytes(&file, limits);
+        assert_all_ceilings_hold(measuring, name, 0, &decode);
+        let ceilings = (5..48).map(|quarters| quarters * MIB / 4);
+        assert_peaks_fit(measuring, name, 0, ceilings, &decode);
+    }
+
+    let file = with_xmp(&xmp_with_rating(MIB));
+    let xmp = |limits| decode_memory(&file, limits).unwrap().metadata.xmp.clone();
+    assert_eq!(xmp(ceiling(4 * MIB)).unwrap().rating, Some(4.0));
+    assert!(xmp(ceiling(2 * MIB)).is_none());
+}
+
+#[test]
+fn tiff_xmp_counts_what_the_parser_takes() {
+    let measuring = start_measuring();
+    assert_large_xmp_fits(&measuring, "TIFF with XMP", |xmp| tiff_with_tag(700, xmp));
+}
+
+#[test]
+fn webp_xmp_counts_what_the_parser_takes() {
+    let measuring = start_measuring();
+    assert_large_xmp_fits(&measuring, "WebP with XMP", |xmp| {
+        let mut file = webp((128, 128), &color_profile(KIB));
+        let length = u32::try_from(xmp.len()).unwrap().to_le_bytes();
+        file.extend([b"XMP ", &length[..], xmp].concat());
+        file.resize(file.len().next_multiple_of(2), 0);
+        let length = u32::try_from(file.len() - 8).unwrap();
+        file[4..8].copy_from_slice(&length.to_le_bytes());
+        file
+    });
+}
+
+/// The memory of the codec depends on the pixels, so that of an image without a profile is
+/// allowed.
+#[test]
+fn jxr_images_count_the_copy_of_a_profile() {
+    use jxr::{ChannelLayout, EncodeRequest, PixelFormat, SourceImage, SourceSamples};
+
+    let measuring = start_measuring();
+    let pixels = samples(128 * 128 * 3);
+    let format = PixelFormat::U8(ChannelLayout::Rgb);
+    let source = SourceImage::new(128, 128, format, SourceSamples::U8(&pixels)).unwrap();
+    let plain = jxr::encode(&source, &EncodeRequest::lossless()).unwrap();
+    let decode = |limits| image_bytes(&plain, limits);
+    let without = tightest_ceiling("JPEG XR", &decode);
+    decode(ceiling(without)).unwrap();
+    let (_, codec) = peak_of(&measuring, || decode(ceiling(without)));
+
+    let length = 4 * MIB;
+    let file = jxr_with_profile(&plain, &color_profile(length));
+    let decode = |limits| {
+        let image = decode_memory(&file, limits)?;
+        assert_uses_profile(&image, length);
+        Ok(image.memory_cost_bytes)
+    };
+    assert_all_ceilings_hold(&measuring, "JPEG XR with a profile", codec, &decode);
+    let with = tightest_ceiling("JPEG XR with a profile", &decode);
+    assert_eq!(with, without + length);
+}
+
+/// Adds a profile and a new directory at the end of the file.
+fn jxr_with_profile(file: &[u8], profile: &[u8]) -> Vec<u8> {
+    let number = |value: usize| u32::try_from(value).unwrap().to_le_bytes();
+    let start = u32::from_le_bytes(*file[4..].first_chunk().unwrap()) as usize;
+    let count = u16::from_le_bytes(*file[start..].first_chunk().unwrap());
+    let entries = &file[start + 2..][..usize::from(count) * 12];
+    let mut result = file.to_vec();
+    result.extend(profile);
+    result.resize(result.len().next_multiple_of(2), 0);
+    let directory = number(result.len());
+    result[4..8].copy_from_slice(&directory);
+    result.extend((count + 1).to_le_bytes());
+    // The tags are sorted, and all others are larger.
+    result.extend(
+        [
+            &b"\x73\x87\x07\0"[..],
+            &number(profile.len()),
+            &number(file.len()),
+        ]
+        .concat(),
+    );
+    result.extend(entries);
+    result.extend([0; 4]);
+    result
+}

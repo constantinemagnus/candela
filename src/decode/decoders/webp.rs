@@ -9,7 +9,7 @@ use super::pipeline::{
     extract_exif_orientation, stored_channels, strip_exif_prefix,
 };
 use crate::decode::{DecodeError, DecodeLimits};
-use crate::metadata::{MAX_METADATA_BYTES, parse_exif, parse_xmp};
+use crate::metadata::{MAX_METADATA_BYTES, parse_exif, parse_xmp_within};
 use crate::units::u64_from_usize;
 
 pub(super) fn decode(
@@ -30,7 +30,10 @@ pub(super) fn decode(
     let exif = metadata
         .exif
         .map(|raw| parse_exif(strip_exif_prefix(raw), 0));
-    let xmp = metadata.xmp.map(parse_xmp);
+    // Nothing else is in memory yet.
+    let xmp = metadata
+        .xmp
+        .and_then(|raw| parse_xmp_within(raw, limits.memory_ceiling_bytes));
 
     let (out_w, out_h) = orientation.oriented_dimensions(width, height);
     let out_bytes = decoder

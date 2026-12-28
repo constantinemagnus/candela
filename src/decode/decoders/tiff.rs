@@ -13,17 +13,19 @@ use tiff::{ColorType, TiffError};
 
 use super::pipeline::{
     AlphaMode, ColorSpec, Orientation, PixelData, RawImage, SERIAL_CLEAR_BYTES, allocate_vec,
-    validate_image_memory,
+    icc_is_mismatched, remaining_bytes, validate_image_memory,
 };
 use crate::color::HDR_REFERENCE_WHITE_NITS;
 use crate::decode::{DecodeError, DecodeLimits, LinearUnit};
-use crate::metadata::{MAX_METADATA_BYTES, parse_exif, parse_xmp};
+use crate::metadata::{MAX_METADATA_BYTES, parse_exif, parse_xmp_within};
 use crate::units::{u64_from_usize, usize_from_u32};
 
 const TAG_XMP: u16 = 700;
 const TAG_ICC_PROFILE: u16 = 34_675;
 // Conservative in-memory size of one parsed `tiff` IFD directory entry.
 const IFD_ENTRY_MEM_BYTES: u64 = 32;
+/// What `tiff` takes for each number of a tag while it reads the tag.
+const TAG_VALUE_BYTES: u64 = 32;
 /// More than the codec of a strip allocates: 32 KiB of input, and the 32 KiB
 /// window and tables of Deflate or the 4,096-entry dictionary of LZW.
 const STRIP_CODEC_BYTES: u64 = 256 * 1024;
@@ -64,11 +66,12 @@ pub(super) fn decode(
     } else {
         AlphaMode::Straight
     };
-    let meta_limit = limits.memory_ceiling_bytes.min(MAX_METADATA_BYTES);
-    let icc = read_bounded_u8_tag(&mut decoder, Tag::Unknown(TAG_ICC_PROFILE), meta_limit);
-    let xmp_limit = meta_limit.saturating_sub(icc.as_ref().map_or(0, Vec::len));
-    let xmp = read_bounded_u8_tag(&mut decoder, Tag::Unknown(TAG_XMP), xmp_limit)
-        .map(|raw| parse_xmp(&raw));
+    // Both stay in the file. No memory limit decides whether a profile is used, because that
+    // would change the colors.
+    let metadata = |tag| find_bytes(bytes, tag).filter(|data| data.len() <= MAX_METADATA_BYTES);
+    let icc = metadata(TAG_ICC_PROFILE);
+    let xmp = metadata(TAG_XMP)
+        .and_then(|raw| parse_xmp_within(raw, remaining_bytes(limits, [directory_bytes])));
     let exif = (bytes.len() <= MAX_METADATA_BYTES).then(|| parse_exif(bytes, 0));
 
     let (channels, alpha, is_cmyk, depth_bits) = match color_type {
@@ -146,9 +149,16 @@ pub(super) fn decode(
     let estimated_decode_bytes = raw_decode_bytes
         .checked_add(interleave_extra.max(convert_extra))
         .ok_or(DecodeError::SizeOverflow)?;
+    let color_channels = channels - usize::from(alpha != AlphaMode::Opaque);
+    // INVARIANT: the only copy of the profile is made beside the decoded pixels and stays
+    // until they are converted (`tiff_images_count_every_copy_of_a_profile`).
+    let icc_bytes = icc
+        .filter(|icc| !icc_is_mismatched(icc, color_channels))
+        .map_or(0, ColorSpec::copied_icc_bytes);
     let check_memory = |extra_bytes: u64| {
         let decode_bytes = u64_from_usize(estimated_decode_bytes)
-            .checked_add(extra_bytes)
+            .checked_add(u64_from_usize(icc_bytes))
+            .and_then(|bytes| bytes.checked_add(extra_bytes))
             .ok_or(DecodeError::SizeOverflow)?;
         let channels = alpha.stored_channels();
         validate_image_memory(
@@ -204,7 +214,6 @@ pub(super) fn decode(
             result,
             DecodingResult::F16(_) | DecodingResult::F32(_) | DecodingResult::F64(_)
         );
-    let color_channels = channels - usize::from(alpha != AlphaMode::Opaque);
     let color = resolve_tiff_color(icc, color_channels, is_cmyk, is_float)?;
     let pixels = if let Some(color_map) = palette {
         expand_palette(&result, &color_map, width, height)?
@@ -446,15 +455,17 @@ fn tiff_limits(limits: DecodeLimits) -> Limits {
 }
 
 fn resolve_tiff_color(
-    icc: Option<Vec<u8>>,
+    icc: Option<&[u8]>,
     color_channels: usize,
     is_cmyk: bool,
     is_float: bool,
 ) -> Result<ColorSpec, DecodeError> {
     if let Some(bytes) = icc {
-        let (color, _) = ColorSpec::from_icc(bytes, false)?;
-        if !color.is_mismatched_icc(color_channels) {
-            return Ok(color);
+        // A broken `cicp` tag is an error also for other channels.
+        if !icc_is_mismatched(bytes, color_channels)
+            || ColorSpec::resolve_hdr_icc(bytes, false)?.is_some()
+        {
+            return ColorSpec::from_borrowed_icc(bytes);
         }
     }
     Ok(if is_float && !is_cmyk {
@@ -464,58 +475,119 @@ fn resolve_tiff_color(
     })
 }
 
+/// Where the first directory of a file is.
+#[derive(Clone, Copy)]
+struct FirstDirectory {
+    le: bool,
+    bigtiff: bool,
+    entry_count: u64,
+    entries_start: usize,
+}
+
+impl FirstDirectory {
+    /// `None` for files that `tiff` rejects.
+    fn find(bytes: &[u8]) -> Option<Self> {
+        let le = match bytes.get(0..2)? {
+            b"II" => true,
+            b"MM" => false,
+            _ => return None,
+        };
+        let bigtiff = match read_u16(bytes, 2, le)? {
+            42 => false,
+            43 if read_u16(bytes, 4, le)? == 8 && read_u16(bytes, 6, le)? == 0 => true,
+            _ => return None,
+        };
+        let (entry_count, entries_start) = if bigtiff {
+            let offset = usize::try_from(read_u64(bytes, 8, le)?).ok()?;
+            (read_u64(bytes, offset, le)?, offset.checked_add(8)?)
+        } else {
+            let offset = usize_from_u32(read_u32(bytes, 4, le)?);
+            (read_u16(bytes, offset, le)?.into(), offset.checked_add(2)?)
+        };
+        Some(Self {
+            le,
+            bigtiff,
+            entry_count,
+            entries_start,
+        })
+    }
+
+    const fn entry_bytes(self) -> usize {
+        if self.bigtiff { 20 } else { 12 }
+    }
+
+    /// The last entry of a tag, which is the one that `tiff` uses.
+    fn entry(self, bytes: &[u8], tag: u16) -> Option<&[u8]> {
+        let mut found = None;
+        let mut start = self.entries_start;
+        for _ in 0..self.entry_count {
+            let entry = bytes.get(start..start.checked_add(self.entry_bytes())?)?;
+            let is_known = raw_type_byte_size(read_u16(entry, 2, self.le)?) > 0;
+            if is_known && read_u16(entry, 0, self.le)? == tag {
+                found = Some(entry);
+            }
+            // `tiff` skips 12 bytes of an entry with an unknown type, also in a BigTIFF.
+            start += if is_known { entry.len() } else { 12 };
+        }
+        found
+    }
+}
+
+/// The bytes of a tag in the first directory.
+///
+/// INVARIANT: gives the same as `Decoder::get_tag_u8_vec`, and `None` where that fails or for
+/// other types than bytes. But `tiff` 0.11.3 takes 33 bytes for each byte (`tiff_bytes_are_found_like_tiff_reads_them`,
+/// `tiff_images_count_every_copy_of_a_profile`).
+fn find_bytes(bytes: &[u8], tag: u16) -> Option<&[u8]> {
+    let directory = FirstDirectory::find(bytes)?;
+    let entry = directory.entry(bytes, tag)?;
+    let le = directory.le;
+    let (count, value) = if directory.bigtiff {
+        (read_u64(entry, 4, le)?, &entry[12..])
+    } else {
+        (read_u32(entry, 4, le)?.into(), &entry[8..])
+    };
+    let count = usize::try_from(count).ok()?;
+    let is_inline = count <= value.len();
+    let field_type = Type::from_u16(read_u16(entry, 2, le)?)?;
+    let is_read = match field_type {
+        Type::UNDEFINED => true,
+        // `tiff` takes several of them in the entry itself for larger numbers.
+        Type::BYTE => count <= 1 || !is_inline,
+        // It gives text only as text.
+        Type::ASCII => count == 0,
+        _ => false,
+    };
+    if !is_read {
+        return None;
+    }
+    if is_inline {
+        return value.get(..count);
+    }
+    let offset = if directory.bigtiff {
+        usize::try_from(read_u64(value, 0, le)?).ok()?
+    } else {
+        usize_from_u32(read_u32(value, 0, le)?)
+    };
+    bytes.get(offset..offset.checked_add(count)?)
+}
+
 /// Checks what `tiff` allocates to parse the first directory, and returns it. Files
 /// that `tiff` rejects anyway count as 0, but a table that cannot be checked, because it
 /// is cut short or its size overflows, is refused
 /// (`tiff_ifd0_precheck_refuses_a_table_that_is_cut_short`).
 fn precheck_ifd0(bytes: &[u8], limits: DecodeLimits) -> Result<u64, DecodeError> {
-    let le = match bytes.get(0..2) {
-        Some(b"II") => true,
-        Some(b"MM") => false,
-        // Let `Decoder::new` produce its standard format error.
-        _ => return Ok(0),
-    };
-    let Some(magic) = read_u16(bytes, 2, le) else {
+    // Let `Decoder::new` produce its standard format error.
+    let Some(directory) = FirstDirectory::find(bytes) else {
         return Ok(0);
     };
-    let (bigtiff, ifd_offset) = match magic {
-        42 => {
-            let Some(off) = read_u32(bytes, 4, le) else {
-                return Ok(0);
-            };
-            (false, u64::from(off))
-        }
-        43 => {
-            if read_u16(bytes, 4, le) != Some(8) || read_u16(bytes, 6, le) != Some(0) {
-                return Ok(0);
-            }
-            let Some(off) = read_u64(bytes, 8, le) else {
-                return Ok(0);
-            };
-            (true, off)
-        }
-        _ => return Ok(0),
-    };
-    let Ok(offset) = usize::try_from(ifd_offset) else {
-        return Ok(0);
-    };
-    let (entry_count, entries_start, raw_entry_bytes) = if bigtiff {
-        let Some(count) = read_u64(bytes, offset, le) else {
-            return Ok(0);
-        };
-        let Some(start) = offset.checked_add(8) else {
-            return Ok(0);
-        };
-        (count, start, 20_usize)
-    } else {
-        let Some(count) = read_u16(bytes, offset, le) else {
-            return Ok(0);
-        };
-        let Some(start) = offset.checked_add(2) else {
-            return Ok(0);
-        };
-        (u64::from(count), start, 12_usize)
-    };
+    let FirstDirectory {
+        le,
+        bigtiff,
+        entry_count,
+        entries_start,
+    } = directory;
+    let raw_entry_bytes = directory.entry_bytes();
 
     let ceiling = u64_from_usize(limits.memory_ceiling_bytes);
     let over_limit = || DecodeError::DecoderMemoryLimit {
@@ -537,6 +609,7 @@ fn precheck_ifd0(bytes: &[u8], limits: DecodeLimits) -> Result<u64, DecodeError>
         .and_then(|end| bytes.get(entries_start..end))
         .ok_or_else(over_limit)?;
 
+    let mut largest_count = 0;
     for entry in table.chunks_exact(raw_entry_bytes) {
         let tag = read_u16(entry, 0, le).unwrap_or(0);
         let field_type = read_u16(entry, 2, le).unwrap_or(0);
@@ -556,10 +629,16 @@ fn precheck_ifd0(bytes: &[u8], limits: DecodeLimits) -> Result<u64, DecodeError>
         if elem_bytes > 0 {
             let tag_bytes = count.checked_mul(elem_bytes).ok_or_else(over_limit)?;
             total_mem = total_mem.checked_add(tag_bytes).ok_or_else(over_limit)?;
-            if total_mem > ceiling {
-                return Err(over_limit());
-            }
+            largest_count = largest_count.max(count);
         }
+    }
+    // INVARIANT: `tiff` reads one tag after the other, and the last one can be the largest
+    // (`tiff_images_count_what_their_tables_of_strips_take`).
+    let required = largest_count
+        .checked_mul(TAG_VALUE_BYTES)
+        .and_then(|bytes| bytes.checked_add(total_mem));
+    if required.is_none_or(|required| required > ceiling) {
+        return Err(over_limit());
     }
     Ok(total_mem)
 }
@@ -599,42 +678,6 @@ const fn raw_type_byte_size(field_type: u16) -> u64 {
         5 | 10 | 12 | 16..=18 => 8,
         _ => 0,
     }
-}
-
-const fn tiff_type_byte_size(field_type: Type) -> Option<u64> {
-    match field_type {
-        Type::BYTE | Type::ASCII | Type::SBYTE | Type::UNDEFINED => Some(1),
-        Type::SHORT | Type::SSHORT => Some(2),
-        Type::LONG | Type::SLONG | Type::FLOAT | Type::IFD => Some(4),
-        Type::RATIONAL
-        | Type::SRATIONAL
-        | Type::DOUBLE
-        | Type::LONG8
-        | Type::SLONG8
-        | Type::IFD8 => Some(8),
-        _ => None,
-    }
-}
-
-fn read_bounded_u8_tag(
-    decoder: &mut Decoder<Cursor<&[u8]>>,
-    tag: Tag,
-    max_bytes: usize,
-) -> Option<Vec<u8>> {
-    // `tiff 0.11.3` validates tag value reads against `decoding_buffer_size`
-    // rather than `ifd_value_size`, so check field type and byte length first.
-    let entry = decoder.image_ifd().find_entry(tag)?;
-    let field_type = entry.field_type();
-    if !matches!(field_type, Type::BYTE | Type::UNDEFINED | Type::ASCII) {
-        return None;
-    }
-    let byte_len = entry
-        .count()
-        .checked_mul(tiff_type_byte_size(field_type)?)?;
-    if byte_len > u64_from_usize(max_bytes) {
-        return None;
-    }
-    decoder.get_tag_u8_vec(tag).ok()
 }
 
 fn interleave_decoding_result(
@@ -1025,6 +1068,76 @@ mod tests {
 
     fn pixels(file: &[u8]) -> Result<PixelData, DecodeError> {
         decode(file, limits(), None).map(|raw| raw.pixels)
+    }
+
+    #[test]
+    fn tiff_bytes_are_found_like_tiff_reads_them() {
+        const TAG: u16 = 700;
+        let mut found = 0;
+        for (le, bigtiff) in [(true, false), (false, false), (true, true), (false, true)] {
+            let number = |value: usize, bytes: usize| {
+                let mut number = value.to_le_bytes()[..bytes].to_vec();
+                if !le {
+                    number.reverse();
+                }
+                number
+            };
+            let size = if bigtiff { 8 } else { 4 };
+            let entry = |tag: u16, kind: u16, count: usize, value: &[u8]| {
+                let mut value = value.to_vec();
+                value.resize(size, 0);
+                let numbers = [tag, kind].map(|value| number(value.into(), 2)).concat();
+                [numbers, number(count, size), value].concat()
+            };
+            let file = |tags: &[Vec<u8>]| {
+                let mut file = if le { b"II".to_vec() } else { b"MM".to_vec() };
+                file.extend(number(if bigtiff { 43 } else { 42 }, 2));
+                if bigtiff {
+                    file.extend([number(8, 2), number(0, 2)].concat());
+                }
+                file.extend(number(file.len() + size, size));
+                let required = [(256, 1), (257, 1), (262, 1), (273, 0), (279, 0)]
+                    .map(|(tag, value)| entry(tag, 3, 1, &number(value, 2)));
+                let count = required.len() + tags.len();
+                file.extend(number(count, if bigtiff { 8 } else { 2 }));
+                file.extend([required.concat(), tags.concat()].concat());
+                file.resize(file.len() + size, 0);
+                file
+            };
+            let mut check = |name: &str, file: &[u8]| {
+                let mut decoder = Decoder::new(Cursor::new(file)).expect(name);
+                let mut expected = decoder.get_tag_u8_vec(Tag::Unknown(TAG)).ok();
+                // Without a value, `tiff` does not look at the type.
+                let entry = decoder.image_ifd().find_entry(Tag::Unknown(TAG));
+                let kind = entry.map(|entry| entry.field_type());
+                if !matches!(kind, Some(Type::BYTE | Type::ASCII | Type::UNDEFINED)) {
+                    expected = None;
+                }
+                assert_eq!(find_bytes(file, TAG), expected.as_deref(), "{name}");
+                found += usize::from(expected.is_some());
+            };
+            for kind in (0..20).filter(|&kind| Type::from_u16(kind).is_some()) {
+                for count in (0..=9).chain([600]) {
+                    let name = format!("{le} {bigtiff}: type {kind}, {count} values");
+                    check(&name, &file(&[entry(TAG, kind, count, b"abcdefgh")]));
+                    for offset in [20, 5_000, usize::MAX] {
+                        let value = number(offset, size);
+                        check(&name, &file(&[entry(TAG, kind, count, &value)]));
+                    }
+                }
+            }
+            let [first, second] = [b"a", b"b"].map(|value| entry(TAG, 7, 1, value));
+            let unknown = entry(TAG, 99, 1, b"c");
+            check("twice", &file(&[first.clone(), second.clone()]));
+            check("missing", &file(&[]));
+            // `tiff` reads such an entry of a BigTIFF as shorter than it is.
+            for tags in [[first, unknown.clone()], [unknown, second]] {
+                let mut file = file(&tags);
+                file.resize(file.len() + 100, 0);
+                check("unknown type", &file);
+            }
+        }
+        assert!(found > 40, "{found}");
     }
 
     #[test]

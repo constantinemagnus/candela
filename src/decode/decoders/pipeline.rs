@@ -756,6 +756,23 @@ impl ColorSpec {
         Ok((Self::Icc(bytes), None))
     }
 
+    /// [`Self::from_icc`] for a profile that is still in the file, which it copies only if
+    /// the colors come from it. The copy takes [`Self::copied_icc_bytes`].
+    pub(super) fn from_borrowed_icc(bytes: &[u8]) -> Result<Self, DecodeError> {
+        match Self::resolve_hdr_icc(bytes, false)? {
+            Some((color, _)) => Ok(color),
+            None => Ok(Self::Icc(copy_bytes(bytes)?)),
+        }
+    }
+
+    pub(super) fn copied_icc_bytes(bytes: &[u8]) -> usize {
+        if matches!(Self::resolve_hdr_icc(bytes, false), Ok(None)) {
+            bytes.len()
+        } else {
+            0
+        }
+    }
+
     /// [`Self::from_icc`], or sRGB if [`Self::is_mismatched_icc`]. Decoders whose
     /// images are not sRGB without a profile have to check for that themselves.
     fn from_matching_icc(bytes: Vec<u8>, color_channels: usize) -> Result<Self, DecodeError> {
