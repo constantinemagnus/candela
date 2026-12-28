@@ -2756,7 +2756,7 @@ fn avis_non_reordering_ctts_durations_and_reorder_memory_limit() {
 #[test]
 fn avis_first_frame_counts_the_color_and_the_alpha_picture_once() {
     use super::avis::decode_avis_first_frame_planes;
-    use crate::decode::decoders::isobmff::AvisSequence;
+    use crate::decode::decoders::isobmff::{AvisSequence, TrackSample};
 
     let color = AvisTestTrack::color(1, 4, 2, 1_000, vec![(AV1_QUADRANTS_4X2, 40)]);
     let alpha = AvisTestTrack::alpha(2, 1, 4, 2, 1_000, vec![(AV1_ALPHA_4X2_HALF, 40)]);
@@ -2770,13 +2770,61 @@ fn avis_first_frame_counts_the_color_and_the_alpha_picture_once() {
         let (color, alpha) = decode_avis_first_frame_planes(&bytes, &mut sequence, limits)?;
         Ok::<_, DecodeError>(color.plane_bytes() + alpha.unwrap().plane_bytes())
     };
-    // Beside them are a copy of the file and the time of the only alpha sample.
-    let required = bytes.len() + picture_bytes(1 << 20).unwrap() + size_of::<i64>();
+    // Beside them are a copy of the file, and the only alpha sample with its time.
+    let sample = size_of::<TrackSample>() + size_of::<i64>();
+    let required = bytes.len() + picture_bytes(1 << 20).unwrap() + sample;
     picture_bytes(required).unwrap();
     assert!(matches!(
         picture_bytes(required - 1),
         Err(DecodeError::DecoderMemoryLimit { limit }) if limit == required - 1
     ));
+}
+
+/// Pictures that wait for their turn are in memory beside the tables of all tracks and the
+/// profile. Those that do not fit are refused before a frame is converted, which is checked
+/// with an error of its own.
+#[test]
+fn avis_tables_and_the_profile_count_beside_the_pictures() {
+    use super::avis::decode_avis_first_frame_planes;
+    use crate::decode::decoders::isobmff::{AvisSequence, TrackSample};
+
+    const SAMPLES: usize = 12;
+    let profile = moxcms::ColorProfile::new_display_p3().encode().unwrap();
+    // The last sample is shown first, so all others wait for it.
+    let mut offsets = vec![1_000; SAMPLES];
+    offsets[SAMPLES - 1] = -110;
+    let samples = vec![(AV1_TILE_4X4_RED, 10); SAMPLES];
+    let mut color = AvisTestTrack::color(1, 4, 4, 1_000, samples.clone());
+    let boxed_profile = mp4_box(*b"colr", &[b"prof", &profile[..]].concat());
+    color.av01_extra_boxes.push(boxed_profile);
+    let mut alpha = AvisTestTrack::alpha(2, 1, 4, 4, 1_000, samples);
+    for track in [&mut color, &mut alpha] {
+        track.ctts = Some((1, offsets.clone()));
+    }
+
+    for tracks in [vec![color.clone()], vec![color, alpha]] {
+        let bytes = build_avis(&tracks, &[]);
+        let roomy = DecodeLimits::from_memory_ceiling_mib(1);
+        let mut sequence = AvisSequence::parse(&bytes, roomy).unwrap().unwrap();
+        let (picture, _) = decode_avis_first_frame_planes(&bytes, &mut sequence, roomy).unwrap();
+        let sample = picture.plane_bytes() + size_of::<TrackSample>() + size_of::<i64>();
+        let required = tracks.len() * SAMPLES * sample + profile.len();
+        let error = |memory_ceiling_bytes| {
+            let limits = DecodeLimits {
+                memory_ceiling_bytes,
+            };
+            let stream = AnimationStream::open_memory(bytes.clone(), limits);
+            stream.unwrap().unwrap().next_frame().unwrap_err()
+        };
+        assert!(matches!(
+            error(required - 1),
+            DecodeError::DecoderMemoryLimit { .. }
+        ));
+        assert!(matches!(
+            error(required),
+            DecodeError::OutputMemoryLimit { .. }
+        ));
+    }
 }
 
 #[test]

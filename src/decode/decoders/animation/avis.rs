@@ -22,8 +22,8 @@ use crate::decode::decoders::avif::{
     resolve_cicp, resolve_color_and_target,
 };
 use crate::decode::decoders::isobmff::{
-    AvisSequence, CleanAperture, ContentLightLevel, Crop, MasteringDisplay, NclxColor, TrackRepeat,
-    TrackSample, has_moov_box,
+    AvisSequence, AvisTrack, CleanAperture, ContentLightLevel, Crop, MasteringDisplay, NclxColor,
+    TrackRepeat, TrackSample, has_moov_box,
 };
 use crate::decode::decoders::pipeline::{
     AlphaMode, FrameColorConverter, Orientation, PixelData, PixelSlice, checked_pixel_count,
@@ -98,11 +98,17 @@ struct TrackDecoder {
     emit_seq: u32,
     reorder_buf: BTreeMap<(i64, usize, u32), EmittedPicture>,
     retained_bytes: usize,
-    suffix_bytes: usize,
+    /// Size of `samples` and `suffix_min_pts`.
+    table_bytes: usize,
     limits: DecodeLimits,
 }
 
 impl TrackDecoder {
+    /// `reserved_bytes` is what is in memory beside `samples`.
+    ///
+    /// INVARIANT: a few kilobytes can declare any number of samples, and their tables stay as
+    /// long as the decoder (`avis_images_count_their_tables_of_samples`,
+    /// `avis_tables_and_the_profile_count_beside_the_pictures`).
     fn new(
         bytes: Arc<Vec<u8>>,
         samples: Vec<TrackSample>,
@@ -115,8 +121,11 @@ impl TrackDecoder {
             .len()
             .checked_mul(size_of::<i64>())
             .ok_or(DecodeError::SizeOverflow)?;
-        let required = reserved_bytes
+        let table_bytes = size_of_val(samples.as_slice())
             .checked_add(suffix_bytes)
+            .ok_or(DecodeError::SizeOverflow)?;
+        let required = reserved_bytes
+            .checked_add(table_bytes)
             .ok_or(DecodeError::SizeOverflow)?;
         if required > limits.memory_ceiling_bytes {
             return Err(DecodeError::DecoderMemoryLimit {
@@ -152,13 +161,13 @@ impl TrackDecoder {
             emit_seq: 0,
             reorder_buf: BTreeMap::new(),
             retained_bytes: 0,
-            suffix_bytes,
+            table_bytes,
             limits,
         })
     }
 
     const fn retained_bytes(&self) -> usize {
-        self.retained_bytes.saturating_add(self.suffix_bytes)
+        self.retained_bytes.saturating_add(self.table_bytes)
     }
 
     fn rewind(&mut self) {
@@ -176,12 +185,9 @@ impl TrackDecoder {
 
     /// Keeps a picture until its turn.
     ///
-    /// INVARIANT: this counts each picture once, beside the other pictures, the suffix table
-    /// and what the caller reserves. [`extract_picture_planes`] and all planes share the
-    /// picture instead of copying it (`avis_images_count_their_picture_once`).
-    ///
-    /// Two gaps are still open: the table of samples (`samples`) is not counted here, and
-    /// neither is the color profile of the track in an animation.
+    /// INVARIANT: this counts each picture once, beside the other pictures, the tables and
+    /// what the caller reserves. [`extract_picture_planes`] and all planes share the picture
+    /// instead of copying it (`avis_images_count_their_picture_once`).
     fn push_emitted(
         &mut self,
         pic: Picture,
@@ -198,7 +204,7 @@ impl TrackDecoder {
             .checked_add(plane_bytes)
             .ok_or(DecodeError::SizeOverflow)?;
         let combined_retained = next_retained
-            .checked_add(self.suffix_bytes)
+            .checked_add(self.table_bytes)
             .and_then(|b| b.checked_add(peer_retained_bytes))
             .ok_or(DecodeError::SizeOverflow)?;
         if combined_retained > self.limits.memory_ceiling_bytes {
@@ -513,10 +519,15 @@ impl AvisAnimation {
         let shared_bytes = Arc::new(bytes);
         let threads = u32::try_from(rayon::current_num_threads().clamp(1, 4)).unwrap_or(1);
         let max_frame_delay = frame_delay(threads, required, limits);
+        let icc_bytes = color_track.icc.as_ref().map_or(0, Vec::len);
+        let alpha_bytes = sequence
+            .alpha_track
+            .as_ref()
+            .map_or(0, AvisTrack::held_bytes);
         let color_decoder = TrackDecoder::new(
             Arc::clone(&shared_bytes),
             color_track.samples,
-            0,
+            icc_bytes.saturating_add(alpha_bytes),
             limits,
             threads,
             max_frame_delay,
@@ -530,7 +541,7 @@ impl AvisAnimation {
             let alpha_decoder = TrackDecoder::new(
                 Arc::clone(&shared_bytes),
                 alpha_track.samples,
-                color_decoder.retained_bytes(),
+                icc_bytes.saturating_add(color_decoder.retained_bytes()),
                 limits,
                 threads,
                 max_frame_delay,
@@ -596,11 +607,13 @@ impl AvisAnimation {
             return Ok(None);
         }
 
+        let icc_bytes = self.container_icc.as_ref().map_or(0, Vec::len);
         let alpha_retained = self
             .alpha_stream
             .as_ref()
             .map_or(0, AlphaStreamState::retained_bytes);
-        let Some(color_emitted) = self.color_decoder.next_picture(alpha_retained)? else {
+        let reserved_bytes = icc_bytes.saturating_add(alpha_retained);
+        let Some(color_emitted) = self.color_decoder.next_picture(reserved_bytes)? else {
             self.finished_pass = true;
             self.discovered_frame_count = Some(self.next_index);
             return Ok(None);
@@ -616,6 +629,7 @@ impl AvisAnimation {
             .color_decoder
             .retained_bytes()
             .checked_add(color_planes.plane_bytes())
+            .and_then(|bytes| bytes.checked_add(icc_bytes))
             .ok_or(DecodeError::SizeOverflow)?;
         let (alpha_planes, alpha_full_range) = if let Some(alpha) = &mut self.alpha_stream {
             let alpha_emitted = alpha.pair_for_color(color_pts, self.timescale, color_retained)?;
@@ -694,7 +708,7 @@ impl AvisAnimation {
         } else {
             1_usize
         };
-        let reorder_and_suffix = self
+        let reorder_and_tables = self
             .color_decoder
             .retained_bytes()
             .checked_add(
@@ -725,7 +739,7 @@ impl AvisAnimation {
             target_bytes,
             (target_w, target_h) != (out_w, out_h),
         )?;
-        let live_before_convert = reorder_and_suffix
+        let live_before_convert = reorder_and_tables
             .checked_add(self.container_icc.as_ref().map_or(0, Vec::len))
             .and_then(|b| b.checked_add(planes_bytes))
             .and_then(|b| b.checked_add(interleaved_bytes))
@@ -842,12 +856,14 @@ pub(in crate::decode::decoders) fn decode_avis_first_frame_planes(
     if sequence.color_track.samples.is_empty() {
         return Err(avis_err("AVIS sequence contains no samples"));
     }
-    // The profiles of the tracks are in memory beside everything that is decoded.
-    let reserved_bytes = bytes
-        .len()
-        .checked_add(sequence.icc_bytes())
-        .ok_or(DecodeError::SizeOverflow)?;
-    check_memory_budget(reserved_bytes, limits.memory_ceiling_bytes)?;
+    // The profiles and the samples of the tracks are in memory beside everything that is
+    // decoded. A decoder takes over the samples of its track and counts them itself.
+    let reserved_bytes = |sequence: &AvisSequence| {
+        let held_bytes = sequence.held_bytes();
+        let required = bytes.len().checked_add(held_bytes);
+        required.ok_or(DecodeError::SizeOverflow)
+    };
+    check_memory_budget(reserved_bytes(sequence)?, limits.memory_ceiling_bytes)?;
     let mut owned = Vec::new();
     owned
         .try_reserve_exact(bytes.len())
@@ -861,35 +877,38 @@ pub(in crate::decode::decoders) fn decode_avis_first_frame_planes(
     let expected_extents = sequence.color_track.expected_extents();
     let color_timescale = sequence.color_track.timescale;
     let color_samples = std::mem::take(&mut sequence.color_track.samples);
+    let reserved = reserved_bytes(sequence)?;
     let mut color_decoder = TrackDecoder::new(
         Arc::clone(&shared_bytes),
         color_samples,
-        reserved_bytes,
+        reserved,
         limits,
         threads,
         1,
     )?;
     let color_emitted = color_decoder
-        .next_picture(reserved_bytes)?
+        .next_picture(reserved)?
         .ok_or_else(|| avis_err("AVIS sequence produced no visible frames"))?;
     let color_planes = extract_picture_planes(&color_emitted.picture, expected_extents, limits)?;
     let color_pts = color_emitted.pts;
     drop(color_emitted);
     drop(color_decoder);
 
-    let alpha_planes = if let Some(alpha_track) = &mut sequence.alpha_track {
+    let alpha_track = sequence.alpha_track.as_mut();
+    let alpha_samples = alpha_track.map(|track| std::mem::take(&mut track.samples));
+    let reserved = reserved_bytes(sequence)?
+        .checked_add(color_planes.plane_bytes())
+        .ok_or(DecodeError::SizeOverflow)?;
+    let alpha_track = sequence.alpha_track.as_ref();
+    let alpha_planes = if let (Some(alpha_track), Some(samples)) = (alpha_track, alpha_samples) {
         let alpha_extents = if alpha_track.clap.is_some() {
             alpha_track.expected_extents()
         } else {
             expected_extents.or_else(|| alpha_track.expected_extents())
         };
-        let reserved = reserved_bytes
-            .checked_add(color_planes.plane_bytes())
-            .ok_or(DecodeError::SizeOverflow)?;
-        let alpha_samples = std::mem::take(&mut alpha_track.samples);
         let alpha_decoder = TrackDecoder::new(
             Arc::clone(&shared_bytes),
-            alpha_samples,
+            samples,
             reserved,
             limits,
             threads,
@@ -932,7 +951,7 @@ fn frame_delay(threads: u32, required_bytes: usize, limits: DecodeLimits) -> u32
 
 #[expect(clippy::too_many_arguments)]
 fn precheck_sequence_memory(
-    color_track: &crate::decode::decoders::isobmff::AvisTrack,
+    color_track: &AvisTrack,
     crop_w: u32,
     crop_h: u32,
     out_w: u32,

@@ -1997,6 +1997,36 @@ impl Avis<'_> {
     }
 }
 
+/// A table of samples takes 48 bytes for each, however small the file is, and stays until the
+/// last picture is decoded.
+#[test]
+fn avis_images_count_their_tables_of_samples() {
+    let measuring = start_measuring();
+    let profile = color_profile(MIB);
+    for has_alpha in [false, true] {
+        for profile in [&[][..], &profile] {
+            let file = Avis {
+                has_alpha,
+                samples: 50_000,
+                profile,
+                ..Avis::SMALL
+            };
+            let file = file.encode();
+            assert!(file.len() < profile.len() + 16 * KIB);
+            let name = format!("alpha: {has_alpha}, profile: {} bytes", profile.len());
+            let decode = |limits| image_bytes(&file, limits);
+            assert_all_ceilings_hold(&measuring, &format!("AVIS image, {name}"), 0, &decode);
+            let first_frame = |limits| {
+                let stream = AnimationStream::open_memory(file.clone(), limits)?;
+                let frame = stream.expect("an animation").next_frame()?;
+                Ok(frame.expect("a frame").memory_bytes())
+            };
+            let name = format!("AVIS animation, {name}");
+            assert_all_ceilings_hold(&measuring, &name, file.len(), &first_frame);
+        }
+    }
+}
+
 /// `gradient-animation.avif` with a profile in its track and without the still
 /// image, so that a decode takes the first frame.
 fn avis_with_profile(profile: &[u8]) -> Vec<u8> {

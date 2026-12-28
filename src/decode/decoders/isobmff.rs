@@ -1395,6 +1395,12 @@ impl CleanAperture {
 }
 
 impl AvisTrack {
+    /// What the track takes: its ICC profile and its table of samples.
+    pub(super) fn held_bytes(&self) -> usize {
+        let samples = size_of_val(self.samples.as_slice());
+        samples.saturating_add(self.icc.as_ref().map_or(0, Vec::len))
+    }
+
     pub(super) fn expected_extents(&self) -> Option<(u32, u32)> {
         (self.width > 0 && self.height > 0).then_some((self.width, self.height))
     }
@@ -1508,14 +1514,10 @@ pub(super) fn has_meta_primary_item(bytes: &[u8]) -> bool {
 }
 
 impl AvisSequence {
-    /// Size of the ICC profiles that the tracks hold.
-    pub(super) fn icc_bytes(&self) -> usize {
-        [Some(&self.color_track), self.alpha_track.as_ref()]
-            .into_iter()
-            .flatten()
-            .filter_map(|track| track.icc.as_ref())
-            .map(Vec::len)
-            .sum()
+    /// What the tracks take.
+    pub(super) fn held_bytes(&self) -> usize {
+        let alpha = self.alpha_track.as_ref().map_or(0, AvisTrack::held_bytes);
+        self.color_track.held_bytes().saturating_add(alpha)
     }
 
     /// Parses an ISOBMFF `moov` AV1 image sequence (`.avis` / `msf1`) if present.

@@ -273,6 +273,7 @@ fn decode_still_container<'a>(
     })
 }
 
+#[expect(clippy::too_many_lines)] // Top-level orchestration of the first color and alpha frames.
 fn decode_avis_first_frame<'a>(
     bytes: &'a [u8],
     sequence: &mut AvisSequence,
@@ -310,6 +311,10 @@ fn decode_avis_first_frame<'a>(
 
     let (color_planes, alpha_planes) =
         super::animation::decode_avis_first_frame_planes(bytes, sequence, limits)?;
+    // Nothing uses a profile of the alpha.
+    if let Some(alpha_track) = &mut sequence.alpha_track {
+        alpha_track.icc = None;
+    }
     let icc = sequence.color_track.icc.take().map(std::borrow::Cow::Owned);
     let color_track = &sequence.color_track;
     let width = color_planes.width;
@@ -348,8 +353,7 @@ fn decode_avis_first_frame<'a>(
         |_| Ok(()),
     )?;
     // INVARIANT: the profile moved into `color`, which keeps it until the pixels are
-    // converted (`avis_images_count_the_profile_of_the_track`). Only one of the alpha
-    // track can still be in `sequence`.
+    // converted (`avis_images_count_the_profile_of_the_track`).
     let icc_bytes = u64_from_usize(color.icc_bytes());
     target.validate_memory(
         out_w,
@@ -358,7 +362,7 @@ fn decode_avis_first_frame<'a>(
         output_bytes
             .checked_add(icc_bytes)
             .ok_or(DecodeError::SizeOverflow)?,
-        plane_bytes.saturating_add(u64_from_usize(sequence.icc_bytes())),
+        plane_bytes,
         limits,
     )?;
 
