@@ -7,6 +7,7 @@ use std::io::{self, BufRead, Cursor, Read, Seek, SeekFrom};
 use flate2::{Crc, Decompress, FlushDecompress, Status};
 use png::{BitDepth, ColorType, Decoder, Limits, Reader, Transformations};
 
+use super::avif::remaining_bytes;
 use super::pipeline::{
     AlphaMode, ColorSpec, DecodeTarget, PixelData, Primaries, RawImage, TransferSpec, allocate_vec,
     extract_exif_orientation, resolve_hdr_intensity_target, stored_channels, strip_exif_prefix,
@@ -14,7 +15,7 @@ use super::pipeline::{
 };
 use crate::color::{HDR_REFERENCE_WHITE_NITS, SourceIntensityTarget};
 use crate::decode::{DecodeError, DecodeLimits, LinearUnit};
-use crate::metadata::{parse_exif, parse_xmp};
+use crate::metadata::{MAX_METADATA_BYTES, XmpMetadata, parse_exif, parse_xmp};
 use crate::units::{u64_from_usize, usize_from_u32};
 
 pub(super) fn decode(
@@ -28,7 +29,6 @@ pub(super) fn decode(
         color,
         intensity_target,
         exif_raw,
-        xmp_raw,
     } = extract_header_metadata(reader.info(), bytes, limits)?;
     let orientation = exif_raw
         .as_deref()
@@ -86,13 +86,17 @@ pub(super) fn decode(
         .map_err(|error| map_png_error(error, limits))?;
     buf.truncate(output_info.buffer_size());
 
-    let xmp_raw = xmp_raw.or_else(|| extract_xmp_chunk(reader.info()));
+    let live_bytes = [
+        decoded_bytes,
+        codec_bytes,
+        u64_from_usize(exif_raw.as_ref().map_or(0, Vec::len)),
+    ];
+    let xmp = read_xmp(reader.info(), bytes, remaining_bytes(limits, live_bytes));
     // Its rows must not stay beside the copy of 16-bit samples.
     drop(reader);
     let exif = exif_raw
         .as_deref()
         .map(|raw| parse_exif(strip_exif_prefix(raw), 0));
-    let xmp = xmp_raw.as_deref().map(parse_xmp);
 
     let (channels, alpha) = match output_info.color_type {
         ColorType::Grayscale => (1, AlphaMode::Opaque),
@@ -234,7 +238,6 @@ pub(super) struct PngHeaderMetadata {
     pub(super) color: ColorSpec,
     pub(super) intensity_target: Option<SourceIntensityTarget>,
     pub(super) exif_raw: Option<Vec<u8>>,
-    pub(super) xmp_raw: Option<Vec<u8>>,
 }
 
 /// Color channels of the decoded pixels, where a palette has become RGB.
@@ -254,7 +257,6 @@ pub(super) fn extract_header_metadata(
     limits: DecodeLimits,
 ) -> Result<PngHeaderMetadata, DecodeError> {
     let exif_raw = png_exif(info, bytes, limits);
-    let xmp_raw = extract_xmp_chunk(info);
 
     let mut cicp_error = None;
     if let Some(cicp) = info.coding_independent_code_points {
@@ -269,7 +271,6 @@ pub(super) fn extract_header_metadata(
                     color,
                     intensity_target: png_intensity_target(info, cicp.transfer_function),
                     exif_raw,
-                    xmp_raw,
                 });
             }
             // A usable `iCCP` profile overrides an unsupported `cICP` tuple.
@@ -285,7 +286,6 @@ pub(super) fn extract_header_metadata(
                 intensity_target: hdr_transfer
                     .and_then(|transfer| png_intensity_target(info, transfer)),
                 exif_raw,
-                xmp_raw,
             });
         }
     }
@@ -306,7 +306,6 @@ pub(super) fn extract_header_metadata(
         color,
         intensity_target: None,
         exif_raw,
-        xmp_raw,
     })
 }
 
@@ -462,15 +461,54 @@ fn png_intensity_target(info: &png::Info<'_>, transfer: u8) -> Option<SourceInte
     resolve_hdr_intensity_target(transfer, mdcv_nits, clli_nits)
 }
 
-fn extract_xmp_chunk(info: &png::Info<'_>) -> Option<Vec<u8>> {
-    for chunk in &info.utf8_text {
-        if chunk.keyword == "XML:com.adobe.xmp"
-            && let Ok(text) = chunk.get_text()
-        {
-            return Some(text.into_bytes());
+/// Reads the first XMP packet, with copies of up to `max_bytes`.
+///
+/// INVARIANT: a few kilobytes can hold text of any size, so it is decompressed only up to
+/// a limit, and only once however many packets there are. One that is broken or too large
+/// is an error of the metadata, and the image still opens
+/// (`png_text_is_decompressed_only_as_far_as_it_fits`, `png_text_is_read_only_where_it_fits`).
+fn read_xmp(info: &png::Info<'_>, bytes: &[u8], max_bytes: usize) -> Option<XmpMetadata> {
+    let mut chunks = info.utf8_text.iter();
+    let chunk = chunks.find(|chunk| chunk.keyword == "XML:com.adobe.xmp")?;
+    // `png` does not tell how long the text is. This leaves room for a copy of it.
+    let room = max_bytes.checked_sub(longest_itxt_chunk(bytes));
+    // The buffer of `png` grows to twice its size while the old one is still there.
+    let limit = MAX_METADATA_BYTES.min(room.unwrap_or(0) / 3);
+    let text = if room.is_none() {
+        None
+    } else if chunk.compressed {
+        let mut chunk = chunk.clone();
+        let result = chunk.decompress_text_with_limit(limit);
+        result.and_then(|()| chunk.get_text()).ok()
+    } else {
+        chunk.get_text().ok()
+    };
+    Some(text.map_or_else(
+        || XmpMetadata {
+            parse_error: Some("XMP is broken or too large to decompress".to_owned()),
+            ..XmpMetadata::default()
+        },
+        |text| parse_xmp(text.as_bytes()),
+    ))
+}
+
+/// Size of the largest `iTXt` chunk, which no text in one exceeds unless it is compressed.
+fn longest_itxt_chunk(bytes: &[u8]) -> usize {
+    let mut longest = 0;
+    let mut chunks = bytes.get(8..).unwrap_or_default(); // The signature.
+    while let Some((header, rest)) = chunks.split_first_chunk::<8>() {
+        let [l0, l1, l2, l3, kind @ ..] = *header;
+        let length = usize_from_u32(u32::from_be_bytes([l0, l1, l2, l3]));
+        if kind == *b"iTXt" {
+            longest = longest.max(length);
         }
+        // The data and its checksum.
+        chunks = length
+            .checked_add(4)
+            .and_then(|end| rest.get(end..))
+            .unwrap_or_default();
     }
-    None
+    longest
 }
 
 pub(super) fn map_png_error(error: png::DecodingError, limits: DecodeLimits) -> DecodeError {
@@ -483,9 +521,7 @@ pub(super) fn map_png_error(error: png::DecodingError, limits: DecodeLimits) -> 
 }
 
 fn png_exif(info: &png::Info<'_>, bytes: &[u8], limits: DecodeLimits) -> Option<Vec<u8>> {
-    let max_exif = limits
-        .memory_ceiling_bytes
-        .min(crate::metadata::MAX_METADATA_BYTES);
+    let max_exif = limits.memory_ceiling_bytes.min(MAX_METADATA_BYTES);
     info.exif_metadata
         .as_deref()
         .filter(|raw| raw.len() <= max_exif)
@@ -533,6 +569,33 @@ fn trailing_exif_obeys_chunk_bounds_and_budget() {
     assert_eq!(find_png_exif_chunk(png, 4), Some(b"data".to_vec()));
     assert_eq!(find_png_exif_chunk(png, 3), None);
     assert_eq!(find_png_exif_chunk(&png[..png.len() - 1], 4), None);
+}
+
+/// Only beside images of more than 100 MB does the ceiling leave less room than a text
+/// takes that `png` accepts, so this gives the room itself.
+#[test]
+fn png_text_is_read_only_where_it_fits() {
+    let packet = r#"<a xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="4"/>"#;
+    for compressed in [false, true] {
+        let mut text = png::text_metadata::ITXtChunk::new("XML:com.adobe.xmp", packet);
+        text.compressed = compressed;
+        let mut file = Vec::new();
+        let mut writer = png::Encoder::new(&mut file, 1, 1)
+            .write_header()
+            .expect("header");
+        writer.write_text_chunk(&text).expect("text");
+        writer.write_image_data(&[0]).expect("pixel");
+        writer.finish().expect("end");
+        let reader = Decoder::new(Cursor::new(&file)).read_info().expect("PNG");
+        let read = |room| read_xmp(reader.info(), &file, room).expect("XMP");
+
+        let chunk = longest_itxt_chunk(&file);
+        let copies = if compressed { 3 * packet.len() } else { 0 };
+        assert!(chunk > 22, "{chunk}");
+        assert_eq!(read(chunk + copies).rating, Some(4.0));
+        let cut = read(chunk + copies - 1);
+        assert!(cut.rating.is_none() && cut.parse_error.is_some());
+    }
 }
 
 /// [`read_icc_profile`] and `png` agree about which profiles are broken.

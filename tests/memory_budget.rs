@@ -828,12 +828,34 @@ fn png_with_profile(mut file: Vec<u8>, profile: &[u8]) -> Vec<u8> {
     let mut encoder = flate2::write::ZlibEncoder::new(&mut chunk, flate2::Compression::fast());
     encoder.write_all(profile).unwrap();
     encoder.finish().unwrap();
-    let mut crc = flate2::Crc::new();
-    crc.update(&chunk);
-    let length = u32::try_from(chunk.len() - 4).unwrap();
-    let chunk = [&length.to_be_bytes(), &chunk[..], &crc.sum().to_be_bytes()].concat();
-    file.splice(33..33, chunk);
+    file.splice(33..33, png_chunk(&chunk));
     file
+}
+
+/// A rating of 4 behind white space, `length` bytes long.
+fn png_with_xmp(mut file: Vec<u8>, length: usize, is_compressed: bool) -> Vec<u8> {
+    const PACKET: &[u8] = br#"<a xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="4"/>"#;
+    let mut xmp = vec![b' '; length - PACKET.len()];
+    xmp.extend(PACKET);
+    let mut chunk = b"iTXtXML:com.adobe.xmp\0".to_vec();
+    chunk.extend([u8::from(is_compressed), 0, 0, 0]);
+    if is_compressed {
+        let mut encoder = flate2::write::ZlibEncoder::new(&mut chunk, flate2::Compression::fast());
+        encoder.write_all(&xmp).unwrap();
+        encoder.finish().unwrap();
+    } else {
+        chunk.extend(xmp);
+    }
+    file.splice(33..33, png_chunk(&chunk));
+    file
+}
+
+/// Adds the length and the checksum to a type and its data.
+fn png_chunk(chunk: &[u8]) -> Vec<u8> {
+    let mut crc = flate2::Crc::new();
+    crc.update(chunk);
+    let length = u32::try_from(chunk.len() - 4).unwrap();
+    [&length.to_be_bytes(), chunk, &crc.sum().to_be_bytes()].concat()
 }
 
 fn gif_with_profile(size: (u32, u32), widths: &[u16], profile: &[u8]) -> Vec<u8> {
@@ -1192,6 +1214,57 @@ fn avif_metadata_is_left_out_where_it_does_not_fit() {
         let ceilings = (10..32).map(|eighths| eighths * MIB / 8);
         assert_peaks_fit(&measuring, name, 0, ceilings, &decode);
     }
+}
+
+/// A few kilobytes can hold text of any size.
+#[test]
+fn png_text_is_decompressed_only_as_far_as_it_fits() {
+    let measuring = start_measuring();
+    let image = |frames| {
+        let color = png::ColorType::Rgba;
+        png((128, 128), color, png::BitDepth::Eight, frames)
+    };
+    let xmp = |file: &[u8], limits| {
+        let image = decode_memory(file, limits).unwrap();
+        image.metadata.xmp.clone().unwrap()
+    };
+
+    let file = png_with_xmp(image(1), 8 * MIB, true);
+    assert!(file.len() < 128 * KIB);
+    let decode = |limits| image_bytes(&file, limits);
+    assert_ceilings_hold(&measuring, "PNG with compressed XMP", 0, &decode);
+    let ceilings = (1..16).map(|step| step * 2 * MIB);
+    assert_peaks_fit(&measuring, "PNG with compressed XMP", 0, ceilings, &decode);
+    assert_eq!(xmp(&file, ceiling(512 * MIB)).rating, Some(4.0));
+    // The image opens without what does not fit.
+    let cut = xmp(&file, ceiling(4 * MIB));
+    assert!(cut.rating.is_none() && cut.parse_error.is_some());
+
+    // No XMP is larger than 16 MiB, whatever the ceiling is.
+    let file = png_with_xmp(image(1), 17 * MIB, true);
+    let (cut, peak) = peak_of(&measuring, || xmp(&file, ceiling(512 * MIB)));
+    assert!(cut.rating.is_none() && cut.parse_error.is_some());
+    assert!(peak < 3 * 16 * MIB + MIB, "{peak} bytes");
+
+    // Text that is not compressed is copied. `png` holds it twice itself.
+    let file = png_with_xmp(image(1), MIB, false);
+    let codec = 2 * file.len();
+    assert_ceilings_hold(&measuring, "PNG with XMP", codec, &|limits| {
+        image_bytes(&file, limits)
+    });
+    assert_eq!(xmp(&file, ceiling(512 * MIB)).rating, Some(4.0));
+
+    // An animation does not need it.
+    let play = |file: &[u8]| {
+        let (frame, peak) = peak_of(&measuring, || animation_bytes(file, 3, ceiling(512 * MIB)));
+        frame.unwrap();
+        peak - file.len()
+    };
+    let plain = image(3);
+    play(&plain);
+    let file = png_with_xmp(plain.clone(), 8 * MIB, true);
+    let (without, with) = (play(&plain), play(&file));
+    assert!(with < without + MIB, "{with} bytes, not {without}");
 }
 
 /// `gradient-animation.avif` with a profile in its track and without the still
