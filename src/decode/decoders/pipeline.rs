@@ -1223,10 +1223,11 @@ struct Conversion {
 impl Conversion {
     /// Checks the pixels, decodes the gain map if `rendition` needs it, and
     /// resolves the color profile. `gain_map_budget` is what the samples of the gain map
-    /// may take beside everything that the conversion needs.
+    /// may take beside everything that the conversion needs. It gets the scratch memory of
+    /// the conversion if that is known, and otherwise `u64::MAX`.
     fn prepare(
         raw: &mut RawImage<'_>,
-        gain_map_budget: usize,
+        gain_map_budget: impl FnOnce(&RawImage<'_>, u64) -> usize,
         limits: DecodeLimits,
         rendition: &dyn Fn() -> Rendition,
     ) -> Result<Self, DecodeError> {
@@ -1254,6 +1255,12 @@ impl Conversion {
             memory_ceiling_bytes: remaining_bytes(limits, [raw.held_bytes()]),
         };
         let gain_map_candidate = raw.gain_map.take();
+        let raw = &*raw;
+        let gain_map_budget = |space: &gain_map::ApplicationSpace| {
+            let target = space.cms_target_profile.as_ref();
+            let scratch = known_scratch_bytes(raw, color_channels, is_gray, target);
+            gain_map_budget(raw, scratch)
+        };
         let (gain_map, gain_map_status) = gain_map::prepare(
             gain_map_candidate,
             &raw.color,
@@ -1319,7 +1326,12 @@ pub(super) fn finalize(
     let scratch = estimated_conversion_scratch_bytes(out_w, out_h)?;
     // INVARIANT: the gain map stays beside all of this until the image is converted
     // (`avif_gain_maps_count_beside_the_base_image`).
-    let gain_map_budget = remaining_bytes(limits, [retained, scratch, raw.held_bytes()]);
+    let gain_map_budget = |raw: &RawImage<'_>, known_scratch: u64| {
+        remaining_bytes(
+            limits,
+            [retained, scratch.min(known_scratch), raw.held_bytes()],
+        )
+    };
 
     let Conversion {
         processor,
@@ -1403,9 +1415,10 @@ pub(super) fn finalize_preview(
         .saturating_add(u64_from_usize(raw.pixels.byte_len()))
         .saturating_add(u64_from_usize(tree_bytes));
     // The whole image keeps its pixels out of this sum, so either can be smaller.
-    let whole_image = estimated_memory_cost_bytes(out_w, out_h, raw.alpha.stored_channels())?
-        .saturating_add(estimated_conversion_scratch_bytes(out_w, out_h)?)
+    let retained = estimated_memory_cost_bytes(out_w, out_h, raw.alpha.stored_channels())?
         .saturating_add(u64_from_usize(tree_bytes));
+    let scratch = estimated_conversion_scratch_bytes(out_w, out_h)?;
+    let whole_image = retained.saturating_add(scratch);
     let limit = u64_from_usize(limits.memory_ceiling_bytes);
     let counted = if whole_image <= limit {
         whole_image
@@ -1415,13 +1428,17 @@ pub(super) fn finalize_preview(
     validate_ceiling(counted, limits)?;
     // Where the whole image fits with its pixels, it decides how large a gain map may be, or
     // the colors would differ.
-    let whole_image = whole_image.saturating_add(raw.held_bytes());
-    let counted = if whole_image <= limit {
-        whole_image
-    } else {
-        required
+    let fits_whole = whole_image.saturating_add(raw.held_bytes()) <= limit;
+    let gain_map_budget = |raw: &RawImage<'_>, known_scratch: u64| {
+        if fits_whole {
+            remaining_bytes(
+                limits,
+                [retained, scratch.min(known_scratch), raw.held_bytes()],
+            )
+        } else {
+            remaining_bytes(limits, [required])
+        }
     };
-    let gain_map_budget = remaining_bytes(limits, [counted]);
     let conversion = Conversion::prepare(&mut raw, gain_map_budget, limits, &|| Rendition::Sdr)?;
 
     let (width, height, pixels, stats) = convert_preview(&raw, out_w, out_h, &conversion)?;
@@ -3447,6 +3464,58 @@ fn estimated_conversion_scratch_bytes(width: u32, height: u32) -> Result<u64, De
         (pixels * CONVERSION_FLOATS_PER_PIXEL * size_of::<f32>() + row)
             * conversion_workers(width, height),
     ))
+}
+
+/// What the conversion takes beside the image if that is less than
+/// [`estimated_conversion_scratch_bytes`], and otherwise `u64::MAX`. A gain map gets the
+/// rest, and would be left out for memory that nothing takes. `cms_target` is the space in
+/// which it applies.
+///
+/// INVARIANT: counts what [`convert_band_direct`], [`BandPreview`] and [`CodeTables`]
+/// allocate, and of [`convert_band_cms`] what it takes with [`ChannelTables`]
+/// (`jpeg_gain_maps_are_kept_where_they_fit`).
+fn known_scratch_bytes(
+    raw: &RawImage<'_>,
+    color_channels: usize,
+    is_gray: bool,
+    cms_target: Option<&ColorProfile>,
+) -> u64 {
+    let (width, height) = raw.orientation.oriented_dimensions(raw.width, raw.height);
+    let (batch, table_bytes) = match &raw.color {
+        ColorSpec::Enumerated { .. } | ColorSpec::XyzLinear { .. } => {
+            let codes = match &raw.pixels {
+                PixelData::PlanarRgb16(planes) => usize::from(planes.max_code()) + 1,
+                PixelData::U8 { .. } => usize::from(u8::MAX) + 1,
+                PixelData::U16 { .. } => usize::from(u16::MAX) + 1,
+                PixelData::F32 { .. } => 0,
+            };
+            let batch = if raw.orientation.swaps_axes() {
+                usize_from_u32(width)
+                    .saturating_mul(TRANSPOSED_ROWS)
+                    .min(CHUNK_PIXELS)
+            } else {
+                DIRECT_BATCH_PIXELS
+            };
+            (batch, codes * size_of::<f32>())
+        }
+        ColorSpec::Icc(_) | ColorSpec::CicpFallback { .. } => {
+            let tables = ColorProcessor::resolve(raw, color_channels, is_gray, cms_target)
+                .and_then(|color| ChannelTables::new(raw, &color.processor, color_channels));
+            if !matches!(tables, Ok(Some(_))) {
+                return u64::MAX;
+            }
+            (CHUNK_PIXELS, size_of::<ChannelTables>())
+        }
+    };
+    let downsample = coarse_downsample(width, height);
+    let row = if downsample == 1 {
+        0
+    } else {
+        usize_from_u32(width.div_ceil(downsample)) * size_of::<[f64; 4]>()
+    };
+    let pixel_bytes = size_of::<[f32; 3]>() + size_of::<f32>();
+    let worker_bytes = batch * pixel_bytes + row;
+    u64_from_usize(worker_bytes * conversion_workers(width, height) + table_bytes)
 }
 
 /// Size of a coarse preview, its conversion scratch, and one strip per worker

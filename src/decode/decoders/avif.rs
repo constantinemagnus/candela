@@ -32,7 +32,7 @@ use super::yuv::{
 };
 use crate::color::SourceIntensityTarget;
 use crate::decode::{DecodeError, DecodeLimits, GainMapSkipReason};
-use crate::metadata::{parse_exif, parse_xmp, xmp_parser_bytes};
+use crate::metadata::{parse_exif, parse_xmp_within};
 use crate::units::{u64_from_usize, usize_from_u32};
 
 pub(super) struct PrimaryAvifItems {
@@ -232,16 +232,11 @@ fn decode_still_container<'a>(
     let exif = exif_id
         .and_then(read_metadata)
         .and_then(|raw| strip_isobmff_exif_header(&raw).map(|tiff| parse_exif(tiff, 0)));
-    let xmp = xmp_id.and_then(read_metadata).and_then(|raw| {
-        // INVARIANT: the parser takes this beside the text
-        // (`avif_xmp_counts_what_the_parser_takes`).
-        let parser_bytes = xmp_parser_bytes(&raw);
-        let fits = parser_bytes <= u64_from_usize(remaining - raw.len());
-        if !fits {
-            tracing::debug!(parser_bytes, "left out XMP that is too large to parse");
-        }
-        fits.then(|| parse_xmp(&raw))
-    });
+    // INVARIANT: the parser takes memory beside the text
+    // (`avif_xmp_counts_what_the_parser_takes`).
+    let xmp = xmp_id
+        .and_then(read_metadata)
+        .and_then(|raw| parse_xmp_within(&raw, remaining - raw.len()));
 
     let gain_map = primary.tmap.map(|(tmap_id, gain_map_item_id)| {
         build_tmap_candidate(

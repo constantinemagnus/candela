@@ -1,14 +1,17 @@
 //! JPEG decoder backend powered by `zune-jpeg`, with Ultra HDR / ISO 21496-1
 //! and legacy Google/Adobe `hdrgm` XMP gain-map support.
 
+use std::cell::RefCell;
+
 use moxcms::{ColorProfile, DataColorSpace};
 use quick_xml::Reader as XmlReader;
 use quick_xml::escape::unescape;
 use quick_xml::events::{BytesStart, Event as XmlEvent};
-use zune_core::bytestream::ZCursor;
+use zune_core::bytestream::ZByteReaderTrait;
 use zune_core::colorspace::ColorSpace;
 use zune_core::options::{DecoderOptions, JpegScale};
 use zune_jpeg::JpegDecoder;
+use zune_jpeg::errors::DecodeErrors;
 
 use super::fit_dimensions;
 use super::gain_map::{
@@ -17,27 +20,29 @@ use super::gain_map::{
 };
 use super::pipeline::{
     AlphaMode, ColorSpec, DecodeTarget, PREVIEW_OVERSAMPLING, PixelData, RawImage, allocate_vec,
-    coarse_dimensions, extract_exif_orientation, strip_exif_prefix, validate_image_memory,
+    coarse_dimensions, extract_exif_orientation, remaining_bytes, strip_exif_prefix,
+    validate_ceiling, validate_image_memory,
 };
 use crate::decode::{DecodeError, DecodeLimits, GainMapSkipReason};
-use crate::metadata::{parse_exif, parse_xmp};
+use crate::metadata::{parse_exif, parse_xmp_within, xmp_parser_bytes};
 use crate::units::{u64_from_usize, usize_from_u32};
+
+mod segments;
+
+use segments::{IccProfile, SegmentReader, Segments};
 
 const MAX_MPF_SECONDARY_ENTRIES: usize = 32;
 
-#[expect(clippy::too_many_lines)] // Top-level orchestration of primary decode, metadata, and MPF gain map.
 pub(super) fn decode(
     bytes: &[u8],
     limits: DecodeLimits,
     target: DecodeTarget,
 ) -> Result<RawImage<'_>, DecodeError> {
-    let base_options = DecoderOptions::default()
-        .set_max_width(1 << 24)
-        .set_max_height(1 << 24);
-    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(bytes), base_options);
-    decoder
-        .decode_headers()
-        .map_err(|error| DecodeError::Decoder(Box::new(error)))?;
+    let segments = RefCell::default();
+    let mut decoder =
+        read_headers(bytes, &segments).map_err(|error| DecodeError::Decoder(Box::new(error)))?;
+    // What follows in the file is ignored.
+    let segments = segments.take();
 
     let info = decoder.info().ok_or_else(|| {
         DecodeError::Decoder(Box::new(std::io::Error::other(
@@ -46,17 +51,23 @@ pub(super) fn decode(
     })?;
     let mut width = u32::from(info.width);
     let mut height = u32::from(info.height);
-    let primary_mpf = info.multi_picture_information.clone();
-    let primary_mpf_offset = info.multi_picture_information_offset;
-    let primary_gain_map_app2 = info.gain_map_info.first().map(|gm| gm.data.clone());
-    let has_primary_iso_marker = !info.gain_map_info.is_empty();
     let input_cs = decoder.input_colorspace().unwrap_or(ColorSpace::YCbCr);
-    let icc = decoder.icc_profile();
+    // INVARIANT: this is the only copy of the profile, and it stays until the pixels are
+    // converted (`jpeg_images_count_every_copy_of_a_profile`).
+    let icc = segments
+        .icc_profile()
+        .map(|profile| {
+            validate_ceiling(u64_from_usize(profile.len()), limits)?;
+            profile.copy()
+        })
+        .transpose()?;
 
-    let icc_is_cmyk = icc
-        .as_deref()
-        .and_then(|profile| ColorProfile::new_from_slice(profile).ok())
-        .is_some_and(|profile| profile.color_space == DataColorSpace::Cmyk);
+    // Only then does it matter, and reading a profile takes memory as well.
+    let icc_is_cmyk = matches!(input_cs, ColorSpace::CMYK | ColorSpace::YCCK)
+        && icc
+            .as_deref()
+            .and_then(|profile| ColorProfile::new_from_slice(profile).ok())
+            .is_some_and(|profile| profile.color_space == DataColorSpace::Cmyk);
 
     let (out_cs, channels, is_cmyk, use_icc) = match input_cs {
         ColorSpace::Luma => (ColorSpace::Luma, 1_usize, false, icc.is_some()),
@@ -67,15 +78,18 @@ pub(super) fn decode(
         _ => (ColorSpace::RGB, 3, false, icc.is_some()),
     };
 
-    let exif_raw = decoder.exif().cloned();
-    let orientation = exif_raw
-        .as_deref()
+    let icc = icc.filter(|_| use_icc);
+    let icc_bytes = u64_from_usize(icc.as_ref().map_or(0, Vec::len));
+
+    let orientation = segments
+        .exif
         .map_or_else(Default::default, extract_exif_orientation);
-    let exif = exif_raw
-        .as_deref()
+    let exif = segments
+        .exif
         .map(|raw| parse_exif(strip_exif_prefix(raw), 0));
-    let xmp_raw = decoder.xmp().cloned();
-    let xmp = xmp_raw.as_deref().map(parse_xmp);
+    let xmp = segments
+        .xmp
+        .and_then(|raw| parse_xmp_within(raw, remaining_bytes(limits, [icc_bytes])));
 
     let (out_w, out_h) = orientation.oriented_dimensions(width, height);
     let decode_samples = usize_from_u32(width)
@@ -88,12 +102,14 @@ pub(super) fn decode(
         out_w,
         out_h,
         AlphaMode::Opaque.stored_channels(),
-        u64_from_usize(decode_samples),
+        u64_from_usize(decode_samples)
+            .checked_add(icc_bytes)
+            .ok_or(DecodeError::SizeOverflow)?,
         limits,
         target.maximum_retained_bytes(),
     )?;
 
-    let mut options = base_options.jpeg_set_out_colorspace(out_cs);
+    let mut options = decoder_options().jpeg_set_out_colorspace(out_cs);
     if let DecodeTarget::Preview { bounds } = target {
         // The bounds are for the turned image. Turning them undoes that.
         let bounds = orientation.oriented_dimensions(bounds.0, bounds.1);
@@ -110,6 +126,8 @@ pub(super) fn decode(
     decoder
         .decode_into(&mut samples)
         .map_err(|error| DecodeError::Decoder(Box::new(error)))?;
+    // Its coefficients must not stay beside the gain map and the converted image.
+    drop(decoder);
 
     if is_cmyk {
         // Adobe JPEG stores CMYK inverted (255 - ink). `zune-jpeg` gives YCCK in the
@@ -120,20 +138,9 @@ pub(super) fn decode(
         }
     }
 
-    let color = if use_icc {
-        icc.map_or_else(ColorSpec::srgb, ColorSpec::Icc)
-    } else {
-        ColorSpec::srgb()
-    };
-
-    let gain_map = extract_jpeg_gain_map(
-        bytes,
-        primary_mpf.as_deref(),
-        primary_mpf_offset,
-        primary_gain_map_app2.as_deref(),
-        has_primary_iso_marker,
-        xmp_raw.as_deref(),
-    );
+    let room = remaining_bytes(limits, [u64_from_usize(samples.len()), icc_bytes]);
+    let gain_map = extract_jpeg_gain_map(bytes, &segments, room);
+    let color = icc.map_or_else(ColorSpec::srgb, ColorSpec::Icc);
 
     Ok(RawImage {
         svg: None,
@@ -154,12 +161,29 @@ pub(super) fn decode(
     })
 }
 
+fn decoder_options() -> DecoderOptions {
+    DecoderOptions::default()
+        .set_max_width(1 << 24)
+        .set_max_height(1 << 24)
+}
+
+/// Reads up to the pixels. The metadata goes to `segments`, and none of it to the decoder.
+fn read_headers<'a, 's>(
+    bytes: &'a [u8],
+    segments: &'s RefCell<Segments<'a>>,
+) -> Result<JpegDecoder<SegmentReader<'a, 's>>, DecodeErrors> {
+    let reader = SegmentReader::new(bytes, segments);
+    let mut decoder = JpegDecoder::new_with_options(reader, decoder_options());
+    decoder.decode_headers()?;
+    Ok(decoder)
+}
+
 /// The smallest scale that keeps [`PREVIEW_OVERSAMPLING`] and the thumbnail's
 /// size, and the size it decodes to. `None` if only the full size does. The
 /// scaled size is rounded up, which can shift the aspect ratio enough to make
 /// the thumbnail a pixel larger or smaller.
-fn preview_scale(
-    decoder: &JpegDecoder<ZCursor<&[u8]>>,
+fn preview_scale<T: ZByteReaderTrait>(
+    decoder: &JpegDecoder<T>,
     (width, height): (u32, u32),
     bounds: (u32, u32),
 ) -> Option<(JpegScale, (u32, u32))> {
@@ -183,20 +207,21 @@ fn preview_scale(
         })
 }
 
+/// `room` is what the pixels and the profile of the image leave of the memory limit.
 fn extract_jpeg_gain_map<'a>(
     file_bytes: &'a [u8],
-    mpf_data: Option<&[u8]>,
-    mpf_offset: Option<u64>,
-    primary_iso_app2: Option<&[u8]>,
-    has_primary_iso_marker: bool,
-    primary_xmp: Option<&[u8]>,
+    segments: &Segments<'a>,
+    room: usize,
 ) -> Option<GainMapCandidate<'a>> {
-    let gcontainer = primary_xmp.and_then(parse_gcontainer_gain_map);
-    let advertised = has_primary_iso_marker || gcontainer.is_some();
+    let gcontainer = segments
+        .xmp
+        .filter(|xmp| xmp_fits(xmp, room))
+        .and_then(parse_gcontainer_gain_map);
+    let advertised = segments.iso_gain_map.is_some() || gcontainer.is_some();
 
     let mut secondary_slices: Vec<&'a [u8]> = Vec::new();
     let mut seen_ranges: Vec<(usize, usize)> = Vec::new();
-    if let (Some(mpf), Some(origin)) = (mpf_data, mpf_offset) {
+    if let Some((origin, mpf)) = segments.images {
         for (offset, size) in parse_mpf_secondary_ranges(mpf, origin) {
             if secondary_slices.len() >= MAX_MPF_SECONDARY_ENTRIES {
                 break;
@@ -226,17 +251,14 @@ fn extract_jpeg_gain_map<'a>(
     // Pass 1: inspect every secondary image for its own ISO 21496-1 APP2 or
     // `hdrgm:*` XMP so an MPF thumbnail before the gain map is never chosen.
     let mut first_error: Option<GainMapSkipReason> = None;
-    let mut fallback_candidates: Vec<(&'a [u8], Option<AlternateColor>)> = Vec::new();
+    let mut fallback_candidate = None;
     for slice in secondary_slices {
-        match inspect_secondary_gain_map_jpeg(slice) {
+        match inspect_secondary_gain_map_jpeg(slice, room) {
             Ok(SecondaryInspect::Metadata(metadata)) => {
-                let decode = Box::new(move |budget: usize, _limits: DecodeLimits| {
-                    decode_gain_map_jpeg(slice, budget)
-                });
-                return Some(GainMapCandidate::Deferred { metadata, decode });
+                return Some(deferred_gain_map(metadata, slice));
             }
-            Ok(SecondaryInspect::NoOwnMetadata { alternate_color }) => {
-                fallback_candidates.push((slice, alternate_color));
+            Ok(SecondaryInspect::NoOwnMetadata { alternate_icc }) => {
+                fallback_candidate.get_or_insert((slice, alternate_icc));
             }
             Err(reason) => {
                 first_error.get_or_insert(reason);
@@ -247,14 +269,9 @@ fn extract_jpeg_gain_map<'a>(
     // Pass 2: if no secondary carried its own gain-map metadata, fall back to
     // primary non-stub ISO 21496-1 APP2 or primary `hdrgm:*` XMP on the first
     // valid secondary slice.
-    if let Some((slice, alternate_color)) = fallback_candidates.into_iter().next() {
-        match parse_primary_gain_map_fallback(primary_iso_app2, primary_xmp, alternate_color) {
-            Ok(Some(metadata)) => {
-                let decode = Box::new(move |budget: usize, _limits: DecodeLimits| {
-                    decode_gain_map_jpeg(slice, budget)
-                });
-                return Some(GainMapCandidate::Deferred { metadata, decode });
-            }
+    if let Some((slice, alternate_icc)) = fallback_candidate {
+        match parse_primary_gain_map_fallback(segments, alternate_icc.as_ref(), room) {
+            Ok(Some(metadata)) => return Some(deferred_gain_map(metadata, slice)),
             Ok(None) => {}
             Err(reason) => {
                 first_error.get_or_insert(reason);
@@ -271,74 +288,114 @@ fn extract_jpeg_gain_map<'a>(
     }
 }
 
-enum SecondaryInspect {
+fn deferred_gain_map(metadata: GainMapMetadata, slice: &[u8]) -> GainMapCandidate<'_> {
+    let decode = Box::new(move |_budget: usize, limits| decode_gain_map_jpeg(slice, limits));
+    GainMapCandidate::Deferred { metadata, decode }
+}
+
+enum SecondaryInspect<'a> {
     Metadata(GainMapMetadata),
     NoOwnMetadata {
-        alternate_color: Option<AlternateColor>,
+        alternate_icc: Option<IccProfile<'a>>,
     },
+}
+
+/// Whether what a parser takes for the text fits into `room`. That is at most as much as
+/// [`xmp_parser_bytes`] also for the parsers that look for a gain map, since they keep only
+/// short values (`jpeg_gain_map_xmp_counts_what_the_parser_takes`).
+fn xmp_fits(xmp: &[u8], room: usize) -> bool {
+    xmp_parser_bytes(xmp) <= u64_from_usize(room)
+}
+
+fn parse_hdrgm_xmp_within(
+    xmp: &[u8],
+    room: usize,
+) -> Result<Option<GainMapMetadata>, GainMapSkipReason> {
+    if !xmp_fits(xmp, room) {
+        return Err(GainMapSkipReason::TooLarge);
+    }
+    parse_hdrgm_xmp(xmp)
+}
+
+/// Parses ISO 21496-1 metadata, and copies the profile of the alternate image if the gain map
+/// applies in its colors.
+///
+/// INVARIANT: the copy stays beside the pixels and the profile of the image, which leave
+/// `room` (`jpeg_gain_maps_count_beside_the_base_image`).
+fn parse_iso_metadata(
+    metadata: &[u8],
+    alternate_icc: Option<&IccProfile<'_>>,
+    room: usize,
+) -> Result<GainMapMetadata, GainMapSkipReason> {
+    let mut metadata = parse_iso21496_metadata(metadata, None)?;
+    if !metadata.use_base_color_space
+        && let Some(profile) = alternate_icc
+    {
+        if profile.len() > room {
+            return Err(GainMapSkipReason::TooLarge);
+        }
+        let profile = profile.copy().map_err(|_| GainMapSkipReason::OutOfMemory)?;
+        metadata.alternate_color = Some(AlternateColor::Icc(profile));
+    }
+    Ok(metadata)
 }
 
 fn inspect_secondary_gain_map_jpeg(
     jpeg_bytes: &[u8],
-) -> Result<SecondaryInspect, GainMapSkipReason> {
-    let options = DecoderOptions::default()
-        .set_max_width(1 << 24)
-        .set_max_height(1 << 24);
-    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(jpeg_bytes), options);
-    decoder
-        .decode_headers()
-        .map_err(|_| GainMapSkipReason::Malformed)?;
-    let info = decoder.info().ok_or(GainMapSkipReason::Malformed)?;
-    let alternate_color = decoder.icc_profile().map(AlternateColor::Icc);
+    room: usize,
+) -> Result<SecondaryInspect<'_>, GainMapSkipReason> {
+    let segments = RefCell::default();
+    let decoder = read_headers(jpeg_bytes, &segments).map_err(|_| GainMapSkipReason::Malformed)?;
+    decoder.info().ok_or(GainMapSkipReason::Malformed)?;
+    drop(decoder);
+    let segments = segments.take();
+    let alternate_icc = segments.icc_profile();
 
     // 1. Prefer ISO 21496-1 APP2 metadata in the secondary gain-map JPEG.
-    if let Some(gm_info) = info.gain_map_info.first()
-        && !gm_info.data.is_empty()
+    if let Some(metadata) = segments.iso_gain_map
+        && !metadata.is_empty()
     {
-        return parse_iso21496_metadata(&gm_info.data, alternate_color)
+        return parse_iso_metadata(metadata, alternate_icc.as_ref(), room)
             .map(SecondaryInspect::Metadata);
     }
     // 2. Legacy Google / Adobe `hdrgm:*` XMP in the secondary gain-map JPEG.
-    if let Some(sec_xmp) = decoder.xmp()
-        && let Some(meta) = parse_hdrgm_xmp(sec_xmp)?
+    if let Some(sec_xmp) = segments.xmp
+        && let Some(meta) = parse_hdrgm_xmp_within(sec_xmp, room)?
     {
         return Ok(SecondaryInspect::Metadata(meta));
     }
-    Ok(SecondaryInspect::NoOwnMetadata { alternate_color })
+    Ok(SecondaryInspect::NoOwnMetadata { alternate_icc })
 }
 
 fn parse_primary_gain_map_fallback(
-    primary_iso_app2: Option<&[u8]>,
-    primary_xmp: Option<&[u8]>,
-    alternate_color: Option<AlternateColor>,
+    primary: &Segments<'_>,
+    alternate_icc: Option<&IccProfile<'_>>,
+    room: usize,
 ) -> Result<Option<GainMapMetadata>, GainMapSkipReason> {
-    if let Some(primary_iso) = primary_iso_app2
+    if let Some(primary_iso) = primary.iso_gain_map
         && primary_iso.len() > 4
     {
-        return parse_iso21496_metadata(primary_iso, alternate_color).map(Some);
+        return parse_iso_metadata(primary_iso, alternate_icc, room).map(Some);
     }
-    if let Some(prim_xmp) = primary_xmp
-        && let Some(meta) = parse_hdrgm_xmp(prim_xmp)?
+    if let Some(prim_xmp) = primary.xmp
+        && let Some(meta) = parse_hdrgm_xmp_within(prim_xmp, room)?
     {
         return Ok(Some(meta));
     }
     Ok(None)
 }
 
+/// `limits` is what the pixels and the profile of the base image leave. The 8-bit samples are
+/// free before the conversion, so only the 16-bit ones count beside it, which
+/// [`super::gain_map::prepare`] checks
+/// (`jpeg_gain_maps_need_room_only_for_the_samples_that_stay`).
 fn decode_gain_map_jpeg(
     jpeg_bytes: &[u8],
-    budget: usize,
+    limits: DecodeLimits,
 ) -> Result<GainMapPixels, GainMapSkipReason> {
-    if jpeg_bytes.len() > budget {
-        return Err(GainMapSkipReason::TooLarge);
-    }
-    let options = DecoderOptions::default()
-        .set_max_width(1 << 24)
-        .set_max_height(1 << 24);
-    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(jpeg_bytes), options);
-    decoder
-        .decode_headers()
-        .map_err(|_| GainMapSkipReason::Malformed)?;
+    let segments = RefCell::default();
+    let mut decoder =
+        read_headers(jpeg_bytes, &segments).map_err(|_| GainMapSkipReason::Malformed)?;
     let info = decoder.info().ok_or(GainMapSkipReason::Malformed)?;
     let width = u32::from(info.width);
     let height = u32::from(info.height);
@@ -358,19 +415,20 @@ fn decode_gain_map_jpeg(
     let u16_bytes = sample_count
         .checked_mul(size_of::<u16>())
         .ok_or(GainMapSkipReason::TooLarge)?;
-    if sample_count.saturating_add(u16_bytes) > budget {
+    if sample_count.saturating_add(u16_bytes) > limits.memory_ceiling_bytes {
         return Err(GainMapSkipReason::TooLarge);
     }
 
-    decoder.set_options(options.jpeg_set_out_colorspace(out_cs));
+    decoder.set_options(decoder_options().jpeg_set_out_colorspace(out_cs));
     let mut raw_u8 = Vec::new();
     raw_u8
-        .try_reserve(sample_count)
+        .try_reserve_exact(sample_count)
         .map_err(|_| GainMapSkipReason::OutOfMemory)?;
     raw_u8.resize(sample_count, 0);
     decoder
         .decode_into(&mut raw_u8)
         .map_err(|_| GainMapSkipReason::Malformed)?;
+    drop(decoder);
     GainMapPixels::from_u8(width, height, channels, &raw_u8)
 }
 
@@ -503,7 +561,7 @@ struct GContainerGainMap {
 
 #[derive(Default)]
 struct DirectoryItem {
-    semantic: Option<String>,
+    is_gain_map: Option<bool>,
     length: Option<usize>,
     padding: usize,
 }
@@ -512,7 +570,7 @@ impl DirectoryItem {
     fn set_field(&mut self, field: &str, value: &str) {
         let value = value.trim();
         match field {
-            "Semantic" => self.semantic = Some(value.to_owned()),
+            "Semantic" => self.is_gain_map = Some(value.eq_ignore_ascii_case("GainMap")),
             "Length" => self.length = value.parse().ok(),
             "Padding" => {
                 if let Ok(padding) = value.parse::<usize>() {
@@ -531,11 +589,30 @@ impl DirectoryItem {
         }
     }
 
-    fn flush(&mut self, items: &mut Vec<Self>) {
-        if self.semantic.is_some() || self.length.is_some() {
-            items.push(std::mem::take(self));
+    /// Ends the item. Nothing else of the directory is kept than the first gain map and the
+    /// size of all that follows it.
+    fn flush(&mut self, directory: &mut Directory) {
+        if self.is_gain_map.is_none() && self.length.is_none() {
+            return;
+        }
+        let item = std::mem::take(self);
+        let length = item.length.unwrap_or(0);
+        if directory.gain_map_length.is_some() {
+            directory.trailing_bytes = directory
+                .trailing_bytes
+                .and_then(|bytes| bytes.checked_add(length)?.checked_add(item.padding));
+        } else if item.is_gain_map == Some(true) && length > 0 {
+            directory.gain_map_length = Some(length);
+            directory.trailing_bytes = Some(item.padding);
         }
     }
+}
+
+#[derive(Default)]
+struct Directory {
+    gain_map_length: Option<usize>,
+    /// Behind the gain map. `None` if that is more than a number can hold.
+    trailing_bytes: Option<usize>,
 }
 
 /// Parses XMP `Container:Directory` / `GContainer:Directory` entries to locate
@@ -545,7 +622,7 @@ fn parse_gcontainer_gain_map(xmp_bytes: &[u8]) -> Option<GContainerGainMap> {
     let mut reader = XmlReader::from_str(xml);
     reader.config_mut().trim_text(true);
     let mut in_directory = false;
-    let mut items = Vec::new();
+    let mut directory = Directory::default();
     let mut item = DirectoryItem::default();
     let mut cur_item_open = false;
     let mut active_field: Option<&'static str> = None;
@@ -574,7 +651,7 @@ fn parse_gcontainer_gain_map(xmp_bytes: &[u8]) -> Option<GContainerGainMap> {
             Ok(XmlEvent::Empty(event)) => {
                 if in_directory && local_name(event.name().as_ref()) == "Item" {
                     item.collect_attrs(&event);
-                    item.flush(&mut items);
+                    item.flush(&mut directory);
                 }
             }
             Ok(XmlEvent::Text(event)) => {
@@ -592,7 +669,7 @@ fn parse_gcontainer_gain_map(xmp_bytes: &[u8]) -> Option<GContainerGainMap> {
                 } else if local == "Item" {
                     cur_item_open = false;
                     active_field = None;
-                    item.flush(&mut items);
+                    item.flush(&mut directory);
                 } else if matches!(local, "Semantic" | "Length" | "Padding") {
                     active_field = None;
                 }
@@ -602,22 +679,9 @@ fn parse_gcontainer_gain_map(xmp_bytes: &[u8]) -> Option<GContainerGainMap> {
         }
     }
 
-    let gm_index = items.iter().position(|item| {
-        item.semantic
-            .as_deref()
-            .is_some_and(|s| s.eq_ignore_ascii_case("GainMap"))
-            && item.length.is_some_and(|length| length > 0)
-    })?;
-    let gain_map_length = items[gm_index].length?;
-    let mut trailing_bytes_after = items[gm_index].padding;
-    for item in items.iter().skip(gm_index + 1) {
-        trailing_bytes_after = trailing_bytes_after
-            .checked_add(item.length.unwrap_or(0))?
-            .checked_add(item.padding)?;
-    }
     Some(GContainerGainMap {
-        gain_map_length,
-        trailing_bytes_after,
+        gain_map_length: directory.gain_map_length?,
+        trailing_bytes_after: directory.trailing_bytes?,
     })
 }
 
@@ -630,6 +694,8 @@ fn slice_gcontainer_gain_map(file_bytes: &[u8], info: GContainerGainMap) -> Opti
 
 #[cfg(test)]
 mod preview_tests {
+    use zune_core::bytestream::ZCursor;
+
     use super::*;
 
     #[test]

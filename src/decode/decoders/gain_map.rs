@@ -403,13 +403,13 @@ impl PreparedGainMap {
 
 /// Validates a gain-map candidate and decodes it only when `rendition()` asks
 /// for the reconstructed image. Reads `rendition()` at most once, after every
-/// rendition-independent validation succeeds.
+/// rendition-independent validation succeeds. `budget` is asked only then.
 pub(super) fn prepare(
     candidate: Option<GainMapCandidate<'_>>,
     base_color: &ColorSpec,
     base_dynamic_range: SourceDynamicRange,
     is_gray_or_cmyk: bool,
-    budget: usize,
+    budget: impl FnOnce(&ApplicationSpace) -> usize,
     limits: DecodeLimits,
     rendition: &dyn Fn() -> Rendition,
 ) -> (Option<PreparedGainMap>, Option<GainMapStatus>) {
@@ -444,7 +444,7 @@ fn prepare_inner(
     base_color: &ColorSpec,
     base_dynamic_range: SourceDynamicRange,
     is_gray_or_cmyk: bool,
-    budget: usize,
+    budget: impl FnOnce(&ApplicationSpace) -> usize,
     limits: DecodeLimits,
     rendition: &dyn Fn() -> Rendition,
 ) -> Result<(Option<PreparedGainMap>, GainMapStatus), Reason> {
@@ -472,6 +472,7 @@ fn prepare_inner(
     }
     // It can hold a profile, which `limits` does not count.
     drop(alternate);
+    let budget = budget(&space);
     let pixels = decode(budget, limits)?;
     let storage_bytes = pixels
         .samples
@@ -1482,7 +1483,7 @@ fn shared_gains_match_separate_ones_bit_for_bit() {
             &ColorSpec::srgb(),
             SourceDynamicRange::Sdr,
             false,
-            1_024,
+            |_| 1_024,
             limits,
             &|| Rendition::Hdr,
         );

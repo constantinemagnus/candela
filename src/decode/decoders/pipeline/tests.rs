@@ -226,8 +226,10 @@ fn assert_same_band(actual: &Band, expected: &Band, name: &str) {
 
 fn prepare(raw: &mut RawImage<'_>) -> Conversion {
     let limits = DecodeLimits::from_memory_ceiling_mib(64);
-    Conversion::prepare(raw, limits.memory_ceiling_bytes, limits, &|| Rendition::Hdr)
-        .expect("prepare conversion")
+    Conversion::prepare(raw, |_, _| limits.memory_ceiling_bytes, limits, &|| {
+        Rendition::Hdr
+    })
+    .expect("prepare conversion")
 }
 
 const SIZE: (u32, u32) = (61, 43);

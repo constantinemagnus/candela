@@ -8,7 +8,7 @@ use quick_xml::escape::unescape;
 use quick_xml::events::Event;
 use quick_xml::name::{LocalName, Namespace, ResolveResult};
 
-use crate::units::mib_to_usize_bytes;
+use crate::units::{mib_to_usize_bytes, u64_from_usize};
 
 mod exif_block;
 
@@ -406,6 +406,21 @@ pub(crate) fn xmp_parser_bytes(text: &[u8]) -> u64 {
         _ => 3,
     });
     bytes.sum()
+}
+
+/// [`parse_xmp`], if what it takes beside `text` fits into `room`. An image without its
+/// metadata is better than none, but the log says why.
+pub(crate) fn parse_xmp_within(text: &[u8], room: usize) -> Option<XmpMetadata> {
+    let parser_bytes = xmp_parser_bytes(text);
+    if parser_bytes > u64_from_usize(room) {
+        tracing::debug!(
+            parser_bytes,
+            room,
+            "left out XMP that is too large to parse"
+        );
+        return None;
+    }
+    Some(parse_xmp(text))
 }
 
 /// A streaming reader for an XMP packet within the size limit.

@@ -5,7 +5,8 @@
 //! into it. That count includes conversion scratch for the worst case, which can
 //! hide a buffer that nobody counted. So the peak must also fit into the buffers
 //! that the test names, up to less than one byte per pixel. An SVG has no smallest
-//! ceiling, so its size is compared instead.
+//! ceiling, so its size is compared instead. Of JPEG XR, whose codec allocates in Rust,
+//! only the copy of the profile is measured.
 //!
 //! Decoders use as many threads as the ceiling allows, and only one under the
 //! smallest. So files whose shape makes such buffers large are also decoded under
@@ -375,6 +376,8 @@ const U16_TABLE: usize = 256 * KIB;
 const THUMBNAIL: (u32, u32) = (160, 120);
 /// `zone-plate.jpg`.
 const JPEG_PIXELS: usize = 320 * 224;
+/// The most that a segment of a JPEG takes. `zune-jpeg` reads each into a buffer.
+const JPEG_SEGMENT: usize = 64 * KIB;
 
 /// For an image of `PIXELS`.
 fn bytes_per_pixel(buffers: usize) -> Budget {
@@ -1174,12 +1177,7 @@ impl Avif<'_> {
             references.extend(avif_box(*b"dimg", &list));
         }
         if let Some(alternate) = self.alternate {
-            // Up to two stops, as ISO 21496-1 fractions.
-            let flags = if self.uses_alternate { 0 } else { 0x40 };
-            let mut metadata = vec![0, 0, 0, 0, 0, flags];
-            for value in [0_u32, 1, 2, 1, 0, 1, 2, 1, 1, 1, 0, 1, 0, 1] {
-                metadata.extend(value.to_be_bytes());
-            }
+            let metadata = [vec![0], iso_gain_map(self.uses_alternate)].concat();
             let turns = avif_box(*b"irot", &[self.gain_map_turns]);
             properties.extend([size(self.gain_map_size), turns, color(alternate)]);
             let last = u8::try_from(properties.len()).unwrap();
@@ -1241,6 +1239,16 @@ impl Avif<'_> {
         let brands = avif_box(*b"ftyp", b"avif\0\0\0\0mif1miafavif");
         [brands, avif_full_box(*b"meta", 0, &meta.concat())].concat()
     }
+}
+
+/// ISO 21496-1 metadata of a gain map of up to two stops.
+fn iso_gain_map(uses_alternate: bool) -> Vec<u8> {
+    let flags = if uses_alternate { 0 } else { 0x40 };
+    let mut metadata = vec![0, 0, 0, 0, flags];
+    for fraction in [[0_u32, 1], [2, 1], [0, 1], [2, 1], [1, 1], [0, 1], [0, 1]] {
+        metadata.extend(fraction.map(u32::to_be_bytes).as_flattened());
+    }
+    metadata
 }
 
 fn avif_alpha_type() -> Vec<u8> {
@@ -1502,10 +1510,19 @@ fn avif_images_count_the_larger_depth_of_color_and_alpha() {
 /// converted image. Where it does not fit, the image opens without it.
 fn assert_gain_map_fits(name: &str, image: Avif<'_>) {
     let measuring = start_measuring();
-    let file = image.encode();
-    let decode = |limits| image_bytes(&file, limits);
+    assert!(assert_gain_map_file_fits(&measuring, name, &image.encode(), 0) > 0);
+}
+
+/// `codec` is what no ceiling covers. Returns what the gain map needs more than the image.
+fn assert_gain_map_file_fits(
+    measuring: &Measuring,
+    name: &str,
+    file: &[u8],
+    codec: usize,
+) -> usize {
+    let decode = |limits| image_bytes(file, limits);
     let is_applied = |bytes| {
-        let status = decode_memory(&file, ceiling(bytes)).unwrap().gain_map;
+        let status = decode_memory(file, ceiling(bytes)).unwrap().gain_map;
         match status {
             Some(GainMapStatus::Applied { .. }) => true,
             Some(GainMapStatus::NotApplied(GainMapSkipReason::TooLarge)) => false,
@@ -1515,22 +1532,21 @@ fn assert_gain_map_fits(name: &str, image: Avif<'_>) {
     thread_pool(1).install(|| {
         decode(ceiling(512 * MIB)).expect(name);
         let accepted = tightest_ceiling(name, &decode);
-        assert_refusals_hold(&measuring, name, 0, accepted, 8, &decode);
-        assert_peaks_fit(&measuring, name, 0, larger_ceilings(accepted), &decode);
+        assert_refusals_hold(measuring, name, codec, accepted, 8, &decode);
+        assert_peaks_fit(measuring, name, codec, larger_ceilings(accepted), &decode);
 
         // Whatever is not counted shows where the gain map only just fits, or not yet.
         let (mut left_out, mut applied) = (accepted, accepted + 8 * MIB);
         assert!(is_applied(applied), "{name}");
         for step in 0..8 {
             let bytes = accepted + step * MIB / 2;
-            assert_peaks_fit(&measuring, name, 0, [bytes], &decode);
+            assert_peaks_fit(measuring, name, codec, [bytes], &decode);
             if is_applied(bytes) {
                 applied = bytes;
                 break;
             }
             left_out = bytes;
         }
-        assert!(applied > accepted, "{name}");
         while applied - left_out > KIB {
             let middle = usize::midpoint(left_out, applied);
             if is_applied(middle) {
@@ -1539,8 +1555,9 @@ fn assert_gain_map_fits(name: &str, image: Avif<'_>) {
                 left_out = middle;
             }
         }
-        assert_peaks_fit(&measuring, name, 0, [left_out, applied], &decode);
-    });
+        assert_peaks_fit(measuring, name, codec, [left_out, applied], &decode);
+        applied - accepted
+    })
 }
 
 #[test]
@@ -1606,7 +1623,11 @@ fn avif_gain_maps_as_large_as_the_base_image_count_beside_it() {
         alternate: Some(&color_profile(300 * KIB)),
         ..Avif::SMALL
     };
-    assert_gain_map_fits("AVIF with a gain map as large as the image", image);
+    let measuring = start_measuring();
+    let name = "AVIF with a gain map as large as the image";
+    // The planes of the image are free by then, so it fits wherever the image does.
+    let missing = assert_gain_map_file_fits(&measuring, name, &image.encode(), 0);
+    assert_eq!(missing, 0);
 }
 
 /// An image without its metadata is better than none.
@@ -1833,23 +1854,97 @@ fn crafted_exif(length: usize) -> [(&'static str, Vec<u8>); 5] {
 
 /// 8 x 8 gray pixels with EXIF.
 fn jpeg_with_exif(exif: &[u8]) -> Vec<u8> {
-    let segment = |marker: u8, data: &[u8]| {
+    let exif = (0xE1, [b"Exif\0\0", exif].concat());
+    jpeg((8, 8), 1, &[exif], &[])
+}
+
+/// The marker and the data of a part of a JPEG.
+type JpegSegment = (u8, Vec<u8>);
+
+/// Gray pixels in so many `components`, with segments before the pixels and `behind` them.
+fn jpeg(
+    (width, height): (u16, u16),
+    components: u8,
+    before: &[JpegSegment],
+    behind: &[JpegSegment],
+) -> Vec<u8> {
+    let segment = |(marker, data): &JpegSegment| {
         let length = u16::try_from(data.len() + 2).unwrap().to_be_bytes();
-        [&[0xFF, marker], &length[..], data].concat()
+        [&[0xFF, *marker], &length[..], data].concat()
     };
     // The only code is one bit long and means 0.
-    let codes = |table: u8| segment(0xC4, &[&[table, 1][..], &[0; 16]].concat());
-    [
-        vec![0xFF, 0xD8],
-        segment(0xE1, &[b"Exif\0\0", exif].concat()),
-        segment(0xDB, &[&[0][..], &[1; 64]].concat()),
-        segment(0xC0, &[8, 0, 8, 0, 8, 1, 1, 0x11, 0]),
-        codes(0),
-        codes(0x10),
-        segment(0xDA, &[1, 1, 0, 0, 63, 0]),
-        vec![0b0011_1111, 0xFF, 0xD9],
-    ]
-    .concat()
+    let codes = |table: u8| (0xC4, [&[table, 1][..], &[0; 16]].concat());
+    let mut frame = vec![8];
+    frame.extend([height, width].map(u16::to_be_bytes).as_flattened());
+    frame.push(components);
+    frame.extend((1..=components).flat_map(|id| [id, 0x11, 0]));
+    let mut scan = vec![components];
+    scan.extend((1..=components).flat_map(|id| [id, 0]));
+    scan.extend([0, 63, 0]);
+    let mut file = vec![0xFF, 0xD8];
+    file.extend(before.iter().flat_map(segment));
+    file.extend(segment(&(0xDB, [&[0][..], &[1; 64]].concat())));
+    file.extend(
+        [(0xC0, frame), codes(0), codes(0x10), (0xDA, scan)]
+            .iter()
+            .flat_map(segment),
+    );
+    // Two codes for each block, and ones at the end.
+    let blocks = usize::from(width.div_ceil(8)) * usize::from(height.div_ceil(8));
+    let bits = blocks * usize::from(components) * 2;
+    file.resize(file.len() + bits / 8, 0);
+    if !bits.is_multiple_of(8) {
+        file.push(0xFF >> (bits % 8));
+    }
+    file.extend(behind.iter().flat_map(segment));
+    file.extend([0xFF, 0xD9]);
+    file
+}
+
+/// The segments of a profile.
+fn jpeg_profile(profile: &[u8]) -> Vec<JpegSegment> {
+    let chunks = profile.chunks(JPEG_SEGMENT - 32);
+    let count = u8::try_from(chunks.len()).unwrap();
+    let segment = |(number, chunk)| {
+        (
+            0xE2,
+            [&b"ICC_PROFILE\0"[..], &[number, count], chunk].concat(),
+        )
+    };
+    (1..).zip(chunks).map(segment).collect()
+}
+
+fn jpeg_xmp(xmp: &[u8]) -> JpegSegment {
+    (0xE1, [b"http://ns.adobe.com/xap/1.0/\0", xmp].concat())
+}
+
+/// The segment of a gain map of up to two stops.
+fn jpeg_gain_map_metadata(uses_alternate: bool) -> JpegSegment {
+    let metadata = iso_gain_map(uses_alternate);
+    (
+        0xE2,
+        [b"urn:iso:std:iso:ts:21496:-1\0", &metadata[..]].concat(),
+    )
+}
+
+/// Puts more images behind a JPEG, and a list of them into it.
+fn jpeg_with_images(jpeg: &[u8], images: &[Vec<u8>]) -> Vec<u8> {
+    const START: usize = 10; // Of the list, from which its offsets count.
+    let number = |value: usize| u32::try_from(value).unwrap().to_le_bytes();
+    let count = images.len() + 1;
+    let mut list = b"MPF\0II\x2a\0\x08\0\0\0\x02\0".to_vec();
+    list.extend([&b"\x01\xb0\x04\0"[..], &number(1), &number(count)].concat());
+    list.extend([&b"\x02\xb0\x07\0"[..], &number(16 * count), &number(38)].concat());
+    list.extend([0; 4 + 16]);
+    let mut end = jpeg.len() + 4 + list.len() + 16 * images.len();
+    for image in images {
+        list.extend([[0; 4], number(image.len()), number(end - START), [0; 4]].concat());
+        end += image.len();
+    }
+    let length = u16::try_from(list.len() + 2).unwrap().to_be_bytes();
+    let (start, rest) = jpeg.split_at(2);
+    let images = images.concat();
+    [start, &[0xFF, 0xE2], &length, &list, rest, &images].concat()
 }
 
 /// Reading EXIF copies nothing, however often the block refers to the same bytes.
@@ -2175,4 +2270,268 @@ fn huge_images_are_refused_before_they_are_allocated() {
         assert!(is_limit_error(&error), "{name}: {error}");
         assert!(peak < 256 * KIB, "{name}: refused after {peak} bytes");
     }
+}
+
+/// The profile is far larger than the image, so that each copy counts.
+#[test]
+fn jpeg_images_count_every_copy_of_a_profile() {
+    let measuring = start_measuring();
+    let profile = color_profile(MIB);
+    let file = jpeg((128, 128), 3, &jpeg_profile(&profile), &[]);
+    let length = profile.len();
+    drop(profile);
+    assert_all_ceilings_hold(&measuring, "JPEG with a profile", JPEG_SEGMENT, &|limits| {
+        let image = decode_memory(&file, limits)?;
+        assert_uses_profile(&image, length);
+        Ok(image.memory_cost_bytes)
+    });
+}
+
+#[test]
+fn jpeg_previews_count_every_copy_of_a_profile() {
+    let measuring = start_measuring();
+    let file = jpeg((128, 128), 3, &jpeg_profile(&color_profile(MIB)), &[]);
+    assert_preview_with_profile_fits(&measuring, "profile.jpg", &file, JPEG_SEGMENT);
+}
+
+/// The file is in memory until the pixels are decoded.
+fn assert_preview_with_profile_fits(measuring: &Measuring, name: &str, file: &[u8], codec: usize) {
+    let path = write_file(name, file);
+    let preview = |limits| decode_file_preview(&path, limits, THUMBNAIL);
+    let expected = preview(ceiling(512 * MIB)).expect(name).pixels;
+    let beside = read_bytes(&path) + codec;
+    assert_ceilings_hold(measuring, name, beside, &|limits| {
+        let pixels = preview(limits)?.pixels;
+        assert!(pixels == expected, "{name} with {limits:?}");
+        Ok(size_of_val(pixels.as_slice()))
+    });
+}
+
+/// However much of it there is, and wherever it is.
+#[test]
+fn jpeg_metadata_that_nothing_uses_takes_no_memory() {
+    let measuring = start_measuring();
+    let broken_profile = || {
+        let mut segments = jpeg_profile(&color_profile(2 * MIB));
+        segments[1].1[12] = 1;
+        segments
+    };
+    let small_segments = vec![(0xE2, b"ICC_PROFILE\0\x01\x01a".to_vec()); 40_000];
+    let extended_xmp = |total: u32| {
+        let mut data = b"http://ns.adobe.com/xmp/extension/\0".to_vec();
+        data.extend([b'0'; 32]);
+        data.extend(total.to_be_bytes());
+        let length = 60_000_u32;
+        let segment = |index: u32| {
+            let offset = (index * length).to_be_bytes();
+            (
+                0xE1,
+                [&data[..], &offset, &vec![b' '; length as usize]].concat(),
+            )
+        };
+        (0..total / length).map(segment).collect::<Vec<_>>()
+    };
+    let size = (128, 128);
+    let plain = jpeg(size, 3, &[], &[]);
+    let decode = |file: &[u8]| {
+        let (image, peak) = peak_of(&measuring, || decode_memory(file, ceiling(512 * MIB)));
+        image.unwrap();
+        peak
+    };
+    decode(&plain);
+    let expected = decode(&plain) + JPEG_SEGMENT + FIXED;
+    for (name, segments) in [
+        ("a broken profile", broken_profile()),
+        ("many segments of a profile", small_segments),
+        ("extended XMP", extended_xmp(2_100_000)),
+    ] {
+        for (place, file) in [
+            ("before", jpeg(size, 3, &segments, &[])),
+            ("behind", jpeg(size, 3, &[], &segments)),
+        ] {
+            let peak = decode(&file);
+            assert!(
+                peak <= expected,
+                "{name} {place} the pixels: {peak} bytes, {expected} without"
+            );
+        }
+    }
+}
+
+/// As much text as fits into a segment, and what XML parsers keep of it.
+fn jpeg_xmp_packets() -> Vec<(&'static str, String)> {
+    let length = JPEG_SEGMENT - 1_000;
+    let name = "a".repeat(length / 2 - 10);
+    let attributes = (0..8_000).map(|index| format!("{index:x}=''"));
+    let item = "<Item Length=''/>";
+    let items = item.replace("''", "'1'").repeat(length / 20);
+    vec![
+        ("a mismatched end", format!("<{name}></b{name}>")),
+        ("many elements", "<a>".repeat(length / 3)),
+        (
+            "many attributes",
+            format!("<a {}>", attributes.collect::<Vec<_>>().concat()),
+        ),
+        ("many items", format!("<Directory>{items}</Directory>")),
+    ]
+}
+
+#[test]
+fn jpeg_xmp_counts_what_the_parsers_take() {
+    let measuring = start_measuring();
+    for (name, xmp) in jpeg_xmp_packets() {
+        let file = jpeg((8, 8), 3, &[jpeg_xmp(xmp.as_bytes())], &[]);
+        let decode = |limits| image_bytes(&file, limits);
+        decode(ceiling(512 * MIB)).expect(name);
+        let ceilings = (1..32).map(|step| step * 64 * KIB);
+        assert_peaks_fit(&measuring, name, JPEG_SEGMENT, ceilings, &decode);
+
+        // It is read beside the profile.
+        let mut segments = jpeg_profile(&color_profile(MIB));
+        segments.push(jpeg_xmp(xmp.as_bytes()));
+        let file = jpeg((8, 8), 3, &segments, &[]);
+        let decode = |limits| image_bytes(&file, limits);
+        assert_all_ceilings_hold(&measuring, name, JPEG_SEGMENT, &decode);
+    }
+}
+
+/// XMP of further images is read beside the pixels.
+#[test]
+fn jpeg_gain_map_xmp_counts_what_the_parser_takes() {
+    let measuring = start_measuring();
+    for (name, xmp) in jpeg_xmp_packets() {
+        let second = jpeg((8, 8), 1, &[jpeg_xmp(xmp.as_bytes())], &[]);
+        let file = jpeg_with_images(&jpeg((8, 8), 3, &[], &[]), &[second]);
+        let decode = |limits| image_bytes(&file, limits);
+        decode(ceiling(512 * MIB)).expect(name);
+        let ceilings = (1..32).map(|step| step * 64 * KIB);
+        assert_peaks_fit(&measuring, name, JPEG_SEGMENT, ceilings, &decode);
+    }
+}
+
+/// The profile of the HDR image needs more room than the samples and the conversion.
+#[test]
+fn jpeg_gain_maps_count_beside_the_base_image() {
+    let measuring = start_measuring();
+    let mut segments = jpeg_profile(&color_profile(4 * MIB));
+    segments.push(jpeg_gain_map_metadata(true));
+    let gain_map = jpeg((640, 640), 1, &segments, &[]);
+    let image = jpeg((256, 256), 3, &jpeg_profile(&color_profile(500 * KIB)), &[]);
+    let file = jpeg_with_images(&image, &[gain_map]);
+    drop((segments, image));
+    let name = "JPEG with a gain map";
+    assert!(assert_gain_map_file_fits(&measuring, name, &file, JPEG_SEGMENT) > 0);
+}
+
+/// The 8-bit samples are free before the conversion, so they fit into the room for it.
+#[test]
+fn jpeg_gain_maps_need_room_only_for_the_samples_that_stay() {
+    let measuring = start_measuring();
+    let gain_map = jpeg((640, 640), 1, &[jpeg_gain_map_metadata(false)], &[]);
+    let file = jpeg_with_images(&jpeg((128, 128), 3, &[], &[]), &[gain_map]);
+    thread_pool(1).install(|| {
+        let accepted = tightest_ceiling("JPEG", &|limits| image_bytes(&file, limits));
+        // The samples keep 800 KiB, and need 1,200 KiB for a moment.
+        let status = decode_memory(&file, ceiling(accepted + MIB))
+            .unwrap()
+            .gain_map;
+        let is_applied = matches!(status, Some(GainMapStatus::Applied { .. }));
+        assert!(is_applied, "{status:?}");
+        assert_gain_maps_are_kept_where_they_fit(&measuring, "a small image", &file);
+
+        // Here they need more for a moment than the converted image takes.
+        let gain_map = jpeg((640, 640), 1, &[jpeg_gain_map_metadata(false)], &[]);
+        let file = jpeg_with_images(&jpeg((8, 8), 3, &[], &[]), &[gain_map]);
+        assert_gain_maps_are_kept_where_they_fit(&measuring, "a tiny image", &file);
+    });
+}
+
+#[test]
+fn jpeg_gain_maps_are_kept_where_they_fit() {
+    let measuring = start_measuring();
+    let turned = [
+        &b"Exif\0\0"[..],
+        &exif_block(&[(0x0112, 3, 1, 6)], (0, 0, 0, 0), 64),
+    ]
+    .concat();
+    // `moxcms` does not compute such curves, so there are no tables of what they give.
+    let mut stored_curves = moxcms::ColorProfile::new_display_p3();
+    let curve = moxcms::ToneReprCurve::Lut(vec![0, 20_000, u16::MAX]);
+    stored_curves.red_trc = Some(curve.clone());
+    stored_curves.green_trc = Some(curve.clone());
+    stored_curves.blue_trc = Some(curve);
+    let stored_curves = stored_curves.encode().unwrap();
+    let square = (256, 256);
+    for (name, segments, image, gain_map, components) in [
+        ("as many pixels", vec![], square, square, 3),
+        // Rows of 8,192 pixels, eight of which are read together.
+        (
+            "a turned image",
+            vec![(0xE1, turned)],
+            (16, 8_192),
+            (512, 512),
+            3,
+        ),
+        (
+            "a profile",
+            jpeg_profile(&color_profile(100 * KIB)),
+            square,
+            (512, 512),
+            3,
+        ),
+        (
+            "stored curves",
+            jpeg_profile(&stored_curves),
+            square,
+            (512, 512),
+            3,
+        ),
+    ] {
+        let gain_map = jpeg(gain_map, components, &[jpeg_gain_map_metadata(false)], &[]);
+        let file = jpeg_with_images(&jpeg(image, 3, &segments, &[]), &[gain_map]);
+        thread_pool(1).install(|| {
+            assert_gain_maps_are_kept_where_they_fit(&measuring, name, &file);
+        });
+    }
+}
+
+/// Compares the smallest ceiling that keeps the gain map with what is really taken then.
+fn assert_gain_maps_are_kept_where_they_fit(measuring: &Measuring, name: &str, file: &[u8]) {
+    let is_applied = |image: &DecodedImage| match &image.gain_map {
+        Some(GainMapStatus::Applied { .. }) => true,
+        Some(GainMapStatus::NotApplied(GainMapSkipReason::TooLarge)) => false,
+        status => panic!("{name}: {status:?}"),
+    };
+    let decode = |bytes| peak_of(measuring, || decode_memory(file, ceiling(bytes)).unwrap());
+    let accepted = tightest_ceiling(name, &|limits| image_bytes(file, limits));
+    let (mut left_out, mut kept) = (accepted - 1, accepted + 8 * MIB);
+    while kept - left_out > KIB {
+        let middle = usize::midpoint(left_out, kept);
+        if is_applied(&decode(middle).0) {
+            kept = middle;
+        } else {
+            left_out = middle;
+        }
+    }
+    let (image, peak) = decode(kept);
+    assert!(is_applied(&image), "{name}");
+    assert!(
+        peak <= kept + FIXED,
+        "{name}: {peak} bytes with a ceiling of {kept}"
+    );
+    // A smaller ceiling refuses the image itself.
+    assert!(
+        kept <= accepted + KIB || kept <= peak + FIXED,
+        "{name}: needs {kept} bytes and takes {peak}"
+    );
+}
+
+/// Only the first of them can be needed later.
+#[test]
+fn jpegs_keep_no_profiles_of_further_images() {
+    let measuring = start_measuring();
+    let further = jpeg((8, 8), 1, &jpeg_profile(&color_profile(300 * KIB)), &[]);
+    let file = jpeg_with_images(&jpeg((128, 128), 3, &[], &[]), &vec![further; 12]);
+    let decode = |limits| image_bytes(&file, limits);
+    assert_all_ceilings_hold(&measuring, "JPEG with many images", JPEG_SEGMENT, &decode);
 }

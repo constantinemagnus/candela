@@ -15,7 +15,7 @@ use super::pipeline::{
 };
 use crate::color::{HDR_REFERENCE_WHITE_NITS, SourceIntensityTarget};
 use crate::decode::{DecodeError, DecodeLimits, LinearUnit};
-use crate::metadata::{MAX_METADATA_BYTES, XmpMetadata, parse_exif, parse_xmp, xmp_parser_bytes};
+use crate::metadata::{MAX_METADATA_BYTES, XmpMetadata, parse_exif, parse_xmp_within};
 use crate::units::{u64_from_usize, usize_from_u32};
 
 pub(super) fn decode(
@@ -511,22 +511,22 @@ fn read_xmp(bytes: &[u8], max_bytes: usize) -> Option<XmpMetadata> {
         .peekable();
     packets.peek()?;
     for (is_compressed, text) in packets.take(MAX_XMP_PACKETS) {
-        let (text, text_bytes) = if is_compressed {
+        let (text, room) = if is_compressed {
             match inflate_whole(text, MAX_METADATA_BYTES.min(max_bytes)) {
                 Ok(Some(text)) if str::from_utf8(&text).is_ok() => {
-                    let text_bytes = u64_from_usize(text.len());
-                    (Cow::Owned(text), text_bytes)
+                    let room = max_bytes - text.len();
+                    (Cow::Owned(text), room)
                 }
                 Ok(_) => continue, // Broken.
                 Err(_) => break,
             }
         } else {
-            (Cow::Borrowed(text), 0) // Still in the file.
+            (Cow::Borrowed(text), max_bytes) // Still in the file.
         };
-        if text_bytes + xmp_parser_bytes(&text) > u64_from_usize(max_bytes) {
-            break;
+        match parse_xmp_within(&text, room) {
+            Some(xmp) => return Some(xmp),
+            None => break,
         }
-        return Some(parse_xmp(&text));
     }
     Some(XmpMetadata {
         parse_error: Some("XMP is broken or too large to read".to_owned()),
