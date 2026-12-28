@@ -20,7 +20,7 @@ use super::gain_map::{
 };
 use super::isobmff::{
     Av1Config, AvifContainer, AvisSequence, AvisTrack, CleanAperture, ContentLightLevel, Crop,
-    MasteringDisplay, NclxColor, has_moov_box, strip_isobmff_exif_header,
+    MAX_GRID_TILES, MasteringDisplay, NclxColor, has_moov_box, strip_isobmff_exif_header,
 };
 use super::pipeline::{
     AlphaMode, CHUNK_PIXELS, ColorSpec, DecodeTarget, Orientation, PixelData, Primaries, RawImage,
@@ -145,8 +145,10 @@ fn decode_still_container<'a>(
     let alpha_bytes = alpha_planes
         .as_ref()
         .map_or(0, |alpha| u64_from_usize(alpha.plane_bytes()));
-    // Only now, the depth of the alpha is known.
-    let output_bytes = pixel_bytes((width, height), &color_planes, alpha_planes.as_ref())?;
+    // Only now, the depth of the alpha is known. Only the clean aperture gets pixels.
+    let region_size = (crop.width, crop.height);
+    let region_bytes = pixel_bytes(region_size, &color_planes, alpha_planes.as_ref())?;
+    let output_bytes = output_bytes.max(region_bytes);
     if alpha_planes.is_some() {
         validate_memory(output_bytes, color_bytes.saturating_add(alpha_bytes))?;
     }
@@ -157,14 +159,9 @@ fn decode_still_container<'a>(
         && container_icc.is_none()
         && orientation == Orientation::Identity
         && color_planes.can_keep_planar(crop, resolved_cicp, output_bytes);
-    let pixel_bytes = if keeps_planes {
-        0
-    } else {
-        let size = (crop.width, crop.height);
-        pixel_bytes(size, &color_planes, alpha_planes.as_ref())?
-    };
+    let region_bytes = if keeps_planes { 0 } else { region_bytes };
     let validate_live = |copied_bytes: u64| {
-        let live_bytes = [color_bytes, alpha_bytes, container_bytes, pixel_bytes];
+        let live_bytes = [color_bytes, alpha_bytes, container_bytes, region_bytes];
         let required = live_bytes
             .into_iter()
             .fold(copied_bytes, u64::saturating_add);
@@ -306,17 +303,26 @@ fn decode_avis_first_frame<'a>(
 
     let (color_planes, alpha_planes) =
         super::animation::decode_avis_first_frame_planes(bytes, sequence, limits)?;
-    // Nothing uses a profile of the alpha.
-    if let Some(alpha_track) = &mut sequence.alpha_track {
-        alpha_track.icc = None;
-    }
     let icc = sequence.color_track.icc.take().map(std::borrow::Cow::Owned);
     let color_track = &sequence.color_track;
     let width = color_planes.width;
     let height = color_planes.height;
     let crop = Crop::resolve(width, height, color_track.clap);
     let (out_w, out_h) = orientation.oriented_dimensions(crop.width, crop.height);
-    let output_bytes = pixel_bytes((width, height), &color_planes, alpha_planes.as_ref())?;
+    // Of the clean aperture, all samples can take 16 bits because of the alpha.
+    let region_size = (crop.width, crop.height);
+    let output_bytes = estimated_output_bytes(
+        width,
+        height,
+        color_planes.bit_depth,
+        color_planes.layout,
+        alpha_planes.is_some(),
+    )?
+    .max(pixel_bytes(
+        region_size,
+        &color_planes,
+        alpha_planes.as_ref(),
+    )?);
     let (alpha_mode, alpha_full_range) = match (&sequence.alpha_track, &alpha_planes) {
         (Some(alpha_track), Some(a)) => {
             let full_range = alpha_track
@@ -480,11 +486,12 @@ fn pictures_held(container: &AvifContainer<'_>, item_id: u32, unread_bytes: &mut
         .item_info(item_id)
         .is_some_and(|item| item.item_type == *b"grid")
     {
-        // Equal tiles can share one item.
+        // Equal tiles can share one item. A grid with more tiles is refused later.
         let tiles: BTreeSet<_> = container
             .references_from(*b"dimg", item_id)
             .iter()
             .copied()
+            .take(MAX_GRID_TILES)
             .collect();
         2 + u64::from(tiles.into_iter().any(grain_exceeds_estimate))
     } else {
@@ -637,44 +644,31 @@ pub(super) fn resolve_primary_and_tmap(
 
     // Check if an `altr` group pairs `primary_id` with a `tmap` derived item,
     // or if any `tmap` item references `[primary_id, gain_map_id]`.
-    let mut candidate_tmaps: Vec<u32> = Vec::new();
-    for group in &container.alt_groups {
-        if group.contains(&primary_id) {
-            for &entity in group {
-                if container
-                    .item_info(entity)
-                    .is_some_and(|info| info.item_type == *b"tmap")
-                {
-                    candidate_tmaps.push(entity);
-                }
-            }
-        }
-    }
-    if candidate_tmaps.is_empty() {
-        for item_id in container.item_ids() {
-            if container
-                .item_info(item_id)
-                .is_some_and(|info| info.item_type == *b"tmap")
-            {
-                candidate_tmaps.push(item_id);
-            }
-        }
-    }
-    for tmap_id in candidate_tmaps {
-        let refs = container.references_from(*b"dimg", tmap_id);
-        if refs.len() >= 2 && refs[0] == primary_id {
-            return Ok(PrimaryAvifItems {
-                color_id: primary_id,
-                display_id: primary_id,
-                tmap: Some((tmap_id, refs[1])),
-            });
-        }
-    }
-
+    let is_tmap = |&id: &u32| {
+        container
+            .item_info(id)
+            .is_some_and(|info| info.item_type == *b"tmap")
+    };
+    let with_gain_map = |tmap_id| match container.references_from(*b"dimg", tmap_id) {
+        [base_id, gain_map_id, ..] if *base_id == primary_id => Some((tmap_id, *gain_map_id)),
+        _ => None,
+    };
+    let groups = container.alt_groups.iter();
+    let mut grouped_tmaps = groups
+        .filter(|group| group.contains(&primary_id))
+        .flatten()
+        .copied()
+        .filter(is_tmap)
+        .peekable();
+    let tmap = if grouped_tmaps.peek().is_some() {
+        grouped_tmaps.find_map(with_gain_map)
+    } else {
+        container.item_ids().filter(is_tmap).find_map(with_gain_map)
+    };
     Ok(PrimaryAvifItems {
         color_id: primary_id,
         display_id: primary_id,
-        tmap: None,
+        tmap,
     })
 }
 

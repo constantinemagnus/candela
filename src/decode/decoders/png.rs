@@ -733,8 +733,8 @@ fn png_xmp_does_not_depend_on_other_chunks() {
 fn png_exif_is_chosen_like_png_chooses_it() {
     use super::tests::build_exif_tiff;
 
-    let limits = DecodeLimits::from_memory_ceiling_mib(1);
-    let orientation = |before: &[&[u8]], behind: &[&[u8]], after_end: &[u8]| {
+    let orientation_within = |mib, before: &[&[u8]], behind: &[&[u8]], after_end: &[u8]| {
+        let limits = DecodeLimits::from_memory_ceiling_mib(mib);
         let file = png_with_chunks(&before.concat(), &behind.concat(), after_end);
         let target = DecodeTarget::Image {
             maximum_retained_bytes: None,
@@ -750,6 +750,9 @@ fn png_exif_is_chosen_like_png_chooses_it() {
             })
         );
         exif
+    };
+    let orientation = |before: &[&[u8]], behind: &[&[u8]], after_end: &[u8]| {
+        orientation_within(1, before, behind, after_end)
     };
     let exif = |value| png_chunk(*b"eXIf", &build_exif_tiff(value, ""));
     let (three, six, eight) = (exif(3), exif(6), exif(8));
@@ -768,14 +771,14 @@ fn png_exif_is_chosen_like_png_chooses_it() {
         orientation(&[&png_chunk(*b"eXIf", &prefixed)], &[], b""),
         Some(6)
     );
-    // As large as the memory limit, and larger.
-    for (length, expected) in [(1 << 20, Some(6)), ((1 << 20) + 1, None)] {
-        let mut large = build_exif_tiff(6, "");
-        large.resize(length, 0);
-        assert_eq!(
-            orientation(&[], &[&png_chunk(*b"eXIf", &large)], b""),
-            expected
-        );
+    // As large as the memory limit or as 16 MiB, and larger.
+    for (mib, most) in [(1, 1 << 20), (64, MAX_METADATA_BYTES)] {
+        for (length, expected) in [(most, Some(6)), (most + 1, None)] {
+            let mut large = build_exif_tiff(6, "");
+            large.resize(length, 0);
+            let large = png_chunk(*b"eXIf", &large);
+            assert_eq!(orientation_within(mib, &[], &[&large], b""), expected);
+        }
     }
 }
 

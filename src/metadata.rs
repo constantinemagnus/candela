@@ -651,9 +651,15 @@ mod tests {
 
     #[test]
     fn oversized_exif_is_not_parsed() {
-        let payload = vec![0; MAX_METADATA_BYTES + 1];
-        let exif = parse_exif(&payload, 0);
-        assert!(exif.parse_error.is_some());
+        let mut payload = vec![
+            b'M', b'M', 0, 42, 0, 0, 0, 8, 0, 1, 0x01, 0x0f, 0, 2, 0, 0, 0, 4, b'A', b'C', 0, 0,
+        ];
+        for (length, is_parsed) in [(MAX_METADATA_BYTES, true), (MAX_METADATA_BYTES + 1, false)] {
+            payload.resize(length, 0);
+            let exif = parse_exif(&payload, 0);
+            assert_eq!(exif.camera_make.is_some(), is_parsed);
+            assert_eq!(exif.parse_error.is_none(), is_parsed);
+        }
     }
 
     #[test]

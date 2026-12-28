@@ -12,7 +12,7 @@ use crate::decode::{DecodeError, DecodeLimits};
 const MAX_ITEMS: usize = 65_536;
 const MAX_PROPERTIES: usize = 65_536;
 const MAX_EXTENTS_PER_ITEM: usize = 4_096;
-const MAX_GRID_TILES: usize = 16_384;
+pub(super) const MAX_GRID_TILES: usize = 16_384;
 const MAX_TRACKS: usize = 64;
 const MAX_TRACK_SAMPLES: usize = 262_144;
 const MAX_TABLE_ENTRIES: usize = 262_144;
@@ -284,19 +284,17 @@ impl<'a> AvifContainer<'a> {
     }
 
     /// Returns the ordered properties associated with `item_id` per `ipma`.
-    pub(super) fn item_properties(&self, item_id: u32) -> Vec<&ItemProperty> {
-        let Some(indices) = self.property_map.get(&item_id) else {
-            return Vec::new();
-        };
-        indices
-            .iter()
-            .filter_map(|&index| index.checked_sub(1).and_then(|i| self.properties.get(i)))
-            .collect()
+    ///
+    /// INVARIANT: a file can list any number of them, and of references and entity groups,
+    /// so they are never collected, which no check would count.
+    pub(super) fn item_properties(&self, item_id: u32) -> impl Iterator<Item = &ItemProperty> {
+        let indices = self.property_map.get(&item_id).into_iter().flatten();
+        indices.filter_map(|&index| self.properties.get(index.checked_sub(1)?))
     }
 
     /// Resolves `ispe` width & height for `item_id`.
     pub(super) fn item_extents(&self, item_id: u32) -> Option<(u32, u32)> {
-        self.item_properties(item_id).into_iter().find_map(|prop| {
+        self.item_properties(item_id).find_map(|prop| {
             if let ItemProperty::ImageExtents { width, height } = *prop {
                 Some((width, height))
             } else {
@@ -306,12 +304,10 @@ impl<'a> AvifContainer<'a> {
     }
 
     pub(super) fn item_clap(&self, item_id: u32) -> Option<CleanAperture> {
-        self.item_properties(item_id)
-            .into_iter()
-            .find_map(|prop| match prop {
-                ItemProperty::Aperture(clap) => Some(*clap),
-                _ => None,
-            })
+        self.item_properties(item_id).find_map(|prop| match prop {
+            ItemProperty::Aperture(clap) => Some(*clap),
+            _ => None,
+        })
     }
 
     /// Composes all `irot` and `imir` properties associated with `item_id` in
@@ -367,7 +363,7 @@ impl<'a> AvifContainer<'a> {
     }
 
     pub(super) fn item_clli(&self, item_id: u32) -> Option<ContentLightLevel> {
-        self.item_properties(item_id).into_iter().find_map(|prop| {
+        self.item_properties(item_id).find_map(|prop| {
             if let ItemProperty::ContentLightLevel(clli) = *prop {
                 Some(clli)
             } else {
@@ -377,7 +373,7 @@ impl<'a> AvifContainer<'a> {
     }
 
     pub(super) fn item_mdcv(&self, item_id: u32) -> Option<MasteringDisplay> {
-        self.item_properties(item_id).into_iter().find_map(|prop| {
+        self.item_properties(item_id).find_map(|prop| {
             if let ItemProperty::MasteringDisplay(mdcv) = *prop {
                 Some(mdcv)
             } else {
@@ -388,7 +384,7 @@ impl<'a> AvifContainer<'a> {
 
     /// The `av1C` of `item_id`, if it has a valid one.
     pub(super) fn item_av1_config(&self, item_id: u32) -> Option<Av1Config> {
-        self.item_properties(item_id).into_iter().find_map(|prop| {
+        self.item_properties(item_id).find_map(|prop| {
             if let ItemProperty::Av1Config(config) = *prop {
                 Some(config)
             } else {
@@ -398,7 +394,7 @@ impl<'a> AvifContainer<'a> {
     }
 
     pub(super) fn item_aux_urn(&self, item_id: u32) -> Option<&str> {
-        self.item_properties(item_id).into_iter().find_map(|prop| {
+        self.item_properties(item_id).find_map(|prop| {
             if let ItemProperty::AuxiliaryType(urn) = prop {
                 Some(urn.as_str())
             } else {
@@ -413,48 +409,51 @@ impl<'a> AvifContainer<'a> {
             .map_or(&[], Vec::as_slice)
     }
 
-    /// Finds all item IDs that reference `target_id` with `ref_type`.
-    pub(super) fn items_referencing(&self, ref_type: [u8; 4], target_id: u32) -> Vec<u32> {
-        let mut found = Vec::new();
-        for (&(kind, from_id), targets) in &self.references {
-            if kind == ref_type && targets.contains(&target_id) {
-                found.push(from_id);
-            }
-        }
-        found.sort_unstable();
-        found
+    /// Finds all item IDs that reference `target_id` with `ref_type`, in any order.
+    pub(super) fn items_referencing(
+        &self,
+        ref_type: [u8; 4],
+        target_id: u32,
+    ) -> impl Iterator<Item = u32> {
+        self.references
+            .iter()
+            .filter(move |((kind, _), targets)| *kind == ref_type && targets.contains(&target_id))
+            .map(|(&(_, from_id), _)| from_id)
     }
 
-    /// Finds the auxiliary alpha item attached to `target_id`, plus whether the
+    /// Finds the first auxiliary alpha item attached to `target_id`, plus whether the
     /// color item marks alpha as premultiplied via a `prem` reference.
     pub(super) fn find_alpha_item(&self, target_id: u32) -> Option<(u32, bool)> {
         let alpha_id = self
             .items_referencing(*b"auxl", target_id)
-            .into_iter()
-            .find(|&aux_id| self.item_aux_urn(aux_id) == Some(ALPHA_AUX_URN))?;
+            .filter(|&aux_id| self.item_aux_urn(aux_id) == Some(ALPHA_AUX_URN))
+            .min()?;
         let premultiplied = self
             .references_from(*b"prem", target_id)
             .contains(&alpha_id);
         Some((alpha_id, premultiplied))
     }
 
-    /// Finds EXIF and XMP metadata items referencing `target_id` via `cdsc`.
+    /// Finds the first EXIF and XMP metadata items referencing `target_id` via `cdsc`.
     pub(super) fn find_metadata_items(&self, target_id: u32) -> (Option<u32>, Option<u32>) {
         let mut exif_id = None;
         let mut xmp_id = None;
+        let keep_first = |first: &mut Option<u32>, id: u32| {
+            *first = Some(first.map_or(id, |first| first.min(id)));
+        };
         for id in self.items_referencing(*b"cdsc", target_id) {
             let Some(info) = self.item_info(id) else {
                 continue;
             };
             if info.item_type == *b"Exif" {
-                exif_id.get_or_insert(id);
+                keep_first(&mut exif_id, id);
             } else if info.item_type == *b"mime"
                 && info
                     .content_type
                     .as_deref()
                     .is_some_and(|ct| ct.eq_ignore_ascii_case("application/rdf+xml"))
             {
-                xmp_id.get_or_insert(id);
+                keep_first(&mut xmp_id, id);
             }
         }
         (exif_id, xmp_id)
@@ -820,13 +819,13 @@ fn parse_iinf(
         if !items.contains_key(&item_id) {
             reserve_map_entry(items, budget)?;
         }
-        items.insert(
-            item_id,
-            ItemInfo {
-                item_type,
-                content_type,
-            },
-        );
+        let info = ItemInfo {
+            item_type,
+            content_type,
+        };
+        if let Some(replaced) = items.insert(item_id, info) {
+            budget.refund(replaced.content_type.map_or(0, |text| text.capacity()));
+        }
     }
     Ok(())
 }
@@ -852,6 +851,21 @@ impl MetaBudget {
         self.used = next;
         Ok(())
     }
+
+    /// Checks a buffer that grows, which holds its old copy meanwhile, and charges what it
+    /// has in the end.
+    fn charge_growth(&mut self, old_bytes: usize, new_bytes: usize) -> Result<(), DecodeError> {
+        self.charge(new_bytes)?;
+        self.refund(old_bytes);
+        Ok(())
+    }
+
+    /// INVARIANT: what is charged in the end is what the container holds, which others
+    /// count beside it, so whatever is dropped goes back
+    /// (`replaced_container_tables_are_not_counted`).
+    const fn refund(&mut self, bytes: usize) {
+        self.used = self.used.saturating_sub(bytes);
+    }
 }
 
 fn reserve_vec<T>(
@@ -868,14 +882,13 @@ fn reserve_vec<T>(
         .checked_add(additional)
         .ok_or(DecodeError::SizeOverflow)?;
     let est_new_cap = prev_cap.saturating_mul(2).max(min_new_cap);
-    let est_growth = est_new_cap
-        .saturating_sub(prev_cap)
+    let new_bytes = est_new_cap
         .checked_mul(size_of::<T>())
         .ok_or(DecodeError::SizeOverflow)?;
-    budget.charge(est_growth)?;
+    budget.charge_growth(prev_cap * size_of::<T>(), new_bytes)?;
     vec.try_reserve(additional)
         .map_err(|source| DecodeError::ScratchAllocation {
-            required: est_growth,
+            required: new_bytes,
             source,
         })?;
     let actual_cap = vec.capacity();
@@ -895,21 +908,36 @@ fn reserve_map_entry<K: Eq + std::hash::Hash, V>(
     if map.len() < map.capacity() {
         return Ok(());
     }
-    // Hashbrown stores `(K, V)` plus a 1-byte control tag per slot.
-    let slot_bytes = size_of::<(K, V)>().saturating_add(1);
-    let prev_cap = map.capacity();
-    let est_new_cap = prev_cap.saturating_mul(2).max(4);
-    let est_growth = est_new_cap
-        .saturating_sub(prev_cap)
-        .checked_mul(slot_bytes)
-        .ok_or(DecodeError::SizeOverflow)?;
-    budget.charge(est_growth)?;
+    let old_bytes = map_bytes(map);
+    let new_bytes = old_bytes
+        .checked_mul(2)
+        .ok_or(DecodeError::SizeOverflow)?
+        .max(4 * map_slot_bytes::<K, V>());
+    budget.charge_growth(old_bytes, new_bytes)?;
     map.try_reserve(1)
         .map_err(|source| DecodeError::ScratchAllocation {
-            required: est_growth,
+            required: new_bytes,
             source,
         })?;
+    if let Some(more) = map_bytes(map).checked_sub(new_bytes) {
+        budget.charge(more)?;
+    }
     Ok(())
+}
+
+/// `hashbrown` stores `(K, V)` and a control tag of one byte in each slot.
+const fn map_slot_bytes<K, V>() -> usize {
+    size_of::<(K, V)>() + 1
+}
+
+/// What a map allocates, apart from a few bytes. It keeps one of eight slots empty.
+fn map_bytes<K, V>(map: &HashMap<K, V>) -> usize {
+    let slots = match map.capacity() {
+        0 => 0,
+        capacity @ 1..8 => capacity + 1,
+        capacity => capacity.div_ceil(7).saturating_mul(8),
+    };
+    slots.saturating_mul(map_slot_bytes::<K, V>())
 }
 
 fn alloc_lossy_string(
@@ -931,6 +959,8 @@ fn alloc_lossy_string(
             source,
         })?;
     out.push_str(&text);
+    drop(text);
+    budget.refund(worst_case_utf8.saturating_sub(out.capacity()));
     Ok(out)
 }
 
@@ -1014,14 +1044,14 @@ fn parse_iloc(
         if !locations.contains_key(&item_id) {
             reserve_map_entry(locations, budget)?;
         }
-        locations.insert(
-            item_id,
-            ItemLocation {
-                construction_method,
-                base_offset,
-                extents,
-            },
-        );
+        let location = ItemLocation {
+            construction_method,
+            base_offset,
+            extents,
+        };
+        if let Some(replaced) = locations.insert(item_id, location) {
+            budget.refund(size_of_val(replaced.extents.as_slice()));
+        }
     }
     Ok(())
 }
@@ -1564,7 +1594,9 @@ impl AvisSequence {
         });
         let (alpha_track, alpha_premultiplied) = if let Some(pos) = alpha_pos {
             let alpha_parsed = parsed_tracks.remove(pos);
-            let alpha = alpha_parsed.track;
+            let mut alpha = alpha_parsed.track;
+            // Nothing uses a profile of the alpha.
+            alpha.icc = None;
             if alpha.samples.len() != color_parsed.track.samples.len() {
                 return Err(format_err(format!(
                     "AVIS alpha track has {} samples, expected {}",
@@ -2643,4 +2675,27 @@ fn apply_sample_timing(
     }
 
     Ok(())
+}
+
+#[test]
+fn replaced_container_tables_are_not_counted() {
+    let mut location = vec![0, 0, 0, 0, 0x44, 0, 0, 1, 0, 7, 0, 0, 0, 200];
+    location.resize(location.len() + 200 * 8, 0);
+    let mut entry = b"\x02\0\0\0\0\x07\0\0mime\0application/rdf+xml\0".to_vec();
+    let length = u32::try_from(entry.len() + 8).expect("length");
+    entry.splice(0..0, [&length.to_be_bytes()[..], b"infe"].concat());
+    let info = [&[0, 0, 0, 0, 0, 1][..], &entry].concat();
+
+    let mut budget = MetaBudget::new(1 << 20);
+    let (mut items, mut locations) = (HashMap::new(), HashMap::new());
+    let mut used = Vec::new();
+    for _ in 0..3 {
+        parse_iinf(&info, &mut items, &mut budget).expect("iinf");
+        parse_iloc(&location, &mut locations, &mut budget).expect("iloc");
+        used.push(budget.used);
+    }
+    let text = "application/rdf+xml".len();
+    let tables = map_bytes(&items) + map_bytes(&locations);
+    let held = tables + text + 200 * size_of::<ItemExtent>();
+    assert_eq!(used, [held; 3]);
 }

@@ -1106,8 +1106,12 @@ struct Avif<'a> {
     gain_map_turns: u8,
     exif: &'a [u8],
     xmp: &'a [u8],
-    /// Boxes of entity groups that nothing uses.
+    /// More boxes of entity groups.
     groups: &'a [u8],
+    /// More boxes of references between items.
+    references: &'a [u8],
+    /// The clean aperture of the image, in its middle.
+    aperture: Option<(u32, u32)>,
 }
 
 /// The type, the data and the properties, counted from 1.
@@ -1140,6 +1144,8 @@ impl Avif<'_> {
         exif: &[],
         xmp: &[],
         groups: &[],
+        references: &[],
+        aperture: None,
     };
 
     fn encode(self) -> Vec<u8> {
@@ -1157,8 +1163,13 @@ impl Avif<'_> {
             properties.push(color(profile));
             associated.push(2);
         }
+        if let Some((width, height)) = self.aperture {
+            let numbers = [width, 1, height, 1, 0, 1, 0, 1].map(u32::to_be_bytes);
+            properties.push(avif_box(*b"clap", numbers.as_flattened()));
+            associated.push(u8::try_from(properties.len()).unwrap());
+        }
         let mut items = Vec::new();
-        let mut references = Vec::new();
+        let mut references = self.references.to_vec();
         let mut groups = self.groups.to_vec();
         let mut main_size = 1;
         if self.tiles == 1 {
@@ -1402,8 +1413,8 @@ fn avif_items_count_beside_what_the_container_holds() {
         assert_all_ceilings_hold(&measuring, name, 0, &|limits| image_bytes(&file, limits));
     }
 
-    // Each thread reads a picture of its own.
-    let picture = padded(Avif::SMALL.picture, 120 * KIB);
+    // Each thread reads a picture of its own, which takes more than its pixels.
+    let picture = padded(Avif::SMALL.picture, 400 * KIB);
     let tables = avif_tables(8);
     let file = Avif {
         picture: &picture,
@@ -1415,7 +1426,7 @@ fn avif_items_count_beside_what_the_container_holds() {
     thread_pool(8).install(|| {
         let decode = |limits| image_bytes(&file, limits);
         assert_all_ceilings_hold(&measuring, "AVIF grid", 0, &decode);
-        let ceilings = (28..48).map(|sixteenths| sixteenths * MIB / 16);
+        let ceilings = (16..40).map(|eighths| eighths * MIB / 8);
         assert_peaks_fit(&measuring, "AVIF grid", 0, ceilings, &decode);
     });
 }
@@ -1503,6 +1514,73 @@ fn avif_images_count_the_larger_depth_of_color_and_alpha() {
             });
         });
     }
+}
+
+/// Only the clean aperture gets pixels, so the whole picture does not count with 16 bits.
+#[test]
+fn avif_images_count_the_depth_of_alpha_only_for_visible_pixels() {
+    let _measuring = start_measuring();
+    let [picture, alpha] = FLAT_PICTURES;
+    let file = Avif {
+        picture,
+        alpha,
+        size: (1, 1_000),
+        aperture: Some((4, 4)),
+        ..Avif::SMALL
+    };
+    let file = file.encode();
+    thread_pool(1).install(|| {
+        // Little more than `dav1d` asks for.
+        let image = decode_memory(&file, ceiling(5 * MIB)).unwrap();
+        assert_eq!(image.store.dimensions(), (4, 4));
+    });
+}
+
+/// Has so many references between items, each of which is far larger in the container.
+fn assert_references_fit(name: &str, count: u32) {
+    let measuring = start_measuring();
+    let references = (0..count).map(|index| {
+        let kind = (index >> 16).to_be_bytes();
+        let [.., high, low] = index.to_be_bytes();
+        avif_box(kind, &[high, low, 0, 0])
+    });
+    let file = Avif {
+        references: &references.collect::<Vec<_>>().concat(),
+        ..Avif::SMALL
+    };
+    let file = file.encode();
+    assert_all_ceilings_hold(&measuring, name, 0, &|limits| image_bytes(&file, limits));
+}
+
+/// A map holds its old copy while it grows.
+#[test]
+fn avif_containers_count_tables_that_grow() {
+    assert_references_fit("AVIF with a new table", 28_673);
+}
+
+/// A map keeps one of eight slots empty.
+#[test]
+fn avif_containers_count_all_of_their_tables() {
+    assert_references_fit("AVIF with a full table", 57_344);
+}
+
+/// Entity groups can name the gain map again and again.
+#[test]
+fn avif_gain_maps_are_found_without_a_list() {
+    const ENTITIES: usize = 50_000;
+    let measuring = start_measuring();
+    let mut group = vec![0, 0, 0, 0];
+    group.extend(u32::try_from(ENTITIES).unwrap().to_be_bytes());
+    group.extend(1_u32.to_be_bytes());
+    group.extend(3_u32.to_be_bytes().repeat(ENTITIES - 1));
+    let file = Avif {
+        alternate: Some(&color_profile(KIB)),
+        groups: &avif_full_box(*b"altr", 0, &group).repeat(10),
+        ..Avif::SMALL
+    };
+    let file = file.encode();
+    let decode = |limits| image_bytes(&file, limits);
+    assert_all_ceilings_hold(&measuring, "AVIF with long groups", 0, &decode);
 }
 
 /// The gain map is decoded while the pixels and the profile of the base image are in memory,
@@ -2005,6 +2083,8 @@ struct Avis<'a> {
     has_alpha: bool,
     samples: u32,
     profile: &'a [u8],
+    /// Of the alpha, where nothing uses it.
+    alpha_profile: &'a [u8],
 }
 
 impl Avis<'_> {
@@ -2014,6 +2094,7 @@ impl Avis<'_> {
         has_alpha: true,
         samples: 1,
         profile: &[],
+        alpha_profile: &[],
     };
     /// So many samples lie in a row, and all groups of them on top of each other. So a few
     /// kilobytes declare any number of samples.
@@ -2054,8 +2135,10 @@ impl Avis<'_> {
             references = avif_box(*b"tref", &avif_box(*b"auxl", &number(1)));
             handler[4..].copy_from_slice(b"auxv");
             entry.extend(avif_alpha_type());
-        } else if !self.profile.is_empty() {
-            let color = [b"prof", self.profile].concat();
+        }
+        let profile = [self.profile, self.alpha_profile][index];
+        if !profile.is_empty() {
+            let color = [b"prof", profile].concat();
             entry.extend(avif_box(*b"colr", &color));
         }
         let description = [&number(1)[..], &avif_box(*b"av01", &entry)].concat();
@@ -2120,6 +2203,25 @@ fn avis_images_count_their_tables_of_samples() {
             assert_all_ceilings_hold(&measuring, &name, file.len(), &first_frame);
         }
     }
+}
+
+#[test]
+fn avis_animations_do_not_keep_a_profile_of_the_alpha() {
+    let measuring = start_measuring();
+    let profile = color_profile(MIB);
+    let file = Avis {
+        samples: 50_000,
+        alpha_profile: &profile,
+        ..Avis::SMALL
+    };
+    let file = file.encode();
+    let first_frame = |limits| {
+        let stream = AnimationStream::open_memory(file.clone(), limits)?;
+        let frame = stream.expect("an animation").next_frame()?;
+        Ok(frame.expect("a frame").memory_bytes())
+    };
+    let name = "AVIS animation with a profile of the alpha";
+    assert_all_ceilings_hold(&measuring, name, file.len(), &first_frame);
 }
 
 /// `gradient-animation.avif` with a profile in its track and without the still

@@ -2827,6 +2827,51 @@ fn avis_tables_and_the_profile_count_beside_the_pictures() {
     }
 }
 
+/// Alpha pictures that wait are in memory while the color is decoded.
+#[test]
+fn avis_colors_count_beside_waiting_alpha_pictures() {
+    use super::avis::decode_avis_first_frame_planes;
+    use crate::decode::decoders::isobmff::{AvisSequence, TrackSample};
+
+    const SAMPLES: usize = 12;
+    let samples = vec![(AV1_TILE_4X4_RED, 10); SAMPLES];
+    let mut color = AvisTestTrack::color(1, 4, 4, 1_000, samples.clone());
+    let mut alpha = AvisTestTrack::alpha(2, 1, 4, 4, 1_000, samples);
+    // Both show the times 0 and 1000 to 1100. The first alpha picture comes last, and the
+    // second color picture.
+    let mut offsets = vec![1_000; SAMPLES];
+    offsets[SAMPLES - 1] = -110;
+    alpha.ctts = Some((1, offsets.clone()));
+    offsets[0] = 0;
+    offsets[SAMPLES - 1] = 890;
+    color.ctts = Some((1, offsets));
+    let bytes = build_avis(&[color, alpha], &[]);
+
+    let roomy = DecodeLimits::from_memory_ceiling_mib(1);
+    let mut sequence = AvisSequence::parse(&bytes, roomy).unwrap().unwrap();
+    let (picture, _) = decode_avis_first_frame_planes(&bytes, &mut sequence, roomy).unwrap();
+    let tables = 2 * SAMPLES * (size_of::<TrackSample>() + size_of::<i64>());
+    // For the second frame, all but one picture of each track.
+    let required = 2 * (SAMPLES - 1) * picture.plane_bytes() + tables;
+    let second_frame = |memory_ceiling_bytes| {
+        let limits = DecodeLimits {
+            memory_ceiling_bytes,
+        };
+        let stream = AnimationStream::open_memory(bytes.clone(), limits);
+        let mut stream = stream.unwrap().unwrap();
+        stream.next_frame().unwrap().unwrap();
+        stream.next_frame().unwrap_err()
+    };
+    assert!(matches!(
+        second_frame(required - 1),
+        DecodeError::DecoderMemoryLimit { .. }
+    ));
+    assert!(matches!(
+        second_frame(required),
+        DecodeError::OutputMemoryLimit { .. }
+    ));
+}
+
 #[test]
 fn avis_elst_v1_empty_edits_and_aux_urn_budget_cap() {
     let limits = DecodeLimits::from_memory_ceiling_mib(64);

@@ -268,14 +268,17 @@ pub(super) fn codec_threads(
                 .item_info(id)
                 .is_some_and(|item| item.item_type == *b"hvc1")
         };
-        let mut alpha_items = container.items_referencing(*b"auxl", item_id);
-        alpha_items.retain(|&id| {
+        let is_alpha = |&id: &u32| {
             matches!(
                 container.item_aux_urn(id),
                 Some(ALPHA_AUX_URN | HEVC_ALPHA_AUX_URN)
             )
-        });
-        let alpha_is_coded = !alpha_items.is_empty() && alpha_items.into_iter().all(is_coded);
+        };
+        let mut alpha_items = container
+            .items_referencing(*b"auxl", item_id)
+            .filter(is_alpha)
+            .peekable();
+        let alpha_is_coded = alpha_items.peek().is_some() && alpha_items.all(is_coded);
         is_coded(item_id) && (!has_alpha || alpha_is_coded)
     });
     if is_coded_image {
