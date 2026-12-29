@@ -644,18 +644,27 @@ fn precheck_ifd0(bytes: &[u8], limits: DecodeLimits) -> Result<u64, DecodeError>
             read_entries[index] = Some(entry);
         }
     }
-    // `tiff` takes a number of any type, but all writers use this one.
-    let is_other_compression = |entry: &[u8]| {
-        read_u16(entry, 2, directory.le) == Some(Type::SHORT.to_u16())
-            && directory.count(entry) == Some(1)
-            && read_u16(directory.value(entry), 0, directory.le)
-                != Some(CompressionMethod::ModernJPEG.to_u16())
+    // `None` if it is not a number in the entry itself.
+    let compression = |entry: &[u8]| {
+        let value = directory.value(entry);
+        let kind = Type::from_u16(read_u16(entry, 2, directory.le)?)?;
+        match kind {
+            _ if directory.count(entry) != Some(1) => None,
+            Type::BYTE => value.first().map(|&number| number.into()),
+            Type::SHORT => read_u16(value, 0, directory.le).map(u64::from),
+            Type::LONG => read_u32(value, 0, directory.le).map(u64::from),
+            Type::LONG8 if directory.bigtiff => read_u64(value, 0, directory.le),
+            _ => None,
+        }
     };
+    let jpeg = u64::from(CompressionMethod::ModernJPEG.to_u16());
     let may_be_jpeg = TAGS_READ_ON_OPENING
         .iter()
         .zip(&read_entries)
         .filter(|&(&tag, _)| tag == Tag::Compression.to_u16())
-        .any(|(_, entry)| entry.is_some_and(|entry| !is_other_compression(entry)));
+        .any(|(_, entry)| {
+            entry.is_some_and(|entry| compression(entry).is_none_or(|number| number == jpeg))
+        });
 
     let mut largest_read = 0;
     for (&tag, entry) in TAGS_READ_ON_OPENING.iter().zip(&read_entries) {
@@ -1235,18 +1244,25 @@ mod tests {
                 }
             }
             // `tiff` reads the tables of a JPEG only for that compression, which can be a
-            // number of any type.
-            for (kind, compression, count) in [(3, 7, COUNT), (16, 5, COUNT), (3, 5, 1)] {
-                let mut tables = directory(bigtiff, &[(259, kind, 1), (347, 7, COUNT)]);
-                tables[if bigtiff { 16 + 8 + 12 } else { 8 + 2 + 8 }] = compression;
-                assert_needs("tables of a JPEG", &tables, 2, count);
+            // number of any type. The entry of a classic TIFF only has the offset of a large one.
+            let large = if bigtiff { 1 } else { COUNT };
+            for (kind, other) in [(1, 1), (3, 1), (4, 1), (16, large), (9, COUNT)] {
+                for (compression, count) in [(7, COUNT), (5, other)] {
+                    let mut tables = directory(bigtiff, &[(259, kind, 1), (347, 7, COUNT)]);
+                    tables[if bigtiff { 16 + 8 + 12 } else { 8 + 2 + 8 }] = compression;
+                    let name = format!("compression {compression}, type {kind}");
+                    assert_needs(&name, &tables, 2, count);
+                }
             }
         }
 
-        // It keeps two bytes for each of these, also while it reads the next tag.
-        let file = directory(false, &[(338, 1, COUNT), (339, 1, COUNT)]);
-        let required = 1_024 + 2 * 64 + usize_from_u32(COUNT) * (2 + 40);
-        assert!(fits(&file, required) && !fits(&file, required - 1));
+        // It keeps two bytes for each of these, also while it reads a larger tag.
+        for tag in [258, 338, 339, 530] {
+            let file = directory(false, &[(tag, 1, COUNT), (256, 1, 2 * COUNT)]);
+            let required = 1_024 + 2 * 64 + usize_from_u32(COUNT) * (2 + 2 * 40);
+            assert!(fits(&file, required), "{tag}");
+            assert!(!fits(&file, required - 1), "{tag}");
+        }
 
         // `tiff` skips only 12 bytes of an entry with an unknown type in a BigTIFF.
         let mut file = directory(true, &[(1, 99, 0), (1, 1, 1), (1, 1, 1)]);

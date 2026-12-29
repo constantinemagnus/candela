@@ -398,14 +398,6 @@ impl<'a> AvifContainer<'a> {
             .map_or(&[], Vec::as_slice)
     }
 
-    /// How many references of `ref_type` there are, also repeated ones.
-    #[cfg_attr(not(feature = "heic"), allow(dead_code))]
-    pub(super) fn reference_count(&self, ref_type: [u8; 4]) -> usize {
-        let references = self.references.iter();
-        let targets = references.filter(|((kind, _), _)| *kind == ref_type);
-        targets.map(|(_, targets)| targets.len()).sum()
-    }
-
     /// Finds all item IDs that reference `target_id` with `ref_type`, in any order.
     pub(super) fn items_referencing(
         &self,
@@ -591,6 +583,48 @@ impl<'a> AvifContainer<'a> {
             tile_ids,
         ))
     }
+}
+
+/// [`AvifContainer::items_referencing`] for a file that only `libheif` can read. Like that, this
+/// takes the last `meta` box, and reads one reference right after the other, whatever the size of
+/// its box is. An item comes once for each of its references, of which `libheif` allows 1,000.
+#[cfg_attr(not(feature = "heic"), allow(dead_code))]
+pub(super) fn items_referencing_like_libheif(
+    file: &[u8],
+    ref_type: [u8; 4],
+    target_id: u32,
+) -> impl Iterator<Item = u32> {
+    let boxes = |bytes, kind| {
+        let boxes = BoxIter::new(bytes).map_while(Result::ok);
+        boxes.filter(move |child| child.box_type == kind)
+    };
+    let meta = boxes(file, *b"meta").last();
+    let references = meta
+        .and_then(|meta| boxes(meta.payload.get(4..)?, *b"iref").next())
+        .map_or(&[][..], |references| references.payload);
+    let mut c = Cursor::new(references);
+    let has_long_ids = c.full_box_header().is_ok_and(|(version, _)| version > 0);
+    let read_id = move |c: &mut Cursor<'_>| {
+        if has_long_ids {
+            c.u32()
+        } else {
+            c.u16().map(u32::from)
+        }
+    };
+    let mut read_reference = move || {
+        let size = c.u32()?;
+        let kind = c.fourcc()?;
+        if size == 1 {
+            c.take(8)?;
+        }
+        let from_id = read_id(&mut c)?;
+        let mut is_found = false;
+        for _ in 0..c.u16()? {
+            is_found |= read_id(&mut c)? == target_id;
+        }
+        Ok::<_, DecodeError>((is_found && kind == ref_type).then_some(from_id))
+    };
+    std::iter::from_fn(move || read_reference().ok()).flatten()
 }
 
 /// Strips the 4-byte ISO/IEC 23008-12 `exif_tiff_header_offset` prefix from an

@@ -2428,7 +2428,8 @@ struct Heic<'a> {
     auxiliary_type: &'a [u8],
     /// Of the auxiliary image.
     gain_map_xmp: &'a [u8],
-    /// So many boxes each say 1,000 times that this is one of the image.
+    /// So many boxes each say 1,000 times that this is one of the image. They are inside of the
+    /// box that says it once, where only `libheif` finds them.
     repeated_references: usize,
     exif: &'a [u8],
     xmp: &'a [u8],
@@ -2498,10 +2499,10 @@ impl Heic<'_> {
                 let kind = avif_full_box(*b"auxC", 0, &kind);
                 gain_map.2.push(add(&mut properties, kind));
                 add_avif_item(&mut items, gain_map);
-                references.extend(avif_box(*b"auxl", &[0, 2, 0, 1, 0, 1]));
                 let repeated = [&[0, 2, 0x03, 0xE8][..], &[0, 1].repeat(1_000)].concat();
                 let repeated = avif_box(*b"auxl", &repeated).repeat(self.repeated_references);
-                references.extend(repeated);
+                let reference = [&[0, 2, 0, 1, 0, 1][..], &repeated].concat();
+                references.extend(avif_box(*b"auxl", &reference));
             }
         }
         for (kind, data, image) in [
@@ -2911,8 +2912,8 @@ fn apple_gain_maps_do_not_change_where_metadata_does_not_fit() {
     }
 }
 
-/// `libheif` takes quadratic time to list auxiliary images, which took two minutes for this file.
-/// The list also takes 12 bytes for each reference, of which there are 130,000.
+/// `libheif` takes quadratic time to list auxiliary images, which took two minutes for this file
+/// with 130,000 references. The list also takes 12 bytes for each.
 #[cfg(feature = "heic")]
 #[test]
 fn repeated_references_do_not_stall_a_heic() {
@@ -2928,16 +2929,121 @@ fn repeated_references_do_not_stall_a_heic() {
         let decode = || decode_memory(&file, ceiling(4 * MIB)).unwrap();
         let (image, peak) = peak_of(&measuring, decode);
         assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
-        assert!(peak < 3 * MIB / 2, "{peak} bytes");
-        assert!(
-            matches!(
-                image.gain_map,
-                Some(GainMapStatus::NotApplied(GainMapSkipReason::Malformed))
-            ),
-            "{:?}",
-            image.gain_map
-        );
+        assert!(peak < MIB, "{peak} bytes");
+        assert_gain_map_is_applied(&image);
     }
+}
+
+/// How often a file has the name of such a reference says nothing about its gain map.
+#[cfg(feature = "heic")]
+#[test]
+fn text_in_a_heic_does_not_change_its_gain_map() {
+    let _measuring = start_measuring();
+    let xmp = format!("<a HDRGainMapHeadroom='4'>{}</a>", "auxl".repeat(20));
+    for gain_map in [None, Some(HEIC_64X64)] {
+        let file = Heic {
+            gain_map,
+            xmp: xmp.as_bytes(),
+            ..Heic::APPLE
+        };
+        for file in [file.encode(), heic_for_libheif(file.encode())] {
+            let image = decode_memory(&file, ceiling(MIB)).unwrap();
+            match gain_map {
+                Some(_) => assert_gain_map_is_applied(&image),
+                None => assert!(image.gain_map.is_none(), "{:?}", image.gain_map),
+            }
+        }
+    }
+}
+
+/// `libheif` takes the first gain map of an image, and none of another image.
+#[cfg(feature = "heic")]
+#[test]
+fn a_heic_uses_the_first_gain_map_of_its_image() {
+    let _measuring = start_measuring();
+    let kind = |urn: &[u8]| avif_full_box(*b"auxC", 0, &[urn, &[0]].concat());
+    let [size, config] = HEIC_64X64.properties();
+    let [large, large_config] = HEIC_COLOR.properties();
+    let other = kind(b"urn:com:apple:photo:2020:aux:another");
+    let properties = [
+        size,
+        config,
+        large,
+        large_config,
+        kind(APPLE_GAIN_MAP),
+        other,
+    ]
+    .concat();
+    let picture = |properties: &[u8]| (*b"hvc1", HEIC_64X64.data.to_vec(), properties.to_vec());
+    let large = (*b"hvc1", HEIC_COLOR.data.to_vec(), vec![3, 4, 5]);
+    // Of the large image, and of the main image: another kind, the first and the second one.
+    let items = vec![
+        picture(&[1, 2]),
+        picture(&[1, 2]),
+        picture(&[1, 2, 5]),
+        picture(&[1, 2, 6]),
+        picture(&[1, 2, 5]),
+        large,
+        (
+            *b"mime",
+            b"<a HDRGainMapHeadroom='4'/>".to_vec(),
+            Vec::new(),
+        ),
+    ];
+    let reference = |kind: &[u8; 4], from, to| avif_box(*kind, &[0, from, 0, 1, 0, to]);
+    let of_another = reference(b"auxl", 3, 2);
+    let of_the_image = [6, 4, 5].map(|id| reference(b"auxl", id, 1)).concat();
+    let description = reference(b"cdsc", 7, 1);
+    let file = |references: &[&[u8]]| {
+        let boxes = [
+            avif_box(*b"ipco", &properties),
+            avif_full_box(*b"iref", 0, &references.concat()),
+            Vec::new(),
+        ];
+        avif_file(*b"heic", items.clone(), 1, boxes)
+    };
+    let both = file(&[&of_another, &of_the_image, &description]);
+    let none = file(&[&of_another, &description]);
+    for [both, none] in [
+        [both.clone(), none.clone()],
+        [both, none].map(heic_for_libheif),
+    ] {
+        // The second one does not fit.
+        assert_gain_map_is_applied(&decode_memory(&both, ceiling(256 * KIB)).unwrap());
+        let image = decode_memory(&none, ceiling(256 * KIB)).unwrap();
+        assert!(image.gain_map.is_none(), "{:?}", image.gain_map);
+    }
+}
+
+/// `libheif` refuses a picture of another size than its item declares, but not one of an item
+/// that declares none.
+#[cfg(feature = "heic")]
+#[test]
+fn heic_gain_maps_that_declare_no_size_fit() {
+    let measuring = start_measuring();
+    for start in [Heic::SMALL, Heic::APPLE] {
+        let file = Heic {
+            gain_map: Some(HEIC_COLOR),
+            ..start
+        };
+        let mut file = file.encode();
+        let size = file.windows(4).rposition(|kind| kind == b"ispe").unwrap();
+        file[size..][..4].copy_from_slice(b"free");
+        let image = decode_memory(&file, ceiling(8 * MIB)).unwrap();
+        assert_gain_map_is_applied(&image);
+        let decode = |limits| image_bytes(&file, limits);
+        let ceilings = (4..64).map(|sixteenths| sixteenths * MIB / 16);
+        assert_peaks_fit(&measuring, "no size", 0, ceilings, &decode);
+    }
+}
+
+#[cfg(feature = "heic")]
+fn assert_gain_map_is_applied(image: &DecodedImage) {
+    let status = &image.gain_map;
+    assert!(
+        matches!(status, Some(GainMapStatus::Applied { .. })),
+        "{status:?}"
+    );
 }
 
 /// `libheif-rs` copies the type, which can be as long as the file.
@@ -3351,17 +3457,59 @@ fn large_xmp_of_a_thumbnail_does_not_hide_a_jpeg_gain_map() {
 #[test]
 fn a_jpeg_gain_map_with_large_xmp_is_not_replaced() {
     let _measuring = start_measuring();
+    let stops = |file: &[u8], bytes| match decode_memory(file, ceiling(bytes)).unwrap().gain_map {
+        Some(GainMapStatus::Applied { headroom_stops, .. }) => Some(headroom_stops),
+        Some(GainMapStatus::NotApplied(GainMapSkipReason::TooLarge)) => None,
+        status => panic!("{status:?}"),
+    };
     let thumbnail = jpeg((8, 8), 1, &[], &[]);
-    let gain_map = jpeg((8, 8), 1, &[large_jpeg_xmp("<hdrgm:Gamma/>")], &[]);
+    // Of three stops, while the others have two.
+    let xmp = large_jpeg_xmp("<b hdrgm:GainMapMax='3' hdrgm:HDRCapacityMax='3'/>");
+    let gain_map = jpeg((8, 8), 1, &[xmp], &[]);
+    let other = jpeg((8, 8), 1, &[jpeg_gain_map_metadata(false)], &[]);
     let image = jpeg((8, 8), 3, &[jpeg_gain_map_metadata(false)], &[]);
-    let file = jpeg_with_images(&image, &[thumbnail, gain_map]);
-    let status = decode_memory(&file, ceiling(256 * KIB)).unwrap().gain_map;
+    for (images, large, small) in [
+        ([&thumbnail, &gain_map], 3.0, None),
+        ([&gain_map, &thumbnail], 3.0, None),
+        ([&gain_map, &other], 3.0, None),
+        ([&other, &gain_map], 2.0, Some(2.0)),
+    ] {
+        let file = jpeg_with_images(&image, &images.map(Clone::clone));
+        assert_eq!(stops(&file, 4 * MIB), Some(large));
+        assert_eq!(stops(&file, 256 * KIB), small);
+    }
+}
+
+/// The metadata of the image applies to the first other image that has none of its own.
+#[test]
+fn large_jpeg_xmp_does_not_change_what_the_metadata_of_the_image_applies_to() {
+    let _measuring = start_measuring();
+    let status = |images: [&[u8]; 2], bytes| {
+        let image = jpeg((8, 8), 3, &[jpeg_gain_map_metadata(false)], &[]);
+        let file = jpeg_with_images(&image, &images.map(<[u8]>::to_vec));
+        decode_memory(&file, ceiling(bytes)).unwrap().gain_map
+    };
+    let gain_map = jpeg((8, 8), 1, &[], &[]);
+    let thumbnail = jpeg((8, 8), 1, &[large_jpeg_xmp("made with hdrgm")], &[]);
+    let applied = status([&gain_map, &thumbnail], 256 * KIB);
+    assert!(
+        matches!(applied, Some(GainMapStatus::Applied { .. })),
+        "{applied:?}"
+    );
+    // An image with broken XMP is not the one, which only shows once the XMP is read.
+    let broken = jpeg((8, 8), 1, &[large_jpeg_xmp("</b>")], &[]);
+    let applied = status([&broken, &gain_map], 4 * MIB);
+    assert!(
+        matches!(applied, Some(GainMapStatus::Applied { .. })),
+        "{applied:?}"
+    );
+    let refused = status([&broken, &gain_map], 256 * KIB);
     assert!(
         matches!(
-            status,
+            refused,
             Some(GainMapStatus::NotApplied(GainMapSkipReason::TooLarge))
         ),
-        "{status:?}"
+        "{refused:?}"
     );
 }
 
@@ -3561,6 +3709,29 @@ fn jxr_images_count_the_copy_of_a_profile() {
     assert_all_ceilings_hold(&measuring, "JPEG XR with a profile", codec, &decode);
     let with = tightest_ceiling("JPEG XR with a profile", &decode);
     assert_eq!(with, without + length);
+}
+
+/// The CMS takes one more number for each pixel, but only with a profile for four channels.
+#[test]
+fn cmyk_jxr_images_count_the_scratch_memory_of_the_cms() {
+    use jxr::{ChannelLayout, EncodeRequest, PixelFormat, SourceImage, SourceSamples};
+
+    const SIDE: u32 = 128;
+    const SCRATCH: usize = (SIDE * SIDE) as usize * size_of::<f32>();
+    let _measuring = start_measuring();
+    let pixels = samples((SIDE * SIDE * 4) as usize);
+    let format = PixelFormat::U8(ChannelLayout::Cmyk);
+    let source = SourceImage::new(SIDE, SIDE, format, SourceSamples::U8(&pixels)).unwrap();
+    let plain = jxr::encode(&source, &EncodeRequest::lossless()).unwrap();
+    let needs = |file: &[u8]| {
+        thread_pool(1).install(|| tightest_ceiling("CMYK JPEG XR", &|l| image_bytes(file, l)))
+    };
+    let without = needs(&plain);
+    let [cmyk, rgb] = [cmyk_profile(), color_profile(0)];
+    let with_cmyk = needs(&jxr_with_profile(&plain, &cmyk));
+    assert_eq!(with_cmyk, without + cmyk.len() + SCRATCH);
+    let with_rgb = needs(&jxr_with_profile(&plain, &rgb));
+    assert_eq!(with_rgb, without + rgb.len());
 }
 
 /// Adds a profile and a new directory at the end of the file.

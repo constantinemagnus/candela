@@ -6,9 +6,9 @@ use std::io;
 use std::sync::OnceLock;
 
 use libheif_rs::{
-    AuxiliaryImagesFilter, Chroma, ColorPrimaries, ColorProfileNCLX, ColorSpace, DecodingOptions,
-    HeifContext, HeifError, HeifErrorCode, HeifErrorSubCode, Image, ImageHandle, LibHeif,
-    RgbChroma, SecurityLimits, TransferCharacteristics,
+    Chroma, ColorPrimaries, ColorProfileNCLX, ColorSpace, DecodingOptions, HeifContext, HeifError,
+    HeifErrorCode, HeifErrorSubCode, Image, ImageHandle, LibHeif, RgbChroma, SecurityLimits,
+    TransferCharacteristics,
 };
 
 use super::avif::{
@@ -19,7 +19,8 @@ use super::gain_map::{
     GainMapCandidate, GainMapEquation, GainMapMetadata, GainMapPixels, parse_apple_hdr_headroom,
 };
 use super::isobmff::{
-    ALPHA_AUX_URN, AvifContainer, ColorBox, ItemProperty, strip_isobmff_exif_header,
+    ALPHA_AUX_URN, AvifContainer, ColorBox, ItemProperty, items_referencing_like_libheif,
+    strip_isobmff_exif_header,
 };
 use super::pipeline::{
     AlphaMode, ColorSpec, DecodeTarget, Orientation, PixelData, RawImage, allocate_vec,
@@ -37,9 +38,6 @@ const HEVC_ALPHA_AUX_URN: &str = "urn:mpeg:hevc:2015:auxid:1";
 const MAX_METADATA_BLOCKS: usize = 1_024;
 /// `libheif` refuses files with more.
 const MAX_LIBHEIF_ITEMS: usize = 1_000;
-/// Boxes of references to auxiliary images in a file that only `libheif` can read. Photos have
-/// one for each auxiliary image.
-const MAX_AUXILIARY_BOXES: usize = 8;
 const MAX_CODEC_THREADS: usize = 12;
 const CODEC_DEFAULT_THREADS: u32 = 0;
 const MAX_TILE_THREADS: usize = 8;
@@ -254,6 +252,7 @@ pub(super) fn decode(
     } else {
         extract_apple_gain_map(
             bytes,
+            &ctx,
             container.as_ref(),
             &handle,
             [&raw_xmp, &raw_exif],
@@ -369,7 +368,7 @@ fn decode_iso_gain_map(
     // The planes are free before the samples are made.
     let sample_bytes = gain_map_sample_bytes(width, height, u64_from_usize(channels));
     if sample_bytes > u64_from_usize(budget) {
-        return Err(GainMapSkipReason::TooLarge); // The file can declare another size.
+        return Err(GainMapSkipReason::TooLarge); // The file need not declare the size.
     }
     let beside = plane_bytes(&image).max(sample_bytes);
     output_storage_bytes(plane_w, plane_h, channels, max_bpc)
@@ -391,6 +390,7 @@ fn decode_iso_gain_map(
 /// `metadata` is the XMP and the EXIF of the main image, which can tell the headroom.
 fn extract_apple_gain_map<'a>(
     file_bytes: &'a [u8],
+    ctx: &HeifContext<'_>,
     container: Option<&AvifContainer<'_>>,
     primary: &ImageHandle,
     metadata: [&MetadataBlock; 2],
@@ -409,26 +409,26 @@ fn extract_apple_gain_map<'a>(
                     .is_ok_and(|urn| urn == APPLE_HDR_GAIN_MAP_URN)
         }
     };
-    // INVARIANT: `libheif` lists every reference to an image, however often the file repeats
-    // one, and takes quadratic time for that. A file of 260 KB took two minutes
-    // (`repeated_references_do_not_stall_a_heic`).
-    let has_too_many = if let Some(container) = container {
-        let mut items = container.items_referencing(*b"auxl", primary.item_id());
-        if !items.any(|id| container.item_aux_urn(id) == Some(APPLE_HDR_GAIN_MAP_URN)) {
-            return None;
+    // INVARIANT: never asks for `ImageHandle::auxiliary_images`, which lists every reference,
+    // however often the file repeats one. That takes quadratic time, and memory that nothing
+    // counts. A file of 260 KB took two minutes (`repeated_references_do_not_stall_a_heic`).
+    let mut found: Option<ImageHandle> = None;
+    let consider = |id| {
+        // The list of `libheif` starts with the lowest number.
+        if found.as_ref().is_none_or(|known| id < known.item_id())
+            && let Some(image) = ctx.image_handle(id).ok().filter(is_gain_map)
+        {
+            found = Some(image);
         }
-        container.reference_count(*b"auxl") > MAX_LIBHEIF_ITEMS
-    } else {
-        // Each box has at most as many.
-        let boxes = file_bytes.windows(4).filter(|&kind| kind == b"auxl");
-        boxes.take(MAX_AUXILIARY_BOXES + 1).count() > MAX_AUXILIARY_BOXES
     };
-    if has_too_many {
-        tracing::debug!("left out the gain map of a HEIC that repeats its references");
-        return Some(GainMapCandidate::Skipped(GainMapSkipReason::Malformed));
+    match container {
+        Some(container) => container
+            .items_referencing(*b"auxl", primary.item_id())
+            .for_each(consider),
+        None => items_referencing_like_libheif(file_bytes, *b"auxl", primary.item_id())
+            .for_each(consider),
     }
-    let aux_handles = primary.auxiliary_images(AuxiliaryImagesFilter::OMIT_ALPHA.omit_depth());
-    let gain_map = aux_handles.into_iter().find(is_gain_map)?;
+    let gain_map = found?;
 
     let aux_xmp = read_metadata(
         &gain_map,
