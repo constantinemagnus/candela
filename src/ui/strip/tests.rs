@@ -20,9 +20,11 @@ const SIZES: [Vec2; 4] = [
     vec2(1600.0, 900.0),
     vec2(2560.0, 1440.0),
 ];
-/// From this width on, the toolbar lies beside the open sidebar. Not taken from
-/// view.rs, so that the tests notice when it changes there.
-const MIN_WIDTH_BESIDE_SIDEBAR: f32 = 800.0;
+/// From this width on, the centered toolbar ends left of the open sidebar. Not
+/// taken from view.rs, so that the tests notice when it changes there.
+const MIN_WIDTH_BESIDE_TOOLBAR: f32 = 1468.0;
+/// From this width on, a toast stays beside the open sidebar.
+const MIN_WIDTH_BESIDE_TOAST: f32 = 800.0;
 /// `CHROME_IDLE` and `FADE` in view.rs, in seconds. The fade test fails when
 /// they no longer match.
 const CHROME_IDLE: f64 = 2.0;
@@ -65,8 +67,9 @@ impl Case {
         })
     }
 
-    fn fits_beside_sidebar(self) -> bool {
-        !self.info_visible || self.size.x >= MIN_WIDTH_BESIDE_SIDEBAR
+    /// Whether the sidebar ends above the bottom panel when both show.
+    fn sidebar_ends_above_bar(self) -> bool {
+        self.strip_open || self.size.x < MIN_WIDTH_BESIDE_TOOLBAR
     }
 
     /// A place on the image, clear of every panel.
@@ -304,14 +307,15 @@ fn panels_fit_the_shader_and_never_overlap() {
         assert!(rects.len() <= MAX_BLUR_PANELS, "{case:?}");
         let window = Rect::from_min_size(Pos2::ZERO, case.size).expand(TOLERANCE);
         for (index, rect) in rects.iter().enumerate() {
-            if case.fits_beside_sidebar() {
+            let toast_fits = !case.info_visible || case.size.x >= MIN_WIDTH_BESIDE_TOAST;
+            if toast_fits {
                 assert!(window.contains_rect(*rect), "{case:?}: {rects:?}");
             }
             for other in &rects[index + 1..] {
                 // The toast lies in front of the sidebar of a narrow window.
                 let over_sidebar = case.info_visible && index == 0;
                 let is_toast = rects.last() == Some(other);
-                if over_sidebar && is_toast && !case.fits_beside_sidebar() {
+                if over_sidebar && is_toast && !toast_fits {
                     continue;
                 }
                 let overlap = rect.shrink(TOLERANCE).intersects(*other);
@@ -596,7 +600,7 @@ fn a_sidebar_with_much_content_scrolls_it_above_the_footer() {
 #[test]
 fn the_sidebar_never_reaches_the_toolbar_or_the_strip() {
     for width in [
-        140.0, 300.0, 414.0, 500.0, 640.0, 799.0, 800.0, 1000.0, 2560.0,
+        140.0, 300.0, 414.0, 500.0, 640.0, 800.0, 1000.0, 1280.0, 1467.0, 1468.0, 2560.0,
     ] {
         for height in [60.0, 120.0, 180.0, 240.0, 320.0, 480.0, 720.0, 1440.0] {
             for strip_open in [false, true] {
@@ -610,7 +614,7 @@ fn the_sidebar_never_reaches_the_toolbar_or_the_strip() {
                         panic!("{case:?}: no toolbar");
                     };
                     // Without room for any content, the sidebar stays away.
-                    let end = if strip_open || width < MIN_WIDTH_BESIDE_SIDEBAR {
+                    let end = if case.sidebar_ends_above_bar() {
                         bar.rect.top()
                     } else {
                         height
@@ -635,12 +639,77 @@ fn the_sidebar_never_reaches_the_toolbar_or_the_strip() {
 }
 
 #[test]
+fn the_sidebar_never_moves_the_toolbar_or_the_strip() {
+    for width in (140_u16..=2600).step_by(20) {
+        for strip_open in [false, true] {
+            let case = |info_visible| {
+                let size = vec2(f32::from(width), 600.0);
+                Case::new(size, info_visible, strip_open, ToolbarMode::Pinned)
+            };
+            let mut driver = Driver::with_sections(tall_sections());
+            let closed = driver.frame(case(false), 0.1, Vec::new());
+            let bar = closed.bar(case(false));
+            let offset = bar.center().x - f32::from(width) / 2.0;
+            assert!(offset.abs() < TOLERANCE, "{:?}: {bar:?}", case(false));
+            // Nor does closing it again.
+            for info_visible in [true, false] {
+                let case = case(info_visible);
+                let frame = driver.frame(case, 0.1, Vec::new());
+                assert_eq!(frame.bar(case), bar, "{case:?}");
+                assert_eq!(frame.buttons, closed.buttons, "{case:?}");
+                assert_eq!(frame.range_if_open(case), closed.range_if_open(case));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_toast_moves_left_only_as_far_as_the_sidebar_needs() {
+    for width in [800.0, 960.0, 1200.0, 1467.0, 1468.0, 2560.0] {
+        for strip_open in [false, true] {
+            for text in ["Opened", &"Failed to open image.jxl ".repeat(10)] {
+                let notice = Notice::error(text);
+                let toast = Toast {
+                    notice: &notice,
+                    age: Duration::from_secs(1),
+                };
+                let place = |info_visible| {
+                    let size = vec2(width, 600.0);
+                    let case = Case::new(size, info_visible, strip_open, ToolbarMode::Pinned);
+                    let mut driver = Driver::with_sections(tall_sections());
+                    let frame = driver.frame_with(case, 0.1, Vec::new(), false, Some(&toast));
+                    let toast = frame.out.panels.last().unwrap().rect;
+                    let sidebar = info_visible.then(|| frame.sidebar());
+                    (toast, frame.bar(case), sidebar)
+                };
+                let (alone, _, _) = place(false);
+                assert!((alone.center().x - width / 2.0).abs() < 1.0, "{alone:?}");
+                let (beside, bar, sidebar) = place(true);
+                let sidebar = sidebar.unwrap();
+                let message = format!("{width} {strip_open} {text}: {beside:?} {sidebar:?}");
+                assert!(beside.bottom() < bar.top(), "{message}");
+                assert!(beside.left() >= MARGIN - TOLERANCE, "{message}");
+                let limit = sidebar.left() - MARGIN;
+                assert!(beside.right() <= limit + TOLERANCE, "{message}");
+                if alone.right() <= limit {
+                    assert_eq!(beside, alone, "{message}");
+                } else {
+                    assert!((beside.right() - limit).abs() < 1.0, "{message}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn the_sidebar_uses_the_full_height_where_it_does_not_meet_the_toolbar() {
-    // The last one is a display of 1920 x 1080 pixels at twice the scale.
+    // Displays of 1920 x 1080 and 3840 x 2160 pixels at twice the scale, and
+    // both sides of the width where the two just fit beside each other.
     for (width, height, beside) in [
-        (799.0, 600.0, false),
-        (800.0, 600.0, true),
-        (960.0, 540.0, true),
+        (960.0, 540.0, false),
+        (1467.0, 600.0, false),
+        (1468.0, 600.0, true),
+        (1920.0, 1080.0, true),
     ] {
         let size = vec2(width, height);
         let case = Case::new(size, true, false, ToolbarMode::Pinned);
@@ -657,7 +726,8 @@ fn the_sidebar_uses_the_full_height_where_it_does_not_meet_the_toolbar() {
                 "{message}"
             );
         } else {
-            assert!(sidebar.x_range().intersects(bar.x_range()), "{message}");
+            // Not even the margin between them would fit.
+            assert!(sidebar.left() - bar.right() < MARGIN, "{message}");
             assert!(
                 (sidebar.bottom() - (bar.top() - 12.0)).abs() < TOLERANCE,
                 "{message}"
@@ -692,8 +762,9 @@ fn the_sidebar_shows_as_soon_as_a_line_of_pixels_fits() {
     for (width, strip_open, last_without) in [
         (500.0, false, 111.0),
         (500.0, true, 188.0),
-        (1200.0, false, 54.0),
-        (1200.0, true, 188.0),
+        (1200.0, false, 111.0),
+        (1600.0, false, 54.0),
+        (1600.0, true, 188.0),
     ] {
         for (height, count) in [(last_without, 1), (last_without + 1.0, 2)] {
             let size = vec2(width, height);
@@ -710,8 +781,8 @@ fn the_sidebar_keeps_its_height_while_the_toolbar_hides_by_itself() {
     for (width, strip_open) in [
         (600.0, false),
         (600.0, true),
+        (1200.0, false),
         // Without the strip, the sidebar does not depend on the toolbar here.
-        (800.0, true),
         (1600.0, true),
     ] {
         let case = |toolbar| Case::new(vec2(width, 600.0), true, strip_open, toolbar);
@@ -875,7 +946,7 @@ impl Transition {
         if frame.out.panels.len() > 1 {
             let bar = frame.bar(case);
             assert!((bar.bottom() - end).abs() < tolerance, "{message} {bar:?}");
-            if case.strip_open || !case.fits_beside_sidebar() {
+            if case.sidebar_ends_above_bar() {
                 end = bar.top() - MARGIN;
             }
         }
@@ -899,7 +970,7 @@ fn the_blur_matches_the_drawn_panels_while_they_change() {
         let driver = Driver::with_sections(sections());
         let mut transition = Transition { driver, frames: 0 };
         let case = |size, strip_open, toolbar| Case::new(size, true, strip_open, toolbar);
-        let size = vec2(1000.0, 700.0);
+        let size = vec2(1600.0, 700.0);
         let pinned = case(size, false, ToolbarMode::Pinned);
 
         // Scrolling, in steps as short as those of a real display.
@@ -911,11 +982,11 @@ fn the_blur_matches_the_drawn_panels_while_they_change() {
             transition.frames(pinned, 40, 0.016);
         }
 
-        // Resizing, past the width where the toolbar moves below the sidebar
+        // Resizing, past the width where the sidebar moves above the toolbar
         // and the heights where the sidebar shrinks and scrolls as a whole.
         for strip_open in [false, true] {
             for step in (0_u8..=100).chain((0..100).rev()) {
-                let shrunk = vec2(f32::from(step) * 5.3, f32::from(step) * 4.7);
+                let shrunk = vec2(f32::from(step) * 11.3, f32::from(step) * 4.7);
                 let resized = case(size - shrunk, strip_open, ToolbarMode::Pinned);
                 transition.frame(resized, 0.016, Vec::new());
             }
@@ -947,7 +1018,7 @@ fn the_blur_matches_the_drawn_panels_while_they_change() {
         for strip_open in [false, true] {
             for scale in [1.25, 2.0, 1.5, 1.0, 1.75, 1.0] {
                 transition.driver.scale = scale;
-                let physical = vec2(1600.0, 1100.0);
+                let physical = vec2(1920.0, 1100.0);
                 let moved = case(physical / scale, strip_open, ToolbarMode::Pinned);
                 transition.frames(moved, 3, 0.016);
             }

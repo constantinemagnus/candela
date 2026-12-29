@@ -26,13 +26,12 @@ use crate::gpu::MAX_EXPOSURE_STOPS;
 /// Space between the panels and the window's edges.
 pub(super) const MARGIN: f32 = 12.0;
 const SIDEBAR_WIDTH: f32 = 390.0;
-/// The width the open sidebar takes on the right, with its margins. The
-/// toolbar stays left of it, except in narrow windows, where the sidebar ends
-/// above the toolbar. So the two never overlap.
+/// The width the open sidebar takes on the right, with its margins. Where the
+/// toolbar would reach into it, the sidebar ends above the toolbar. So the two
+/// never overlap, and the toolbar never moves for the sidebar.
 const SIDEBAR_SPACE: f32 = SIDEBAR_WIDTH + 2.0 * MARGIN;
-/// In narrower windows, the toolbar has too little room beside the open
-/// sidebar. It then lies across the window as without the sidebar, which ends
-/// above it.
+/// In narrower windows, a toast has too little room beside the open sidebar.
+/// It then lies in front of it.
 const MIN_WIDTH_BESIDE_SIDEBAR: f32 = 800.0;
 /// The toolbar takes this share of the window's width, up to
 /// `TOOLBAR_MAX_WIDTH`. Its width never depends on the file name, so its
@@ -42,7 +41,7 @@ const TOOLBAR_WIDTH_SHARE: f32 = 0.5;
 const TOOLBAR_MIN_WIDTH: f32 = 400.0;
 const TOOLBAR_MAX_WIDTH: f32 = 640.0;
 /// With the thumbnail strip, the toolbar's panel takes this share of the
-/// space beside the sidebar, up to `STRIP_MAX_WIDTH`.
+/// space between the window's margins, up to `STRIP_MAX_WIDTH`.
 const STRIP_WIDTH_SHARE: f32 = 0.8;
 const STRIP_MAX_WIDTH: f32 = 1040.0;
 /// The icons on the toolbar's buttons.
@@ -241,7 +240,8 @@ fn redo_pass_if_changed(ctx: &Context, id: Id, size: Vec2) {
 /// panel holds the strip.
 fn sidebar_max_height(ctx: &Context, holds_strip: bool, bar_height: f32) -> f32 {
     let height = ctx.content_rect().height() - 2.0 * MARGIN;
-    if bar_height > 0.0 && (holds_strip || !fits_beside_sidebar(ctx)) {
+    let reaches_sidebar = toolbar_span(ctx).max > ctx.content_rect().right() - SIDEBAR_SPACE;
+    if bar_height > 0.0 && (holds_strip || reaches_sidebar) {
         height - bar_height - MARGIN
     } else {
         height
@@ -632,10 +632,10 @@ fn toolbar(
     if opacity <= 0.0 {
         return None;
     }
-    let toolbar = toolbar_span(ctx, view.info_visible);
+    let toolbar = toolbar_span(ctx);
     let row_width = toolbar.span();
     let span = if view.holds_strip() {
-        strip_span(ctx, view.info_visible)
+        strip_span(ctx)
     } else {
         toolbar
     };
@@ -644,7 +644,7 @@ fn toolbar(
     let bar = egui::Area::new(id)
         // In front of the sidebar, which would otherwise come to the front
         // when it opens. The two do not overlap, but the toolbar's shadow
-        // reaches the sidebar of a narrow window.
+        // reaches a sidebar that ends above it.
         .order(Order::Foreground)
         .anchor(
             Align2::LEFT_BOTTOM,
@@ -658,7 +658,7 @@ fn toolbar(
                 ui.set_width((span.span() - frame.total_margin().sum().x).max(0.0));
                 // The bar grows upward and to the sides, with its buttons in
                 // the middle. They stay under the pointer when one of them
-                // toggles the strip, unless the sidebar moves the wider panel.
+                // toggles the strip or the sidebar.
                 if view.gallery_visible
                     && let Some(gallery) = view.gallery.as_ref()
                 {
@@ -703,53 +703,28 @@ fn pointer_active(ctx: &Context) -> bool {
     moving || over_ui
 }
 
-/// Whether the toolbar has room beside the open sidebar.
-fn fits_beside_sidebar(ctx: &Context) -> bool {
-    ctx.content_rect().width() >= MIN_WIDTH_BESIDE_SIDEBAR
-}
-
-/// The space left of the sidebar, or the whole window without it or where the
-/// sidebar ends above the toolbar.
-fn free_span(ctx: &Context, info_visible: bool) -> Rangef {
-    let window = ctx.content_rect();
-    let beside_sidebar = info_visible && fits_beside_sidebar(ctx);
-    Rangef::new(
-        window.left() + MARGIN,
-        window.right()
-            - if beside_sidebar {
-                SIDEBAR_SPACE
-            } else {
-                MARGIN
-            },
-    )
-}
-
-/// Where the toolbar lies across the window, in points. The toast lines up
-/// with it.
-fn toolbar_span(ctx: &Context, info_visible: bool) -> Rangef {
+/// Where the toolbar lies across the window, in points.
+fn toolbar_span(ctx: &Context) -> Rangef {
     let width = (ctx.content_rect().width() * TOOLBAR_WIDTH_SHARE)
         .clamp(TOOLBAR_MIN_WIDTH, TOOLBAR_MAX_WIDTH);
-    bottom_span(ctx, info_visible, width)
+    bottom_span(ctx, width)
 }
 
 /// Where the toolbar's panel lies while it holds the strip. It is never
 /// narrower than `toolbar_span`, the width of the buttons' row.
-fn strip_span(ctx: &Context, info_visible: bool) -> Rangef {
-    let width = (free_span(ctx, info_visible).span() * STRIP_WIDTH_SHARE)
+fn strip_span(ctx: &Context) -> Rangef {
+    let width = ((ctx.content_rect().width() - 2.0 * MARGIN) * STRIP_WIDTH_SHARE)
         .clamp(TOOLBAR_MIN_WIDTH, STRIP_MAX_WIDTH)
-        .max(toolbar_span(ctx, info_visible).span());
-    bottom_span(ctx, info_visible, width)
+        .max(toolbar_span(ctx).span());
+    bottom_span(ctx, width)
 }
 
-/// Places a panel of `width`, or as wide as fits, at the window's bottom.
-fn bottom_span(ctx: &Context, info_visible: bool, width: f32) -> Rangef {
-    let free = free_span(ctx, info_visible);
-    let width = width.min(free.span()).max(0.0);
-    // Centered on the window, so opening the sidebar leaves the bar in
-    // place. It moves left only where it would reach under the sidebar.
-    let left = (ctx.content_rect().center().x - width / 2.0)
-        .min(free.max - width)
-        .max(free.min);
+/// Centers a panel of `width`, or as wide as fits, at the window's bottom. The
+/// sidebar makes no difference, so opening it leaves the panel in place.
+fn bottom_span(ctx: &Context, width: f32) -> Rangef {
+    let window = ctx.content_rect();
+    let width = width.min(window.width() - 2.0 * MARGIN).max(0.0);
+    let left = window.center().x - width / 2.0;
     Rangef::new(left, left + width)
 }
 
@@ -899,33 +874,34 @@ fn show_toast(
         ctx.request_repaint_after(fade_out.saturating_sub(toast.age));
     }
     let opacity = toast_opacity(toast.age, time);
-    let span = toolbar_span(ctx, info_visible);
+    // Unlike the toolbar, the toast stays beside the open sidebar, which can
+    // reach down to the toolbar. In a narrow window, it lies in front of the
+    // sidebar's lower end.
     let window = ctx.content_rect();
-    // Where the toolbar barely fits beside the sidebar, the toast may still be
-    // as wide as the toolbar's minimum. In a narrower window, it lies in front
-    // of the sidebar's lower end. The constraint below keeps it in the window.
-    let width = span
-        .span()
-        .max(TOOLBAR_MIN_WIDTH.min(window.width() - 2.0 * MARGIN));
+    let mut free = window.shrink2(vec2(MARGIN, 0.0));
+    if info_visible && window.width() >= MIN_WIDTH_BESIDE_SIDEBAR {
+        free.max.x = window.right() - SIDEBAR_SPACE;
+    }
+    let width = toolbar_span(ctx).span().min(free.width());
     let frame = theme::panel_frame().inner_margin(Margin::symmetric(12, 8));
     let area = egui::Area::new(Id::unique(TOAST))
         .order(Order::Foreground)
-        // The anchor's offset counts from the middle of the window's bottom
-        // edge. The toast is centered over the toolbar, which the sidebar
-        // can push left of the middle.
+        // The anchor's offset counts from the middle of the lower edge of
+        // `free`. The toast is centered over the toolbar, and the constraint
+        // moves it left only as far as the sidebar needs.
         .anchor(
             Align2::CENTER_BOTTOM,
             vec2(
-                span.center() - window.center().x,
+                window.center().x - free.center().x,
                 -(MARGIN + toolbar_height + TOAST_GAP),
             ),
         )
-        // Shrunk only across, so the anchor still counts from the bottom
-        // edge of the window.
-        .constrain_to(window.shrink2(vec2(MARGIN, 0.0)))
+        .constrain_to(free)
         .interactable(false)
         .fade_in(false)
         .show(ctx, |ui| {
+            // The constraint would also cut off the shadow.
+            ui.set_clip_rect(window);
             ui.multiply_opacity(opacity);
             frame.show(ui, |ui| {
                 // As wide as the text, up to `width`. Longer text wraps.
@@ -1162,32 +1138,32 @@ mod tests {
     }
 
     #[test]
-    fn toolbar_fits_the_window_and_moves_only_for_the_sidebar() {
+    fn toolbar_fits_the_window_and_never_moves_for_the_sidebar() {
         let ctx = context();
         let sections = sections();
         let bar =
             |info_visible, size| toolbar_rect(&ctx, image_view(&sections, info_visible), size);
-        // On a wide window the bar reaches its largest width, and opening
-        // the sidebar leaves it in place.
-        let wide = vec2(2000.0, 800.0);
-        let alone = bar(false, wide);
-        assert!((alone.width() - TOOLBAR_MAX_WIDTH).abs() < 0.5);
-        assert_eq!(bar(true, wide), alone);
-        // On a narrower one it moves left until it clears the sidebar.
-        let beside = bar(true, SCREEN);
-        assert!((beside.right() - (SCREEN.x - SIDEBAR_SPACE)).abs() < 0.5);
-        assert!(beside.left() >= MARGIN);
-        // On a narrow one it keeps room for the name. Where even the sidebar
-        // does not fit, it stays on screen.
-        assert!((bar(false, vec2(640.0, 800.0)).width() - TOOLBAR_MIN_WIDTH).abs() < 0.5);
-        assert!(bar(true, vec2(400.0, 800.0)).left() >= MARGIN - 0.5);
+        // On a wide window the bar reaches its largest width, and on a narrow
+        // one it keeps room for the name.
+        for (width, expected) in [
+            (2000.0, TOOLBAR_MAX_WIDTH),
+            (SCREEN.x, SCREEN.x * TOOLBAR_WIDTH_SHARE),
+            (640.0, TOOLBAR_MIN_WIDTH),
+            (400.0, 400.0 - 2.0 * MARGIN),
+        ] {
+            let size = vec2(width, 800.0);
+            let alone = bar(false, size);
+            assert!((alone.width() - expected).abs() < 0.5, "{width}: {alone:?}");
+            assert!((alone.center().x - width / 2.0).abs() < 0.5);
+            assert_eq!(bar(true, size), alone);
+        }
     }
 
     #[test]
-    fn a_newly_opened_sidebar_ends_above_the_toolbar_of_a_narrow_window() {
+    fn a_newly_opened_sidebar_ends_above_a_toolbar_that_reaches_it() {
         let ctx = context();
         let sections = sections();
-        // Too narrow for the bar beside the sidebar.
+        // Too narrow for the sidebar beside the bar.
         let size = vec2(600.0, 800.0);
         let moved = [Event::PointerMoved(pos2(100.0, 400.0))];
         run_sized(
@@ -1251,6 +1227,7 @@ mod tests {
             let screen = Screen::Image(view());
             let short = toast_rect(&ctx, &screen, &Notice::error("Failed"), SCREEN).unwrap();
             assert!((short.bottom() - (bar.top() - TOAST_GAP)).abs() < 0.5);
+            // Short enough to be centered beside the sidebar, too.
             assert!((short.center().x - bar.center().x).abs() < 0.5);
             assert!(short.width() < bar.width());
             // A long text wraps within the toolbar's width.
@@ -1264,7 +1241,7 @@ mod tests {
 
     #[test]
     fn toast_stays_readable_beside_the_sidebar_of_a_narrow_window() {
-        // The sidebar leaves no room for the toolbar here.
+        // The sidebar leaves no room beside it here.
         let ctx = context();
         let sections = sections();
         let size = vec2(400.0, 600.0);
@@ -1451,15 +1428,11 @@ mod tests {
                 assert!(panel.right() >= row.right() - 0.5, "{case}");
                 if width >= 1024.0 {
                     assert!(panel.width() <= STRIP_MAX_WIDTH + 0.5, "{case}");
-                    let free = free_span(&ctx, info_visible);
-                    assert!(panel.left() >= free.min - 0.5, "{case}");
-                    assert!(panel.right() <= free.max + 0.5, "{case}");
                 }
-                // Without the sidebar, both are centered in the window, so
-                // toggling the strip leaves the buttons in place.
-                if !info_visible {
-                    let distance = panel.center().x - row.center().x;
-                    assert!(distance.abs() < 0.5, "{case}");
+                // Both are centered in the window, so toggling the strip or
+                // the sidebar leaves the buttons in place.
+                for rect in [row, panel] {
+                    assert!((rect.center().x - width / 2.0).abs() < 0.5, "{case}");
                 }
                 // The first and the last button lie as far from the middle of
                 // the panel with the strip as without it.
@@ -1529,7 +1502,7 @@ mod tests {
             // Only the width.
             (false, false, vec2(500.0, 600.0)),
             (false, false, vec2(1300.0, 600.0)),
-            // The sidebar takes most of the room.
+            // With the sidebar.
             (false, true, vec2(1300.0, 600.0)),
             (false, true, vec2(860.0, 600.0)),
         ] {
