@@ -398,6 +398,14 @@ impl<'a> AvifContainer<'a> {
             .map_or(&[], Vec::as_slice)
     }
 
+    /// How many references of `ref_type` there are, also repeated ones.
+    #[cfg_attr(not(feature = "heic"), allow(dead_code))]
+    pub(super) fn reference_count(&self, ref_type: [u8; 4]) -> usize {
+        let references = self.references.iter();
+        let targets = references.filter(|((kind, _), _)| *kind == ref_type);
+        targets.map(|(_, targets)| targets.len()).sum()
+    }
+
     /// Finds all item IDs that reference `target_id` with `ref_type`, in any order.
     pub(super) fn items_referencing(
         &self,

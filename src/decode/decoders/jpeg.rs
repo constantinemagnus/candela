@@ -257,6 +257,7 @@ fn extract_jpeg_gain_map<'a>(
     // Pass 1: inspect every secondary image for its own ISO 21496-1 APP2 or
     // `hdrgm:*` XMP so an MPF thumbnail before the gain map is never chosen.
     let mut first_error: Option<GainMapSkipReason> = None;
+    let mut has_unread_xmp = false;
     let mut fallback_candidate = None;
     for slice in secondary_slices {
         match inspect_secondary_gain_map_jpeg(slice, room) {
@@ -266,6 +267,7 @@ fn extract_jpeg_gain_map<'a>(
             Ok(SecondaryInspect::NoOwnMetadata { alternate_icc }) => {
                 fallback_candidate.get_or_insert((slice, alternate_icc));
             }
+            Ok(SecondaryInspect::UnreadXmp) => has_unread_xmp = true,
             // This is the gain map, and no other image can stand in for it
             // (`no_other_image_replaces_a_jpeg_gain_map_that_does_not_fit`).
             Err(reason @ (GainMapSkipReason::TooLarge | GainMapSkipReason::OutOfMemory)) => {
@@ -275,6 +277,12 @@ fn extract_jpeg_gain_map<'a>(
                 first_error.get_or_insert(reason);
             }
         }
+    }
+
+    // No other image can stand in for what is likely the gain map
+    // (`a_jpeg_gain_map_with_large_xmp_is_not_replaced`).
+    if has_unread_xmp {
+        return Some(GainMapCandidate::Skipped(GainMapSkipReason::TooLarge));
     }
 
     // Pass 2: if no secondary carried its own gain-map metadata, fall back to
@@ -306,6 +314,8 @@ fn deferred_gain_map(metadata: GainMapMetadata, slice: &[u8]) -> GainMapCandidat
 
 enum SecondaryInspect<'a> {
     Metadata(GainMapMetadata),
+    /// XMP that mentions a gain map and is too large to parse.
+    UnreadXmp,
     NoOwnMetadata {
         alternate_icc: Option<IccProfile<'a>>,
     },
@@ -382,10 +392,13 @@ fn inspect_secondary_gain_map_jpeg(
             .map(SecondaryInspect::Metadata);
     }
     // 2. Legacy Google / Adobe `hdrgm:*` XMP in the secondary gain-map JPEG.
-    if let Some(sec_xmp) = segments.xmp
-        && let Some(meta) = parse_hdrgm_xmp_within(sec_xmp, room)?
-    {
-        return Ok(SecondaryInspect::Metadata(meta));
+    if let Some(sec_xmp) = segments.xmp {
+        match parse_hdrgm_xmp_within(sec_xmp, room) {
+            Ok(Some(meta)) => return Ok(SecondaryInspect::Metadata(meta)),
+            Ok(None) => {}
+            Err(GainMapSkipReason::TooLarge) => return Ok(SecondaryInspect::UnreadXmp),
+            Err(reason) => return Err(reason),
+        }
     }
     Ok(SecondaryInspect::NoOwnMetadata { alternate_icc })
 }

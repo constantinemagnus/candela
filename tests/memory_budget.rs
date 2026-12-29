@@ -2428,6 +2428,8 @@ struct Heic<'a> {
     auxiliary_type: &'a [u8],
     /// Of the auxiliary image.
     gain_map_xmp: &'a [u8],
+    /// So many boxes each say 1,000 times that this is one of the image.
+    repeated_references: usize,
     exif: &'a [u8],
     xmp: &'a [u8],
 }
@@ -2446,6 +2448,7 @@ impl Heic<'_> {
         gain_map_turns: 0,
         auxiliary_type: &[],
         gain_map_xmp: &[],
+        repeated_references: 0,
         exif: &[],
         xmp: &[],
     };
@@ -2496,6 +2499,9 @@ impl Heic<'_> {
                 gain_map.2.push(add(&mut properties, kind));
                 add_avif_item(&mut items, gain_map);
                 references.extend(avif_box(*b"auxl", &[0, 2, 0, 1, 0, 1]));
+                let repeated = [&[0, 2, 0x03, 0xE8][..], &[0, 1].repeat(1_000)].concat();
+                let repeated = avif_box(*b"auxl", &repeated).repeat(self.repeated_references);
+                references.extend(repeated);
             }
         }
         for (kind, data, image) in [
@@ -2905,6 +2911,35 @@ fn apple_gain_maps_do_not_change_where_metadata_does_not_fit() {
     }
 }
 
+/// `libheif` takes quadratic time to list auxiliary images, which took two minutes for this file.
+/// The list also takes 12 bytes for each reference, of which there are 130,000.
+#[cfg(feature = "heic")]
+#[test]
+fn repeated_references_do_not_stall_a_heic() {
+    let measuring = start_measuring();
+    let file = Heic {
+        gain_map: Some(HEIC_64X64),
+        repeated_references: 130,
+        ..Heic::APPLE
+    };
+    let file = file.encode();
+    for file in [heic_for_libheif(file.clone()), file] {
+        let started = std::time::Instant::now();
+        let decode = || decode_memory(&file, ceiling(4 * MIB)).unwrap();
+        let (image, peak) = peak_of(&measuring, decode);
+        assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
+        assert!(peak < 3 * MIB / 2, "{peak} bytes");
+        assert!(
+            matches!(
+                image.gain_map,
+                Some(GainMapStatus::NotApplied(GainMapSkipReason::Malformed))
+            ),
+            "{:?}",
+            image.gain_map
+        );
+    }
+}
+
 /// `libheif-rs` copies the type, which can be as long as the file.
 #[cfg(feature = "heic")]
 #[test]
@@ -3236,6 +3271,7 @@ fn assert_gain_maps_are_kept_where_they_fit(measuring: &Measuring, name: &str, f
 /// taken for the gain map, whose metadata the image has as well.
 #[test]
 fn no_other_image_replaces_a_jpeg_gain_map_that_does_not_fit() {
+    let _measuring = start_measuring();
     let thumbnail = jpeg((8, 8), 1, &[], &[]);
     let mut segments = jpeg_profile(&color_profile(4 * MIB));
     segments.push(jpeg_gain_map_metadata(true));
@@ -3261,6 +3297,7 @@ fn no_other_image_replaces_a_jpeg_gain_map_that_does_not_fit() {
 /// Only XMP tells of such a gain map, so XMP that does not fit must not hide that there is one.
 #[test]
 fn a_jpeg_gain_map_is_reported_if_its_xmp_does_not_fit() {
+    let _measuring = start_measuring();
     let status = |semantic: &str| {
         let attributes =
             (0..6_000).fold(String::new(), |all, index| all + &format!(" a{index}=''"));
@@ -3296,19 +3333,24 @@ fn large_jpeg_xmp(text: &str) -> JpegSegment {
 /// Another image in the file can have more XMP than fits.
 #[test]
 fn large_xmp_of_a_thumbnail_does_not_hide_a_jpeg_gain_map() {
-    let thumbnail = jpeg((8, 8), 1, &[large_jpeg_xmp("a thumbnail")], &[]);
-    let gain_map = jpeg((8, 8), 1, &[jpeg_gain_map_metadata(false)], &[]);
-    let file = jpeg_with_images(&jpeg((8, 8), 3, &[], &[]), &[thumbnail, gain_map]);
-    let status = decode_memory(&file, ceiling(256 * KIB)).unwrap().gain_map;
-    assert!(
-        matches!(status, Some(GainMapStatus::Applied { .. })),
-        "{status:?}"
-    );
+    let _measuring = start_measuring();
+    // It can even mention one.
+    for text in ["a thumbnail", "made with hdrgm"] {
+        let thumbnail = jpeg((8, 8), 1, &[large_jpeg_xmp(text)], &[]);
+        let gain_map = jpeg((8, 8), 1, &[jpeg_gain_map_metadata(false)], &[]);
+        let file = jpeg_with_images(&jpeg((8, 8), 3, &[], &[]), &[thumbnail, gain_map]);
+        let status = decode_memory(&file, ceiling(256 * KIB)).unwrap().gain_map;
+        assert!(
+            matches!(status, Some(GainMapStatus::Applied { .. })),
+            "{text}: {status:?}"
+        );
+    }
 }
 
 /// XMP that is the metadata of a gain map does, so no other image stands in for that one.
 #[test]
 fn a_jpeg_gain_map_with_large_xmp_is_not_replaced() {
+    let _measuring = start_measuring();
     let thumbnail = jpeg((8, 8), 1, &[], &[]);
     let gain_map = jpeg((8, 8), 1, &[large_jpeg_xmp("<hdrgm:Gamma/>")], &[]);
     let image = jpeg((8, 8), 3, &[jpeg_gain_map_metadata(false)], &[]);

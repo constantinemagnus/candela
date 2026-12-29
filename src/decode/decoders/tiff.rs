@@ -25,6 +25,8 @@ const TAG_ICC_PROFILE: u16 = 34_675;
 /// More than one parsed directory entry takes in `tiff`. It keeps them in a `BTreeMap`, whose
 /// nodes of 304 bytes hold six entries if they come in order.
 const IFD_ENTRY_MEM_BYTES: u64 = 64;
+/// More than the nodes above those take in a small directory.
+const IFD_MEM_BYTES: u64 = 1_024;
 /// What `tiff` takes for each number of a tag while it reads the tag: 32 bytes for a value of
 /// any type, and 8 for the number that it becomes.
 const TAG_READ_BYTES: u64 = 40;
@@ -627,6 +629,7 @@ fn precheck_ifd0(bytes: &[u8], limits: DecodeLimits) -> Result<u64, DecodeError>
     let mut total_mem = directory
         .entry_count
         .checked_mul(IFD_ENTRY_MEM_BYTES)
+        .and_then(|bytes| bytes.checked_add(IFD_MEM_BYTES))
         .filter(|&bytes| bytes <= ceiling)
         .ok_or_else(over_limit)?;
 
@@ -641,11 +644,18 @@ fn precheck_ifd0(bytes: &[u8], limits: DecodeLimits) -> Result<u64, DecodeError>
             read_entries[index] = Some(entry);
         }
     }
-    let compression = TAGS_READ_ON_OPENING.iter().zip(&read_entries);
-    let compression = compression
+    // `tiff` takes a number of any type, but all writers use this one.
+    let is_other_compression = |entry: &[u8]| {
+        read_u16(entry, 2, directory.le) == Some(Type::SHORT.to_u16())
+            && directory.count(entry) == Some(1)
+            && read_u16(directory.value(entry), 0, directory.le)
+                != Some(CompressionMethod::ModernJPEG.to_u16())
+    };
+    let may_be_jpeg = TAGS_READ_ON_OPENING
+        .iter()
+        .zip(&read_entries)
         .filter(|&(&tag, _)| tag == Tag::Compression.to_u16())
-        .find_map(|(_, entry)| read_u16(directory.value((*entry)?), 0, directory.le));
-    let is_jpeg = compression == Some(CompressionMethod::ModernJPEG.to_u16());
+        .any(|(_, entry)| entry.is_some_and(|entry| !is_other_compression(entry)));
 
     let mut largest_read = 0;
     for (&tag, entry) in TAGS_READ_ON_OPENING.iter().zip(&read_entries) {
@@ -654,10 +664,12 @@ fn precheck_ifd0(bytes: &[u8], limits: DecodeLimits) -> Result<u64, DecodeError>
         let kept_bytes = match tag {
             // StripOffsets, StripByteCounts, TileOffsets, TileByteCounts -> `Vec<u64>`.
             273 | 279 | 324 | 325 => 8,
-            // Read only for that compression, whatever its byte order says.
-            347 if !is_jpeg => continue,
-            // BitsPerSample, ExtraSamples, SampleFormat, JPEGTables, ChromaSubsampling.
-            258 | 338 | 339 | 347 | 530 => raw_type_byte_size(kind),
+            // JPEGTables.
+            347 if may_be_jpeg => raw_type_byte_size(kind),
+            347 => continue,
+            // BitsPerSample, ExtraSamples, SampleFormat, ChromaSubsampling. `tiff` keeps
+            // numbers of two bytes, or of one in a buffer that doubles.
+            258 | 338 | 339 | 530 => raw_type_byte_size(kind).max(2),
             // Only one number is kept.
             _ => 0,
         };
@@ -1195,34 +1207,46 @@ mod tests {
     #[test]
     fn tiff_precheck_counts_what_opening_a_file_reads() {
         const COUNT: u32 = 1 << 20;
-        let fits = |file: &[u8], mib| {
-            precheck_ifd0(file, DecodeLimits::from_memory_ceiling_mib(mib)).is_ok()
+        let fits = |file: &[u8], memory_ceiling_bytes| {
+            let limits = DecodeLimits {
+                memory_ceiling_bytes,
+            };
+            precheck_ifd0(file, limits).is_ok()
+        };
+        // The directory, and 40 bytes for each number while it is read.
+        let assert_needs = |name: &str, file: &[u8], entries: usize, count: u32| {
+            let required = 1_024 + entries * 64 + usize_from_u32(count) * 40;
+            assert!(fits(file, required), "{name}");
+            assert!(!fits(file, required - 1), "{name}");
         };
         for bigtiff in [false, true] {
             // Also numbers of which there can be only one, since `tiff` reads all of them first.
             for tag in [
-                256, 257, 258, 259, 262, 273, 274, 277, 278, 284, 317, 322, 339,
+                256, 257, 258, 259, 262, 273, 274, 277, 278, 284, 317, 322, 338, 339, 530,
             ] {
-                let file = directory(bigtiff, &[(tag, 3, COUNT)]);
-                assert!(!fits(&file, 39), "{tag}");
-                assert!(fits(&file, 50), "{tag}");
-                // The last entry of a tag counts.
-                assert!(fits(
-                    &directory(bigtiff, &[(tag, 3, COUNT), (tag, 3, 1)]),
-                    1
-                ));
-                assert!(!fits(
-                    &directory(bigtiff, &[(tag, 3, 1), (tag, 3, COUNT)]),
-                    1
-                ));
+                for kind in [1, 3] {
+                    let name = format!("tag {tag}, type {kind}");
+                    let entry = (tag, kind, COUNT);
+                    assert_needs(&name, &directory(bigtiff, &[entry]), 1, COUNT);
+                    // The last entry of a tag counts.
+                    let short = (tag, kind, 1);
+                    assert_needs(&name, &directory(bigtiff, &[entry, short]), 2, 1);
+                    assert_needs(&name, &directory(bigtiff, &[short, entry]), 2, COUNT);
+                }
             }
-            // `tiff` reads the tables of a JPEG only for that compression.
-            let mut tables = directory(bigtiff, &[(259, 3, 1), (347, 7, COUNT)]);
-            assert!(fits(&tables, 1));
-            let value = if bigtiff { 16 + 8 + 12 } else { 8 + 2 + 8 };
-            tables[value] = 7;
-            assert!(!fits(&tables, 1));
+            // `tiff` reads the tables of a JPEG only for that compression, which can be a
+            // number of any type.
+            for (kind, compression, count) in [(3, 7, COUNT), (16, 5, COUNT), (3, 5, 1)] {
+                let mut tables = directory(bigtiff, &[(259, kind, 1), (347, 7, COUNT)]);
+                tables[if bigtiff { 16 + 8 + 12 } else { 8 + 2 + 8 }] = compression;
+                assert_needs("tables of a JPEG", &tables, 2, count);
+            }
         }
+
+        // It keeps two bytes for each of these, also while it reads the next tag.
+        let file = directory(false, &[(338, 1, COUNT), (339, 1, COUNT)]);
+        let required = 1_024 + 2 * 64 + usize_from_u32(COUNT) * (2 + 40);
+        assert!(fits(&file, required) && !fits(&file, required - 1));
 
         // `tiff` skips only 12 bytes of an entry with an unknown type in a BigTIFF.
         let mut file = directory(true, &[(1, 99, 0), (1, 1, 1), (1, 1, 1)]);
@@ -1230,7 +1254,7 @@ mod tests {
         file[hidden..hidden + 2].copy_from_slice(&273_u16.to_le_bytes());
         file[hidden + 2..hidden + 4].copy_from_slice(&4_u16.to_le_bytes());
         file[hidden + 4..hidden + 12].copy_from_slice(&u64::from(COUNT).to_le_bytes());
-        assert!(!fits(&file, 1));
+        assert!(!fits(&file, 1 << 20));
     }
 
     #[test]

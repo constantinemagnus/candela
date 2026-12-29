@@ -558,6 +558,21 @@ fn conversion_buffers_fit_the_memory_estimate() {
     assert!(u64_from_usize(buffers) <= estimate, "channel tables");
 }
 
+#[test]
+fn cmyk_scratch_memory_counts_for_each_worker() {
+    let bytes = |threads, has_profile, side| {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build();
+        pool.expect("threads")
+            .install(|| cmyk_scratch_bytes(has_profile, side, side))
+    };
+    let batch = u64_from_usize(CHUNK_PIXELS * size_of::<f32>());
+    assert_eq!(bytes(1, true, 1_024), batch);
+    assert_eq!(bytes(3, true, 1_024), 3 * batch);
+    // Fewer pixels than a batch.
+    assert_eq!(bytes(3, true, 100), 40_000);
+    assert_eq!(bytes(3, false, 1_024), 0);
+}
+
 /// Two workers get eight rows and one row of the turned image, and read eight at once.
 #[test]
 fn known_scratch_memory_is_that_of_each_worker() {

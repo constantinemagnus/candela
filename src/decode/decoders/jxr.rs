@@ -21,7 +21,7 @@ use jxr::{
 
 use super::pipeline::{
     AlphaMode, ColorSpec, Orientation, PixelData, RawImage, allocate_vec, cmyk_scratch_bytes,
-    stored_channels, validate_image_memory,
+    icc_is_mismatched, stored_channels, validate_image_memory,
 };
 use crate::color::HDR_REFERENCE_WHITE_NITS;
 use crate::decode::{DecodeError, DecodeLimits, LinearUnit};
@@ -67,7 +67,7 @@ pub(super) fn decode(
         stored_channels(plan.has_alpha),
         u64_from_usize(extra_bytes)
             .checked_add(cmyk_scratch_bytes(
-                plan.is_cmyk && icc_bytes > 0,
+                plan.is_cmyk && icc.is_some_and(|icc| !icc_is_mismatched(icc, 4)),
                 out_w,
                 out_h,
             ))

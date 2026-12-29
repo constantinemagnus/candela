@@ -783,10 +783,6 @@ fn decode_avif_gain_map(
     if let Ok(Some((w, h))) = declared_item_dimensions(&container, gain_map_item_id) {
         let pixels = u64::from(w) * u64::from(h);
         check_fits([pixels.saturating_mul(6), 0, 0])?;
-        // Each pixel keeps at least one sample.
-        if pixels.saturating_mul(2) > u64_from_usize(budget) {
-            return Err(GainMapSkipReason::TooLarge);
-        }
     }
     let planes = decode_image_item(&container, gain_map_item_id, container_bytes, limits)
         .map_err(|error| gain_map_skip_reason(&error))?;

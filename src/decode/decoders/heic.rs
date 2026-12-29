@@ -37,6 +37,9 @@ const HEVC_ALPHA_AUX_URN: &str = "urn:mpeg:hevc:2015:auxid:1";
 const MAX_METADATA_BLOCKS: usize = 1_024;
 /// `libheif` refuses files with more.
 const MAX_LIBHEIF_ITEMS: usize = 1_000;
+/// Boxes of references to auxiliary images in a file that only `libheif` can read. Photos have
+/// one for each auxiliary image.
+const MAX_AUXILIARY_BOXES: usize = 8;
 const MAX_CODEC_THREADS: usize = 12;
 const CODEC_DEFAULT_THREADS: u32 = 0;
 const MAX_TILE_THREADS: usize = 8;
@@ -363,11 +366,14 @@ fn decode_iso_gain_map(
     let (plane_w, plane_h, channels, max_bpc) =
         decoded_output_spec(&image).map_err(|_| GainMapSkipReason::Malformed)?;
     let (width, height) = (image.width(), image.height());
-    // Only the padding of a very narrow gain map can make its planes larger than the samples,
-    // and `libheif` keeps them within `limits`. They are free before the samples are made.
+    // The planes are free before the samples are made.
     let sample_bytes = gain_map_sample_bytes(width, height, u64_from_usize(channels));
+    if sample_bytes > u64_from_usize(budget) {
+        return Err(GainMapSkipReason::TooLarge); // The file can declare another size.
+    }
+    let beside = plane_bytes(&image).max(sample_bytes);
     output_storage_bytes(plane_w, plane_h, channels, max_bpc)
-        .and_then(|bytes| validate_ceiling(bytes.saturating_add(sample_bytes), limits))
+        .and_then(|bytes| validate_ceiling(bytes.saturating_add(beside), limits))
         .map_err(|error| gain_map_skip_reason(&error))?;
     let nclx = image
         .color_profile_nclx()
@@ -403,6 +409,24 @@ fn extract_apple_gain_map<'a>(
                     .is_ok_and(|urn| urn == APPLE_HDR_GAIN_MAP_URN)
         }
     };
+    // INVARIANT: `libheif` lists every reference to an image, however often the file repeats
+    // one, and takes quadratic time for that. A file of 260 KB took two minutes
+    // (`repeated_references_do_not_stall_a_heic`).
+    let has_too_many = if let Some(container) = container {
+        let mut items = container.items_referencing(*b"auxl", primary.item_id());
+        if !items.any(|id| container.item_aux_urn(id) == Some(APPLE_HDR_GAIN_MAP_URN)) {
+            return None;
+        }
+        container.reference_count(*b"auxl") > MAX_LIBHEIF_ITEMS
+    } else {
+        // Each box has at most as many.
+        let boxes = file_bytes.windows(4).filter(|&kind| kind == b"auxl");
+        boxes.take(MAX_AUXILIARY_BOXES + 1).count() > MAX_AUXILIARY_BOXES
+    };
+    if has_too_many {
+        tracing::debug!("left out the gain map of a HEIC that repeats its references");
+        return Some(GainMapCandidate::Skipped(GainMapSkipReason::Malformed));
+    }
     let aux_handles = primary.auxiliary_images(AuxiliaryImagesFilter::OMIT_ALPHA.omit_depth());
     let gain_map = aux_handles.into_iter().find(is_gain_map)?;
 
@@ -493,6 +517,9 @@ fn decode_apple_gain_map_pixels(
     let (width, height) = (y_plane.width, y_plane.height);
     let bit_depth = checked_plane_depth(&y_plane).map_err(|_| GainMapSkipReason::Malformed)?;
     let sample_bytes = gain_map_sample_bytes(width, height, 1);
+    if sample_bytes > u64_from_usize(budget) {
+        return Err(GainMapSkipReason::TooLarge);
+    }
     let turned_bytes = if align_orientation == Orientation::Identity {
         0
     } else {
