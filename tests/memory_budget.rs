@@ -841,16 +841,33 @@ fn gifs_with_a_profile_count_the_memory_of_each_thread() {
 /// `jxl` smaller than those of the conversion, which takes 65,536 pixels at once.
 /// Four threads therefore have a part each. Their alpha takes 1 MiB, and `jxl` less
 /// than 600 KiB. With more threads, it would take more and could hide the alpha.
+///
+/// Threads that do not run at the same time take less than they may. So one thread is
+/// measured alone first, which does not depend on timing. What it takes must fit into a
+/// quarter of what the smallest ceiling for four threads counts beside the frame. Its
+/// alpha takes 256 KiB, and `jxl` less than 450 KiB.
 #[test]
 fn jxl_animations_count_the_alpha_of_each_thread() {
+    const THREADS: usize = 4;
     let measuring = start_measuring();
+    let name = "JPEG XL with alpha";
     let file = fixture("gradient-long-alpha.jxl");
+    let decode = |limits| animation_bytes(&file, 1, limits);
+    let pool = thread_pool(THREADS);
+    let accepted = pool.install(|| tightest_ceiling(name, &decode));
+
+    let (frame, peak) =
+        thread_pool(1).install(|| peak_of(&measuring, || decode(ceiling(512 * MIB))));
+    let frame = frame.expect(name);
+    let taken = peak - file.len() - frame;
+    let counted = (accepted - frame) / THREADS;
+    assert!(
+        taken <= counted + 512 * KIB,
+        "{name}: a thread takes {taken} bytes, {counted} counted"
+    );
+
     let beside = file.len() + 640 * KIB;
-    thread_pool(4).install(|| {
-        assert_ceilings_hold(&measuring, "JPEG XL with alpha", beside, &|limits| {
-            animation_bytes(&file, 1, limits)
-        });
-    });
+    pool.install(|| assert_ceilings_hold(&measuring, name, beside, &decode));
 }
 
 /// Every thread has a decoder with tables of all strips. Eight threads take more than
@@ -933,18 +950,26 @@ fn gif_with_profile(size: (u32, u32), widths: &[u16], profile: &[u8]) -> Vec<u8>
     file
 }
 
-/// `gradient-animation.webp` with a profile of an even length.
-fn animated_webp_with_profile(profile: &[u8]) -> Vec<u8> {
-    let mut file = fixture("gradient-animation.webp");
-    let length = u32::try_from(profile.len()).unwrap();
-    // The size of the whole file, and the flag for a profile in its `VP8X` chunk.
-    let total = u32::from_le_bytes(*file[4..].first_chunk().unwrap()) + 8 + length;
-    file[4..8].copy_from_slice(&total.to_le_bytes());
-    file[20] |= 0x20;
-    let chunk = [b"ICCP", &length.to_le_bytes()[..], profile].concat();
-    // After the `VP8X` chunk.
-    file.splice(30..30, chunk);
-    file
+/// Three frames of the whole size, and a profile of an even length.
+fn animated_webp_with_profile(size: (u32, u32), profile: &[u8]) -> Vec<u8> {
+    fn chunk(name: [u8; 4], data: &[u8]) -> Vec<u8> {
+        let length = u32::try_from(data.len()).unwrap();
+        [&name, &length.to_le_bytes()[..], data].concat()
+    }
+    let (width, height) = (size.0 - 1, size.1 - 1);
+    let size_bytes = [&width.to_le_bytes()[..3], &height.to_le_bytes()[..3]].concat();
+    // The flags for a profile, alpha and an animation.
+    let header = [&[0x32, 0, 0, 0], &size_bytes[..]].concat();
+    // At the top left, for 100 ms, and replacing what was there.
+    let frame = [&[0; 6], &size_bytes[..], &[100, 0, 0, 2]].concat();
+    // The chunk of a still image, behind the header of its file.
+    let frame = [&frame[..], &webp(size, &[])[12..]].concat();
+    let mut body = b"WEBP".to_vec();
+    body.extend(chunk(*b"VP8X", &header));
+    body.extend(chunk(*b"ICCP", profile));
+    body.extend(chunk(*b"ANIM", &[0; 6]));
+    body.extend(chunk(*b"ANMF", &frame).repeat(3));
+    chunk(*b"RIFF", &body)
 }
 
 fn dib_header((width, height): (u32, u32), bits_per_pixel: u8) -> Vec<u8> {
@@ -1032,6 +1057,9 @@ fn images_count_every_copy_of_a_profile() {
     }
 }
 
+/// The profile is larger than everything that counts for the pixels. So the smallest
+/// ceiling is as large as the profile, and has no room for a second copy, however short
+/// it lives.
 #[test]
 fn animations_count_every_copy_of_a_profile() {
     let measuring = start_measuring();
@@ -1042,18 +1070,21 @@ fn animations_count_every_copy_of_a_profile() {
         // The decompressors of `png` and of the profile take about 100 KiB.
         ("APNG", png_with_profile(apng, &profile), 128 * KIB),
         ("GIF", gif_with_profile(size, &[120, 128, 128], &profile), 0),
-        ("WebP", animated_webp_with_profile(&profile), 0),
+        ("WebP", animated_webp_with_profile(size, &profile), 0),
     ];
+    let length = profile.len();
     drop(profile);
     for (name, file, codec) in files {
         let stream = AnimationStream::open_memory(file.clone(), ceiling(512 * MIB));
         let expected = stream.unwrap().unwrap().next_frame().unwrap().unwrap();
-        assert_ceilings_hold(&measuring, name, file.len() + codec, &|limits| {
+        let decode = |limits| {
             play(&file, 3, limits, |frame| {
                 let same = frame.index != 0 || frame.pixels == expected.pixels;
                 assert!(same, "{name} with {limits:?}");
             })
-        });
+        };
+        decode(ceiling(length)).expect(name);
+        assert_all_ceilings_hold(&measuring, name, file.len() + codec, &decode);
     }
 }
 
