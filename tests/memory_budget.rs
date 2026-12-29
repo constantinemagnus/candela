@@ -2934,6 +2934,34 @@ fn repeated_references_do_not_stall_a_heic() {
     }
 }
 
+/// Without our parser, each look at the type of an auxiliary image copies it. All 900 copies took
+/// 16 times as long as the rest, which is mostly `libheif` opening the file. The 64 that are
+/// allowed take about as long as that.
+#[cfg(feature = "heic")]
+#[test]
+fn repeated_references_do_not_copy_a_long_type_each_time() {
+    let _measuring = start_measuring();
+    let file = Heic {
+        gain_map: Some(HEIC_64X64),
+        repeated_references: 900,
+        auxiliary_type: &vec![b'x'; 16 * MIB],
+        ..Heic::APPLE
+    };
+    let file = file.encode();
+    let time = |file: &[u8]| {
+        let started = std::time::Instant::now();
+        let image = decode_memory(file, ceiling(64 * MIB)).unwrap();
+        assert!(image.gain_map.is_none(), "{:?}", image.gain_map);
+        started.elapsed()
+    };
+    let without_copies = time(&file);
+    let with_copies = time(&heic_for_libheif(file));
+    assert!(
+        with_copies < 5 * without_copies,
+        "{with_copies:?} and {without_copies:?}"
+    );
+}
+
 /// How often a file has the name of such a reference says nothing about its gain map.
 #[cfg(feature = "heic")]
 #[test]
@@ -2975,15 +3003,16 @@ fn a_heic_uses_the_first_gain_map_of_its_image() {
     ]
     .concat();
     let picture = |properties: &[u8]| (*b"hvc1", HEIC_64X64.data.to_vec(), properties.to_vec());
-    let large = (*b"hvc1", HEIC_COLOR.data.to_vec(), vec![3, 4, 5]);
-    // Of the large image, and of the main image: another kind, the first and the second one.
+    let large = |kind| (*b"hvc1", HEIC_COLOR.data.to_vec(), vec![3, 4, kind]);
+    // Two images, the gain map of the second one, and three pictures of the main image: one of
+    // another kind, and two gain maps. Only the first of those fits.
     let items = vec![
         picture(&[1, 2]),
         picture(&[1, 2]),
+        large(5),
+        large(6),
         picture(&[1, 2, 5]),
-        picture(&[1, 2, 6]),
-        picture(&[1, 2, 5]),
-        large,
+        large(5),
         (
             *b"mime",
             b"<a HDRGainMapHeadroom='4'/>".to_vec(),
@@ -2994,21 +3023,26 @@ fn a_heic_uses_the_first_gain_map_of_its_image() {
     let of_another = reference(b"auxl", 3, 2);
     let of_the_image = [6, 4, 5].map(|id| reference(b"auxl", id, 1)).concat();
     let description = reference(b"cdsc", 7, 1);
+    // `libheif` ignores a second list, and `uuid` boxes have a longer header.
+    let ignored = avif_full_box(*b"iref", 0, &reference(b"auxl", 3, 1));
+    let long_header = avif_box(*b"uuid", &[&[0xFF; 16][..], &[0, 3, 0, 1, 0, 2]].concat());
     let file = |references: &[&[u8]]| {
+        let references = avif_full_box(*b"iref", 0, &references.concat());
         let boxes = [
             avif_box(*b"ipco", &properties),
-            avif_full_box(*b"iref", 0, &references.concat()),
+            [&references[..], &ignored].concat(),
             Vec::new(),
         ];
         avif_file(*b"heic", items.clone(), 1, boxes)
     };
     let both = file(&[&of_another, &of_the_image, &description]);
+    let long = file(&[&long_header, &of_another, &of_the_image, &description]);
     let none = file(&[&of_another, &description]);
     for [both, none] in [
         [both.clone(), none.clone()],
-        [both, none].map(heic_for_libheif),
+        [both, none.clone()].map(heic_for_libheif),
+        [long, none],
     ] {
-        // The second one does not fit.
         assert_gain_map_is_applied(&decode_memory(&both, ceiling(256 * KIB)).unwrap());
         let image = decode_memory(&none, ceiling(256 * KIB)).unwrap();
         assert!(image.gain_map.is_none(), "{:?}", image.gain_map);
@@ -3490,27 +3524,35 @@ fn large_jpeg_xmp_does_not_change_what_the_metadata_of_the_image_applies_to() {
         decode_memory(&file, ceiling(bytes)).unwrap().gain_map
     };
     let gain_map = jpeg((8, 8), 1, &[], &[]);
-    let thumbnail = jpeg((8, 8), 1, &[large_jpeg_xmp("made with hdrgm")], &[]);
+    // The other images are too large for a gain map.
+    let xmp = [large_jpeg_xmp("made with hdrgm")];
+    let thumbnail = jpeg((2_048, 2_048), 1, &xmp, &[]);
     let applied = status([&gain_map, &thumbnail], 256 * KIB);
     assert!(
         matches!(applied, Some(GainMapStatus::Applied { .. })),
         "{applied:?}"
     );
     // An image with broken XMP is not the one, which only shows once the XMP is read.
-    let broken = jpeg((8, 8), 1, &[large_jpeg_xmp("</b>")], &[]);
+    let broken = jpeg((2_048, 2_048), 1, &[large_jpeg_xmp("</b>")], &[]);
     let applied = status([&broken, &gain_map], 4 * MIB);
     assert!(
         matches!(applied, Some(GainMapStatus::Applied { .. })),
         "{applied:?}"
     );
-    let refused = status([&broken, &gain_map], 256 * KIB);
-    assert!(
-        matches!(
-            refused,
-            Some(GainMapStatus::NotApplied(GainMapSkipReason::TooLarge))
-        ),
-        "{refused:?}"
-    );
+    // Another broken image does not hide the reason.
+    for images in [
+        [&broken, &gain_map],
+        [&b"\xFF\xD8\xFF"[..].to_vec(), &broken],
+    ] {
+        let refused = status(images.map(Vec::as_slice), 256 * KIB);
+        assert!(
+            matches!(
+                refused,
+                Some(GainMapStatus::NotApplied(GainMapSkipReason::TooLarge))
+            ),
+            "{refused:?}"
+        );
+    }
 }
 
 /// A profile with nothing but a LUT, in which only black makes a difference.

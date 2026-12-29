@@ -585,9 +585,10 @@ impl<'a> AvifContainer<'a> {
     }
 }
 
-/// [`AvifContainer::items_referencing`] for a file that only `libheif` can read. Like that, this
-/// takes the last `meta` box, and reads one reference right after the other, whatever the size of
-/// its box is. An item comes once for each of its references, of which `libheif` allows 1,000.
+/// [`AvifContainer::items_referencing`] as `libheif` finds them, which can be others in a crafted
+/// file. It takes the last `meta` box and the first `iref` box in it, and reads one reference right
+/// after the other, whatever the size of its box is. An item comes once for each of its references,
+/// of which `libheif` allows 1,000.
 #[cfg_attr(not(feature = "heic"), allow(dead_code))]
 pub(super) fn items_referencing_like_libheif(
     file: &[u8],
@@ -616,6 +617,9 @@ pub(super) fn items_referencing_like_libheif(
         let kind = c.fourcc()?;
         if size == 1 {
             c.take(8)?;
+        }
+        if kind == *b"uuid" {
+            c.take(16)?;
         }
         let from_id = read_id(&mut c)?;
         let mut is_found = false;

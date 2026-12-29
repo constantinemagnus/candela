@@ -38,6 +38,8 @@ const HEVC_ALPHA_AUX_URN: &str = "urn:mpeg:hevc:2015:auxid:1";
 const MAX_METADATA_BLOCKS: usize = 1_024;
 /// `libheif` refuses files with more.
 const MAX_LIBHEIF_ITEMS: usize = 1_000;
+/// How many types of auxiliary images are copied at most. Photos have about ten of them.
+const MAX_COPIED_TYPES: usize = 64;
 const MAX_CODEC_THREADS: usize = 12;
 const CODEC_DEFAULT_THREADS: u32 = 0;
 const MAX_TILE_THREADS: usize = 8;
@@ -412,21 +414,24 @@ fn extract_apple_gain_map<'a>(
     // INVARIANT: never asks for `ImageHandle::auxiliary_images`, which lists every reference,
     // however often the file repeats one. That takes quadratic time, and memory that nothing
     // counts. A file of 260 KB took two minutes (`repeated_references_do_not_stall_a_heic`).
+    // The images are those that `libheif` lists, also if the container has others
+    // (`a_heic_uses_the_first_gain_map_of_its_image`).
+    let max_images = match container {
+        Some(_) => usize::MAX,
+        // Each copy can be as long as the file
+        // (`repeated_references_do_not_copy_a_long_type_each_time`).
+        None => MAX_COPIED_TYPES,
+    };
     let mut found: Option<ImageHandle> = None;
-    let consider = |id| {
+    for id in
+        items_referencing_like_libheif(file_bytes, *b"auxl", primary.item_id()).take(max_images)
+    {
         // The list of `libheif` starts with the lowest number.
         if found.as_ref().is_none_or(|known| id < known.item_id())
             && let Some(image) = ctx.image_handle(id).ok().filter(is_gain_map)
         {
             found = Some(image);
         }
-    };
-    match container {
-        Some(container) => container
-            .items_referencing(*b"auxl", primary.item_id())
-            .for_each(consider),
-        None => items_referencing_like_libheif(file_bytes, *b"auxl", primary.item_id())
-            .for_each(consider),
     }
     let gain_map = found?;
 

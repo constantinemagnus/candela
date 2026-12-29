@@ -650,7 +650,7 @@ fn precheck_ifd0(bytes: &[u8], limits: DecodeLimits) -> Result<u64, DecodeError>
         let kind = Type::from_u16(read_u16(entry, 2, directory.le)?)?;
         match kind {
             _ if directory.count(entry) != Some(1) => None,
-            Type::BYTE => value.first().map(|&number| number.into()),
+            Type::BYTE | Type::UNDEFINED => value.first().map(|&number| number.into()),
             Type::SHORT => read_u16(value, 0, directory.le).map(u64::from),
             Type::LONG => read_u32(value, 0, directory.le).map(u64::from),
             Type::LONG8 if directory.bigtiff => read_u64(value, 0, directory.le),
@@ -1246,7 +1246,7 @@ mod tests {
             // `tiff` reads the tables of a JPEG only for that compression, which can be a
             // number of any type. The entry of a classic TIFF only has the offset of a large one.
             let large = if bigtiff { 1 } else { COUNT };
-            for (kind, other) in [(1, 1), (3, 1), (4, 1), (16, large), (9, COUNT)] {
+            for (kind, other) in [(1, 1), (7, 1), (3, 1), (4, 1), (16, large), (9, COUNT)] {
                 for (compression, count) in [(7, COUNT), (5, other)] {
                     let mut tables = directory(bigtiff, &[(259, kind, 1), (347, 7, COUNT)]);
                     tables[if bigtiff { 16 + 8 + 12 } else { 8 + 2 + 8 }] = compression;
@@ -1256,9 +1256,9 @@ mod tests {
             }
         }
 
-        // It keeps two bytes for each of these, also while it reads a larger tag.
+        // It keeps two bytes for each of these, also while it reads the rows of a strip.
         for tag in [258, 338, 339, 530] {
-            let file = directory(false, &[(tag, 1, COUNT), (256, 1, 2 * COUNT)]);
+            let file = directory(false, &[(tag, 1, COUNT), (278, 1, 2 * COUNT)]);
             let required = 1_024 + 2 * 64 + usize_from_u32(COUNT) * (2 + 2 * 40);
             assert!(fits(&file, required), "{tag}");
             assert!(!fits(&file, required - 1), "{tag}");

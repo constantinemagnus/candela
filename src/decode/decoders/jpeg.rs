@@ -288,7 +288,7 @@ fn extract_jpeg_gain_map<'a>(
             // It is another image if this XMP is broken
             // (`large_jpeg_xmp_does_not_change_what_the_metadata_of_the_image_applies_to`).
             Ok(Some(_)) if has_unread_xmp => {
-                first_error.get_or_insert(GainMapSkipReason::TooLarge);
+                return Some(GainMapCandidate::Skipped(GainMapSkipReason::TooLarge));
             }
             Ok(Some(metadata)) => return Some(deferred_gain_map(metadata, slice)),
             Ok(None) => {}
@@ -330,7 +330,8 @@ fn xmp_fits(xmp: &[u8], room: usize) -> bool {
 
 /// XMP that is too large to parse can only describe a gain map if it has the two names without
 /// which [`parse_hdrgm_xmp`] fails, and XML has no other way to write a name. Text about gain maps
-/// does not count (`large_xmp_of_a_thumbnail_does_not_hide_a_jpeg_gain_map`).
+/// does not count (`large_xmp_of_a_thumbnail_does_not_hide_a_jpeg_gain_map`). A comment with both
+/// names does, because the memory limit must never change which gain map applies.
 fn parse_hdrgm_xmp_within(
     xmp: &[u8],
     room: usize,
