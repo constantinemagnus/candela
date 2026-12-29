@@ -8,7 +8,7 @@ use egui::epaint::{BandPoint, BandShape};
 use egui::{
     Align, Align2, Color32, ColorImage, Context, FontId, Id, Image, Label, Layout, Margin, Order,
     Pos2, Rangef, Rect, RichText, ScrollArea, Sense, Separator, Shape, Stroke, TextStyle,
-    TextureHandle, TextureOptions, Ui, Vec2, pos2, vec2,
+    TextureHandle, TextureOptions, Ui, UiBuilder, Vec2, pos2, vec2,
 };
 use xl_view::color::{HDR_REFERENCE_WHITE_NITS, PQ_PEAK_NITS, SourceIntensityTarget};
 use xl_view::decode::{HISTOGRAM_BINS_PER_STOP, HISTOGRAM_REFERENCE_WHITE_BIN, Histogram};
@@ -24,11 +24,16 @@ use crate::cli::{BackgroundMode, ToolbarMode};
 use crate::gpu::MAX_EXPOSURE_STOPS;
 
 /// Space between the panels and the window's edges.
-const MARGIN: f32 = 12.0;
+pub(super) const MARGIN: f32 = 12.0;
 const SIDEBAR_WIDTH: f32 = 390.0;
 /// The width the open sidebar takes on the right, with its margins. The
-/// toolbar stays left of it, so the two never overlap.
+/// toolbar stays left of it, except in narrow windows, where the sidebar ends
+/// above the toolbar. So the two never overlap.
 const SIDEBAR_SPACE: f32 = SIDEBAR_WIDTH + 2.0 * MARGIN;
+/// In narrower windows, the toolbar has too little room beside the open
+/// sidebar. It then lies across the window as without the sidebar, which ends
+/// above it.
+const MIN_WIDTH_BESIDE_SIDEBAR: f32 = 800.0;
 /// The toolbar takes this share of the window's width, up to
 /// `TOOLBAR_MAX_WIDTH`. Its width never depends on the file name, so its
 /// buttons stay under the pointer while browsing.
@@ -45,6 +50,10 @@ const TOOLBAR_ICON_SIZE: f32 = 17.0;
 /// An icon's line is only as tall as the icon, so the buttons are set
 /// taller, to make the bar `TOOLBAR_HEIGHT` tall.
 const TOOLBAR_BUTTON_HEIGHT: f32 = 31.0;
+/// The width of a separator between the toolbar's items.
+const TOOLBAR_SEPARATOR_WIDTH: f32 = 6.0;
+/// With less room than this, the toolbar leaves out the file name.
+const FILE_NAME_MIN_WIDTH: f32 = 40.0;
 /// The toast keeps this far above the bottom margin, clear of the toolbar
 /// even while the toolbar hides. A test checks it against the drawn bar.
 const TOOLBAR_HEIGHT: f32 = 45.0;
@@ -105,9 +114,15 @@ pub struct ImageView<'a> {
 }
 
 impl ImageView<'_> {
+    /// Whether the toolbar's panel holds the strip while it is drawn. After
+    /// the toolbar is turned off, that is until it has faded out.
+    fn holds_strip(&self) -> bool {
+        self.gallery_visible && self.gallery.is_some()
+    }
+
     /// Whether the toolbar holds the strip whenever it shows.
     fn shows_strip(&self) -> bool {
-        self.gallery_visible && self.gallery.is_some() && self.toolbar != ToolbarMode::Hidden
+        self.holds_strip() && self.toolbar != ToolbarMode::Hidden
     }
 }
 
@@ -166,17 +181,28 @@ pub fn show(ctx: &Context, screen: &Screen<'_>, toast: Option<&Toast<'_>>) -> Vi
         Screen::Blank => {}
         Screen::Welcome => welcome(ctx, &mut out.actions),
         Screen::Image(view) => {
-            // The sidebar stays until it is toggled off. Only the toolbar hides.
-            if view.info_visible {
-                out.panels.push(sidebar(ctx, view, &mut out.actions));
-            }
-            if let Some((panel, visible_range)) = toolbar(ctx, view, &mut out.actions) {
-                out.panels.push(panel);
-                out.visible_thumbnail_range = visible_range;
-            }
             info_visible = view.info_visible;
             if view.shows_strip() {
                 toolbar_height += strip::added_height(ctx);
+            }
+            let bar = toolbar(ctx, view, &mut out.actions);
+            // The sidebar stays until it is toggled off. Only the toolbar hides.
+            if view.info_visible {
+                // It keeps clear of a toolbar that hides on its own, so that
+                // it does not change its height with every pointer movement.
+                // One that is turned off counts until it has faded out.
+                let bar_height = if view.toolbar == ToolbarMode::Hidden {
+                    bar.as_ref().map_or(0.0, |(panel, _)| panel.rect.height())
+                } else {
+                    toolbar_height
+                };
+                let max_height = sidebar_max_height(ctx, view.holds_strip(), bar_height);
+                out.panels
+                    .extend(sidebar(ctx, view, max_height, &mut out.actions));
+            }
+            if let Some((panel, visible_range)) = bar {
+                out.panels.push(panel);
+                out.visible_thumbnail_range = visible_range;
             }
         }
         Screen::WithMenu(behind, menu) => {
@@ -199,23 +225,45 @@ pub fn show(ctx: &Context, screen: &Screen<'_>, toast: Option<&Toast<'_>>) -> Vi
 /// runs the pass again at once. The area then shows in this pass, at its
 /// real size and place, instead of after the next input.
 pub(super) fn redo_pass_if_resized(ctx: &Context, area: &egui::Response) {
-    let id = area.id.with("size");
-    let size = area.rect.size();
+    redo_pass_if_changed(ctx, area.id.with("size"), area.rect.size());
+}
+
+fn redo_pass_if_changed(ctx: &Context, id: Id, size: Vec2) {
     if ctx.data(|data| data.get_temp::<Vec2>(id)) != Some(size) {
         ctx.data_mut(|data| data.insert_temp(id, size));
         ctx.request_discard("an area changed size");
     }
 }
 
-fn sidebar(ctx: &Context, view: &ImageView<'_>, actions: &mut Vec<Action>) -> Panel {
+/// How tall the sidebar may be: as tall as the window minus the margins, or
+/// up to the bottom panel, which is `bar_height` tall, or 0 without one. It
+/// ends above that panel where the two would overlap, and always while the
+/// panel holds the strip.
+fn sidebar_max_height(ctx: &Context, holds_strip: bool, bar_height: f32) -> f32 {
+    let height = ctx.content_rect().height() - 2.0 * MARGIN;
+    if bar_height > 0.0 && (holds_strip || !fits_beside_sidebar(ctx)) {
+        height - bar_height - MARGIN
+    } else {
+        height
+    }
+}
+
+/// The sidebar, as tall as its content but not taller than `max_height`.
+/// `None` if nothing of its content would fit.
+fn sidebar(
+    ctx: &Context,
+    view: &ImageView<'_>,
+    max_height: f32,
+    actions: &mut Vec<Action>,
+) -> Option<Panel> {
     let frame = theme::panel_frame();
     let margin = frame.total_margin();
     // The frame adds its margins around this, which makes the panel exactly
-    // SIDEBAR_WIDTH wide and as tall as the window minus the margins.
-    let inner = vec2(
-        SIDEBAR_WIDTH - margin.sum().x,
-        (ctx.content_rect().height() - 2.0 * MARGIN - margin.sum().y).max(0.0),
-    );
+    // SIDEBAR_WIDTH wide and at most `max_height` tall.
+    let inner = vec2(SIDEBAR_WIDTH - margin.sum().x, max_height - margin.sum().y);
+    if inner.y <= 0.0 {
+        return None;
+    }
     let area = egui::Area::new(Id::unique(SIDEBAR))
         .anchor(Align2::RIGHT_TOP, vec2(-MARGIN, MARGIN))
         .constrain(false)
@@ -224,38 +272,56 @@ fn sidebar(ctx: &Context, view: &ImageView<'_>, actions: &mut Vec<Action>) -> Pa
         .show(ctx, |ui| {
             frame.show(ui, |ui| {
                 ui.set_width(inner.x);
-                ui.set_height(inner.y);
+                ui.set_max_height(inner.y);
                 // The sidebar's lines sit closer than the theme's spacing.
                 ui.spacing_mut().item_spacing.y = 4.0;
-                sidebar_header(ui, view, actions);
-                ui.add_space(12.0);
-                theme::separator(ui);
-                ui.add_space(4.0);
-                // The footer is laid out first, from the bottom up. The image
-                // details then scroll in the space between the header and the
-                // footer, which both stay put.
-                ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-                    sidebar_footer(ui);
-                    ui.add_space(8.0);
-                    theme::separator(ui);
-                    ui.add_space(4.0);
-                    ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                        // By default egui keeps it at least 64 points tall, which
-                        // would reach over the footer in a short window.
-                        ScrollArea::vertical()
-                            .auto_shrink([false; 2])
-                            .min_scrolled_height(0.0)
+                // The image details scroll between the header and the footer,
+                // which both stay put. egui keeps at least 64 points for the
+                // details. Only a window too short for that scrolls the
+                // sidebar as a whole.
+                ScrollArea::vertical()
+                    .id_salt("sidebar")
+                    .auto_shrink([false, true])
+                    .min_scrolled_height(0.0)
+                    .show(ui, |ui| {
+                        sidebar_header(ui, view, actions);
+                        ui.add_space(12.0);
+                        theme::separator(ui);
+                        ui.add_space(4.0);
+                        let footer_height = height_of(ui, sidebar_footer);
+                        let room =
+                            ui.available_height() - ui.spacing().item_spacing.y - footer_height;
+                        let details = ScrollArea::vertical()
+                            .id_salt("details")
+                            .auto_shrink([false, true])
+                            .max_height(room)
                             .show(ui, |ui| info_sections(ui, view.sections));
+                        // Shorter content is first drawn as far up as the
+                        // last one was scrolled. This corrects it at once.
+                        redo_pass_if_changed(
+                            ctx,
+                            details.id.with("content-size"),
+                            details.content_size,
+                        );
+                        sidebar_footer(ui);
                     });
-                });
             });
         });
     redo_pass_if_resized(ctx, &area.response);
-    Panel {
+    Some(Panel {
+        // The size of this pass, not of the last one, so the blur always
+        // matches the drawn panel.
         rect: area.response.rect,
         corner_radius: theme::PANEL_CORNER_RADIUS,
         opacity: 1.0,
-    }
+    })
+}
+
+/// How tall `contents` is at the width of `ui`, without showing it.
+fn height_of(ui: &mut Ui, contents: impl FnOnce(&mut Ui)) -> f32 {
+    let mut unseen = ui.new_child(UiBuilder::new().sizing_pass().invisible());
+    contents(&mut unseen);
+    unseen.min_rect().height()
 }
 
 /// The part of the sidebar that never scrolls: the output status and the
@@ -300,8 +366,12 @@ fn sidebar_header(ui: &mut Ui, view: &ImageView<'_>, actions: &mut Vec<Action>) 
     }
 }
 
-/// The app's name on the left and its version on the right, in small text.
+/// A line, and below it the app's name on the left and its version on the
+/// right, in small text.
 fn sidebar_footer(ui: &mut Ui) {
+    ui.add_space(4.0);
+    theme::separator(ui);
+    ui.add_space(8.0);
     let font = TextStyle::Small.resolve(ui.style());
     let name = ui.label(
         RichText::new(APPLICATION_NAME)
@@ -564,7 +634,7 @@ fn toolbar(
     }
     let toolbar = toolbar_span(ctx, view.info_visible);
     let row_width = toolbar.span();
-    let span = if view.shows_strip() {
+    let span = if view.holds_strip() {
         strip_span(ctx, view.info_visible)
     } else {
         toolbar
@@ -572,8 +642,9 @@ fn toolbar(
     let frame = theme::panel_frame().inner_margin(Margin::symmetric(8, 6));
     let mut visible_range = None;
     let bar = egui::Area::new(id)
-        // In front of the sidebar where a narrow window makes them overlap.
-        // A newly opened sidebar would otherwise come to the front.
+        // In front of the sidebar, which would otherwise come to the front
+        // when it opens. The two do not overlap, but the toolbar's shadow
+        // reaches the sidebar of a narrow window.
         .order(Order::Foreground)
         .anchor(
             Align2::LEFT_BOTTOM,
@@ -632,12 +703,24 @@ fn pointer_active(ctx: &Context) -> bool {
     moving || over_ui
 }
 
-/// The space left of the sidebar, or the whole window without it.
+/// Whether the toolbar has room beside the open sidebar.
+fn fits_beside_sidebar(ctx: &Context) -> bool {
+    ctx.content_rect().width() >= MIN_WIDTH_BESIDE_SIDEBAR
+}
+
+/// The space left of the sidebar, or the whole window without it or where the
+/// sidebar ends above the toolbar.
 fn free_span(ctx: &Context, info_visible: bool) -> Rangef {
     let window = ctx.content_rect();
+    let beside_sidebar = info_visible && fits_beside_sidebar(ctx);
     Rangef::new(
         window.left() + MARGIN,
-        window.right() - if info_visible { SIDEBAR_SPACE } else { MARGIN },
+        window.right()
+            - if beside_sidebar {
+                SIDEBAR_SPACE
+            } else {
+                MARGIN
+            },
     )
 }
 
@@ -664,8 +747,6 @@ fn bottom_span(ctx: &Context, info_visible: bool, width: f32) -> Rangef {
     let width = width.min(free.span()).max(0.0);
     // Centered on the window, so opening the sidebar leaves the bar in
     // place. It moves left only where it would reach under the sidebar.
-    // In a window too narrow for the sidebar, the bar's left edge still
-    // stays on screen.
     let left = (ctx.content_rect().center().x - width / 2.0)
         .min(free.max - width)
         .max(free.min);
@@ -681,33 +762,12 @@ fn toolbar_contents(ui: &mut Ui, view: &ImageView<'_>, actions: &mut Vec<Action>
         egui::Button::new(icons::rich(icon).size(TOOLBAR_ICON_SIZE))
             .min_size(vec2(0.0, TOOLBAR_BUTTON_HEIGHT))
     };
-    let previous = ui
-        .add(icon_button(icons::CARET_LEFT))
-        .on_hover_text("Previous image (←)");
-    if previous.clicked() {
-        actions.push(Action::Previous);
-    }
-    let position = view
-        .position
-        .map_or_else(String::new, |(index, count)| format!("{index} / {count}"));
-    ui.add_sized(
-        vec2(position_width(ui, view.position), height),
-        Label::new(RichText::new(position).color(theme::TEXT_VALUE)),
-    );
-    if ui
-        .add(icon_button(icons::CARET_RIGHT))
-        .on_hover_text("Next image (→)")
-        .clicked()
-    {
-        actions.push(Action::Next);
-    }
-    let separator = ui.separator().rect.width();
-    // The name is centered in the width that is left after the separator,
-    // the Info button and the pin that follow it. A longer name ends in "…"
-    // and shows in full on hover. These widths are measured by hand. A
-    // layout from the right edge would squeeze the items over each other in
-    // a window too narrow for the bar, where the bar should grow instead.
-    let button_width = |icon: &str| {
+    let separator = || Separator::default().spacing(TOOLBAR_SEPARATOR_WIDTH);
+    // These widths are measured by hand, because egui squeezes items over
+    // each other in a row that is too narrow for them. The name takes what
+    // the others leave. Without room for it, it is left out first and then the
+    // position. In even narrower windows, the buttons move closer together.
+    let icon_width = |icon: &str| {
         ui.painter()
             .layout_no_wrap(
                 icon.to_owned(),
@@ -716,18 +776,68 @@ fn toolbar_contents(ui: &mut Ui, view: &ImageView<'_>, actions: &mut Vec<Action>
             )
             .size()
             .x
-            + 2.0 * ui.spacing().button_padding.x
     };
-    let buttons = button_width(icons::FILM_STRIP)
-        + button_width(icons::INFO)
-        + button_width(icons::PUSH_PIN_SIMPLE);
-    let after_name = 4.0 * ui.spacing().item_spacing.x + separator + buttons;
-    let name_width = (ui.available_width() - after_name).max(0.0);
-    ui.add_sized(
-        vec2(name_width, height),
-        Label::new(RichText::new(view.file_name).color(theme::TEXT_VALUE)).truncate(),
-    );
-    ui.separator();
+    let all_icons: f32 = [
+        icons::CARET_LEFT,
+        icons::CARET_RIGHT,
+        icons::FILM_STRIP,
+        icons::INFO,
+        icons::PUSH_PIN_SIMPLE,
+    ]
+    .into_iter()
+    .map(icon_width)
+    .sum();
+    let gap = ui.spacing().item_spacing.x;
+    // Of the five buttons and the separator before the last three.
+    let spacing = 5.0 * gap + 10.0 * ui.spacing().button_padding.x;
+    let mut room = ui.available_width() - all_icons - TOOLBAR_SEPARATOR_WIDTH - spacing;
+    if room < 0.0 {
+        let scale = (1.0 + room / spacing).max(0.0);
+        ui.spacing_mut().item_spacing.x *= scale;
+        // egui rounds the padding to whole points.
+        let padding = &mut ui.spacing_mut().button_padding.x;
+        *padding = (*padding * scale).floor();
+    }
+    let position_width = position_width(ui, view.position);
+    let shows_position = room >= position_width + gap;
+    if shows_position {
+        room -= position_width + gap;
+    }
+    let name_width = room - TOOLBAR_SEPARATOR_WIDTH - 2.0 * gap;
+    let previous = ui
+        .add(icon_button(icons::CARET_LEFT))
+        .on_hover_text("Previous image (←)");
+    if previous.clicked() {
+        actions.push(Action::Previous);
+    }
+    if shows_position {
+        let position = view
+            .position
+            .map_or_else(String::new, |(index, count)| format!("{index} / {count}"));
+        ui.add_sized(
+            vec2(position_width, height),
+            Label::new(RichText::new(position).color(theme::TEXT_VALUE)),
+        );
+    }
+    if ui
+        .add(icon_button(icons::CARET_RIGHT))
+        .on_hover_text("Next image (→)")
+        .clicked()
+    {
+        actions.push(Action::Next);
+    }
+    if name_width >= FILE_NAME_MIN_WIDTH {
+        ui.add(separator());
+        // Centered. A longer name ends in "…" and shows in full on hover.
+        ui.add_sized(
+            vec2(name_width, height),
+            Label::new(RichText::new(view.file_name).color(theme::TEXT_VALUE)).truncate(),
+        );
+    } else {
+        // The last three buttons stay at the right end.
+        ui.add_space(room.max(0.0));
+    }
+    ui.add(separator());
     let gallery = icon_button(icons::FILM_STRIP).selected(view.gallery_visible);
     if ui.add(gallery).on_hover_text("Thumbnails (G)").clicked() {
         actions.push(Action::ToggleGallery);
@@ -791,10 +901,9 @@ fn show_toast(
     let opacity = toast_opacity(toast.age, time);
     let span = toolbar_span(ctx, info_visible);
     let window = ctx.content_rect();
-    // Beside the sidebar of a narrow window, the toolbar's room is too
-    // narrow for wrapped text to read well. There the toast may be as wide
-    // as the toolbar's minimum, in front of the sidebar. The constraint
-    // below moves it right to keep it in the window.
+    // Where the toolbar barely fits beside the sidebar, the toast may still be
+    // as wide as the toolbar's minimum. In a narrower window, it lies in front
+    // of the sidebar's lower end. The constraint below keeps it in the window.
     let width = span
         .span()
         .max(TOOLBAR_MIN_WIDTH.min(window.width() - 2.0 * MARGIN));
@@ -994,7 +1103,8 @@ mod tests {
         let sidebar = out.panels[0];
         assert!((sidebar.rect.width() - SIDEBAR_WIDTH).abs() < 0.5);
         assert!((sidebar.rect.right() - (SCREEN.x - MARGIN)).abs() < 0.5);
-        assert!((sidebar.rect.height() - (SCREEN.y - 2.0 * MARGIN)).abs() < 0.5);
+        assert!((sidebar.rect.top() - MARGIN).abs() < 0.5);
+        assert!(sidebar.rect.height() < SCREEN.y - 2.0 * MARGIN - 100.0);
         assert!((sidebar.opacity - 1.0).abs() < f32::EPSILON);
         // Long after the pointer last moved, only the sidebar remains.
         let out = run(&ctx, &screen, &[], 10.0);
@@ -1074,10 +1184,10 @@ mod tests {
     }
 
     #[test]
-    fn toolbar_stays_in_front_of_a_newly_opened_sidebar() {
+    fn a_newly_opened_sidebar_ends_above_the_toolbar_of_a_narrow_window() {
         let ctx = context();
         let sections = sections();
-        // Too narrow for the bar beside the sidebar, so the two overlap.
+        // Too narrow for the bar beside the sidebar.
         let size = vec2(600.0, 800.0);
         let moved = [Event::PointerMoved(pos2(100.0, 400.0))];
         run_sized(
@@ -1089,22 +1199,13 @@ mod tests {
         );
         let open = Screen::Image(image_view(&sections, true));
         let out = run_sized(&ctx, &open, &moved, 0.01, size);
-        let both = out.panels[0].rect.intersect(out.panels[1].rect);
-        assert!(both.is_positive());
-        let front = ctx.layer_id_at(both.center()).map(|layer| layer.id);
-        assert_eq!(front, Some(Id::unique(TOOLBAR)));
-    }
-
-    #[test]
-    fn toolbar_grows_instead_of_squeezing_its_items() {
-        // Too narrow for the bar beside the open sidebar. The bar grows past
-        // the room it gets. Laid out from the right edge, it would keep that
-        // width and squeeze its items over each other.
-        let ctx = context();
-        let sections = sections();
-        let size = vec2(600.0, 800.0);
-        let room = size.x - SIDEBAR_SPACE - MARGIN;
-        assert!(toolbar_rect(&ctx, image_view(&sections, true), size).width() > room + 1.0);
+        let [sidebar, bar] = [out.panels[0].rect, out.panels[1].rect];
+        assert!(sidebar.x_range().intersects(bar.x_range()));
+        assert!(sidebar.bottom() <= bar.top() - MARGIN + 0.5);
+        for point in [bar.left_center(), bar.center(), bar.right_center()] {
+            let front = ctx.layer_id_at(point).map(|layer| layer.id);
+            assert_eq!(front, Some(Id::unique(TOOLBAR)));
+        }
     }
 
     #[test]
