@@ -86,13 +86,13 @@ Options:
       --output <OUTPUT>          Select the display output encoding [default: auto] [possible values: auto, pq, sdr]
       --background <BACKGROUND>  Select the background used outside and behind transparent image pixels [default: black] [possible values: black, middle-gray, white, checkerboard]
       --toolbar <TOOLBAR>        Select whether the toolbar hides when idle, stays pinned or stays hidden [default: auto] [possible values: auto, pinned, hidden]
-      --cache <MIB>              Decoded-image cache budget in MiB [default: 25% of system RAM, at least 2048, a value of 0 disables the cache]
-      --gpu-memory <MIB>         Maximum GPU image memory in MiB [default: 1024]
+      --cache <MIB>              Decoded-image cache budget in MiB, shared by all windows [default: 25% of system RAM, at least 2048, a value of 0 disables the cache]
+      --gpu-memory <MIB>         Maximum GPU image memory per window in MiB [default: 1024]
   -h, --help                     Print help
   -V, --version                  Print version
 ```
 
-Pass one or more file paths on the command line, drag and drop an image onto the window, or press `O` / `Ctrl+O` to open the file picker. With one path, you can browse the other images in its folder. With several paths from one folder, `←` / `→`, `Home` / `End` and the thumbnail strip go through only those images, in the order given, until you open something else. If they are in different folders, the first image opens with its folder. Launching without arguments opens the welcome screen; `--diagnostics` renders a color-bar test pattern and prints display details instead.
+Pass one or more file paths on the command line, drag and drop an image onto the window, or press `O` / `Ctrl+O` to open the file picker. With one path, you can browse the other images in its folder. With several paths from one folder, `←` / `→`, `Home` / `End` and the thumbnail strip go through only those images, in the order given, until you open something else. If they are in different folders, the first image opens with its folder. Every window browses on its own, so press `N` to compare images side by side. Launching without arguments opens the welcome screen; `--diagnostics` renders a color-bar test pattern and prints display details instead.
 
 Output defaults to HDR when supported by the display environment and falls back to sRGB otherwise. Override with `--output pq` or `--output sdr`, or tune memory limits with `--cache` and `--gpu-memory`.
 
@@ -127,7 +127,8 @@ Output defaults to HDR when supported by the display environment and falls back 
 | `T` | Cycle toolbar (auto-hide, pinned, hidden) |
 | `F11` / `Enter` | Toggle fullscreen |
 | `Esc` | Leave fullscreen |
-| `Q` / `Ctrl+Q` | Quit |
+| `N` / `Ctrl+N` (macOS: `Cmd`) | Open a new, empty window |
+| `Q` / `Ctrl+W` (macOS: `Cmd`) | Close the window. The last one quits Candela |
 
 ### Mouse and touchpad
 

@@ -913,6 +913,39 @@ fn jxl_animation_multi_frame_decodes_and_rewinds() {
     assert_eq!(fr0_again.pixels, fr0.pixels);
 }
 
+/// The poster comes from `src/decode/jxl.rs`, and the frames from a decoder of their own.
+#[test]
+fn hdr_icc_animations_match_the_encoding_they_name() {
+    let limits = DecodeLimits::from_memory_ceiling_mib(64);
+    let play = |name: &str| {
+        let path = fixture_path(name);
+        let poster = crate::decode::decode_file(&path, limits).expect(name);
+        let stream = AnimationStream::open_file(&path, limits).expect(name);
+        let mut stream = stream.expect("an animation");
+        let mut frames = Vec::new();
+        while let Some(frame) = stream.next_frame().expect(name) {
+            frames.push((frame.pixels, frame.source_peak_nits.to_bits()));
+        }
+        assert_eq!(frames.len(), 2, "{name}");
+
+        let mut row = [0.0_f32; 12];
+        let store = &poster.store;
+        store
+            .read_canonical_row_range_rgba_f32(0, 0, &mut row)
+            .expect("poster row");
+        let first = [0, 1, 2].map(|x| decode_rgba16f_pixel(&frames[0].0, 3, x, 0));
+        assert_eq!(first.as_flattened(), row, "{name}");
+        assert_eq!(
+            poster.source_dynamic_range,
+            crate::color::SourceDynamicRange::Pq
+        );
+        assert!(poster.hdr_source, "{name}");
+        (poster.metadata.color_encoding.clone(), frames)
+    };
+    // Lossless, so both files hold the same samples.
+    assert_eq!(play("hdr-animation-icc.jxl"), play("hdr-animation.jxl"));
+}
+
 #[test]
 fn jxl_single_visible_frame_animation_reports_frame_count_one() {
     let path = fixture_path("jxl/animation-hidden-frame.jxl");

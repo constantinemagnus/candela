@@ -800,6 +800,48 @@ fn default_target_linear_peaks_are_measured_but_only_exact_samples_claim_hdr() {
 }
 
 #[test]
+fn hdr_icc_profiles_decode_like_the_encoding_they_name() {
+    // The JPEG and the TIFF have no other way to name PQ or HLG. At quality 100, a code of a
+    // JPEG moves by up to two, about 0.015 in linear light near white.
+    for (name, reference, absolute, relative) in [
+        ("jxl/hdr-p3-pq-icc.jxl", "jxl/hdr-p3-pq.jxl", 0.0, 0.0),
+        (
+            "tiff/hdr-p3-pq-icc.tif",
+            "jxl/hdr-p3-pq.jxl",
+            0.000_02,
+            0.0025,
+        ),
+        (
+            "jpeg/hdr-srgb-hlg-icc.jpg",
+            "jxl/hdr-srgb-hlg.jxl",
+            0.02,
+            0.0,
+        ),
+    ] {
+        let limits = DecodeLimits::from_memory_ceiling_mib(64);
+        let decoded = decode_file(&fixture(name), limits).unwrap();
+        let expected = decode_file(&fixture(reference), limits).unwrap();
+        assert_eq!(
+            (decoded.width, decoded.height),
+            (expected.width, expected.height),
+            "{name}"
+        );
+        for (actual, expected) in pixels(&decoded).iter().zip(pixels(&expected)) {
+            assert_near(*actual, *expected, expected.abs() * relative + absolute);
+        }
+        assert_eq!(
+            (decoded.source_dynamic_range, decoded.hdr_source),
+            (expected.source_dynamic_range, expected.hdr_source),
+            "{name}"
+        );
+        assert_eq!(
+            decoded.metadata.color_encoding, expected.metadata.color_encoding,
+            "{name}"
+        );
+    }
+}
+
+#[test]
 fn cmyk_matches_reference_values() {
     // Red, green, blue, white, 50% gray and black, for relative colorimetric.
     // The default profile cannot give the inks of black, so its black is not

@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use wayland_client::protocol::{wl_output, wl_registry};
+use wayland_client::protocol::{wl_callback, wl_output, wl_registry};
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
 use wayland_protocols::wp::color_management::v1::client::{
     wp_color_management_output_v1, wp_color_manager_v1, wp_image_description_info_v1,
@@ -70,6 +70,22 @@ impl Snapshot {
 
 pub(in crate::gpu) struct DisplayTargetProvider {
     snapshot: Arc<Mutex<Snapshot>>,
+    /// Wakes the event thread. `None` if there is none.
+    wake: Option<(Connection, QueueHandle<State>)>,
+}
+
+impl Drop for DisplayTargetProvider {
+    /// INVARIANT: gives up the snapshot before it wakes the thread, which then ends because
+    /// it holds the last reference. Without this, every closed window would leave a thread
+    /// and a connection until the next display event.
+    fn drop(&mut self) {
+        self.snapshot = Arc::default();
+        if let Some((connection, queue)) = self.wake.take() {
+            connection.display().sync(&queue, ());
+            // A lost connection ends the thread as well.
+            let _ = connection.flush();
+        }
+    }
 }
 
 impl DisplayTargetProvider {
@@ -78,8 +94,9 @@ impl DisplayTargetProvider {
 
     pub(in crate::gpu) fn new(notify_changed: DisplayChangeNotifier) -> Self {
         let snapshot = Arc::new(Mutex::new(Snapshot::default()));
-        let provider = Self {
+        let mut provider = Self {
             snapshot: Arc::clone(&snapshot),
+            wake: None,
         };
         let connection = match Connection::connect_to_env() {
             Ok(connection) => connection,
@@ -111,18 +128,21 @@ impl DisplayTargetProvider {
                 return provider;
             }
         }
+        provider.wake = Some((connection, queue));
         if let Err(error) = std::thread::Builder::new()
             .name("xl-view-wayland-color-management".to_owned())
             .spawn(move || {
-                let error = loop {
+                // The provider holds the other reference. Once its window has
+                // closed, the next event ends this thread, which it asks for.
+                while Arc::strong_count(&state.snapshot) > 1 {
                     if let Err(error) = event_queue.blocking_dispatch(&mut state) {
-                        break error;
+                        tracing::warn!(
+                            %error,
+                            "stopped monitoring Wayland color-management output changes"
+                        );
+                        break;
                     }
-                };
-                tracing::warn!(
-                    %error,
-                    "stopped monitoring Wayland color-management output changes"
-                );
+                }
             })
         {
             tracing::warn!(%error, "failed to monitor Wayland color-management output changes");
@@ -257,6 +277,19 @@ impl State {
         self.outputs
             .get_mut(&key.output)
             .filter(|output| output.generation == key.generation)
+    }
+}
+
+impl Dispatch<wl_callback::WlCallback, ()> for State {
+    /// Only its arrival counts, see the `Drop` of [`DisplayTargetProvider`].
+    fn event(
+        _: &mut Self,
+        _: &wl_callback::WlCallback,
+        _: wl_callback::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
     }
 }
 

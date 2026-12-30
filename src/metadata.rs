@@ -390,7 +390,7 @@ pub fn parse_xmp(raw_payload: &[u8]) -> XmpMetadata {
 
 /// Most bytes that [`parse_xmp`] takes beside `text`, apart from small buffers.
 ///
-/// INVARIANT: these numbers follow from the source of `quick-xml` 0.42.0. All of its
+/// INVARIANT: these numbers follow from the source of `quick-xml` 0.43.0. All of its
 /// buffers double, and hold their old copy while they grow
 /// (`broken_png_xmp_counts_what_the_parser_takes`, `png_text_is_read_only_where_it_fits`).
 /// - Three copies of the text: the names of the open elements (`opened_buffer`) and the
@@ -473,12 +473,14 @@ fn parse_xmp_rating(raw_payload: &[u8]) -> Result<Option<f64>, String> {
     }
 }
 
+/// `Debug` includes the cause, which the `Display` of `quick-xml` errors leaves out.
+///
 /// INVARIANT: an error can contain names of any length from the file, and its text stays
 /// with the image. So it is cut while it is written, not after
 /// (`xmp_errors_are_cut_to_a_short_text`, `broken_png_xmp_counts_what_the_parser_takes`).
-fn invalid_xml(error: impl std::fmt::Display) -> String {
+fn invalid_xml(error: impl std::fmt::Debug) -> String {
     let mut message = ShortText::default();
-    write!(message, "invalid XMP XML: {error}").unwrap();
+    write!(message, "invalid XMP XML: {error:?}").unwrap();
     message.text
 }
 
@@ -859,7 +861,7 @@ mod tests {
         assert!(
             unclosed
                 .parse_error
-                .is_some_and(|error| error.contains("not closed"))
+                .is_some_and(|error| error.contains("MissingEndTag"))
         );
     }
 
@@ -942,12 +944,12 @@ mod tests {
         assert!(
             parse_xmp(declarations.as_bytes())
                 .parse_error
-                .is_some_and(|error| error.contains("namespace bindings"))
+                .is_some_and(|error| error.contains("TooManyBindings"))
         );
         assert!(
             parse_xmp("<a>".repeat(100_000).as_bytes())
                 .parse_error
-                .is_some_and(|error| error.contains("nests elements deeper"))
+                .is_some_and(|error| error.contains("TooDeeplyNested"))
         );
     }
 

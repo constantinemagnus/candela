@@ -141,6 +141,7 @@ impl Driver {
                 ui.ctx(),
                 with_menu.as_ref().unwrap_or(&screen),
                 toast.as_ref(),
+                None,
             );
             // Like `UiRuntime::run`.
             out.actions.extend(pass.actions);

@@ -2,6 +2,7 @@
 //! shortcuts, the UI, folder listings, decoding and thumbnails all run for
 //! real. The strip's thumbnails must arrive whatever interrupts them.
 
+use clap::Parser;
 use winit::cursor::{CustomCursor, CustomCursorSource};
 use winit::data_transfer::{DataTransfer, TransferType};
 use winit::error::{
@@ -20,6 +21,7 @@ use crate::test_utils::TestTempDir;
 mod arguments;
 mod clipboard;
 mod context_menu;
+mod windows;
 
 use self::clipboard::FakeClipboard;
 
@@ -122,7 +124,7 @@ impl ActiveEventLoop for HeadlessLoop {
 
 #[expect(clippy::struct_excessive_bools)] // Each holds back another kind of event.
 struct Headless {
-    app: Application,
+    app: Viewer,
     size: PhysicalSize<u32>,
     /// The folder's images, in the strip's order.
     paths: Vec<PathBuf>,
@@ -169,7 +171,7 @@ impl Headless {
             std::fs::write(path, image).unwrap();
         }
         let (trash, trash_calls, trash_outcomes) = fake_trash();
-        let mut app = application(toolbar);
+        let mut app = viewer(toolbar);
         app.trash = trash;
         Self {
             app,
@@ -207,14 +209,14 @@ impl Headless {
                 self.app.handle_user_event(&HeadlessLoop, event);
             }
         }
-        self.app.about_to_wait(&HeadlessLoop);
+        self.app.run_due_work(&HeadlessLoop);
         let status = gpu::OutputStatus {
             hdr: false,
             detail: String::new(),
             problem: None,
         };
         let shown = &mut self.panels;
-        let draw = |_: &mut Application, frame: Option<gpu::UiFrame>, panels, _| {
+        let draw = |_: &mut Viewer, frame: Option<gpu::UiFrame>, panels, _| {
             if let Some(mut frame) = frame {
                 frame.textures_delta.clear();
             }
@@ -238,8 +240,7 @@ impl Headless {
     }
 
     fn event(&mut self, event: WindowEvent) {
-        self.app
-            .window_event(&HeadlessLoop, WindowId::from_raw(1), event);
+        self.app.handle_window_event(&HeadlessLoop, event);
     }
 
     fn press_key(&mut self, code: KeyCode, repeat: bool) {
@@ -464,70 +465,61 @@ fn fake_trash() -> (Trash, Receiver<PathBuf>, Sender<TrashResult>) {
     (trash, calls, outcome_sender)
 }
 
-/// The application as `run` builds it, but with a UI and no window.
-fn application(toolbar: ToolbarMode) -> Application {
-    let (sender, event_receiver) = mpsc::channel();
-    let event_sender = UserEventSender {
-        sender,
-        proxy: HeadlessLoop.create_proxy(),
-    };
-    let limits = DecodeLimits::from_memory_ceiling_mib(64);
-    let decode_sender = event_sender.clone();
-    let coordinator = DecodeCoordinator::spawn(limits, move |completion| {
-        decode_sender.send(UserEvent::DecodeComplete(Box::new(completion)));
-    })
+pub(super) fn cli(toolbar: ToolbarMode) -> Cli {
+    use clap::ValueEnum;
+
+    let toolbar = toolbar.to_possible_value().unwrap();
+    // With this output, gain map images keep their SDR image, as without a display.
+    Cli::try_parse_from([
+        "candela",
+        "--output",
+        "sdr",
+        "--toolbar",
+        toolbar.get_name(),
+    ])
+    .unwrap()
+}
+
+/// Makes a viewer with a UI but no window, which leaves the system's trash and file manager
+/// alone.
+fn make_headless(viewer: &mut Viewer) {
+    viewer.revealer = Revealer::new(|_, _| {
+        let error = std::io::Error::other("no file manager in this test");
+        Err(reveal::RevealError::Launch(error))
+    });
+    viewer.trash = Trash::new(|_| Err(::trash::into_unknown("no trash in this test")));
+    viewer.ui = Some(UiRuntime::new(1.0));
+}
+
+/// A window as the application builds it.
+fn viewer(toolbar: ToolbarMode) -> Viewer {
+    let mut viewer = Viewer::new(
+        &cli(toolbar),
+        DecodeLimits::from_memory_ceiling_mib(64),
+        mib_to_bytes(64),
+        HeadlessLoop.create_proxy(),
+    )
     .unwrap();
-    let animation = AnimationController::spawn(limits, |_| {}).unwrap();
-    Application {
-        animation,
-        applied_cursor: None,
-        clipboard: Clipboard::new(limits),
-        context_menu: None,
-        cursor_hide_deadline: None,
-        cursor_position: None,
-        cursor_visibility: CursorVisibility::Visible,
-        display_change_pending: Arc::new(AtomicBool::new(false)),
-        startup_diagnostics: StartupDiagnosticsState::Finished,
+    make_headless(&mut viewer);
+    viewer
+}
+
+/// An application with one empty viewer. It has a cache of 64 MiB for all windows.
+pub(super) fn application(cli: &Cli) -> Application<'_> {
+    let mut application = Application {
+        cli,
+        closed_window_deletions: Vec::new(),
+        decode_limits: DecodeLimits::from_memory_ceiling_mib(64),
+        decoded_cache_bytes: mib_to_bytes(64),
         fatal_error: None,
-        event_receiver,
-        event_sender: event_sender.clone(),
-        file_picker_state: FilePickerState::Closed,
-        folder_position: None,
-        navigation_position: None,
-        fullscreen: FullscreenState::Windowed,
-        gallery: GalleryState::spawn(event_sender).unwrap(),
-        gpu: None,
-        gpu_options: gpu::GpuOptions {
-            output_mode: crate::cli::OutputMode::Sdr,
-            background: BackgroundMode::Black,
-            diagnostics: false,
-            memory_limit_bytes: 0,
-        },
-        info_visible: false,
-        is_dragging: false,
-        last_drag_position: None,
-        modifiers: ModifiersState::empty(),
-        pending_drop: None,
-        probe_generation: None,
-        open_generation: 0,
-        present_retry_deadline: None,
-        present_timeout_retries: 0,
-        pinch_fit_block: None,
-        primary_click: PrimaryClickTracker::default(),
-        queued_menu_action: None,
-        rotating_arrows: RotatingArrows::default(),
-        revealer: Revealer::new(|_, _| {
-            let error = std::io::Error::other("no file manager in this test");
-            Err(reveal::RevealError::Launch(error))
-        }),
-        session: ImageSession::new(mib_to_bytes(64), coordinator, Rendition::Sdr),
-        title_hdr_surface: None,
-        toolbar,
-        trash: Trash::new(|_| Err(::trash::into_unknown("no trash in this test"))),
-        ui: Some(UiRuntime::new(1.0)),
-        ui_cursor: None,
-        window: None,
-    }
+        #[cfg(target_os = "macos")]
+        finder_files: mpsc::channel().1,
+        gpu_instance: None,
+        proxy: HeadlessLoop.create_proxy(),
+        viewers: Vec::new(),
+    };
+    make_headless(application.add_viewer().unwrap());
+    application
 }
 
 #[test]
@@ -930,7 +922,7 @@ fn only_the_shown_file_keeps_its_rotation() {
 
 #[test]
 fn home_end_reload_and_rotation_do_nothing_without_an_image() {
-    let mut app = application(ToolbarMode::Pinned);
+    let mut app = viewer(ToolbarMode::Pinned);
     for action in [
         KeyboardAction::RotateClockwise,
         KeyboardAction::RotateCounterClockwise,
@@ -1023,7 +1015,7 @@ fn a_new_scale_factor_drops_thumbnails_of_the_old_size() {
     headless.run_until("all old thumbnails", |headless| headless.held.len() >= 4);
     let files = headless.files_in_view().to_vec();
 
-    headless.app.handle_scale_factor_changed(&HeadlessLoop, 2.0);
+    headless.app.handle_scale_factor_changed(2.0);
     headless.release_held();
 
     let missing = headless.app.gallery.cache.touch_and_find_missing(&files);
@@ -1263,7 +1255,7 @@ fn nothing_is_deleted_while_another_image_is_being_opened() {
     assert_eq!(headless.shown(), headless.paths[5]);
     assert_eq!(headless.start_delete(), headless.paths[5]);
 
-    let mut app = application(ToolbarMode::Pinned);
+    let mut app = viewer(ToolbarMode::Pinned);
     app.handle_keyboard_action(&HeadlessLoop, KeyboardAction::Delete);
     assert!(!app.trash.is_busy());
     assert_eq!(app.session.take_notice(), None);
@@ -1453,7 +1445,7 @@ fn a_key_that_leads_nowhere_does_not_close_a_folder_with_images() {
         headless.start_delete();
         headless.finish_delete(Ok(()));
         // Starts to look for the replacement.
-        headless.app.about_to_wait(&HeadlessLoop);
+        headless.app.run_due_work(&HeadlessLoop);
         assert!(headless.app.session.is_opening());
         headless.press_key(key, false);
         let replacement = headless.paths[replacement].clone();
@@ -1484,7 +1476,7 @@ fn a_deleted_image_is_replaced_by_its_own_neighbor_after_a_failed_jump() {
 fn delete_and_search(headless: &mut Headless) {
     headless.start_delete();
     headless.finish_delete(Ok(()));
-    headless.app.about_to_wait(&HeadlessLoop);
+    headless.app.run_due_work(&HeadlessLoop);
     let target = headless.app.session.search_target();
     assert_eq!(target, Some(FolderTarget::Successor));
 }
@@ -1720,7 +1712,7 @@ fn a_reveal_that_crashes_is_a_failure() {
 
 #[test]
 fn nothing_is_revealed_without_a_file_or_for_held_keys() {
-    let mut app = application(ToolbarMode::Pinned);
+    let mut app = viewer(ToolbarMode::Pinned);
     app.handle_keyboard_action(&HeadlessLoop, KeyboardAction::RevealInFileManager);
     assert!(!app.revealer.is_running());
     assert_eq!(app.session.take_notice(), None);

@@ -649,6 +649,60 @@ fn jxl_images_fit_their_budget() {
     assert_image_fits(&measuring, "JPEG XL", &file, budget);
 }
 
+/// A JPEG XL file is read in blocks of up to 1 MiB, two of which are kept beside the image.
+/// Large boxes around the image fill them before it is decoded and until it is converted. The
+/// same file in memory shows what the rest takes, so the memory of the codec hides nothing.
+#[test]
+fn jxl_files_count_the_blocks_that_they_are_read_in() {
+    let measuring = start_measuring();
+    let jxl_box = |kind: &[u8; 4], body: &[u8]| {
+        let length = u32::try_from(8 + body.len()).unwrap();
+        [&length.to_be_bytes(), &kind[..], body].concat()
+    };
+    // Large enough for a ceiling of more than 32 MiB, up to which the blocks stay small.
+    let junk = jxl_box(b"junk", &vec![7; 3 * MIB]);
+    let file = [
+        jxl_box(b"JXL ", &[0x0D, 0x0A, 0x87, 0x0A]),
+        jxl_box(b"ftyp", b"jxl \0\0\0\0jxl "),
+        junk.clone(),
+        jxl_box(b"jxlc", &fixture("gray-large.jxl")),
+        junk,
+    ]
+    .concat();
+    let path = write_file("blocks.jxl", &file);
+    let name = "JPEG XL file";
+    // One thread, so that the peaks do not depend on timing.
+    thread_pool(1).install(|| {
+        let from_file: Decode<'_> =
+            &|limits| decode_file(&path, limits).map(|image| image.memory_cost_bytes);
+        let from_memory: Decode<'_> = &|limits| image_bytes(&file, limits);
+        let bytes = from_memory(ceiling(512 * MIB)).expect(name);
+        assert_eq!(from_file(ceiling(512 * MIB)).expect(name), bytes);
+        let peak = |decode: Decode<'_>, bytes| {
+            let (decoded, peak) = peak_of(&measuring, || decode(ceiling(bytes)));
+            decoded.expect(name);
+            peak
+        };
+
+        // The smallest ceiling leaves room for the blocks, and not much more.
+        let without_blocks = tightest_ceiling(name, from_memory);
+        let accepted = tightest_ceiling(name, from_file);
+        let counted = accepted - without_blocks;
+        let beside = peak(from_memory, accepted);
+        let taken = peak(from_file, accepted) - beside;
+        assert!(counted > 256 * KIB, "{counted} bytes");
+        assert!(taken <= counted + FIXED, "{taken} bytes, {counted} counted");
+        // Otherwise, this would measure nothing. The peaks are not at the same moment.
+        assert!(taken > counted / 2, "{taken} bytes, {counted} counted");
+        assert_refused_within(&measuring, name, beside, accepted - 1, from_file);
+
+        // They never take more than two whole ones, however large the ceiling is.
+        let taken = peak(from_file, 512 * MIB) - peak(from_memory, 512 * MIB);
+        assert!(taken <= 2 * MIB + FIXED, "{taken} bytes");
+        assert!(taken > MIB, "{taken} bytes");
+    });
+}
+
 /// An SVG is drawn as large as the ceiling allows, so there is no smallest one.
 #[test]
 fn svg_images_shrink_to_fit_their_budget() {

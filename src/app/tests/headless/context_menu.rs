@@ -522,14 +522,14 @@ fn the_clipboard_items_reach_the_clipboard() {
     headless.settle(&first);
     headless.choose(MenuAction::CopyPath);
     assert!(!copied_anything());
-    headless.app.about_to_wait(&HeadlessLoop);
+    headless.app.run_due_work(&HeadlessLoop);
     assert!(matches!(
         &take_copied()[..],
         [(TypeHint::Plaintext, SendData::String(text))] if *text == first.to_str().unwrap()
     ));
 
     headless.choose(MenuAction::CopyImage);
-    headless.app.about_to_wait(&HeadlessLoop);
+    headless.app.run_due_work(&HeadlessLoop);
     headless.handle_until(|_| copied_anything());
     assert!(matches!(&take_copied()[0].1, SendData::Uris(uris) if uris.len() == 1));
 
@@ -537,7 +537,7 @@ fn the_clipboard_items_reach_the_clipboard() {
     headless.app.close_image();
     offer(&[(IMAGE_PNG, &gray_png(5))]);
     headless.choose(MenuAction::Paste);
-    headless.app.about_to_wait(&HeadlessLoop);
+    headless.app.run_due_work(&HeadlessLoop);
     headless.deliver_fetch();
     headless.finish_paste();
     let image = headless.app.session.loaded_image().unwrap();
@@ -559,7 +559,7 @@ fn a_clicked_item_wakes_the_event_loop() {
     assert_eq!(headless.app.queued_menu_action, Some(KeyboardAction::Paste));
     // Then winit comes back without other input. The clipboard is empty, and
     // the toast about that needs yet another round.
-    headless.app.about_to_wait(&HeadlessLoop);
+    headless.app.run_due_work(&HeadlessLoop);
     assert_eq!(headless.app.queued_menu_action, None);
     assert!(headless.app.ui.as_ref().unwrap().is_due(Instant::now()));
     headless.step();
@@ -589,7 +589,7 @@ fn a_clicked_item_never_acts_on_another_image() {
     for event in headless.held.drain(..) {
         headless.app.event_sender.send(event);
     }
-    headless.app.proxy_wake_up(&HeadlessLoop);
+    headless.app.handle_user_events(&HeadlessLoop);
     assert_eq!(headless.shown(), paths[2]);
     assert!(matches!(
         &take_copied()[0].1,

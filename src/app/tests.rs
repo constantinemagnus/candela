@@ -2,6 +2,80 @@ use super::*;
 
 mod headless;
 
+#[cfg(target_os = "macos")]
+mod finder {
+    use super::headless::{application, cli};
+    use super::*;
+    use crate::test_utils::fixture_path;
+
+    fn status_messages(application: &Application<'_>) -> Vec<Option<String>> {
+        let viewers = application.viewers.iter();
+        viewers
+            .map(|viewer| viewer.session.status_message())
+            .collect()
+    }
+
+    #[test]
+    fn files_use_the_empty_window_first_and_never_replace_an_image() {
+        let cli = cli(ToolbarMode::Auto);
+        let mut application = application(&cli);
+        let jxl = fixture_path("jxl/ramp-pq-1000.jxl");
+        let opening_jxl = Some("Opening ramp-pq-1000.jxl…".to_owned());
+
+        application.open_finder_files(vec![PathBuf::from("notes.txt"), jxl.clone(), jxl.clone()]);
+        assert_eq!(status_messages(&application), vec![opening_jxl.clone(); 2]);
+
+        application.open_finder_files(vec![jxl]);
+        assert_eq!(status_messages(&application), vec![opening_jxl; 3]);
+    }
+
+    /// Its name does not tell, so the empty window looks at the content.
+    #[test]
+    fn files_without_a_known_name_are_looked_at_in_one_window() {
+        let cli = cli(ToolbarMode::Auto);
+        let mut application = application(&cli);
+        application.open_finder_files(vec![PathBuf::from("notes.txt"), PathBuf::from("image")]);
+        assert_eq!(status_messages(&application), [None]);
+        assert!(application.viewers[0].has_incoming_files());
+        assert!(!application.viewers[0].can_take_file());
+    }
+
+    #[test]
+    fn an_open_file_picker_keeps_its_window() {
+        let cli = cli(ToolbarMode::Auto);
+        let mut application = application(&cli);
+        application.viewers[0].file_picker_state = FilePickerState::Open;
+
+        application.open_finder_files(vec![fixture_path("jxl/ramp-pq-1000.jxl")]);
+        assert_eq!(application.viewers.len(), 2);
+        assert!(application.viewers[0].session.is_empty());
+    }
+
+    #[test]
+    fn a_failed_window_takes_no_file() {
+        let cli = cli(ToolbarMode::Auto);
+        let mut application = application(&cli);
+        let failed = &mut application.viewers[0];
+        failed.fail(RuntimeError::GpuBackgroundWork(std::io::Error::other("")));
+
+        application.open_finder_files(vec![fixture_path("jxl/ramp-pq-1000.jxl")]);
+        assert_eq!(application.viewers.len(), 2);
+        assert!(application.viewers[0].session.is_empty());
+    }
+
+    #[test]
+    fn a_large_selection_opens_only_the_first_files() {
+        let cli = cli(ToolbarMode::Auto);
+        let mut application = application(&cli);
+        let paths = vec![fixture_path("jxl/ramp-pq-1000.jxl"); MAX_FILES_PER_OPEN + 2];
+
+        application.open_finder_files(paths);
+        assert_eq!(application.viewers.len(), MAX_FILES_PER_OPEN);
+        let newest = application.viewers.last_mut().unwrap();
+        assert!(newest.session.take_notice().is_some());
+    }
+}
+
 #[test]
 #[cfg(target_os = "linux")]
 fn wayland_display_is_accepted() {

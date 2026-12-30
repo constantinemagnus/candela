@@ -38,3 +38,17 @@ fn packages_register_every_supported_format() {
         );
     }
 }
+
+/// Upstream has an `AppRun` of its own, so its notices leave out the one of `AppImageKit`.
+#[test]
+fn the_appimage_names_the_license_of_its_apprun() {
+    let script = include_str!("../packaging/linux/appimage/build-candela-appimage.sh");
+    let notices = include_str!("../packaging/linux/appimage/AppImage-RUNTIME-LICENSE.candela.txt");
+    assert!(script.contains("AppImage-RUNTIME-LICENSE.candela.txt"));
+    assert!(
+        !script.contains("AppRun.sh"),
+        "then its license is not needed"
+    );
+    assert!(notices.contains("https://github.com/AppImage/AppImageKit"));
+    assert!(notices.contains("Copyright (c) 2004-18 Simon Peter"));
+}

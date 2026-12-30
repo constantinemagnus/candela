@@ -8,6 +8,8 @@ pub mod strip;
 mod theme;
 pub mod view;
 
+use std::time::Duration;
+
 use xl_view::color::SourceIntensityTarget;
 use xl_view::decode::Histogram;
 
@@ -42,6 +44,14 @@ impl Notice {
             text: text.into(),
         }
     }
+}
+
+/// An ongoing operation. Its toast appears after a delay and stays until
+/// completion.
+#[derive(Debug)]
+pub struct Progress {
+    pub text: String,
+    pub age: Duration,
 }
 
 /// A titled group of rows in the info sidebar.

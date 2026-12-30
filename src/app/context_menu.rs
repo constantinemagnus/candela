@@ -7,11 +7,11 @@ use winit::event::{ButtonSource, ElementState, MouseButton, MouseScrollDelta, Wi
 use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::{KeyCode, PhysicalKey};
 
-use super::Application;
+use super::Viewer;
 use super::input::KeyboardAction;
 use crate::ui::context_menu::{ContextMenu, MenuAction};
 
-impl Application {
+impl Viewer {
     /// Return whether dismissing the menu consumes the event.
     pub(super) fn dismiss_context_menu(&mut self, event: &WindowEvent) -> bool {
         let Some(menu) = self.context_menu.as_ref() else {

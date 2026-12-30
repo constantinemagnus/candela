@@ -50,7 +50,7 @@ impl TransferType for FakeType {
 
 /// What the clipboard holds in one of its types.
 #[derive(Clone, Debug)]
-struct FakeData {
+pub(super) struct FakeData {
     data_type: FakeType,
     content: Result<Vec<u8>, io::ErrorKind>,
 }
@@ -103,7 +103,7 @@ impl DataTransfer for FakeOffer {
     }
 }
 
-type Fetch = (DataTransferId, AsyncRequestSerial, FakeData);
+pub(super) type Fetch = (DataTransferId, AsyncRequestSerial, FakeData);
 
 #[derive(Default)]
 pub(super) struct FakeClipboard {
@@ -280,7 +280,7 @@ impl Headless {
         }
     }
 
-    fn take_fetch() -> Fetch {
+    pub(super) fn take_fetch() -> Fetch {
         FakeClipboard::with(|clipboard| {
             assert_eq!(clipboard.fetches.len(), 1);
             clipboard.fetches.remove(0)
@@ -451,7 +451,7 @@ fn a_path_that_is_not_unicode_is_not_copied_with_another_name() {
 
 #[test]
 fn nothing_is_copied_without_an_image_or_for_held_keys() {
-    let mut app = application(ToolbarMode::Pinned);
+    let mut app = viewer(ToolbarMode::Pinned);
     for action in [KeyboardAction::CopyImage, KeyboardAction::CopyPath] {
         app.handle_keyboard_action(&HeadlessLoop, action);
         assert!(!app.clipboard.copy.is_running());

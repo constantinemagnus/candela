@@ -127,7 +127,11 @@ const BACKEND: wgpu::Backends = wgpu::Backends::METAL;
 const BACKEND_UNAVAILABLE_MESSAGE: &str = "Metal is unavailable: no compatible GPU adapter could be found. Update macOS and verify that this Mac supports Metal";
 
 /// Creates an instance for this platform's backend.
-fn create_instance(mut descriptor: wgpu::InstanceDescriptor) -> wgpu::Instance {
+///
+/// INVARIANT: all windows share one, which lives as long as the application. With an instance
+/// for each window, closing one destroys its `VkInstance`, and the next frame of any other
+/// window then crashes in the Vulkan driver of NVIDIA (620.85.02 on Wayland).
+pub(super) fn create_instance(mut descriptor: wgpu::InstanceDescriptor) -> wgpu::Instance {
     descriptor.backends = BACKEND;
     // Indirect draw and dispatch validation compiles two compute pipelines when
     // the device is created. XL-View and egui make no indirect calls.
@@ -145,15 +149,10 @@ fn create_instance(mut descriptor: wgpu::InstanceDescriptor) -> wgpu::Instance {
 }
 
 pub(super) fn initialize(
-    descriptor: wgpu::InstanceDescriptor,
+    instance: wgpu::Instance,
     window: &Arc<dyn Window>,
     options: GpuOptions,
     callbacks: GpuCallbacks,
 ) -> Result<GpuState, GpuInitializationError> {
-    surface::initialize(
-        create_instance(descriptor),
-        Arc::clone(window),
-        options,
-        callbacks,
-    )
+    surface::initialize(instance, Arc::clone(window), options, callbacks)
 }

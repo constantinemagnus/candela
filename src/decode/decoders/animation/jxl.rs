@@ -34,6 +34,7 @@ use crate::decode::decoders::pipeline::{
     premultiply, profile_error, profile_intent, supported_input_range, validate_dimensions,
     write_rgba16f_le_bytes,
 };
+use crate::decode::pipeline::{dynamic_range, hdr_profile};
 use crate::decode::{
     CANONICAL_BYTES_PER_PIXEL, CanonicalPixel, DecodeError, DecodeLimits, MAX_FINITE_F16,
 };
@@ -119,7 +120,7 @@ impl JxlSourceCalibration {
     ) -> Result<Self, DecodeError> {
         let raw_intensity = info.tone_mapping.intensity_target;
         Ok(Self {
-            dynamic_range: jxl_dynamic_range(embedded_profile)?,
+            dynamic_range: dynamic_range(embedded_profile)?,
             raw_intensity,
             intensity: SourceIntensityTarget::from_jxl_metadata(raw_intensity),
             xyb: !info.uses_original_profile,
@@ -685,9 +686,13 @@ impl JxlAnimationStream {
             .embedded_color_profile()
             .expect("embedded profile follows BasicInfo")
             .clone();
+        // INVARIANT: like `src/decode/jxl.rs`, so that an animation plays wherever its
+        // static poster shows (`hdr_icc_animations_match_the_encoding_they_name`).
+        let embedded_encoding = hdr_profile(&embedded_profile);
+        let source_profile = embedded_encoding.as_ref().unwrap_or(&embedded_profile);
 
         let (width, height, header_alpha, source, extra_count) =
-            validate_jxl_header(info, &embedded_profile, limits)?;
+            validate_jxl_header(info, source_profile, limits)?;
         let pixel_count = checked_pixel_count(width, height)?;
 
         decoder
@@ -702,9 +707,10 @@ impl JxlAnimationStream {
             source,
             output_profile == embedded_profile,
         )?;
+        let output_encoding = hdr_profile(&output_profile);
         let converter = JxlColorConverter::new(
-            &output_profile,
-            &embedded_profile,
+            output_encoding.as_ref().unwrap_or(&output_profile),
+            source_profile,
             alpha_mode,
             header_alpha,
             source,
@@ -1033,28 +1039,6 @@ fn jxl_working_profile() -> JxlColorProfile {
         primaries: JxlPrimaries::BT2100,
         transfer_function: JxlTransferFunction::Linear,
         rendering_intent: RenderingIntent::Relative,
-    })
-}
-
-fn jxl_dynamic_range(profile: &JxlColorProfile) -> Result<SourceDynamicRange, DecodeError> {
-    if let JxlColorProfile::Icc(bytes) = profile {
-        let icc = ColorProfile::new_from_slice(bytes).map_err(profile_error)?;
-        if icc.cicp.is_some_and(|cicp| {
-            matches!(
-                cicp.transfer_characteristics,
-                moxcms::TransferCharacteristics::Smpte2084 | moxcms::TransferCharacteristics::Hlg
-            )
-        }) {
-            return Err(profile_error(
-                "embedded PQ/HLG ICC profiles are not supported",
-            ));
-        }
-    }
-    Ok(match profile.transfer_function() {
-        Some(JxlTransferFunction::PQ) => SourceDynamicRange::Pq,
-        Some(JxlTransferFunction::HLG) => SourceDynamicRange::Hlg,
-        Some(JxlTransferFunction::Linear) => SourceDynamicRange::Linear,
-        _ => SourceDynamicRange::Sdr,
     })
 }
 

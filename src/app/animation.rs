@@ -125,7 +125,7 @@ pub(super) enum ShownFrame {
     Released,
 }
 
-/// Actions returned by [`AnimationController`] for `Application` to apply to
+/// Actions returned by [`AnimationController`] for `Viewer` to apply to
 /// the GPU and info sidebar.
 #[derive(Debug)]
 pub(super) struct AnimationTick {

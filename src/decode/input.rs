@@ -1,0 +1,294 @@
+//! Buffered input for the decoders.
+//!
+//! Many decoders seek back a few bytes all the time, and TIFF reads several
+//! places of a file at once. `BufReader` discards its buffer on every seek and
+//! would read the same data again. On a network share, each of these reads can
+//! wait for a round trip.
+
+use std::io::{self, BufRead, Read, Seek, SeekFrom};
+use std::sync::{Arc, Mutex};
+
+use crate::units::{mib_to_usize_bytes, u64_from_usize};
+
+/// Bytes read at a time. Smaller blocks take longer on a slow network.
+const BLOCK_BYTES: usize = mib_to_usize_bytes(1);
+/// The size of a block under a small memory ceiling, which is that of a `BufReader`. Like the
+/// other small buffers of a decoder, blocks of this size are not counted.
+const SMALL_BLOCK_BYTES: usize = 8 * 1024;
+/// Up to this ceiling, blocks stay small. No limit on the metadata of a file is larger, so
+/// blocks never change how much of it is read.
+const SMALL_CEILING_BYTES: usize = mib_to_usize_bytes(32);
+/// The blocks kept for readers that are close to each other or seek back. The
+/// cache grows beyond this when readers hold all of them.
+///
+/// Upstream keeps 8, for the threads that read a TIFF. In Candela, only JPEG XL reads
+/// its file in blocks, with one reader that never seeks back.
+const KEPT_BLOCKS: usize = 2;
+
+/// A reader with its own position. Clones share the blocks they read, so
+/// several threads can read one file.
+///
+/// INVARIANT: only tests clone it, because `counted_bytes` counts the blocks of one
+/// reader (`one_reader_never_holds_more_than_it_counts`).
+#[cfg_attr(test, derive(Clone))]
+pub(super) struct Input<R> {
+    source: Arc<Mutex<Source<R>>>,
+    /// The block at the last position read. Each clone holds on to its own, so
+    /// clones that are far apart do not take each other's block away.
+    block: Arc<Block>,
+    position: u64,
+    length: u64,
+    block_bytes: usize,
+}
+
+struct Source<R> {
+    reader: R,
+    /// The blocks read last, oldest first.
+    kept: Vec<Arc<Block>>,
+}
+
+/// Starts at a multiple of the size of a block. Only the end of the file makes it
+/// shorter than that.
+#[derive(Default)]
+struct Block {
+    start: u64,
+    bytes: Vec<u8>,
+}
+
+impl<R: Read + Seek> Input<R> {
+    /// The blocks are as large as a memory ceiling of `ceiling_bytes` allows.
+    pub(super) fn new(mut reader: R, ceiling_bytes: usize) -> io::Result<Self> {
+        // `jxl` asks for the length again and again, which can also wait for a
+        // round trip each time.
+        let length = reader.seek(SeekFrom::End(0))?;
+        let kept = Vec::new();
+        Ok(Self {
+            source: Arc::new(Mutex::new(Source { reader, kept })),
+            block: Arc::default(),
+            position: 0,
+            length,
+            block_bytes: block_bytes(ceiling_bytes),
+        })
+    }
+
+    /// What the blocks of one reader take of the memory ceiling: all that they hold at the
+    /// same time, beyond [`SMALL_BLOCK_BYTES`] for each.
+    pub(super) fn counted_bytes(&self) -> usize {
+        let length = usize::try_from(self.length).unwrap_or(usize::MAX);
+        length
+            .min(KEPT_BLOCKS * self.block_bytes)
+            .saturating_sub(KEPT_BLOCKS * SMALL_BLOCK_BYTES)
+    }
+}
+
+/// INVARIANT: the size grows without a jump, and by less than the ceiling. Otherwise, a larger
+/// ceiling could refuse an image that fits a smaller one
+/// (`a_larger_ceiling_always_leaves_more_beside_the_blocks`).
+fn block_bytes(ceiling_bytes: usize) -> usize {
+    let growth = ceiling_bytes.saturating_sub(SMALL_CEILING_BYTES) / 32;
+    growth.clamp(SMALL_BLOCK_BYTES, BLOCK_BYTES)
+}
+
+impl<R: Read + Seek> Source<R> {
+    /// The block at `start`, which must lie before the end of the file.
+    fn block(
+        &mut self,
+        start: u64,
+        file_length: u64,
+        block_bytes: usize,
+    ) -> io::Result<Arc<Block>> {
+        if let Some(block) = self.kept.iter().find(|block| block.start == start) {
+            return Ok(Arc::clone(block));
+        }
+        // INVARIANT: this makes room before it allocates, or there would be one block
+        // more than `counted_bytes` counts.
+        //
+        // A block that a reader still holds stays, because it takes up the memory
+        // anyway and the reader of a neighboring strip may need it next.
+        if self.kept.len() >= KEPT_BLOCKS
+            && let Some(unused) = self
+                .kept
+                .iter()
+                .position(|kept| Arc::strong_count(kept) == 1)
+        {
+            self.kept.remove(unused);
+        }
+        // Asking for no more than is left saves another read at the end.
+        let left = usize::try_from(file_length - start).unwrap_or(usize::MAX);
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(left.min(block_bytes))?;
+        bytes.resize(left.min(block_bytes), 0);
+        self.reader.seek(SeekFrom::Start(start))?;
+        self.reader.read_exact(&mut bytes)?;
+        let block = Arc::new(Block { start, bytes });
+        self.kept.push(Arc::clone(&block));
+        Ok(block)
+    }
+}
+
+impl<R: Read + Seek> BufRead for Input<R> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        // Damaged files can point far beyond the end.
+        if self.position >= self.length {
+            return Ok(&[]);
+        }
+        let end = self.block.start + u64_from_usize(self.block.bytes.len());
+        if !(self.block.start..end).contains(&self.position) {
+            let start = self.position - self.position % u64_from_usize(self.block_bytes);
+            // Lets go of the last block, so that it can make room for this one.
+            self.block = Arc::default();
+            let mut source = self.source.lock().expect("reading does not panic");
+            self.block = source.block(start, self.length, self.block_bytes)?;
+        }
+        let offset = usize::try_from(self.position - self.block.start)
+            .expect("the position is within the block");
+        Ok(&self.block.bytes[offset..])
+    }
+
+    fn consume(&mut self, count: usize) {
+        self.position += u64_from_usize(count);
+    }
+}
+
+impl<R: Read + Seek> Read for Input<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let count = self.fill_buf()?.read(buffer)?;
+        self.consume(count);
+        Ok(count)
+    }
+}
+
+impl<R> Seek for Input<R> {
+    /// Only changes the position. The next read finds the block for it.
+    fn seek(&mut self, target: SeekFrom) -> io::Result<u64> {
+        let position = match target {
+            SeekFrom::Start(position) => Some(position),
+            SeekFrom::Current(offset) => self.position.checked_add_signed(offset),
+            SeekFrom::End(offset) => self.length.checked_add_signed(offset),
+        };
+        self.position = position.ok_or(io::ErrorKind::InvalidInput)?;
+        Ok(self.position)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+
+    #[derive(Clone)]
+    struct CountingReader<'a> {
+        file: io::Cursor<&'a [u8]>,
+        reads: &'a Cell<usize>,
+    }
+
+    impl Read for CountingReader<'_> {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            self.reads.set(self.reads.get() + 1);
+            self.file.read(buffer)
+        }
+    }
+
+    impl Seek for CountingReader<'_> {
+        fn seek(&mut self, target: SeekFrom) -> io::Result<u64> {
+            self.file.seek(target)
+        }
+    }
+
+    #[test]
+    fn one_reader_never_holds_more_than_it_counts() {
+        for ceiling in [0, SMALL_CEILING_BYTES + 3 * BLOCK_BYTES, usize::MAX] {
+            let block_bytes = block_bytes(ceiling);
+            for length in [
+                0,
+                5,
+                block_bytes,
+                block_bytes * KEPT_BLOCKS,
+                block_bytes * (KEPT_BLOCKS + 2) + 5,
+            ] {
+                let data = vec![7; length];
+                let mut input = Input::new(io::Cursor::new(&data), ceiling).unwrap();
+                let small = KEPT_BLOCKS * SMALL_BLOCK_BYTES;
+                let expected = length.min(block_bytes * KEPT_BLOCKS);
+                assert_eq!(input.counted_bytes(), expected.saturating_sub(small));
+                let mut most = 0;
+                // Forwards, and back again from block to block.
+                let starts = (0..length).step_by(block_bytes);
+                for start in starts.clone().chain(starts.rev()) {
+                    input.seek(SeekFrom::Start(start as u64)).unwrap();
+                    assert_ne!(input.fill_buf().unwrap(), []);
+                    let kept = &input.source.lock().unwrap().kept;
+                    // The current block is one of them, not another copy.
+                    assert!(kept.iter().any(|block| Arc::ptr_eq(block, &input.block)));
+                    most = most.max(kept.iter().map(|block| block.bytes.capacity()).sum());
+                }
+                assert_eq!(most, expected, "{length} bytes under {ceiling}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_larger_ceiling_always_leaves_more_beside_the_blocks() {
+        let left = |ceiling| {
+            let mut input = Input::new(io::empty(), ceiling).unwrap();
+            input.length = u64::MAX;
+            ceiling - input.counted_bytes()
+        };
+        // Nothing changes under small ceilings, nor for the metadata under larger ones.
+        for ceiling in [0, 1, SMALL_CEILING_BYTES] {
+            assert_eq!(left(ceiling), ceiling);
+        }
+        let mut last = SMALL_CEILING_BYTES;
+        for step in 1..5_000 {
+            // Not a multiple of 32, which the growth is rounded to.
+            let next = left(SMALL_CEILING_BYTES + step * 10_007);
+            assert!(next > last, "{step}: {next} after {last}");
+            last = next;
+        }
+        assert_eq!(block_bytes(2 * SMALL_CEILING_BYTES), BLOCK_BYTES);
+    }
+
+    #[test]
+    fn seeks_and_clones_read_each_block_once() {
+        // More blocks than are kept, and a short one at the end.
+        let length = BLOCK_BYTES * (KEPT_BLOCKS + 2) + 5;
+        let data: Vec<u8> = (0..=250).cycle().take(length).collect();
+        let reads = Cell::new(0);
+        let reader = CountingReader {
+            file: io::Cursor::new(&data),
+            reads: &reads,
+        };
+        let mut near = Input::new(reader, usize::MAX).unwrap();
+        let mut far = near.clone();
+
+        // Both step back over the border between two blocks.
+        let border = BLOCK_BYTES - 2..BLOCK_BYTES + 2;
+        for input in [&mut near, &mut far] {
+            input.seek(SeekFrom::Start(border.start as u64)).unwrap();
+            for _ in 0..2 {
+                let mut bytes = [0; 4];
+                input.read_exact(&mut bytes).unwrap();
+                assert_eq!(bytes, data[border.clone()]);
+                input.seek(SeekFrom::Current(-4)).unwrap();
+            }
+        }
+
+        // One reads the whole file and returns to the first block, which stays
+        // because the other one still holds it.
+        near.rewind().unwrap();
+        assert_eq!(near.fill_buf().unwrap(), &data[..BLOCK_BYTES]);
+        far.rewind().unwrap();
+        let mut bytes = Vec::new();
+        far.read_to_end(&mut bytes).unwrap();
+        assert!(bytes == data);
+        far.rewind().unwrap();
+        assert_eq!(far.fill_buf().unwrap(), &data[..BLOCK_BYTES]);
+
+        far.seek(SeekFrom::End(-5)).unwrap();
+        assert_eq!(far.fill_buf().unwrap(), &data[length - 5..]);
+        far.seek(SeekFrom::Start(u64::MAX)).unwrap();
+        assert_eq!(far.fill_buf().unwrap(), []);
+        assert_eq!(reads.get(), length.div_ceil(BLOCK_BYTES));
+    }
+}

@@ -46,8 +46,8 @@ bytemuck = "1.25.2"
 clap = { version = "4.6.10", features = ["derive"] }
 dav1d = "0.12"
 # egui-wgpu's defaults turn on every wgpu backend plus WebGL. Keep them off.
-egui = { version = "0.38.0", default-features = false }
-egui-wgpu = { version = "0.38.0", default-features = false }
+egui = { version = "0.38.1", default-features = false }
+egui-wgpu = { version = "0.38.1", default-features = false }
 # With "subset", only the icons named in the UI's theme are embedded
 egui-phosphor = { version = "0.15.0", default-features = false, features = [
     "subset",
@@ -70,7 +70,7 @@ moxcms = { version = "=0.9.3", features = ["extended_range", "options"] }
 png = "0.18.1"
 pollster = "1.0.3"
 qoi = "0.4"
-quick-xml = "0.42.0"
+quick-xml = "0.43.0"
 rayon = "1.12.0"
 resvg = { version = "0.51.0", default-features = false }
 rfd = { version = "0.18.0", default-features = false, features = [
@@ -78,10 +78,10 @@ rfd = { version = "0.18.0", default-features = false, features = [
     "xdg-portal",
 ] }
 sysinfo = { version = "0.40.5", default-features = false, features = ["system"] }
-thiserror = "2.0.21"
+thiserror = "2.0.27"
 tiff = "0.11.3"
-tracing = "0.1.44"
-tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 # Moves deleted images to the system's trash. "freedesktop" is its Linux backend,
 # which needs "jiff" to record when a file was deleted.
 trash = { version = "5.4.2", default-features = false, features = [
@@ -99,7 +99,7 @@ winit = { version = "=0.31.0-beta.5", default-features = false, features = [
     "wayland-dlopen",
 ] }
 zune-core = "0.5"
-zune-jpeg = "0.5.17"
+zune-jpeg = "0.5.19"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 wgpu = { version = "30.0.2", default-features = false, features = [

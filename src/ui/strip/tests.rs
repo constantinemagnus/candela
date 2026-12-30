@@ -8,7 +8,7 @@ use egui::{Event, LayerId, Order, Pos2, RawInput, Shape};
 use super::super::view::{
     self, Action, ImageView, MARGIN, OutputStatusLine, Screen, Toast, ViewOutput,
 };
-use super::super::{InfoRow, InfoSection, InfoSectionKind, Notice};
+use super::super::{InfoRow, InfoSection, InfoSectionKind, Notice, Progress};
 use super::*;
 use crate::APPLICATION_NAME;
 use crate::cli::{BackgroundMode, ToolbarMode};
@@ -124,6 +124,7 @@ struct Driver {
     /// The number of images in the toolbar.
     folder_size: usize,
     sections: Vec<InfoSection>,
+    progress: Option<Progress>,
 }
 
 impl Driver {
@@ -143,6 +144,7 @@ impl Driver {
             scale: 1.0,
             folder_size: ITEM_COUNT,
             sections: Vec::new(),
+            progress: None,
         }
     }
 
@@ -198,7 +200,7 @@ impl Driver {
         let mut out = ViewOutput::default();
         let mut output = self.ctx.run_ui(input, |ui| {
             // Like `UiRuntime::run`.
-            let mut pass = view::show(ui.ctx(), &screen, toast);
+            let mut pass = view::show(ui.ctx(), &screen, toast, self.progress.as_ref());
             pass.actions.splice(..0, out.actions.drain(..));
             out = pass;
         });
@@ -250,6 +252,14 @@ impl Driver {
     }
 }
 
+/// An operation that takes long enough to show.
+fn still_opening(text: &str) -> Progress {
+    Progress {
+        text: text.to_owned(),
+        age: Duration::from_secs(10),
+    }
+}
+
 fn vertical_wheel(lines: f32) -> Event {
     Event::MouseWheel {
         unit: egui::MouseWheelUnit::Line,
@@ -298,8 +308,16 @@ fn panels_fit_the_shader_and_never_overlap() {
         let mut driver = Driver::new();
         driver.settle(case);
         let moved = vec![Event::PointerMoved(case.over_image())];
-        let frame = driver.frame_with(case, 0.1, moved, false, Some(&toast));
+        let frame = driver.frame_with(case, 0.1, moved.clone(), false, Some(&toast));
         let rects: Vec<Rect> = frame.out.panels.iter().map(|panel| panel.rect).collect();
+        // Progress waits behind the notice, and then takes its place.
+        driver.progress = Some(still_opening("Failed to open image.jxl"));
+        let both = driver.frame_with(case, 0.1, moved.clone(), false, Some(&toast));
+        assert_eq!(both.out.panels, frame.out.panels, "{case:?}");
+        let progress = driver.frame_with(case, 0.1, moved, false, None);
+        let places = |rects: &[Rect]| -> Vec<f32> { rects.iter().map(Rect::bottom).collect() };
+        let progress: Vec<Rect> = progress.out.panels.iter().map(|panel| panel.rect).collect();
+        assert_eq!(places(&progress), places(&rects), "{case:?}");
         // The strip shares the toolbar's panel, so it never adds one.
         let bar_shown = case.toolbar != ToolbarMode::Hidden;
         let expected = usize::from(case.info_visible) + usize::from(bar_shown) + 1;
@@ -667,17 +685,25 @@ fn the_sidebar_never_moves_the_toolbar_or_the_strip() {
 fn a_toast_moves_left_only_as_far_as_the_sidebar_needs() {
     for width in [800.0, 960.0, 1200.0, 1467.0, 1468.0, 2560.0] {
         for strip_open in [false, true] {
-            for text in ["Opened", &"Failed to open image.jxl ".repeat(10)] {
+            let long = "Failed to open image.jxl ".repeat(10);
+            for (text, is_progress) in [
+                ("Opened", false),
+                (&long, false),
+                ("Still opening image.jxl…", true),
+                (&long, true),
+            ] {
                 let notice = Notice::error(text);
                 let toast = Toast {
                     notice: &notice,
                     age: Duration::from_secs(1),
                 };
+                let toast = (!is_progress).then_some(&toast);
                 let place = |info_visible| {
                     let size = vec2(width, 600.0);
                     let case = Case::new(size, info_visible, strip_open, ToolbarMode::Pinned);
                     let mut driver = Driver::with_sections(tall_sections());
-                    let frame = driver.frame_with(case, 0.1, Vec::new(), false, Some(&toast));
+                    driver.progress = is_progress.then(|| still_opening(text));
+                    let frame = driver.frame_with(case, 0.1, Vec::new(), false, toast);
                     let toast = frame.out.panels.last().unwrap().rect;
                     let sidebar = info_visible.then(|| frame.sidebar());
                     (toast, frame.bar(case), sidebar)

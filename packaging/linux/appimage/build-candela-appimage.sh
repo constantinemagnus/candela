@@ -19,7 +19,9 @@ audit_dir="$staging_root/audit"
 mkdir -p "$package_dir" "$audit_dir" "$staging_root/appimage"
 PACKAGER_CONFIG="$staging_root/Packager.candela.toml"
 cp packaging/linux/Packager.candela.toml "$PACKAGER_CONFIG"
-cp packaging/linux/appimage/AppImage-RUNTIME-LICENSE.txt "$staging_root/appimage/"
+# Unlike upstream's, this AppImage has the AppRun of AppImageKit, whose license must be in it.
+cp packaging/linux/appimage/AppImage-RUNTIME-LICENSE.candela.txt \
+    "$staging_root/appimage/AppImage-RUNTIME-LICENSE.txt"
 packaging/linux/install-default-metadata.sh "$staging_root" "$staging_root"
 
 # Compile the release binary into the mounted target directory.

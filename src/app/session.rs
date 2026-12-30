@@ -20,7 +20,7 @@ use super::folder::{
     FolderDirection, FolderPosition, FolderReadError, FolderScope, FolderTarget, NeighborPaths,
 };
 use super::info::{DecodeTiming, LoadedImageSummary};
-use crate::ui::Notice;
+use crate::ui::{Notice, Progress};
 
 const PREFETCH_DELAY: Duration = Duration::from_millis(250);
 
@@ -137,7 +137,8 @@ pub(super) struct ImageSession {
     /// shown, the next step then starts from it again, even if navigation had moved on to
     /// a file that failed or is still opening.
     scope: FolderScope,
-    searching: Option<FolderTarget>,
+    /// What a folder search that is still running looks for, and when it began.
+    searching: Option<(FolderTarget, Instant)>,
     selection_generation: u64,
     /// Share pixels with the GPU state so copies still work after cache eviction.
     shown_pixels: Option<CopySource>,
@@ -667,7 +668,7 @@ impl ImageSession {
     /// Suspend successor lookup during a user open and retry if it fails.
     /// Return whether a search was running.
     pub(super) fn cancel_successor_search(&mut self) -> bool {
-        if self.searching != Some(FolderTarget::Successor) {
+        if self.search_target() != Some(FolderTarget::Successor) {
             return false;
         }
         self.searching = None;
@@ -715,8 +716,8 @@ impl ImageSession {
         ));
     }
 
-    pub(super) const fn search_target(&self) -> Option<FolderTarget> {
-        self.searching
+    pub(super) fn search_target(&self) -> Option<FolderTarget> {
+        self.searching.map(|(target, _)| target)
     }
 
     /// Evict the file and reject decodes that read it before `generation`.
@@ -1080,7 +1081,7 @@ impl ImageSession {
         };
         self.navigation_generation = self.navigation_generation.wrapping_add(1);
         let generation = self.navigation_generation;
-        self.searching = Some(target);
+        self.searching = Some((target, Instant::now()));
         Some(NavigationRequest {
             generation,
             target,
@@ -1375,6 +1376,12 @@ impl ImageSession {
         self.loaded_image.as_ref()
     }
 
+    /// Whether no image is shown or on its way, so a new one replaces nothing.
+    #[cfg(any(test, target_os = "macos"))]
+    pub(super) const fn is_empty(&self) -> bool {
+        self.loaded_image.is_none() && self.pending_open.is_none() && self.searching.is_none()
+    }
+
     pub(super) const fn has_loaded_image(&self) -> bool {
         self.loaded_image.is_some()
     }
@@ -1435,11 +1442,28 @@ impl ImageSession {
 
     /// What is in progress, for the window title.
     pub(super) fn status_message(&self) -> Option<String> {
-        if let Some(target) = self.searching {
+        if let Some((target, _)) = self.searching {
             return Some(format!("Looking for the {} image…", target.as_str()));
         }
         self.opening_path()
             .map(|path| format!("Opening {}…", file_name(path)))
+    }
+
+    /// The same for the toast, which appears after a delay.
+    pub(super) fn progress(&self) -> Option<Progress> {
+        let (text, started) = if let Some((target, started)) = self.searching {
+            let target = target.as_str();
+            (format!("Still looking for the {target} image…"), started)
+        } else {
+            let open = self
+                .pending_open
+                .as_ref()
+                .filter(|open| !open.rendition_swap)?;
+            let name = file_name(&open.path);
+            (format!("Still opening {name}…"), open.started)
+        };
+        let age = started.elapsed();
+        Some(Progress { text, age })
     }
 
     /// Shows `notice` in a toast, in place of any notice not yet taken.
@@ -1492,6 +1516,15 @@ impl ImageSession {
         {
             image.set_dimensions(width, height);
         }
+    }
+
+    pub(super) fn set_cache_budget(&mut self, maximum_bytes: u64) {
+        self.decoded_cache.set_maximum_bytes(maximum_bytes);
+    }
+
+    #[cfg(test)]
+    pub(super) const fn cache_budget(&self) -> u64 {
+        self.decoded_cache.maximum_bytes()
     }
 
     pub(super) fn shutdown(&mut self) {

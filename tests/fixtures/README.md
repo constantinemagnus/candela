@@ -10,6 +10,9 @@ codecs' tools.
 | `jxl/` | JPEG XL fixtures and JPEG XL box payloads. See [jxl/README.md](jxl/README.md). | `scripts/fixtures/jxl.sh` |
 | `gradient.*`, `gradient-animation.*` | 512x384 color gradients, as a still image and with three frames. `tests/memory_budget.rs` measures the memory of their decoders, and makes the files of the other formats itself. `gradient-long-alpha.jxl` is an animation of 16384x16 pixels with alpha and one frame, because more frames make `jxl` keep more memory than the conversion takes. | Generated once (see below). |
 | `zone-plate.jpg` | Progressive 4:2:0 color lines that get as thin as a pixel. Bounds how much a thumbnail changes when its JPEG is decoded at a reduced size. | Generated once (see below). |
+| `jpeg/`, `tiff/` | `hdr-srgb-hlg-icc.jpg` and `hdr-p3-pq-icc.tif`, twins of JPEG XL fixtures whose ICC profile alone names HLG or PQ. The other files of upstream's folders are not needed here. | Taken from upstream, whose `scripts/fixtures/jpeg.sh` and `tiff.sh` make them. |
+| `hdr-animation.jxl`, `hdr-animation-icc.jxl` | Two frames of 3x1 PQ samples with P3 primaries, named by the codestream and only by an ICC profile. | Generated once (see below). |
+| `gray-large.jxl` | 1600x1280 pixels of one gray, whose smallest memory ceiling is above 32 MiB. | Generated once (see below). |
 
 ## Naming
 
@@ -22,7 +25,8 @@ Fixtures reuse shared names across capabilities:
 - `pattern-srgb`, `pattern-hlg`, `pattern-pq`, `pattern-gain-map`
 - `grayscale`, `alpha`, `alpha-associated`, `orientation-6`
 - `icc`, `metadata`, `animation`, `cmyk`
-- `hdr-p3-pq`, `hdr-srgb-hlg`, `linear-bt2020`, `linear-highlights`
+- `hdr-p3-pq`, `hdr-srgb-hlg`, `hdr-p3-pq-icc`, `linear-bt2020`,
+  `linear-highlights`
 
 Fixtures for codec-specific behavior, such as XYB, hidden frames or the HLG
 headroom of floating-point JPEG XL, stay in that codec's folder only.
@@ -83,4 +87,42 @@ frames = chunk(b"acTL", struct.pack(">II", 1, 0)) + chunk(b"fcTL", control)
 open("long-animation.png", "wb").write(png[:33] + frames + png[33:])
 EOF
 cjxl long-animation.png gradient-long-alpha.jxl -d 0 -e 1
+```
+
+`hdr-animation-icc.jxl` needs an animation with an ICC profile, which a script writes.
+`hdr-animation.jxl` has the same samples and a `cICP` chunk instead of the profile:
+
+```sh
+djxl jxl/hdr-p3-pq.jxl pq.png --icc_out=pq.icc
+python3 - <<'EOF'
+import struct, zlib
+def chunk(kind, data):
+    return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+frames = [
+    [(60000, 20000, 10000), (30000, 30000, 30000), (45000, 1000, 50000)],
+    [(5000, 40000, 20000), (65535, 65535, 65535), (0, 12000, 33000)],
+]
+def apng(color):
+    out = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 3, 1, 16, 2, 0, 0, 0))
+    out += color + chunk(b"acTL", struct.pack(">II", len(frames), 0))
+    sequence = 0
+    for index, pixels in enumerate(frames):
+        out += chunk(b"fcTL", struct.pack(">IIIIIHHBB", sequence, 3, 1, 0, 0, 1, 10, 0, 0))
+        data = zlib.compress(b"\0" + b"".join(struct.pack(">HHH", *pixel) for pixel in pixels))
+        if index == 0:
+            out += chunk(b"IDAT", data)
+        else:
+            sequence += 1
+            out += chunk(b"fdAT", struct.pack(">I", sequence) + data)
+        sequence += 1
+    return out + chunk(b"IEND", b"")
+profile = zlib.compress(open("pq.icc", "rb").read())
+open("hdr-animation-icc.png", "wb").write(apng(chunk(b"iCCP", b"icc\0\0" + profile)))
+open("hdr-animation.png", "wb").write(apng(chunk(b"cICP", bytes([12, 16, 0, 1]))))
+EOF
+for name in hdr-animation hdr-animation-icc; do
+    cjxl "$name.png" "$name.jxl" -d 0 -e 7 --intensity_target=1000
+done
+magick -size 1600x1280 xc:gray50 -colorspace Gray -depth 8 gray-large.pgm
+cjxl gray-large.pgm gray-large.jxl -d 0 -e 7
 ```

@@ -33,7 +33,7 @@ pub(super) struct Segments<'a> {
     pub(super) iso_gain_map: Option<&'a [u8]>,
     /// The list of further images, and where it starts in the file.
     pub(super) images: Option<(u64, &'a [u8])>,
-    /// No more than one above [`MAX_ICC_CHUNKS`].
+    /// No more than [`MAX_ICC_CHUNKS`].
     icc: Vec<IccChunk<'a>>,
 }
 
@@ -82,7 +82,7 @@ impl<'a> Segments<'a> {
 
     /// Notes what a segment holds. Returns whether `zune-jpeg` would keep a copy of it.
     ///
-    /// INVARIANT: takes the same segments as `zune-jpeg` 0.5.17 does, and of several the
+    /// INVARIANT: takes the same segments as `zune-jpeg` 0.5.19 does, and of several the
     /// same one (`jpeg_metadata_is_what_zune_jpeg_finds`).
     fn add(&mut self, marker: u8, start: usize, body: &'a [u8]) -> bool {
         let after = |signature| body.strip_prefix(signature).filter(|data| !data.is_empty());
@@ -102,8 +102,8 @@ impl<'a> Segments<'a> {
                 if let Some([number, count, data @ ..]) = after(ICC_PROFILE)
                     && !data.is_empty()
                 {
-                    // More of them are no profile, however many there are.
-                    if self.icc.len() <= MAX_ICC_CHUNKS {
+                    // Any more are ignored, however many there are.
+                    if self.icc.len() < MAX_ICC_CHUNKS {
                         self.icc.push(IccChunk {
                             number: *number,
                             count: *count,

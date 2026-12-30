@@ -19,7 +19,7 @@
 //! A file's signature selects its codec, whatever its extension.
 
 use std::fs::{self, File, Metadata};
-use std::io::{self, BufReader};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -32,14 +32,16 @@ mod coordinator;
 mod decoders;
 #[allow(dead_code)] // Upstream JXL gain-map helpers; JPEG gain maps live in `decoders/`.
 mod gain_map;
+mod input;
 mod jxl;
 #[allow(dead_code)] // Upstream JXL conversion pipeline; non-JXL formats use `decoders/`.
 mod pipeline;
 #[allow(dead_code)] // Upstream JXL row/orientation helpers; non-JXL formats use `decoders/`.
 mod rows;
 
+use self::input::Input;
 use crate::metadata::{ExifMetadata, XmpMetadata};
-use crate::units::{mib_to_bytes, usize_from_u32};
+use crate::units::{mib_to_bytes, u64_from_usize, usize_from_u32};
 
 pub use crate::color::SourceDynamicRange;
 pub use coordinator::{DecodeCompletion, DecodeCoordinator, DecodePurpose, DecodeQueueDisposition};
@@ -705,13 +707,7 @@ pub(super) fn decode_jxl_file(
     limits: DecodeLimits,
     rendition: &dyn Fn() -> Rendition,
 ) -> DecodeResult {
-    let mut reader = BufReader::new(open_file(path)?);
-    let request = DecodeRequest {
-        limits,
-        maximum_retained_bytes: None,
-        rendition,
-    };
-    jxl::decode(&mut reader, &request)
+    decode_jxl_opened(&open_file(path)?, path, limits, None, rendition)
 }
 
 pub(super) fn decode_jxl_file_for_key(
@@ -726,18 +722,52 @@ pub(super) fn decode_jxl_file_for_key(
         source,
     };
     verify_source_identity(key, &file.metadata().map_err(metadata_error)?)?;
-    let mut reader = BufReader::new(file);
-    let request = DecodeRequest {
+    let decoded = decode_jxl_opened(
+        &file,
+        &key.normalized_path,
         limits,
         maximum_retained_bytes,
         rendition,
-    };
-    let decoded = jxl::decode(&mut reader, &request);
-    let after = reader.get_ref().metadata().map_err(metadata_error)?;
+    );
+    let after = file.metadata().map_err(metadata_error)?;
     let path_after = fs::metadata(&key.normalized_path).map_err(metadata_error)?;
     verify_source_identity(key, &after)?;
     verify_source_identity(key, &path_after)?;
     decoded
+}
+
+/// The blocks that [`Input`] reads the file in are in memory beside the image, so they
+/// take their part of the limits first
+/// (`jxl_files_count_the_blocks_that_they_are_read_in`).
+fn decode_jxl_opened(
+    file: &File,
+    path: &Path,
+    limits: DecodeLimits,
+    maximum_retained_bytes: Option<u64>,
+    rendition: &dyn Fn() -> Rendition,
+) -> DecodeResult {
+    let limit = limits.memory_ceiling_bytes;
+    let input = Input::new(file, limit).map_err(|source| DecodeError::Read {
+        path: path.to_owned(),
+        source,
+    })?;
+    let input_bytes = input.counted_bytes();
+    let request = DecodeRequest {
+        limits: DecodeLimits {
+            memory_ceiling_bytes: limit.saturating_sub(input_bytes),
+        },
+        maximum_retained_bytes,
+        rendition,
+    };
+    // Errors name the whole ceiling and all that is needed.
+    jxl::decode(input, &request).map_err(|error| match error {
+        DecodeError::OutputMemoryLimit { required, .. } => DecodeError::OutputMemoryLimit {
+            required: required.saturating_add(u64_from_usize(input_bytes)),
+            limit: u64_from_usize(limit),
+        },
+        DecodeError::DecoderMemoryLimit { .. } => DecodeError::DecoderMemoryLimit { limit },
+        error => error,
+    })
 }
 
 pub(super) fn decode_jxl_memory(
@@ -750,7 +780,7 @@ pub(super) fn decode_jxl_memory(
         maximum_retained_bytes: None,
         rendition,
     };
-    jxl::decode(&mut BufReader::new(io::Cursor::new(bytes)), &request)
+    jxl::decode(io::Cursor::new(bytes), &request)
 }
 
 fn open_file(path: &Path) -> Result<File, DecodeError> {

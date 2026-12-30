@@ -34,7 +34,12 @@ pub(super) fn keyboard_action(
             Some(KeyboardAction::ZoomOut)
         }
         PhysicalKey::Code(KeyCode::KeyO) => Some(KeyboardAction::Open),
-        PhysicalKey::Code(KeyCode::KeyQ) => Some(KeyboardAction::Quit),
+        PhysicalKey::Code(KeyCode::KeyN) => Some(KeyboardAction::NewWindow),
+        PhysicalKey::Code(KeyCode::KeyQ) => Some(KeyboardAction::CloseWindow),
+        // Ctrl+W or Cmd+W. Without them, W pans.
+        PhysicalKey::Code(KeyCode::KeyW) if modifiers.control_key() || modifiers.meta_key() => {
+            Some(KeyboardAction::CloseWindow)
+        }
         PhysicalKey::Code(KeyCode::BracketLeft) => Some(KeyboardAction::ExposureDown),
         PhysicalKey::Code(KeyCode::BracketRight) => Some(KeyboardAction::ExposureUp),
         PhysicalKey::Code(KeyCode::KeyR) => Some(KeyboardAction::ResetViewAndExposure),
@@ -265,7 +270,8 @@ pub(super) enum FullscreenState {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum KeyboardAction {
-    Quit,
+    NewWindow,
+    CloseWindow,
     Open,
     Fit,
     OneToOne,
@@ -314,10 +320,14 @@ impl KeyboardAction {
 
     /// INVARIANT: Windows reports held keys before modifiers on focus. Ignore synthetic arrows
     /// to prevent navigation (`an_arrow_held_while_the_window_gets_the_focus_does_nothing`).
+    /// A window that opens or closes moves the focus, so one press of N or Q would open or
+    /// close window after window (`keys_held_during_a_focus_change_open_and_close_no_window`).
     pub(super) const fn allows_synthetic_press(self) -> bool {
         !matches!(
             self,
-            Self::Delete
+            Self::NewWindow
+                | Self::CloseWindow
+                | Self::Delete
                 | Self::CopyImage
                 | Self::CopyPath
                 | Self::Paste
@@ -368,7 +378,8 @@ mod tests {
             (KeyCode::Minus, KeyboardAction::ZoomOut),
             (KeyCode::NumpadSubtract, KeyboardAction::ZoomOut),
             (KeyCode::KeyO, KeyboardAction::Open),
-            (KeyCode::KeyQ, KeyboardAction::Quit),
+            (KeyCode::KeyN, KeyboardAction::NewWindow),
+            (KeyCode::KeyQ, KeyboardAction::CloseWindow),
             (KeyCode::BracketLeft, KeyboardAction::ExposureDown),
             (KeyCode::BracketRight, KeyboardAction::ExposureUp),
             (KeyCode::KeyR, KeyboardAction::ResetViewAndExposure),
@@ -417,8 +428,18 @@ mod tests {
                 ModifiersState::CONTROL,
                 FullscreenState::Windowed,
             ),
-            Some(KeyboardAction::Quit),
+            Some(KeyboardAction::CloseWindow),
         );
+        for modifier in [ModifiersState::CONTROL, ModifiersState::META] {
+            assert_eq!(
+                keyboard_action(
+                    PhysicalKey::Code(KeyCode::KeyW),
+                    modifier,
+                    FullscreenState::Windowed,
+                ),
+                Some(KeyboardAction::CloseWindow),
+            );
+        }
         assert_eq!(
             keyboard_action(
                 PhysicalKey::Code(KeyCode::Escape),
