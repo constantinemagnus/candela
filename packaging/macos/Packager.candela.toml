@@ -8,7 +8,13 @@ description = "Minimalist GPU-accelerated multi-format HDR/SDR image and animati
 authors = ["Constantine Magnus", "Andrin Brunner"]
 copyright = "Copyright 2026 Andrin Brunner and contributors, 2026 Constantine Magnus and Candela contributors"
 icons = ["../../assets/icons/candela.icns"]
-formats = ["dmg"]
+formats = ["app", "dmg"]
+
+# Ad hoc sign the finished app before it goes into the DMG. The linker only signs
+# the binary, which leaves the bundle signature invalid and makes macOS report a
+# downloaded app as damaged. `signing-identity = "-"` is not used because it also
+# signs the DMG, and macOS refuses to open a downloaded DMG with an ad hoc signature.
+before-each-package-command = 'test "$CARGO_PACKAGER_FORMAT" != dmg || codesign --force --sign - "$APP_BUNDLE"'
 
 binaries = [
     { path = "candela", main = true },

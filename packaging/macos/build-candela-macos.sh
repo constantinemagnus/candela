@@ -46,7 +46,8 @@ binary="$CARGO_TARGET_DIR/$target/release/candela"
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$config")
 [[ -n "$version" && $("$binary" --version) == "candela $version" ]] || fail "Version mismatch"
 install -m 0755 "$binary" "$work/package/candela"
-CI=true cargo packager --config "$config" --out-dir "$work/package" --target "$target"
+# The signing hook in Packager.candela.toml reads APP_BUNDLE.
+CI=true APP_BUNDLE="$work/package/Candela.app" cargo packager --config "$config" --out-dir "$work/package" --target "$target"
 
 set -- "$work/package"/*.dmg
 [[ $# == 1 && -s "$1" ]] || fail "Expected one DMG"
@@ -54,10 +55,14 @@ dmg=$1
 hdiutil verify "$dmg" >/dev/null
 hdiutil attach -readonly -nobrowse -mountpoint "$mount" "$dmg" >/dev/null
 mounted=true
-contents="$mount/Candela.app/Contents"
+app_bundle="$mount/Candela.app"
+contents="$app_bundle/Contents"
 plist="$contents/Info.plist"
 resources="$contents/Resources"
 binary="$contents/MacOS/candela"
+
+# An invalid signature would make macOS report the downloaded app as damaged.
+codesign --verify --strict "$app_bundle"
 
 check_key() {
     [[ $(plutil -extract "$1" raw "$plist") == "$2" ]] || fail "Unexpected $1 in Info.plist"
