@@ -78,6 +78,11 @@
   </branding>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="0.5.0" date="2026-12-31">
+      <description>
+        <p>Adds multi-window support with shared GPU instance and cross-window clipboard ordering, delayed slow-open progress notices, block-cached JPEG XL file reading for network shares, PQ/HLG ICC v4.4 decoding for static and animated JPEG XL, multi-file same-folder CLI selection, comprehensive decode memory-budget and metadata hardening, and an auto-sized Info sidebar with centered bottom toolbar, thumbnail strip, and toasts.</p>
+      </description>
+    </release>
     <release version="0.4.0" date="2026-12-27">
       <description>
         <p>Adds an image context menu, clipboard copy/paste (including in-memory pasted images), view-only 90-degree rotation, move to system trash, show in file manager, Home/End navigation, arrow key repeat, F5 reload, and PQ/HLG ICC v4.4 HDR profile decoding, plus upstream XL-View 0.8.0 improvements (macOS HDR brightness fix, JXL CMYK/spot colors, extra EXIF fields, worker panic isolation), exact 1:1 rendering for very long images, and refreshed icons.</p>
