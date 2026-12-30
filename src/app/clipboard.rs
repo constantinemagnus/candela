@@ -5,7 +5,7 @@ use std::fmt;
 use std::io::{self, BufRead};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -39,21 +39,58 @@ const PNG: TypeHint = TypeHint::Image {
     extension_hint: Some("png"),
 };
 
+/// Numbers the copies of all windows, which share one clipboard.
+///
+/// INVARIANT: only the copy that was requested last, in any window, may write to the clipboard.
+/// The generation of a [`BackgroundTask`] knows only the copies of its own window
+/// (`a_late_image_never_replaces_a_path_copied_in_another_window`,
+/// `a_late_image_never_replaces_an_image_copied_in_another_window`).
+#[derive(Clone, Debug, Default)]
+pub(super) struct CopyOrder(Arc<AtomicU64>);
+
+impl CopyOrder {
+    /// Makes a new copy the last one and returns its number.
+    fn next(&self) -> u64 {
+        self.0.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    fn is_last(&self, number: u64) -> bool {
+        self.0.load(Ordering::Relaxed) == number
+    }
+}
+
 pub(super) struct Clipboard {
     pub(super) copy: BackgroundTask,
+    copy_order: CopyOrder,
+    /// Of the last copy in this window.
+    copy_number: u64,
     pub(super) paste: BackgroundTask,
     pub(super) pending_paste: Option<PendingPaste>,
     pub(super) decode_limits: DecodeLimits,
 }
 
 impl Clipboard {
-    pub(super) fn new(decode_limits: DecodeLimits) -> Self {
+    pub(super) fn new(decode_limits: DecodeLimits, copy_order: CopyOrder) -> Self {
         Self {
             copy: BackgroundTask::new("candela-copy"),
+            copy_order,
+            copy_number: 0,
             paste: BackgroundTask::new("candela-paste"),
             pending_paste: None,
             decode_limits,
         }
+    }
+
+    /// Supersedes the pending copies of all other windows. A copy that fails at once must not
+    /// call this, because it leaves the clipboard to them.
+    pub(super) fn note_copy(&mut self) {
+        self.copy_number = self.copy_order.next();
+    }
+
+    /// Whether the result of a copied image may still be used.
+    #[must_use]
+    pub(super) fn finish_copy(&mut self, generation: u64) -> bool {
+        self.copy.finish(generation) && self.copy_order.is_last(self.copy_number)
     }
 
     /// Returns whether the caller must also cancel a pending file open.

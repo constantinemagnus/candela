@@ -916,8 +916,10 @@ fn jxl_animation_multi_frame_decodes_and_rewinds() {
 /// The poster comes from `src/decode/jxl.rs`, and the frames from a decoder of their own.
 #[test]
 fn hdr_icc_animations_match_the_encoding_they_name() {
+    use crate::color::SourceDynamicRange;
+
     let limits = DecodeLimits::from_memory_ceiling_mib(64);
-    let play = |name: &str| {
+    let play = |name: &str, dynamic_range| {
         let path = fixture_path(name);
         let poster = crate::decode::decode_file(&path, limits).expect(name);
         let stream = AnimationStream::open_file(&path, limits).expect(name);
@@ -935,15 +937,25 @@ fn hdr_icc_animations_match_the_encoding_they_name() {
             .expect("poster row");
         let first = [0, 1, 2].map(|x| decode_rgba16f_pixel(&frames[0].0, 3, x, 0));
         assert_eq!(first.as_flattened(), row, "{name}");
-        assert_eq!(
-            poster.source_dynamic_range,
-            crate::color::SourceDynamicRange::Pq
-        );
+        assert_eq!(poster.source_dynamic_range, dynamic_range, "{name}");
         assert!(poster.hdr_source, "{name}");
         (poster.metadata.color_encoding.clone(), frames)
     };
     // Lossless, so both files hold the same samples.
-    assert_eq!(play("hdr-animation-icc.jxl"), play("hdr-animation.jxl"));
+    for (icc, named, dynamic_range) in [
+        (
+            "hdr-animation-icc.jxl",
+            "hdr-animation.jxl",
+            SourceDynamicRange::Pq,
+        ),
+        (
+            "hdr-animation-hlg-icc.jxl",
+            "hdr-animation-hlg.jxl",
+            SourceDynamicRange::Hlg,
+        ),
+    ] {
+        assert_eq!(play(icc, dynamic_range), play(named, dynamic_range));
+    }
 }
 
 #[test]

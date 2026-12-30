@@ -5,12 +5,12 @@ use super::*;
 
 impl Application<'_> {
     /// Another window without a real one.
-    fn add_headless(&mut self) -> usize {
+    pub(super) fn add_headless(&mut self) -> usize {
         make_headless(self.add_viewer().unwrap());
         self.viewers.len() - 1
     }
 
-    fn handle_events_until(&mut self, what: &str, done: impl Fn(&Self) -> bool) {
+    pub(super) fn handle_events_until(&mut self, what: &str, done: impl Fn(&Self) -> bool) {
         let deadline = Instant::now() + TIMEOUT;
         while !done(self) {
             assert!(Instant::now() < deadline, "timed out waiting for {what}");

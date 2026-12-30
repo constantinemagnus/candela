@@ -497,6 +497,7 @@ fn viewer(toolbar: ToolbarMode) -> Viewer {
         &cli(toolbar),
         DecodeLimits::from_memory_ceiling_mib(64),
         mib_to_bytes(64),
+        CopyOrder::default(),
         HeadlessLoop.create_proxy(),
     )
     .unwrap();
@@ -509,6 +510,7 @@ pub(super) fn application(cli: &Cli) -> Application<'_> {
     let mut application = Application {
         cli,
         closed_window_deletions: Vec::new(),
+        copy_order: CopyOrder::default(),
         decode_limits: DecodeLimits::from_memory_ceiling_mib(64),
         decoded_cache_bytes: mib_to_bytes(64),
         fatal_error: None,

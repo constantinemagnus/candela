@@ -12,6 +12,8 @@ codecs' tools.
 | `zone-plate.jpg` | Progressive 4:2:0 color lines that get as thin as a pixel. Bounds how much a thumbnail changes when its JPEG is decoded at a reduced size. | Generated once (see below). |
 | `jpeg/`, `tiff/` | `hdr-srgb-hlg-icc.jpg` and `hdr-p3-pq-icc.tif`, twins of JPEG XL fixtures whose ICC profile alone names HLG or PQ. The other files of upstream's folders are not needed here. | Taken from upstream, whose `scripts/fixtures/jpeg.sh` and `tiff.sh` make them. |
 | `hdr-animation.jxl`, `hdr-animation-icc.jxl` | Two frames of 3x1 PQ samples with P3 primaries, named by the codestream and only by an ICC profile. | Generated once (see below). |
+| `hdr-animation-hlg.jxl`, `hdr-animation-hlg-icc.jxl` | The same samples as HLG with sRGB primaries. | Generated once (see below). |
+| `animation-large-icc.jxl` | Three frames of 128x128 pixels in one color each, with an SDR ICC profile of 819,756 bytes, which is more than its smallest memory ceiling. | Generated once (see below). |
 | `gray-large.jxl` | 1600x1280 pixels of one gray, whose smallest memory ceiling is above 32 MiB. | Generated once (see below). |
 
 ## Naming
@@ -94,6 +96,7 @@ cjxl long-animation.png gradient-long-alpha.jxl -d 0 -e 1
 
 ```sh
 djxl jxl/hdr-p3-pq.jxl pq.png --icc_out=pq.icc
+djxl jxl/hdr-srgb-hlg.jxl hlg.png --icc_out=hlg.icc
 python3 - <<'EOF'
 import struct, zlib
 def chunk(kind, data):
@@ -116,13 +119,65 @@ def apng(color):
             out += chunk(b"fdAT", struct.pack(">I", sequence) + data)
         sequence += 1
     return out + chunk(b"IEND", b"")
-profile = zlib.compress(open("pq.icc", "rb").read())
-open("hdr-animation-icc.png", "wb").write(apng(chunk(b"iCCP", b"icc\0\0" + profile)))
-open("hdr-animation.png", "wb").write(apng(chunk(b"cICP", bytes([12, 16, 0, 1]))))
+for name, icc, cicp in [
+    ("hdr-animation", "pq.icc", [12, 16, 0, 1]),
+    ("hdr-animation-hlg", "hlg.icc", [1, 18, 0, 1]),
+]:
+    profile = zlib.compress(open(icc, "rb").read())
+    open(f"{name}-icc.png", "wb").write(apng(chunk(b"iCCP", b"icc\0\0" + profile)))
+    open(f"{name}.png", "wb").write(apng(chunk(b"cICP", bytes(cicp))))
 EOF
-for name in hdr-animation hdr-animation-icc; do
+for name in hdr-animation{,-hlg}{,-icc}; do
     cjxl "$name.png" "$name.jxl" -d 0 -e 7 --intensity_target=1000
 done
 magick -size 1600x1280 xc:gray50 -colorspace Gray -depth 8 gray-large.pgm
 cjxl gray-large.pgm gray-large.jxl -d 0 -e 7
+```
+
+`animation-large-icc.jxl` has a profile whose curve no encoding of JPEG XL describes, so
+that `cjxl` keeps it. A tag that nobody reads makes it large. `djxl` refuses a profile that
+is compressed too well, `jxl` 0.8 one that is compressed well and longer than its first read
+of 4 KiB, and `cjxl` 0.13 writes a wrong one above 1 MiB. The size and the noise lie between:
+
+```sh
+python3 - <<'EOF'
+import hashlib, struct, zlib
+def chunk(kind, data):
+    return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+def xyz(*values):
+    return b"XYZ \0\0\0\0" + b"".join(struct.pack(">i", round(value * 65536)) for value in values)
+text = b"mluc\0\0\0\0" + struct.pack(">II", 1, 12) + b"enUS" + struct.pack(">II", 10, 28)
+text += "Large".encode("utf-16-be") + b"\0\0"
+curve = [round(65535 * (i / 15) ** (1.8 + 0.4 * (i % 2))) for i in range(16)]
+curve = b"curv\0\0\0\0" + struct.pack(">I", 16) + struct.pack(">16H", *curve)
+noise = [hashlib.sha256(bytes([i])).digest()[:28] + bytes(8164) for i in range(100)]
+tags = [
+    (b"desc", text), (b"cprt", text), (b"wtpt", xyz(0.9642, 1, 0.8249)),
+    (b"rXYZ", xyz(0.5151, 0.2412, -0.0011)), (b"gXYZ", xyz(0.2920, 0.6922, 0.0419)),
+    (b"bXYZ", xyz(0.1571, 0.0666, 0.7841)), (b"rTRC", curve), (b"gTRC", curve),
+    (b"bTRC", curve), (b"junk", b"data\0\0\0\0\0\0\0\1" + b"".join(noise)),
+]
+offset, table, body = 132 + 12 * len(tags), struct.pack(">I", len(tags)), b""
+for name, data in tags:
+    table += name + struct.pack(">II", offset + len(body), len(data))
+    body += data
+header = struct.pack(">I", offset + len(body)) + bytes(4) + bytes([4, 0x30, 0, 0])
+header += b"mntrRGB XYZ " + struct.pack(">6H", 2026, 1, 1, 0, 0, 0) + b"acsp" + bytes(28)
+header += xyz(0.9642, 1, 0.8249)[8:]
+profile = header.ljust(128, b"\0") + table + body
+out = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 128, 128, 16, 2, 0, 0, 0))
+out += chunk(b"iCCP", b"icc\0\0" + zlib.compress(profile)) + chunk(b"acTL", struct.pack(">II", 3, 0))
+sequence = 0
+for color in [(60000, 20000, 10000), (30000, 30000, 30000), (5000, 40000, 20000)]:
+    out += chunk(b"fcTL", struct.pack(">IIIIIHHBB", sequence, 128, 128, 0, 0, 1, 10, 0, 0))
+    data = zlib.compress((b"\0" + struct.pack(">HHH", *color) * 128) * 128)
+    if sequence == 0:
+        out += chunk(b"IDAT", data)
+    else:
+        sequence += 1
+        out += chunk(b"fdAT", struct.pack(">I", sequence) + data)
+    sequence += 1
+open("animation-large-icc.png", "wb").write(out + chunk(b"IEND", b""))
+EOF
+cjxl animation-large-icc.png animation-large-icc.jxl -d 0 -e 7
 ```

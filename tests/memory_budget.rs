@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use jxl::api::{Event, JxlDecoder, JxlDecoderOptions, JxlPixelFormat};
 use tiff::encoder::Compression;
 use xl_view::decode::{
     AnimationFrame, AnimationStream, DecodeError, DecodeLimits, DecodedImage, GainMapSkipReason,
@@ -39,6 +40,10 @@ const FIXED: usize = 32 * KIB;
 static LIVE_BYTES: AtomicUsize = AtomicUsize::new(0);
 /// The most that `LIVE_BYTES` reached since the last reset.
 static PEAK_BYTES: AtomicUsize = AtomicUsize::new(0);
+/// Allocations of at least `LARGE_ALLOCATION` since the process started.
+static LARGE_ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
+/// Only the profile of `animation-large-icc.jxl` is as large in the test that counts them.
+const LARGE_ALLOCATION: usize = 800 * KIB;
 /// The tests share the counters of their process, so one of them runs at a time.
 static MEASURE_LOCK: Mutex<()> = Mutex::new(());
 
@@ -57,6 +62,9 @@ unsafe impl GlobalAlloc for CountingAllocator {
         if !pointer.is_null() {
             let live = LIVE_BYTES.fetch_add(layout.size(), Ordering::SeqCst) + layout.size();
             PEAK_BYTES.fetch_max(live, Ordering::SeqCst);
+            if layout.size() >= LARGE_ALLOCATION {
+                LARGE_ALLOCATIONS.fetch_add(1, Ordering::SeqCst);
+            }
         }
         pointer
     }
@@ -696,6 +704,20 @@ fn jxl_files_count_the_blocks_that_they_are_read_in() {
         assert!(taken > counted / 2, "{taken} bytes, {counted} counted");
         assert_refused_within(&measuring, name, beside, accepted - 1, from_file);
 
+        // The blocks grow by a byte each at 33,816,608 bytes, where the image does not fit
+        // yet. Even there, the next ceiling does not miss more.
+        let missing = |bytes| match from_file(ceiling(bytes)) {
+            Err(DecodeError::OutputMemoryLimit { required, .. }) => {
+                usize::try_from(required).unwrap() - bytes
+            }
+            other => panic!("{name} with {bytes} bytes: {other:?}"),
+        };
+        let missing: Vec<_> = (33_816_606..=33_816_609).map(missing).collect();
+        assert!(
+            missing.is_sorted_by(|less, more| less >= more),
+            "{missing:?}"
+        );
+
         // They never take more than two whole ones, however large the ceiling is.
         let taken = peak(from_file, 512 * MIB) - peak(from_memory, 512 * MIB);
         assert!(taken <= 2 * MIB + FIXED, "{taken} bytes");
@@ -1140,6 +1162,82 @@ fn animations_count_every_copy_of_a_profile() {
         decode(ceiling(length)).expect(name);
         assert_all_ceilings_hold(&measuring, name, file.len() + codec, &decode);
     }
+}
+
+/// Reads the header of a JPEG XL as an animation does, but with `jxl` alone.
+fn read_jxl_header(file: &[u8], sets_pixel_format: bool) -> JxlDecoder {
+    let mut options = JxlDecoderOptions::default();
+    options.adjust_orientation = true;
+    options.coalescing = true;
+    options.skip_preview = true;
+    let mut decoder = JxlDecoder::new(options);
+    let event = decoder.process(&mut &file[..], None, None).unwrap();
+    assert_eq!(event, Event::BasicInfo);
+    if sets_pixel_format {
+        let format = JxlPixelFormat::rgba_f16(0);
+        decoder.set_pixel_format(format).unwrap();
+    }
+    decoder
+}
+
+/// `jxl` keeps two copies of the profile, which no ceiling covers. Beside them, there is none,
+/// also if the header is refused. A short-lived copy can hide below the peak of `jxl`, so the
+/// allocations are counted as well.
+#[test]
+fn jxl_animations_never_copy_their_profile() {
+    let measuring = start_measuring();
+    let name = "JPEG XL with a large profile";
+    let path = fixture_path("animation-large-icc.jxl");
+    let file = fixture("animation-large-icc.jxl");
+    let image = decode_memory(&file, ceiling(512 * MIB)).expect(name);
+    let SourceColorEncoding::Icc { profile_bytes, .. } = image.metadata.color_encoding else {
+        panic!("{name}: {:?}", image.metadata.color_encoding);
+    };
+    assert!(profile_bytes >= LARGE_ALLOCATION);
+    assert!(file.len() < FIXED);
+
+    let decode = |limits| animation_bytes(&file, 3, limits);
+    decode(ceiling(512 * MIB)).expect(name);
+    let accepted = tightest_ceiling(name, &decode);
+    assert!(accepted < profile_bytes, "{accepted} bytes");
+    let copies_of = |work: &dyn Fn()| {
+        let before = LARGE_ALLOCATIONS.load(Ordering::SeqCst);
+        let ((), peak) = peak_of(&measuring, work);
+        (LARGE_ALLOCATIONS.load(Ordering::SeqCst) - before, peak)
+    };
+
+    let (copies, peak) = copies_of(&|| drop(read_jxl_header(&file, true)));
+    assert!(copies >= 2, "{copies} copies");
+    let opened = |stream: Result<Option<AnimationStream>, DecodeError>| {
+        assert!(stream.expect(name).is_some());
+    };
+    let from_memory = || {
+        opened(AnimationStream::open_memory(
+            file.clone(),
+            ceiling(accepted),
+        ));
+    };
+    let from_file = || opened(AnimationStream::open_file(&path, ceiling(accepted)));
+    for open in [&from_memory as &dyn Fn(), &from_file] {
+        let (opened_copies, opened_peak) = copies_of(open);
+        assert_eq!(opened_copies, copies);
+        let allowed = peak + file.len() + FIXED;
+        assert!(
+            opened_peak <= allowed,
+            "{opened_peak} bytes, {allowed} allowed"
+        );
+    }
+
+    let (copies, _) = copies_of(&|| drop(read_jxl_header(&file, false)));
+    let (refused_copies, _) = copies_of(&|| {
+        let stream = AnimationStream::open_memory(file.clone(), ceiling(accepted - 1));
+        assert!(is_limit_error(&stream.err().expect(name)));
+    });
+    assert_eq!(refused_copies, copies);
+
+    // The buffers of `jxl` for a frame stay while it reads the header again.
+    let codec = peak + 128 * 128 * 64;
+    assert_all_ceilings_hold(&measuring, name, file.len() + codec, &decode);
 }
 
 /// A small ceiling refuses an image and must not change its colors.

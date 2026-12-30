@@ -7,6 +7,7 @@
 //! while matching `src/decode/jxl.rs` and `src/decode/pipeline.rs`'s HDR
 //! PQ/HLG/Linear/ICC/XYB color conversion and alpha semantics.
 
+use std::borrow::Cow;
 use std::io;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
@@ -219,12 +220,12 @@ impl JxlColorConverter {
         )?;
         let hlg_gamma =
             (inverse_transfer == InverseTransfer::Hlg).then(|| hlg_system_gamma(intensity));
+        // An ICC profile is only borrowed. Linear profiles are never ICC and take no heap.
         let profile_for_cms = if inverse_transfer == InverseTransfer::None {
-            output_profile.clone()
+            Cow::Borrowed(output_profile)
         } else {
-            output_profile
-                .with_linear_tf()
-                .ok_or_else(|| profile_error("missing linear HDR profile"))?
+            let linear = output_profile.with_linear_tf();
+            Cow::Owned(linear.ok_or_else(|| profile_error("missing linear HDR profile"))?)
         };
         let target = jxl_working_profile();
         let gray = profile_for_cms.channels() == 1;
@@ -682,14 +683,16 @@ impl JxlAnimationStream {
         let Some(animation) = info.animation.clone() else {
             return Ok(None);
         };
+        // INVARIANT: the profiles stay in the decoder and are never copied, because a file sets
+        // their size, not that of the image, and `limits` does not count them
+        // (`jxl_animations_never_copy_their_profile`).
         let embedded_profile = decoder
             .embedded_color_profile()
-            .expect("embedded profile follows BasicInfo")
-            .clone();
+            .expect("embedded profile follows BasicInfo");
         // INVARIANT: like `src/decode/jxl.rs`, so that an animation plays wherever its
         // static poster shows (`hdr_icc_animations_match_the_encoding_they_name`).
-        let embedded_encoding = hdr_profile(&embedded_profile);
-        let source_profile = embedded_encoding.as_ref().unwrap_or(&embedded_profile);
+        let embedded_encoding = hdr_profile(embedded_profile);
+        let source_profile = embedded_encoding.as_ref().unwrap_or(embedded_profile);
 
         let (width, height, header_alpha, source, extra_count) =
             validate_jxl_header(info, source_profile, limits)?;
@@ -698,19 +701,21 @@ impl JxlAnimationStream {
         decoder
             .set_pixel_format(JxlPixelFormat::rgba_f16(extra_count))
             .map_err(|error| map_jxl_error(error, limits))?;
+        let embedded_profile = decoder
+            .embedded_color_profile()
+            .expect("embedded profile follows BasicInfo");
         let output_profile = decoder
             .output_color_profile()
-            .expect("output profile follows BasicInfo")
-            .clone();
+            .expect("output profile follows BasicInfo");
         let alpha_mode = jxl_alpha_mode(
             header_alpha == AlphaMode::Associated,
             source,
             output_profile == embedded_profile,
         )?;
-        let output_encoding = hdr_profile(&output_profile);
+        let output_encoding = hdr_profile(output_profile);
         let converter = JxlColorConverter::new(
-            output_encoding.as_ref().unwrap_or(&output_profile),
-            source_profile,
+            output_encoding.as_ref().unwrap_or(output_profile),
+            embedded_encoding.as_ref().unwrap_or(embedded_profile),
             alpha_mode,
             header_alpha,
             source,

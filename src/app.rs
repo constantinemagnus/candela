@@ -70,8 +70,8 @@ mod trash;
 
 use self::animation::{AnimationController, AnimationTick, RING_MAX_BYTES, ShownFrame};
 use self::clipboard::{
-    Canceled, Clipboard, ClipboardError, CopiedImage, CopyJob, CopySource, FileSearch, FoundFile,
-    PasteStage, PastedImage, PendingPaste, UNREADABLE_CLIPBOARD,
+    Canceled, Clipboard, ClipboardError, CopiedImage, CopyJob, CopyOrder, CopySource, FileSearch,
+    FoundFile, PasteStage, PastedImage, PendingPaste, UNREADABLE_CLIPBOARD,
 };
 use self::decoded_cache::automatic_decoded_cache_bytes;
 use self::files::{
@@ -331,11 +331,13 @@ impl PendingDrop {
 
 impl Viewer {
     /// INVARIANT: every worker, cache, channel and generation counter in here belongs to
-    /// this window alone (`windows_share_nothing_but_the_cache_budget`).
+    /// this window alone (`windows_share_nothing_but_the_cache_budget`). Only `copy_order` is
+    /// the same for all windows, like the clipboard itself.
     fn new(
         cli: &Cli,
         decode_limits: DecodeLimits,
         decoded_cache_bytes: u64,
+        copy_order: CopyOrder,
         proxy: EventLoopProxy,
     ) -> Result<Self, RuntimeError> {
         let (sender, event_receiver) = mpsc::channel();
@@ -355,7 +357,7 @@ impl Viewer {
         Ok(Self {
             animation,
             applied_cursor: None,
-            clipboard: Clipboard::new(decode_limits),
+            clipboard: Clipboard::new(decode_limits, copy_order),
             context_menu: None,
             cursor_hide_deadline: None,
             cursor_position: None,
@@ -876,8 +878,9 @@ impl Viewer {
                 event_sender.send(UserEvent::ImageCopied { generation, result });
             },
         );
-        if let Err(error) = started {
-            self.copy_failed(&error, None);
+        match started {
+            Ok(()) => self.clipboard.note_copy(),
+            Err(error) => self.copy_failed(&error, None),
         }
     }
 
@@ -887,7 +890,7 @@ impl Viewer {
         generation: u64,
         result: Option<Result<CopiedImage, ClipboardError>>,
     ) {
-        if !self.clipboard.copy.finish(generation) {
+        if !self.clipboard.finish_copy(generation) {
             return;
         }
         match result {
@@ -923,7 +926,10 @@ impl Viewer {
         // A pending image copy must not overwrite the path.
         self.clipboard.copy.cancel();
         match text {
-            Some(text) => self.set_clipboard(event_loop, clipboard::text_transfer(text)),
+            Some(text) => {
+                self.clipboard.note_copy();
+                self.set_clipboard(event_loop, clipboard::text_transfer(text));
+            }
             // Lossy paths can name the wrong file.
             None => self.session.notify(Notice::error(
                 "Failed to copy the path: it is not valid Unicode",
@@ -2993,6 +2999,7 @@ impl Viewer {
 struct Application<'a> {
     cli: &'a Cli,
     closed_window_deletions: Vec<ClosedWindowDeletions>,
+    copy_order: CopyOrder,
     decode_limits: DecodeLimits,
     /// Divided between the viewers.
     decoded_cache_bytes: u64,
@@ -3015,6 +3022,7 @@ impl Application<'_> {
             self.cli,
             self.decode_limits,
             self.decoded_cache_bytes,
+            self.copy_order.clone(),
             self.proxy.clone(),
         )?;
         self.viewers.push(viewer);
@@ -3305,6 +3313,7 @@ pub(super) fn run(cli: &Cli) -> Result<(), AppError> {
     let mut application = Application {
         cli,
         closed_window_deletions: Vec::new(),
+        copy_order: CopyOrder::default(),
         decode_limits,
         decoded_cache_bytes,
         fatal_error: None,

@@ -39,6 +39,7 @@ pub(super) struct Input<R> {
     position: u64,
     length: u64,
     block_bytes: usize,
+    kept_bytes: usize,
 }
 
 struct Source<R> {
@@ -68,25 +69,37 @@ impl<R: Read + Seek> Input<R> {
             position: 0,
             length,
             block_bytes: block_bytes(ceiling_bytes),
+            kept_bytes: kept_bytes(ceiling_bytes),
         })
     }
 
     /// What the blocks of one reader take of the memory ceiling: all that they hold at the
     /// same time, beyond [`SMALL_BLOCK_BYTES`] for each.
     pub(super) fn counted_bytes(&self) -> usize {
-        let length = usize::try_from(self.length).unwrap_or(usize::MAX);
-        length
-            .min(KEPT_BLOCKS * self.block_bytes)
-            .saturating_sub(KEPT_BLOCKS * SMALL_BLOCK_BYTES)
+        counted_bytes(self.kept_bytes, self.length)
     }
 }
 
-/// INVARIANT: the size grows without a jump, and by less than the ceiling. Otherwise, a larger
-/// ceiling could refuse an image that fits a smaller one
+fn counted_bytes(kept_bytes: usize, file_length: u64) -> usize {
+    usize::try_from(file_length)
+        .unwrap_or(usize::MAX)
+        .min(kept_bytes)
+        .saturating_sub(KEPT_BLOCKS * SMALL_BLOCK_BYTES)
+}
+
+/// The most that all blocks of one reader take together.
+///
+/// INVARIANT: this grows by at most one byte when the ceiling does. Otherwise, a larger ceiling
+/// could refuse an image that fits a smaller one. So the blocks are parts of it, and it is not
+/// a multiple of a block, which would grow by one byte for each of them at once
 /// (`a_larger_ceiling_always_leaves_more_beside_the_blocks`).
+fn kept_bytes(ceiling_bytes: usize) -> usize {
+    let growth = ceiling_bytes.saturating_sub(SMALL_CEILING_BYTES) / 16;
+    growth.clamp(KEPT_BLOCKS * SMALL_BLOCK_BYTES, KEPT_BLOCKS * BLOCK_BYTES)
+}
+
 fn block_bytes(ceiling_bytes: usize) -> usize {
-    let growth = ceiling_bytes.saturating_sub(SMALL_CEILING_BYTES) / 32;
-    growth.clamp(SMALL_BLOCK_BYTES, BLOCK_BYTES)
+    kept_bytes(ceiling_bytes) / KEPT_BLOCKS
 }
 
 impl<R: Read + Seek> Source<R> {
@@ -247,6 +260,17 @@ mod tests {
             last = next;
         }
         assert_eq!(block_bytes(2 * SMALL_CEILING_BYTES), BLOCK_BYTES);
+
+        // Every ceiling is compared with the next one, because a drop by a single byte hides
+        // between those samples. A short file ends the growth earlier.
+        for length in [u64::MAX, u64_from_usize(BLOCK_BYTES + 5)] {
+            let mut last = 0;
+            for ceiling in SMALL_CEILING_BYTES - 64..=2 * SMALL_CEILING_BYTES + 64 {
+                let left = ceiling - counted_bytes(kept_bytes(ceiling), length);
+                assert!(left >= last, "{left} after {last} under {ceiling}");
+                last = left;
+            }
+        }
     }
 
     #[test]

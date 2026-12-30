@@ -428,6 +428,106 @@ fn copying_the_path_gives_text() {
     assert!(!copied_anything());
 }
 
+impl Application<'_> {
+    fn show(&mut self, index: usize, path: &Path) {
+        self.viewers[index].select_path(path.to_path_buf(), None);
+        self.handle_events_until("the image", |application| {
+            application.viewers[index].session.current_path() == Some(path)
+        });
+    }
+
+    fn copy(&mut self, index: usize, action: KeyboardAction) {
+        self.viewers[index].handle_keyboard_action(&HeadlessLoop, action);
+    }
+
+    /// Copies the image of a window and holds back the result, as if encoding was slow.
+    fn copy_and_hold(&mut self, index: usize) -> UserEvent {
+        self.copy(index, KeyboardAction::CopyImage);
+        let viewer = &mut self.viewers[index];
+        loop {
+            let event = viewer.event_receiver.recv_timeout(TIMEOUT).unwrap();
+            if matches!(event, UserEvent::ImageCopied { .. }) {
+                return event;
+            }
+            viewer.handle_user_event(&HeadlessLoop, event);
+        }
+    }
+
+    fn finish_copy(&mut self, index: usize, held: UserEvent) {
+        let viewer = &mut self.viewers[index];
+        viewer.handle_user_event(&HeadlessLoop, held);
+        assert!(!viewer.clipboard.copy.is_running());
+        assert_eq!(viewer.session.take_notice(), None);
+    }
+}
+
+fn assert_copied_image(path: &Path) {
+    let copied = take_copied();
+    let [(TypeHint::UriList, SendData::Uris(uris)), (PNG, _)] = &copied[..] else {
+        panic!("{copied:?}");
+    };
+    assert_eq!(uris, &[uri(path)]);
+}
+
+#[test]
+fn a_late_image_never_replaces_a_path_copied_in_another_window() {
+    let folder = Headless::beside_folder(2, ToolbarMode::Pinned);
+    let cli = cli(ToolbarMode::Pinned);
+    let mut application = application(&cli);
+    application.add_headless();
+    application.show(0, &folder.paths[0]);
+
+    // A window without an image copies nothing, so it leaves the clipboard to the other one.
+    let held = application.copy_and_hold(0);
+    application.copy(1, KeyboardAction::CopyPath);
+    application.copy(1, KeyboardAction::CopyImage);
+    assert!(!copied_anything());
+    application.finish_copy(0, held);
+    assert_copied_image(&folder.paths[0]);
+
+    application.show(1, &folder.paths[1]);
+    let held = application.copy_and_hold(0);
+    application.copy(1, KeyboardAction::CopyPath);
+    let path = folder.paths[1].to_str().unwrap();
+    let copied = take_copied();
+    assert!(
+        matches!(&copied[..], [(TypeHint::Plaintext, SendData::String(text))] if text == path),
+        "{copied:?}"
+    );
+    application.finish_copy(0, held);
+    assert!(!copied_anything());
+}
+
+#[test]
+fn a_late_image_never_replaces_an_image_copied_in_another_window() {
+    let folder = Headless::beside_folder(2, ToolbarMode::Pinned);
+    let cli = cli(ToolbarMode::Pinned);
+    let mut application = application(&cli);
+    application.add_headless();
+    application.show(0, &folder.paths[0]);
+    application.show(1, &folder.paths[1]);
+
+    // Whichever window copies last wins, and whichever encoder ends first.
+    for (older, newer) in [(0, 1), (1, 0)] {
+        for older_ends_first in [true, false] {
+            let old = application.copy_and_hold(older);
+            let new = application.copy_and_hold(newer);
+            assert!(!copied_anything());
+            if older_ends_first {
+                application.finish_copy(older, old);
+                assert!(!copied_anything());
+                application.finish_copy(newer, new);
+                assert_copied_image(&folder.paths[newer]);
+            } else {
+                application.finish_copy(newer, new);
+                assert_copied_image(&folder.paths[newer]);
+                application.finish_copy(older, old);
+                assert!(!copied_anything());
+            }
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn a_path_that_is_not_unicode_is_not_copied_with_another_name() {
