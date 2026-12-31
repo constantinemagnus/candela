@@ -46,7 +46,7 @@ jobs:
       - name: Install Cargo tools
         uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # pin v2.91.1
         with:
-          tool: cargo-llvm-cov,cargo-deny,cargo-about@0.9.3
+          tool: cargo-llvm-cov,cargo-nextest,cargo-deny,cargo-about@0.9.3
 
       - name: Restore Rust build cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # pin v2.9.3
@@ -81,10 +81,10 @@ jobs:
         run: |
           # --no-report keeps earlier profiles, which the build cache may restore.
           cargo llvm-cov clean --workspace
-          cargo llvm-cov --no-report --workspace --all-targets --locked
+          cargo llvm-cov nextest --no-report --workspace --all-targets --locked
           # The ignored tests need a GPU and run one at a time.
-          cargo llvm-cov --no-report --workspace --all-targets --locked \
-            -- --ignored --test-threads=1
+          cargo llvm-cov nextest --no-report --workspace --all-targets --locked \
+            --run-ignored=only --test-threads=1
           cargo llvm-cov report --workspace --lcov --output-path lcov.info
           test -s lcov.info
 
@@ -105,9 +105,28 @@ jobs:
   quality-windows:
     name: Quality checks (Windows)
     runs-on: windows-2025
+    env:
+      # The lld of the pinned toolchain links the many test binaries faster than link.exe.
+      # RUSTFLAGS would replace +crt-static from .cargo/config.toml, this does not.
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: rust-lld
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # pin v7.0.1
+
+      # GitHub's images turn off real-time scanning already. This only helps if one does not.
+      - name: Exclude build directories from Windows Defender
+        continue-on-error: true
+        run: Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, "$HOME\.cargo", "$HOME\.rustup"
+
+      - name: Find the dav1d cache
+        id: dav1d
+        run: ./packaging/windows/install-candela-dav1d.ps1 -CacheInfo
+
+      - name: Restore static dav1d
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # pin v6.1.0
+        with:
+          path: ${{ steps.dav1d.outputs.path }}
+          key: ${{ steps.dav1d.outputs.key }}
 
       - name: Install static dav1d
         run: ./packaging/windows/install-candela-dav1d.ps1
@@ -119,15 +138,23 @@ jobs:
       - name: Install Rust toolchain
         run: rustup toolchain install
 
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # pin v2.91.1
+        with:
+          tool: cargo-nextest
+
+      # The cached dav1d-sys contains the static dav1d, so both change together.
       - name: Restore Rust build cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # pin v2.9.3
+        with:
+          key: dev-${{ steps.dav1d.outputs.key }}
 
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       # GPU tests are ignored by default: They run on Linux.
       - name: Run tests
-        run: cargo test --workspace --all-targets --locked
+        run: cargo nextest run --workspace --all-targets --locked
 
       - name: Verify static Windows dependencies
         run: |
@@ -150,6 +177,11 @@ jobs:
       - name: Install Rust toolchain
         run: rustup toolchain install
 
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # pin v2.91.1
+        with:
+          tool: cargo-nextest
+
       - name: Restore Rust build cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # pin v2.9.3
 
@@ -158,7 +190,7 @@ jobs:
 
       # GPU tests are ignored by default: They run on Linux.
       - name: Run tests
-        run: cargo test --workspace --all-targets --locked
+        run: cargo nextest run --workspace --all-targets --locked
 
   quality-arch:
     name: Quality checks (Arch Linux with HEIC)
@@ -166,22 +198,36 @@ jobs:
     container: archlinux:latest
     steps:
       - name: Install Rust and HEVC decoder dependencies
+        id: packages
         shell: bash
         run: |
           set -euo pipefail
-          pacman -Syu --noconfirm --needed base-devel git rust pkgconf dav1d libheif libde265 clang wayland libxkbcommon libjpeg-turbo libpng libtiff
+          pacman -Syu --noconfirm --needed base-devel git jq rust pkgconf dav1d libheif libde265 clang wayland libxkbcommon libjpeg-turbo libpng libtiff
           pkg-config --atleast-version=1.3.0 dav1d
           pkg-config --atleast-version=1.23 libheif
           heif-dec --list-decoders | grep -F libde265
+          echo "key=dav1d-$(pkg-config --modversion dav1d)-libheif-$(pkg-config --modversion libheif)" >> "$GITHUB_OUTPUT"
 
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # pin v7.0.1
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # pin v2.91.1
+        with:
+          tool: cargo-nextest
+
+      # HOME is a host directory in container jobs, for this action and for cargo alike.
+      # The key has the system libraries, because Arch updates them at any time.
+      - name: Restore Rust build cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # pin v2.9.3
+        with:
+          key: ${{ steps.packages.outputs.key }}
 
       - name: Run Clippy with HEIC
         run: cargo clippy --all-targets --features heic --locked -- -D warnings
 
       - name: Run tests with HEIC
-        run: cargo test --all-targets --features heic --locked
+        run: cargo nextest run --all-targets --features heic --locked
 
   appimage:
     name: Build Candela AppImage
@@ -215,6 +261,16 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # pin v7.0.1
 
+      - name: Find the dav1d cache
+        id: dav1d
+        run: ./packaging/windows/install-candela-dav1d.ps1 -CacheInfo
+
+      - name: Restore static dav1d
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # pin v6.1.0
+        with:
+          path: ${{ steps.dav1d.outputs.path }}
+          key: ${{ steps.dav1d.outputs.key }}
+
       - name: Install static dav1d
         run: ./packaging/windows/install-candela-dav1d.ps1
 
@@ -226,8 +282,11 @@ jobs:
         with:
           tool: cargo-packager@0.11.8
 
+      # The cached dav1d-sys contains the static dav1d, so both change together.
       - name: Restore Rust build cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # pin v2.9.3
+        with:
+          key: release-${{ steps.dav1d.outputs.key }}
 
       - name: Build and audit Windows packages
         run: ./packaging/windows/build-candela-windows.ps1

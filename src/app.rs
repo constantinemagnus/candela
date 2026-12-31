@@ -103,7 +103,7 @@ const INITIAL_WINDOW_SIZE: LogicalSize<f64> = LogicalSize::new(1024.0, 682.0);
 const WINDOW_CASCADE_OFFSET: f64 = 28.0;
 /// Finder can open this many files at once. More would flood the screen and
 /// memory.
-#[cfg(target_os = "macos")]
+#[cfg(any(test, target_os = "macos"))]
 const MAX_FILES_PER_OPEN: usize = 10;
 const NEW_WINDOW_FAILURE: &str = "Failed to create a new window";
 const KEYBOARD_ZOOM_IN_FACTOR: f64 = 1.25;
@@ -419,9 +419,15 @@ impl Viewer {
     }
 
     /// Asks [`Application`] for `request`. A window that is about to close
-    /// takes no other request.
+    /// takes no other request, except that an error goes before everything else
+    /// (`an_error_goes_before_a_window_that_is_about_to_close`).
     fn set_window_request(&mut self, request: WindowRequest) {
-        if matches!(self.window_request, None | Some(WindowRequest::New)) {
+        let is_replaced = match &self.window_request {
+            None | Some(WindowRequest::New) => true,
+            Some(WindowRequest::Close) => matches!(request, WindowRequest::Fail(_)),
+            Some(WindowRequest::Fail(_)) => false,
+        };
+        if is_replaced {
             self.window_request = Some(request);
         }
     }
@@ -760,7 +766,7 @@ impl Viewer {
         if let Err(error) = started {
             tracing::warn!(path = %path.display(), %error, "failed to start moving to the trash");
             self.session
-                .notify(Notice::error(trash_failure(&path, None)));
+                .notify(Notice::error(trash_failure(&file_name(&path), None)));
         }
     }
 
@@ -770,7 +776,7 @@ impl Viewer {
             tracing::warn!(path = %path.display(), %error, "failed to move to the trash");
             let reason = trash::failure_reason(&error);
             self.session
-                .notify(Notice::error(trash_failure(path, reason)));
+                .notify(Notice::error(trash_failure(&file_name(path), reason)));
             return;
         }
         tracing::info!(path = %path.display(), "moved to the trash");
@@ -810,6 +816,8 @@ impl Viewer {
     fn cancel_successor_search(&mut self) {
         if self.session.cancel_successor_search() {
             self.update_window_title();
+            // Its progress toast ends too (`a_canceled_successor_search_hides_its_progress`).
+            self.request_ui_pass();
         }
     }
 
@@ -894,20 +902,25 @@ impl Viewer {
             return;
         }
         match result {
-            Some(Ok(image)) => self.set_clipboard(event_loop, image.into_transfer()),
+            Some(Ok(image)) => {
+                self.set_clipboard(event_loop, image.into_transfer());
+            }
             Some(Err(error)) => self.copy_failed(&error, error.reason().as_deref()),
             None => self.copy_failed(&"the encoder crashed", None),
         }
     }
 
+    /// Returns whether the system took `transfer`. If not, a toast says so.
     fn set_clipboard(
         &mut self,
         event_loop: &dyn ActiveEventLoop,
         transfer: Box<dyn DataTransferSend>,
-    ) {
-        if let Err(error) = event_loop.set_clipboard(transfer) {
-            self.copy_failed(&error, None);
+    ) -> bool {
+        let result = event_loop.set_clipboard(transfer);
+        if let Err(error) = &result {
+            self.copy_failed(error, None);
         }
+        result.is_ok()
     }
 
     fn copy_failed(&mut self, error: &dyn std::fmt::Display, reason: Option<&str>) {
@@ -923,12 +936,16 @@ impl Viewer {
             return;
         };
         let text = path.to_str().map(str::to_owned);
-        // A pending image copy must not overwrite the path.
-        self.clipboard.copy.cancel();
         match text {
+            // INVARIANT: a pending image must not overwrite the path, but a path that was not
+            // copied leaves the clipboard to the image, in this window
+            // (`a_path_that_is_not_copied_leaves_the_pending_image_of_its_window`) or another
+            // (`a_rejected_path_leaves_the_clipboard_to_the_image_of_another_window`).
             Some(text) => {
-                self.clipboard.note_copy();
-                self.set_clipboard(event_loop, clipboard::text_transfer(text));
+                if self.set_clipboard(event_loop, clipboard::text_transfer(text)) {
+                    self.clipboard.copy.cancel();
+                    self.clipboard.note_copy();
+                }
             }
             // Lossy paths can name the wrong file.
             None => self.session.notify(Notice::error(
@@ -1879,7 +1896,12 @@ impl Viewer {
                     self.navigation_position = Some(position);
                     self.select_path(path, Some(direction));
                 }
-                NavigationEffect::StatusChanged => self.update_window_title(),
+                NavigationEffect::StatusChanged => {
+                    self.update_window_title();
+                    // The search is over, and with it its progress toast
+                    // (`a_search_that_ends_without_an_image_hides_its_progress`).
+                    self.request_ui_pass();
+                }
                 NavigationEffect::None => {}
             },
             UserEvent::NeighborPathsComplete {
@@ -2479,6 +2501,17 @@ impl Viewer {
     }
 }
 
+/// As many names of files that could not be deleted as fit into a toast.
+const MAX_TRASH_FAILURE_NAMES: usize = 3;
+
+/// A file that a closed window could not move to the trash.
+struct TrashFailure {
+    name: String,
+    reason: Option<&'static str>,
+    /// This file and those after it that are counted but not named.
+    count: usize,
+}
+
 /// The files that a closed window was still moving to the trash.
 ///
 /// INVARIANT: closing a window never waits for them, because the other windows would stop
@@ -2489,20 +2522,22 @@ struct ClosedWindowDeletions {
 }
 
 impl ClosedWindowDeletions {
-    /// Takes the results that have arrived and returns what to tell the user. It drops every
-    /// other late event of the window, which may hold a decoded image.
-    fn take_failures(&mut self) -> Vec<String> {
-        let mut failures = Vec::new();
+    /// Takes the results that have arrived, adds what went wrong to `failures` and returns
+    /// whether anything did. It drops every other late event of the window, which may hold a
+    /// decoded image.
+    fn take_failures(&mut self, failures: &mut Vec<TrashFailure>) -> bool {
+        let mut has_failed = false;
         while let Ok(event) = self.event_receiver.try_recv() {
             if let UserEvent::TrashComplete { path, result, .. } = event {
                 self.trash.finish(&path);
                 if let Err(error) = result {
                     tracing::warn!(path = %path.display(), %error, "failed to move to the trash");
-                    failures.push(trash_failure(&path, trash::failure_reason(&error)));
+                    note_trash_failure(failures, &path, trash::failure_reason(&error));
+                    has_failed = true;
                 }
             }
         }
-        failures
+        has_failed
     }
 }
 
@@ -2603,12 +2638,46 @@ const fn toggled_gallery(visible: bool, toolbar: ToolbarMode) -> (bool, ToolbarM
     }
 }
 
-fn trash_failure(path: &Path, reason: Option<&str>) -> String {
-    let name = file_name(path);
+fn trash_failure(name: &str, reason: Option<&str>) -> String {
     match reason {
         Some(reason) => format!("Failed to move {name} to the trash: {reason}"),
         None => format!("Failed to move {name} to the trash"),
     }
+}
+
+/// The toast for all `failures`, because only one shows at a time. The log has the reason of
+/// each.
+fn trash_failures(failures: &[TrashFailure]) -> String {
+    if let [failure] = failures {
+        return trash_failure(&failure.name, failure.reason);
+    }
+    let count: usize = failures.iter().map(|failure| failure.count).sum();
+    let names: Vec<_> = failures
+        .iter()
+        .map(|failure| failure.name.as_str())
+        .collect();
+    let more = if count > names.len() { ", …" } else { "" };
+    format!(
+        "Failed to move {count} files to the trash: {}{more}",
+        names.join(", ")
+    )
+}
+
+/// INVARIANT: a stuck deletion can keep `failures` for as long as the application runs, so
+/// only the first ones are named and the others counted
+/// (`only_the_first_failed_deletions_are_kept_by_name`).
+fn note_trash_failure(failures: &mut Vec<TrashFailure>, path: &Path, reason: Option<&'static str>) {
+    if failures.len() == MAX_TRASH_FAILURE_NAMES
+        && let Some(last) = failures.last_mut()
+    {
+        last.count += 1;
+        return;
+    }
+    failures.push(TrashFailure {
+        name: file_name(path),
+        reason,
+        count: 1,
+    });
 }
 
 fn reveal_failure(path: &Path, reason: Option<&str>) -> String {
@@ -2789,7 +2858,7 @@ impl Viewer {
 
     /// Whether Finder may open a file here without replacing anything. The file
     /// picker must be closed, as its image would replace the one from Finder.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(test, target_os = "macos"))]
     fn can_take_file(&self) -> bool {
         self.session.is_empty()
             && !self.has_incoming_files()
@@ -2996,9 +3065,20 @@ impl Viewer {
     }
 }
 
+/// The images among files from Finder whose names do not tell what they are.
+#[cfg(any(test, target_os = "macos"))]
+struct ProbedFiles {
+    images: Vec<PathBuf>,
+    /// How many images of the same selection have opened already.
+    opened: usize,
+}
+
 struct Application<'a> {
     cli: &'a Cli,
     closed_window_deletions: Vec<ClosedWindowDeletions>,
+    /// What closed windows could not delete, while other files of theirs are still on their
+    /// way to the trash. At most [`MAX_TRASH_FAILURE_NAMES`].
+    closed_window_failures: Vec<TrashFailure>,
     copy_order: CopyOrder,
     decode_limits: DecodeLimits,
     /// Divided between the viewers.
@@ -3010,6 +3090,8 @@ struct Application<'a> {
     finder_files: Receiver<Vec<PathBuf>>,
     /// Exists from the first window on. See [`gpu::create_instance`].
     gpu_instance: Option<wgpu::Instance>,
+    #[cfg(any(test, target_os = "macos"))]
+    probed_files: (Sender<ProbedFiles>, Receiver<ProbedFiles>),
     proxy: EventLoopProxy,
     /// Never empty while the event loop runs.
     viewers: Vec<Viewer>,
@@ -3044,14 +3126,22 @@ impl Application<'_> {
     }
 
     /// The window is gone, so another one tells what could not be deleted.
+    ///
+    /// INVARIANT: a toast replaces the one before, and files fail one after the other. So each
+    /// toast tells all failures since the last time that nothing was on its way to the trash
+    /// (`every_failed_deletion_of_closed_windows_is_told`).
     fn settle_closed_window_deletions(&mut self) {
-        let mut failures = Vec::new();
+        let mut has_failed = false;
         self.closed_window_deletions.retain_mut(|deletions| {
-            failures.extend(deletions.take_failures());
+            has_failed |= deletions.take_failures(&mut self.closed_window_failures);
             deletions.trash.is_busy()
         });
-        for failure in failures {
-            self.notify(Notice::error(failure));
+        if has_failed {
+            let failures = trash_failures(&self.closed_window_failures);
+            self.notify(Notice::error(failures));
+        }
+        if self.closed_window_deletions.is_empty() {
+            self.closed_window_failures.clear();
         }
     }
 
@@ -3095,29 +3185,45 @@ impl Application<'_> {
 
     /// Opens every image in its own window. A window that is still empty is
     /// used first. If no name looks like an image, the content of the files tells
-    /// whether one is, which one window looks at in the background.
-    #[cfg(target_os = "macos")]
-    fn open_finder_files(&mut self, mut paths: Vec<PathBuf>) {
+    /// whether one is, which one window looks at in the background. Beside images
+    /// with a known name, the others follow once their content is known
+    /// (`files_without_a_known_name_open_beside_known_ones`).
+    #[cfg(any(test, target_os = "macos"))]
+    fn open_finder_files(&mut self, paths: Vec<PathBuf>) {
         tracing::info!(
             path_count = paths.len(),
             "received macOS open-document event"
         );
-        if !paths.iter().any(|path| files::is_supported_image(path)) {
+        let (known, unknown): (Vec<_>, Vec<_>) = paths
+            .into_iter()
+            .partition(|path| files::is_supported_image(path));
+        if known.is_empty() {
             match self.viewer_for_files() {
-                Ok(viewer) => viewer.open_paths(paths),
+                Ok(viewer) => viewer.open_paths(unknown),
                 Err(error) => self.report_window_failure(&error, NEW_WINDOW_FAILURE),
             }
             return;
         }
-        paths.retain(|path| files::is_supported_image(path));
-        let image_count = paths.len();
-        paths.truncate(MAX_FILES_PER_OPEN);
-        for path in paths {
+        let opened = known.len();
+        if self.open_in_windows(known, 0) && opened < MAX_FILES_PER_OPEN && !unknown.is_empty() {
+            self.probe_finder_files(unknown, opened);
+        }
+    }
+
+    /// Opens images of a selection of which `opened` have opened already. Returns
+    /// whether all windows could be made.
+    #[cfg(any(test, target_os = "macos"))]
+    fn open_in_windows(&mut self, images: Vec<PathBuf>, opened: usize) -> bool {
+        let image_count = opened + images.len();
+        for path in images
+            .into_iter()
+            .take(MAX_FILES_PER_OPEN.saturating_sub(opened))
+        {
             match self.viewer_for_files() {
                 Ok(viewer) => viewer.select_path(path, None),
                 Err(error) => {
                     self.report_window_failure(&error, NEW_WINDOW_FAILURE);
-                    return;
+                    return false;
                 }
             }
         }
@@ -3126,10 +3232,32 @@ impl Application<'_> {
                 "Opened the first {MAX_FILES_PER_OPEN} of {image_count} images"
             )));
         }
+        true
+    }
+
+    /// Reads the files in the background. No window waits for them, because it would stay
+    /// empty if none is an image.
+    #[cfg(any(test, target_os = "macos"))]
+    fn probe_finder_files(&mut self, mut paths: Vec<PathBuf>, opened: usize) {
+        let sender = self.probed_files.0.clone();
+        let proxy = self.proxy.clone();
+        let spawn = std::thread::Builder::new()
+            .name("candela-finder-probe".to_owned())
+            .spawn(move || {
+                paths.retain(|path| files::is_selectable_image_path(path));
+                let images = paths;
+                if sender.send(ProbedFiles { images, opened }).is_ok() {
+                    proxy.wake_up();
+                }
+            });
+        if let Err(error) = spawn {
+            tracing::warn!(%error, "failed to start the probe of files from Finder");
+            self.notify(Notice::error("Failed to inspect the files"));
+        }
     }
 
     /// An empty window, which comes to the front, or else a new one.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(test, target_os = "macos"))]
     fn viewer_for_files(&mut self) -> Result<&mut Viewer, RuntimeError> {
         let Some(index) = self.viewers.iter().position(Viewer::can_take_file) else {
             return self.add_viewer();
@@ -3241,6 +3369,10 @@ impl ApplicationHandler for Application<'_> {
         while let Ok(paths) = self.finder_files.try_recv() {
             self.open_finder_files(paths);
         }
+        #[cfg(any(test, target_os = "macos"))]
+        while let Ok(ProbedFiles { images, opened }) = self.probed_files.1.try_recv() {
+            self.open_in_windows(images, opened);
+        }
         for viewer in &mut self.viewers {
             viewer.handle_user_events(event_loop);
         }
@@ -3313,6 +3445,7 @@ pub(super) fn run(cli: &Cli) -> Result<(), AppError> {
     let mut application = Application {
         cli,
         closed_window_deletions: Vec::new(),
+        closed_window_failures: Vec::new(),
         copy_order: CopyOrder::default(),
         decode_limits,
         decoded_cache_bytes,
@@ -3320,6 +3453,8 @@ pub(super) fn run(cli: &Cli) -> Result<(), AppError> {
         #[cfg(target_os = "macos")]
         finder_files,
         gpu_instance: None,
+        #[cfg(any(test, target_os = "macos"))]
+        probed_files: mpsc::channel(),
         proxy,
         viewers: Vec::new(),
     };

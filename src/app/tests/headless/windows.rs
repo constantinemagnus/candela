@@ -123,21 +123,46 @@ fn keys_held_during_a_focus_change_open_and_close_no_window() {
         headless.app.window_request,
         Some(WindowRequest::New)
     ));
-    // Closing goes before opening, and an error before both.
+    // Closing goes before opening.
     headless.press_key(KeyCode::KeyQ, false);
     headless.press_key(KeyCode::KeyN, false);
     assert!(matches!(
         headless.app.window_request,
         Some(WindowRequest::Close)
     ));
-    headless.app.window_request = None;
-    let error = std::io::Error::other("lost");
-    headless.app.fail(RuntimeError::GpuBackgroundWork(error));
-    headless.press_key(KeyCode::KeyQ, false);
-    assert!(matches!(
-        headless.app.window_request,
-        Some(WindowRequest::Fail(_))
-    ));
+}
+
+#[test]
+fn an_error_goes_before_a_window_that_is_about_to_close() {
+    let fail = |viewer: &mut Viewer, reason: &str| {
+        let error = std::io::Error::other(reason);
+        viewer.fail(RuntimeError::GpuBackgroundWork(error));
+    };
+    for request in [None, Some(WindowRequest::New), Some(WindowRequest::Close)] {
+        let mut viewer = viewer(ToolbarMode::Auto);
+        viewer.window_request = request;
+        fail(&mut viewer, "first");
+        // Nothing replaces the first error, not even another one.
+        viewer.set_window_request(WindowRequest::Close);
+        viewer.set_window_request(WindowRequest::New);
+        fail(&mut viewer, "second");
+        assert!(matches!(
+            &viewer.window_request,
+            Some(WindowRequest::Fail(RuntimeError::GpuBackgroundWork(error)))
+                if error.to_string() == "first"
+        ));
+    }
+
+    // So another window tells about it, even if the user closed the failed one.
+    let cli = cli(ToolbarMode::Auto);
+    let mut application = application(&cli);
+    application.add_headless();
+    application.viewers[1].set_window_request(WindowRequest::Close);
+    fail(&mut application.viewers[1], "lost");
+    application.handle_window_requests(&HeadlessLoop);
+    assert_eq!(application.viewers.len(), 1);
+    let notice = application.viewers[0].session.take_notice();
+    assert_eq!(notice, Some(Notice::error(NEW_WINDOW_FAILURE)));
 }
 
 #[test]
@@ -216,6 +241,125 @@ fn closing_a_window_does_not_wait_for_its_deletion() {
     });
     application.shutdown(TIMEOUT);
     assert!(!folder.paths[2].exists());
+}
+
+#[test]
+fn every_failed_deletion_of_closed_windows_is_told() {
+    let folder = Headless::beside_folder(5, ToolbarMode::Auto);
+    let cli = cli(ToolbarMode::Auto);
+    let mut application = application(&cli);
+    let mut outcomes = Vec::new();
+    for path in &folder.paths {
+        application.add_headless();
+        outcomes.push(application.start_delete(1, path));
+        application.remove_viewer(1);
+    }
+    let fail = |outcomes: &Sender<TrashResult>| {
+        outcomes
+            .send(Err(::trash::into_unknown("no trash")))
+            .unwrap();
+    };
+    let wait = |application: &mut Application<'_>, count| {
+        application.handle_events_until("the results", |application| {
+            application.closed_window_deletions.len() == count
+        });
+        application.viewers[0].session.take_notice()
+    };
+
+    // One after the other, each with a toast that replaces the last one.
+    fail(&outcomes[0]);
+    let first = Notice::error("Failed to move 000.ppm to the trash");
+    assert_eq!(wait(&mut application, 4), Some(first));
+    fail(&outcomes[1]);
+    let both = Notice::error("Failed to move 2 files to the trash: 000.ppm, 001.ppm");
+    assert_eq!(wait(&mut application, 3), Some(both));
+    // A file that is gone needs no toast.
+    outcomes[2].send(Ok(())).unwrap();
+    assert_eq!(wait(&mut application, 2), None);
+    // At the same time.
+    fail(&outcomes[3]);
+    fail(&outcomes[4]);
+    let text = wait(&mut application, 0).unwrap().text;
+    let prefix = "Failed to move 4 files to the trash: 000.ppm, 001.ppm, 00";
+    assert!(
+        text.starts_with(prefix) && text.ends_with(".ppm, …"),
+        "{text}"
+    );
+
+    // Nothing is left of them for the next failure.
+    application.add_headless();
+    let next = application.start_delete(1, &folder.paths[0]);
+    application.remove_viewer(1);
+    fail(&next);
+    let first = Notice::error("Failed to move 000.ppm to the trash");
+    assert_eq!(wait(&mut application, 0), Some(first));
+}
+
+#[test]
+fn only_the_first_failed_deletions_are_kept_by_name() {
+    let cli = cli(ToolbarMode::Auto);
+    let mut application = application(&cli);
+    // One file is stuck on its way to the trash, so nothing is forgotten.
+    let (mut trash, _calls, _outcomes) = fake_trash();
+    let stuck = PathBuf::from("stuck.png");
+    trash.start(stuck.clone(), |_, _| {}).unwrap();
+    let (events, event_receiver) = mpsc::channel();
+    application
+        .closed_window_deletions
+        .push(ClosedWindowDeletions {
+            trash,
+            event_receiver,
+        });
+    let finish = |path: PathBuf, result| {
+        let key = ImageKey {
+            normalized_path: path.clone(),
+            source_len: 0,
+            source_modified: std::time::SystemTime::UNIX_EPOCH,
+        };
+        let event = UserEvent::TrashComplete { path, key, result };
+        events.send(event).unwrap();
+    };
+    let fail = |index: usize| {
+        let original = PathBuf::from(format!("/folder/{index}.png"));
+        let error = ::trash::Error::CanonicalizePath {
+            original: original.clone(),
+        };
+        finish(original, Err(error));
+    };
+    let settle = |application: &mut Application<'_>| {
+        application.settle_closed_window_deletions();
+        let notice = application.viewers[0].session.take_notice();
+        notice.map(|notice| notice.text)
+    };
+
+    for (index, expected) in [
+        "Failed to move 0.png to the trash: not found",
+        "Failed to move 2 files to the trash: 0.png, 1.png",
+        "Failed to move 3 files to the trash: 0.png, 1.png, 2.png",
+        "Failed to move 4 files to the trash: 0.png, 1.png, 2.png, …",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        fail(index);
+        assert_eq!(settle(&mut application).as_deref(), Some(expected));
+    }
+    // Many at once.
+    (4..500).for_each(fail);
+    assert_eq!(
+        settle(&mut application).as_deref(),
+        Some("Failed to move 500 files to the trash: 0.png, 1.png, 2.png, …")
+    );
+    let failures = &application.closed_window_failures;
+    let names: Vec<_> = failures.iter().map(|failure| &failure.name).collect();
+    assert_eq!(names, ["0.png", "1.png", "2.png"]);
+    // Without a new failure, nothing is told again.
+    assert_eq!(settle(&mut application), None);
+
+    finish(stuck, Ok(()));
+    assert_eq!(settle(&mut application), None);
+    assert!(application.closed_window_deletions.is_empty());
+    assert!(application.closed_window_failures.is_empty());
 }
 
 #[test]

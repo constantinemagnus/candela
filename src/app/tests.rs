@@ -2,11 +2,11 @@ use super::*;
 
 mod headless;
 
-#[cfg(target_os = "macos")]
+/// Only macOS sends these files, but opening them needs nothing of it.
 mod finder {
-    use super::headless::{application, cli};
+    use super::headless::{HeadlessLoop, TIMEOUT, application, cli};
     use super::*;
-    use crate::test_utils::fixture_path;
+    use crate::test_utils::{TestTempDir, fixture_path};
 
     fn status_messages(application: &Application<'_>) -> Vec<Option<String>> {
         let viewers = application.viewers.iter();
@@ -38,6 +38,64 @@ mod finder {
         assert_eq!(status_messages(&application), [None]);
         assert!(application.viewers[0].has_incoming_files());
         assert!(!application.viewers[0].can_take_file());
+    }
+
+    #[test]
+    fn files_without_a_known_name_open_beside_known_ones() {
+        let folder = TestTempDir::new("candela-finder");
+        let file = |name: &str, bytes: &[u8]| {
+            let path = folder.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path
+        };
+        let gif = b"GIF89a\x01\x00\x01\x00";
+        let known = file("known.gif", gif);
+        let unnamed = file("photo", gif);
+        let misnamed = file("image.bin", gif);
+        let notes = file("notes.txt", b"plain text file, not an image");
+        let opening = |name: &str| Some(format!("Opening {name}…"));
+
+        let cli = cli(ToolbarMode::Auto);
+        let mut application = application(&cli);
+        application.open_finder_files(vec![
+            unnamed.clone(),
+            notes.clone(),
+            known.clone(),
+            misnamed.clone(),
+        ]);
+        // The known one does not wait for the others.
+        assert_eq!(status_messages(&application), [opening("known.gif")]);
+        // Only the results of the probe, because the broken images would close their opens.
+        let probed = application.probed_files.1.recv_timeout(TIMEOUT).unwrap();
+        assert_eq!(probed.images, [unnamed.clone(), misnamed]);
+        application.probed_files.0.send(probed).unwrap();
+        application.proxy_wake_up(&HeadlessLoop);
+        assert_eq!(application.viewers.len(), 3);
+
+        // Files that are no images open no window, and nothing is said about them.
+        let mut application = super::headless::application(&cli);
+        application.open_finder_files(vec![known.clone(), notes]);
+        let probed = application.probed_files.1.recv_timeout(TIMEOUT).unwrap();
+        assert_eq!(probed.images, Vec::<PathBuf>::new());
+        application.probed_files.0.send(probed).unwrap();
+        application.proxy_wake_up(&HeadlessLoop);
+        assert_eq!(application.viewers.len(), 1);
+
+        // Both kinds share one limit.
+        let mut application = super::headless::application(&cli);
+        let mut paths = vec![known; MAX_FILES_PER_OPEN - 1];
+        paths.extend(vec![unnamed; 3]);
+        application.open_finder_files(paths);
+        assert_eq!(application.viewers.len(), MAX_FILES_PER_OPEN - 1);
+        let ProbedFiles { images, opened } =
+            application.probed_files.1.recv_timeout(TIMEOUT).unwrap();
+        application.open_in_windows(images, opened);
+        assert_eq!(application.viewers.len(), MAX_FILES_PER_OPEN);
+        let newest = application.viewers.last_mut().unwrap();
+        assert_eq!(
+            newest.session.take_notice(),
+            Some(Notice::info("Opened the first 10 of 12 images"))
+        );
     }
 
     #[test]

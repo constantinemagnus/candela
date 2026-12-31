@@ -42,7 +42,8 @@ static LIVE_BYTES: AtomicUsize = AtomicUsize::new(0);
 static PEAK_BYTES: AtomicUsize = AtomicUsize::new(0);
 /// Allocations of at least `LARGE_ALLOCATION` since the process started.
 static LARGE_ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
-/// Only the profile of `animation-large-icc.jxl` is as large in the test that counts them.
+/// In the tests that count them, only the profile of `animation-large-icc.jxl` and the type of an
+/// auxiliary image are as large.
 const LARGE_ALLOCATION: usize = 800 * KIB;
 /// The tests share the counters of their process, so one of them runs at a time.
 static MEASURE_LOCK: Mutex<()> = Mutex::new(());
@@ -3086,9 +3087,9 @@ fn repeated_references_do_not_stall_a_heic() {
     }
 }
 
-/// Without our parser, each look at the type of an auxiliary image copies it. All 900 copies took
-/// 16 times as long as the rest, which is mostly `libheif` opening the file. The 64 that are
-/// allowed take about as long as that.
+/// Without our parser, each look at the type of an auxiliary image copies it. All 900 copies of a
+/// type with 16 MiB took 16 times as long as `libheif` takes to open the file. This counts the
+/// copies, because their time depends on what else the machine does.
 #[cfg(feature = "heic")]
 #[test]
 fn repeated_references_do_not_copy_a_long_type_each_time() {
@@ -3096,22 +3097,19 @@ fn repeated_references_do_not_copy_a_long_type_each_time() {
     let file = Heic {
         gain_map: Some(HEIC_64X64),
         repeated_references: 900,
-        auxiliary_type: &vec![b'x'; 16 * MIB],
+        auxiliary_type: &vec![b'x'; LARGE_ALLOCATION],
         ..Heic::APPLE
     };
     let file = file.encode();
-    let time = |file: &[u8]| {
-        let started = std::time::Instant::now();
+    let copies = |file: &[u8]| {
+        let before = LARGE_ALLOCATIONS.load(Ordering::SeqCst);
         let image = decode_memory(file, ceiling(64 * MIB)).unwrap();
         assert!(image.gain_map.is_none(), "{:?}", image.gain_map);
-        started.elapsed()
+        LARGE_ALLOCATIONS.load(Ordering::SeqCst) - before
     };
-    let without_copies = time(&file);
-    let with_copies = time(&heic_for_libheif(file));
-    assert!(
-        with_copies < 5 * without_copies,
-        "{with_copies:?} and {without_copies:?}"
-    );
+    assert_eq!(copies(&file), 0);
+    // `MAX_COPIED_TYPES`.
+    assert_eq!(copies(&heic_for_libheif(file)), 64);
 }
 
 /// How often a file has the name of such a reference says nothing about its gain map.

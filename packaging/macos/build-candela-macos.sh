@@ -26,14 +26,14 @@ fail() {
 mkdir "$work/package" "$mount"
 
 # Keep Homebrew's dylib out of the linker search path. The shared builder
-# verifies the dav1d 1.5.4 commit and installs only the static library.
+# verifies the dav1d 1.6.0 commit and installs only the static library.
 prefix="$work/dav1d"
 export PKG_CONFIG_PATH="$prefix/lib/pkgconfig"
 export PKG_CONFIG_LIBDIR="$PKG_CONFIG_PATH"
 export SYSTEM_DEPS_DAV1D_LINK=static
 export MACOSX_DEPLOYMENT_TARGET=11.0
 packaging/linux/appimage/build-dav1d.sh "$prefix"
-pkg-config --exact-version=1.5.4 dav1d
+pkg-config --exact-version=1.6.0 dav1d
 [[ $(pkg-config --variable=libdir dav1d) -ef "$prefix/lib" && -s "$prefix/lib/libdav1d.a" ]] \
     || fail "Expected isolated static dav1d"
 if compgen -G "$prefix/lib/libdav1d*.dylib" >/dev/null; then

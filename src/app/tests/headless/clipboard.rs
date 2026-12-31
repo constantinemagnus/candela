@@ -499,6 +499,69 @@ fn a_late_image_never_replaces_a_path_copied_in_another_window() {
 }
 
 #[test]
+fn a_rejected_path_leaves_the_clipboard_to_the_image_of_another_window() {
+    let folder = Headless::beside_folder(2, ToolbarMode::Pinned);
+    let cli = cli(ToolbarMode::Pinned);
+    let mut application = application(&cli);
+    application.add_headless();
+    application.show(0, &folder.paths[0]);
+    application.show(1, &folder.paths[1]);
+
+    let held = application.copy_and_hold(0);
+    FakeClipboard::with(|clipboard| clipboard.broken = true);
+    application.copy(1, KeyboardAction::CopyPath);
+    FakeClipboard::with(|clipboard| clipboard.broken = false);
+    assert_eq!(
+        application.viewers[1].session.take_notice(),
+        Some(Notice::error("Failed to copy to the clipboard"))
+    );
+    assert!(!copied_anything());
+    application.finish_copy(0, held);
+    assert_copied_image(&folder.paths[0]);
+}
+
+#[test]
+fn a_path_that_is_not_copied_leaves_the_pending_image_of_its_window() {
+    let folder = Headless::beside_folder(1, ToolbarMode::Pinned);
+    let cli = cli(ToolbarMode::Pinned);
+    let mut application = application(&cli);
+    let path = &folder.paths[0];
+    application.show(0, path);
+    let held = application.copy_and_hold(0);
+    FakeClipboard::with(|clipboard| clipboard.broken = true);
+    application.copy(0, KeyboardAction::CopyPath);
+    FakeClipboard::with(|clipboard| clipboard.broken = false);
+    assert_eq!(
+        application.viewers[0].session.take_notice(),
+        Some(Notice::error("Failed to copy to the clipboard"))
+    );
+    assert!(!copied_anything());
+    application.finish_copy(0, held);
+    assert_copied_image(path);
+
+    // Other systems have no such names.
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+
+        let unnamed = path.with_file_name(OsStr::from_bytes(b"\xff.ppm"));
+        std::fs::copy(path, &unnamed).unwrap();
+        application.show(0, &unnamed);
+        let held = application.copy_and_hold(0);
+        application.copy(0, KeyboardAction::CopyPath);
+        assert_eq!(
+            application.viewers[0].session.take_notice(),
+            Some(Notice::error(
+                "Failed to copy the path: it is not valid Unicode"
+            ))
+        );
+        assert!(!copied_anything());
+        application.finish_copy(0, held);
+        assert_copied_image(&unnamed);
+    }
+}
+
+#[test]
 fn a_late_image_never_replaces_an_image_copied_in_another_window() {
     let folder = Headless::beside_folder(2, ToolbarMode::Pinned);
     let cli = cli(ToolbarMode::Pinned);

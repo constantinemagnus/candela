@@ -360,7 +360,9 @@ fn the_cursor_stays_in_fullscreen_while_the_menu_is_open() {
 
 #[test]
 fn items_that_do_not_apply_are_disabled() {
-    use MenuAction::{CopyImage, CopyPath, Fullscreen, MoveToTrash, Paste, Reload, Reveal};
+    use MenuAction::{
+        CloseWindow, CopyImage, CopyPath, Fullscreen, MoveToTrash, NewWindow, Paste, Reload, Reveal,
+    };
     const VIEW: [MenuAction; 5] = [
         MenuAction::FitToWindow,
         MenuAction::ActualSize,
@@ -389,13 +391,16 @@ fn items_that_do_not_apply_are_disabled() {
     let pasted: Vec<_> = [CopyImage, Paste]
         .into_iter()
         .chain(VIEW)
-        .chain([Fullscreen])
+        .chain([Fullscreen, NewWindow, CloseWindow])
         .collect();
     assert_eq!(enabled(&headless), pasted);
 
     headless.app.close_image();
     headless.open_menu(CANVAS);
-    assert_eq!(enabled(&headless), [Paste, Fullscreen]);
+    assert_eq!(
+        enabled(&headless),
+        [Paste, Fullscreen, NewWindow, CloseWindow]
+    );
 
     // A click on a disabled item neither acts nor closes the menu.
     for action in [CopyImage, CopyPath, Reload, Reveal, MoveToTrash] {
@@ -440,7 +445,9 @@ fn every_item_does_what_its_shortcut_says() {
                 }
                 "C" => KeyCode::KeyC,
                 "F" => KeyCode::KeyF,
+                "N" => KeyCode::KeyN,
                 "O" => KeyCode::KeyO,
+                "Q" => KeyCode::KeyQ,
                 "R" => KeyCode::KeyR,
                 "V" => KeyCode::KeyV,
                 "1" => KeyCode::Digit1,
@@ -513,6 +520,59 @@ fn the_items_act_on_the_shown_file() {
     assert_eq!(deleted, headless.paths[0]);
     headless.finish_delete(Ok(()));
     settle(&mut headless, 1);
+}
+
+#[test]
+fn the_window_items_work_with_and_without_an_image() {
+    type Show = fn(&mut Headless);
+    let states: [(&str, Show); 3] = [
+        ("a file", |_| {}),
+        ("a pasted image", Headless::show_pasted),
+        ("the welcome screen", |headless| headless.app.close_image()),
+    ];
+    for (name, show) in states {
+        let mut headless = Headless::open_folder(1, ToolbarMode::Hidden);
+        let path = headless.paths[0].clone();
+        headless.settle(&path);
+        show(&mut headless);
+        let shown = headless.app.session.current_path().map(Path::to_path_buf);
+        let has_image = headless.app.session.has_loaded_image();
+        let wake_ups = headless.count_wake_ups();
+        for action in [MenuAction::NewWindow, MenuAction::CloseWindow] {
+            let count = wake_ups.0.load(Ordering::Relaxed);
+            headless.choose(action);
+            assert!(headless.app.window_request.is_none(), "{name}: {action:?}");
+            // The application handles requests before it runs the item, so the wake-up
+            // must bring it back.
+            assert_eq!(wake_ups.0.load(Ordering::Relaxed), count + 1);
+            headless.app.run_due_work(&HeadlessLoop);
+            let request = headless.app.window_request.take();
+            let is_expected = match action {
+                MenuAction::NewWindow => matches!(request, Some(WindowRequest::New)),
+                _ => matches!(request, Some(WindowRequest::Close)),
+            };
+            assert!(is_expected, "{name}: {action:?} asked for {request:?}");
+            // This window keeps what it shows until the application closes it.
+            assert_eq!(headless.app.session.current_path(), shown.as_deref());
+            assert_eq!(headless.app.session.has_loaded_image(), has_image);
+        }
+    }
+}
+
+#[test]
+fn closing_a_window_from_its_menu_leaves_the_others() {
+    let cli = cli(ToolbarMode::Auto);
+    let mut application = application(&cli);
+    application.add_headless();
+    application.viewers[0].info_visible = true;
+    let closed = &mut application.viewers[1];
+    closed.open_context_menu(CANVAS);
+    closed.queue_menu_action(MenuAction::CloseWindow);
+    // What winit does after the wake-up.
+    application.proxy_wake_up(&HeadlessLoop);
+    application.handle_window_requests(&HeadlessLoop);
+    assert_eq!(application.viewers.len(), 1);
+    assert!(application.viewers[0].info_visible);
 }
 
 #[test]

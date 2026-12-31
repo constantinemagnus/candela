@@ -122,7 +122,10 @@ impl Viewer {
 
     fn is_menu_action_enabled(&self, action: MenuAction) -> bool {
         match action {
-            MenuAction::Paste | MenuAction::Fullscreen => true,
+            MenuAction::Paste
+            | MenuAction::Fullscreen
+            | MenuAction::NewWindow
+            | MenuAction::CloseWindow => true,
             MenuAction::CopyImage => self.session.shown_pixels().is_some(),
             MenuAction::CopyPath | MenuAction::Reload | MenuAction::Reveal => {
                 self.session.current_path().is_some()
@@ -178,5 +181,7 @@ pub(super) const fn keyboard_action(action: MenuAction) -> KeyboardAction {
         MenuAction::Reload => KeyboardAction::Reload,
         MenuAction::Reveal => KeyboardAction::RevealInFileManager,
         MenuAction::MoveToTrash => KeyboardAction::Delete,
+        MenuAction::NewWindow => KeyboardAction::NewWindow,
+        MenuAction::CloseWindow => KeyboardAction::CloseWindow,
     }
 }

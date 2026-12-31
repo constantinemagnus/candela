@@ -158,24 +158,39 @@ where
         self.resident_bytes = self.resident_bytes.saturating_add(cost);
     }
 
+    /// Drops the least recently used entries until the others fit, but neither the current one
+    /// nor a protected one.
+    ///
+    /// INVARIANT: one scan finds all of them, because a new window can evict most of a large
+    /// cache at once, on the UI thread (`shrinking_the_budget_scans_the_entries_only_once`).
     fn evict_until(&mut self, target_bytes: u64, protected: &[K]) {
-        while self.resident_bytes > target_bytes {
-            let candidate = self
-                .entries
-                .iter()
-                .filter(|(key, _)| {
-                    self.current_key.as_ref() != Some(*key)
-                        && !protected.iter().any(|item| item == *key)
-                })
-                .min_by_key(|(_, entry)| entry.last_used)
-                .map(|(key, _)| key.clone());
-            let Some(candidate) = candidate else {
-                break;
-            };
-            if let Some(entry) = self.entries.remove(&candidate) {
-                self.resident_bytes = self.resident_bytes.saturating_sub(entry.cost);
-            }
+        if self.resident_bytes <= target_bytes {
+            return;
         }
+        let mut candidates: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|(key, _)| {
+                self.current_key.as_ref() != Some(*key)
+                    && !protected.iter().any(|item| item == *key)
+            })
+            .map(|(key, entry)| (entry.last_used, key))
+            .collect();
+        candidates.sort_unstable_by_key(|(last_used, _)| *last_used);
+
+        let mut resident_bytes = self.resident_bytes;
+        let mut evicted = Vec::new();
+        for (_, key) in candidates {
+            if resident_bytes <= target_bytes {
+                break;
+            }
+            resident_bytes = resident_bytes.saturating_sub(self.entries[key].cost);
+            evicted.push(key.clone());
+        }
+        for key in evicted {
+            self.entries.remove(&key);
+        }
+        self.resident_bytes = resident_bytes;
     }
 
     fn next_access(&mut self) -> u64 {
@@ -352,6 +367,56 @@ mod tests {
         assert!(!cache.contains(&"recent"));
         assert!(cache.contains(&"current"));
         assert_eq!(cache.resident_bytes, 4);
+    }
+
+    #[test]
+    fn shrinking_the_budget_scans_the_entries_only_once() {
+        use std::cell::Cell;
+        use std::hash::Hasher;
+
+        thread_local! {
+            static COMPARISONS: Cell<usize> = const { Cell::new(0) };
+        }
+        /// Counts how often it is compared, which every scan does with every entry.
+        #[derive(Clone, Debug)]
+        struct Key(usize);
+        impl PartialEq for Key {
+            fn eq(&self, other: &Self) -> bool {
+                COMPARISONS.set(COMPARISONS.get() + 1);
+                self.0 == other.0
+            }
+        }
+        impl Eq for Key {}
+        impl Hash for Key {
+            fn hash<H: Hasher>(&self, state: &mut H) {
+                self.0.hash(state);
+            }
+        }
+
+        const COUNT: usize = 1000;
+        let mut cache = PinnedLru::new(u64::MAX);
+        cache.commit_current(Key(COUNT), (), 7);
+        for index in 0..COUNT {
+            assert!(cache.admit_inactive(Key(index), (), 2, &[]));
+        }
+        // The first ones are used again, so they are now the most recent ones.
+        for index in 0..COUNT / 4 {
+            assert!(cache.get(&Key(index)).is_some());
+        }
+
+        COMPARISONS.set(0);
+        // Room for the current one and 300 others, but not for half of another one.
+        cache.set_maximum_bytes(7 + 2 * 300 + 1);
+        let comparisons = COMPARISONS.get();
+        assert!(comparisons <= 4 * COUNT, "{comparisons}");
+
+        assert_eq!(cache.resident_bytes, 7 + 2 * 300);
+        assert_eq!(cache.entries.len(), 301);
+        assert!(cache.contains(&Key(COUNT)));
+        for index in 0..COUNT {
+            let is_recent = !(COUNT / 4..COUNT - 50).contains(&index);
+            assert_eq!(cache.contains(&Key(index)), is_recent, "{index}");
+        }
     }
 
     #[test]

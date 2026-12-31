@@ -79,16 +79,28 @@ pub(in crate::gpu) struct DisplayTargetProvider {
 impl Drop for DisplayTargetProvider {
     /// INVARIANT: gives up the snapshot before it wakes the thread, which then ends because
     /// it holds the last reference. Without this, every closed window would leave a thread
-    /// and a connection until the next display event. A thread that has ended is not woken,
-    /// because its panic can have poisoned the locks of the connection
+    /// and a connection until the next display event. A thread that has ended is not woken
     /// (`only_a_running_monitor_is_woken`).
+    ///
+    /// INVARIANT: waking it never panics. A panic in the thread can poison the locks of the
+    /// connection, which `wayland-backend` unwraps, and the thread keeps its reference to the
+    /// snapshot until it has unwound. So the check before cannot rule this out, and a thread
+    /// that panics needs no wake (`a_poisoned_connection_does_not_panic_the_closing_window`).
     fn drop(&mut self) {
         let is_monitored = Arc::strong_count(&self.snapshot) > 1;
         self.snapshot = Arc::default();
         if let Some((connection, queue)) = self.wake.take().filter(|_| is_monitored) {
-            connection.display().sync(&queue, ());
-            // A lost connection ends the thread as well.
-            let _ = connection.flush();
+            let woken = panic::catch_unwind(AssertUnwindSafe(|| {
+                connection.display().sync(&queue, ());
+                // A lost connection ends the thread as well.
+                let _ = connection.flush();
+            }));
+            if let Err(payload) = woken {
+                tracing::debug!(
+                    panic = panic_payload_message(payload.as_ref()),
+                    "the Wayland color-management monitor panicked before its window closed"
+                );
+            }
         }
     }
 }
@@ -197,10 +209,9 @@ struct State {
 impl State {
     /// Handles events until the window closes or `dispatch` fails.
     ///
-    /// INVARIANT: a panic ends only this thread. The compositor goes on without it, so the
-    /// last brightness could become wrong unnoticed and is forgotten
-    /// (`a_panicking_monitor_forgets_the_brightness`). After an error, the connection to the
-    /// compositor is lost, and with it the window, so the last brightness stays.
+    /// INVARIANT: a panic or an error ends only this thread. The window has a connection of its
+    /// own and goes on without it, so the last brightness could become wrong unnoticed and is
+    /// forgotten (`a_monitor_that_ends_early_forgets_the_brightness`).
     fn monitor(mut self, mut dispatch: impl FnMut(&mut Self) -> Result<usize, DispatchError>) {
         // The provider holds the other reference. Once its window has
         // closed, the next event ends this thread, which it asks for.
@@ -212,6 +223,7 @@ impl State {
                         %error,
                         "stopped monitoring Wayland color-management output changes"
                     );
+                    self.forget_luminances();
                     break;
                 }
                 Err(payload) => {
@@ -511,7 +523,9 @@ mod tests {
     use std::os::unix::net::UnixStream;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use wayland_client::backend::WaylandError;
+    use wayland_client::backend::protocol::Message;
+    use wayland_client::backend::smallvec::SmallVec;
+    use wayland_client::backend::{ObjectId, WaylandError};
 
     use super::*;
 
@@ -539,41 +553,39 @@ mod tests {
     }
 
     #[test]
-    fn a_panicking_monitor_forgets_the_brightness() {
+    fn a_monitor_that_ends_early_forgets_the_brightness() {
         type Dispatch = fn(&mut State) -> Result<usize, DispatchError>;
         let lost = |_: &mut State| {
             let error = std::io::Error::from(std::io::ErrorKind::BrokenPipe);
             Err(DispatchError::Backend(WaylandError::Io(error)))
         };
         let unknown = Err(HdrUnavailableReason::MissingDisplayInformation);
-        let cases: [(Dispatch, HdrTarget, usize); 3] = [
-            (lost, wayland_target(200, 600), 0),
-            (|_| panic!("a bug in an event handler"), unknown, 1),
+        let cases: [Dispatch; 3] = [
+            lost,
+            |_| panic!("a bug in an event handler"),
             // The snapshot can be locked at that moment.
-            (
-                |state| {
-                    let snapshot = Arc::clone(&state.snapshot);
-                    let _guard = lock_unpoisoned(&snapshot);
-                    panic!("a bug while publishing");
-                },
-                unknown,
-                1,
-            ),
+            |state| {
+                let snapshot = Arc::clone(&state.snapshot);
+                let _guard = lock_unpoisoned(&snapshot);
+                panic!("a bug while publishing");
+            },
         ];
-        for (dispatch, expected, expected_changes) in cases {
+        for dispatch in cases {
             let (state, changes) = monitored_display();
             let provider = DisplayTargetProvider {
                 snapshot: Arc::clone(&state.snapshot),
                 wake: None,
             };
+            assert_eq!(provider.target(Some("DP-1")), wayland_target(200, 600));
             let mut events = 0;
             state.monitor(|state| {
                 events += 1;
                 if events < 3 { Ok(1) } else { dispatch(state) }
             });
             assert_eq!(events, 3);
-            assert_eq!(provider.target(Some("DP-1")), expected);
-            assert_eq!(changes.load(Ordering::Relaxed), expected_changes);
+            // The window hears of it once.
+            assert_eq!(provider.target(Some("DP-1")), unknown);
+            assert_eq!(changes.load(Ordering::Relaxed), 1);
         }
     }
 
@@ -595,6 +607,36 @@ mod tests {
             assert_eq!(request.is_ok_and(|bytes| bytes > 0), is_running);
             drop(state);
         }
+    }
+
+    #[test]
+    fn a_poisoned_connection_does_not_panic_the_closing_window() {
+        let (client, _compositor) = UnixStream::pair().unwrap();
+        let connection = Connection::from_socket(client).unwrap();
+        let event_queue = connection.new_event_queue();
+        // Still there, like that of a monitor that has not finished unwinding.
+        let (state, _) = monitored_display();
+        let provider = DisplayTargetProvider {
+            snapshot: Arc::clone(&state.snapshot),
+            wake: Some((connection.clone(), event_queue.handle())),
+        };
+
+        // The backend checks a request while it holds its lock.
+        let unknown_request = Message {
+            sender_id: connection.display().id(),
+            opcode: u16::MAX,
+            args: SmallVec::new(),
+        };
+        let backend = connection.backend();
+        let request = || backend.send_request(unknown_request, None, None);
+        let sent: std::thread::Result<Result<ObjectId, _>> =
+            panic::catch_unwind(AssertUnwindSafe(request));
+        assert!(sent.is_err());
+        let flushed = panic::catch_unwind(AssertUnwindSafe(|| connection.flush()));
+        assert!(flushed.is_err(), "the lock is poisoned");
+
+        drop(provider);
+        assert_eq!(Arc::strong_count(&state.snapshot), 1);
     }
 
     const fn luminances(reference_white_nits: u32, maximum_nits: u32) -> WaylandLuminances {

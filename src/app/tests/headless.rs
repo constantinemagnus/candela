@@ -25,7 +25,7 @@ mod windows;
 
 use self::clipboard::FakeClipboard;
 
-const TIMEOUT: Duration = Duration::from_secs(20);
+pub(super) const TIMEOUT: Duration = Duration::from_secs(20);
 const SIZE: PhysicalSize<u32> = PhysicalSize::new(1200, 800);
 /// A tile in a window 800 points tall, and the gap after it, as checked by
 /// `tiles_follow_the_window_height_within_the_thumbnail_size`.
@@ -44,7 +44,7 @@ impl EventLoopProxyProvider for NoWakeUp {
 /// An event loop that does nothing. The tests take the events from the
 /// application's channel themselves.
 #[derive(Debug)]
-struct HeadlessLoop;
+pub(super) struct HeadlessLoop;
 
 impl ActiveEventLoop for HeadlessLoop {
     fn create_proxy(&self) -> EventLoopProxy {
@@ -431,6 +431,26 @@ impl Headless {
         }
     }
 
+    fn ui_is_due(&self) -> bool {
+        self.app.ui.as_ref().unwrap().is_due(Instant::now())
+    }
+
+    /// Holds back the result of the running folder search, as if it was slow, until the UI
+    /// rests while it shows the progress.
+    fn rest_while_searching(&mut self) -> UserEvent {
+        let deadline = Instant::now() + TIMEOUT;
+        let found = loop {
+            let event = self.next_event(deadline);
+            if matches!(event, UserEvent::FolderNavigationComplete { .. }) {
+                break event;
+            }
+            self.app.handle_user_event(&HeadlessLoop, event);
+        };
+        self.run_until("the UI to rest", |headless| !headless.ui_is_due());
+        assert!(self.app.session.progress().is_some());
+        found
+    }
+
     fn listed(&self) -> Vec<&Path> {
         let listing = self.app.gallery.listing.as_ref().unwrap();
         assert_eq!(self.app.gallery.file_names.len(), listing.files.len());
@@ -510,6 +530,7 @@ pub(super) fn application(cli: &Cli) -> Application<'_> {
     let mut application = Application {
         cli,
         closed_window_deletions: Vec::new(),
+        closed_window_failures: Vec::new(),
         copy_order: CopyOrder::default(),
         decode_limits: DecodeLimits::from_memory_ceiling_mib(64),
         decoded_cache_bytes: mib_to_bytes(64),
@@ -517,6 +538,7 @@ pub(super) fn application(cli: &Cli) -> Application<'_> {
         #[cfg(target_os = "macos")]
         finder_files: mpsc::channel().1,
         gpu_instance: None,
+        probed_files: mpsc::channel(),
         proxy: HeadlessLoop.create_proxy(),
         viewers: Vec::new(),
     };
@@ -670,6 +692,50 @@ fn home_and_end_jump_to_the_ends_of_the_folder() {
         assert_eq!(headless.app.session.take_notice(), None);
         assert_eq!(headless.shown(), headless.paths[index]);
     }
+}
+
+#[test]
+fn a_search_that_ends_without_an_image_hides_its_progress() {
+    let mut headless = Headless::open_folder(1, ToolbarMode::Hidden);
+    let shown = headless.paths[0].clone();
+    headless.settle(&shown);
+    headless.press_key(KeyCode::End, false);
+    let found = headless.rest_while_searching();
+
+    headless.app.handle_user_event(&HeadlessLoop, found);
+    assert!(headless.app.session.progress().is_none());
+    // No notice asks for the pass that hides it.
+    assert_eq!(headless.app.session.take_notice(), None);
+    assert!(headless.ui_is_due());
+}
+
+#[test]
+fn a_canceled_successor_search_hides_its_progress() {
+    let mut headless = Headless::open_folder(2, ToolbarMode::Hidden);
+    let shown = headless.paths[0].clone();
+    headless.settle(&shown);
+    headless.start_delete();
+    headless.finish_delete(Ok(()));
+    headless.app.run_due_work(&HeadlessLoop);
+    let target = headless.app.session.search_target();
+    assert_eq!(target, Some(FolderTarget::Successor));
+    let found = headless.rest_while_searching();
+
+    // A dropped file goes first, but its path has not arrived yet.
+    let id = DataTransferId::from_raw(1);
+    headless.app.pending_drop = Some(PendingDrop {
+        id,
+        fetch_serial: AsyncRequestSerial::get(),
+        dropped: false,
+        data: None,
+    });
+    headless.app.handle_file_dropped(id);
+    assert!(headless.app.session.progress().is_none());
+    assert_eq!(headless.app.session.take_notice(), None);
+    assert!(headless.ui_is_due());
+    // The late result changes nothing.
+    headless.app.handle_user_event(&HeadlessLoop, found);
+    assert!(!headless.app.session.is_opening());
 }
 
 #[test]

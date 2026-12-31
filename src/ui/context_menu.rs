@@ -50,11 +50,13 @@ pub enum MenuAction {
     Reload,
     Reveal,
     MoveToTrash,
+    NewWindow,
+    CloseWindow,
 }
 
 impl MenuAction {
     /// Every item, in the order of the menu.
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 18] = [
         Self::CopyImage,
         Self::CopyPath,
         Self::Paste,
@@ -71,6 +73,8 @@ impl MenuAction {
         Self::Reload,
         Self::Reveal,
         Self::MoveToTrash,
+        Self::NewWindow,
+        Self::CloseWindow,
     ];
 
     const fn label(self) -> &'static str {
@@ -93,6 +97,8 @@ impl MenuAction {
             Self::Reveal if cfg!(target_os = "macos") => "Show in Finder",
             Self::Reveal => "Show in Folder",
             Self::MoveToTrash => "Move to Trash",
+            Self::NewWindow => "New Window",
+            Self::CloseWindow => "Close Window",
         }
     }
 
@@ -123,6 +129,8 @@ impl MenuAction {
             Self::Reveal => "Shift+O",
             Self::MoveToTrash if macos => "⌘⌫",
             Self::MoveToTrash => "Del",
+            Self::NewWindow => "N",
+            Self::CloseWindow => "Q",
         }
     }
 }
@@ -163,7 +171,7 @@ enum Entry {
     Separator,
 }
 
-const MENU_ENTRIES: [Entry; 10] = [
+const MENU_ENTRIES: [Entry; 13] = [
     Entry::Item(MenuAction::CopyImage),
     Entry::Item(MenuAction::CopyPath),
     Entry::Item(MenuAction::Paste),
@@ -174,6 +182,9 @@ const MENU_ENTRIES: [Entry; 10] = [
     Entry::Item(MenuAction::Reload),
     Entry::Item(MenuAction::Reveal),
     Entry::Item(MenuAction::MoveToTrash),
+    Entry::Separator,
+    Entry::Item(MenuAction::NewWindow),
+    Entry::Item(MenuAction::CloseWindow),
 ];
 const VIEW_ENTRIES: [Entry; 6] = [
     Entry::Item(MenuAction::FitToWindow),

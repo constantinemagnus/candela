@@ -228,6 +228,9 @@ fn the_menu_has_the_agreed_structure() {
             "Reload",
             reveal,
             "Move to Trash",
+            "-",
+            "New Window",
+            "Close Window",
         ]
     );
     assert_eq!(
@@ -259,6 +262,25 @@ fn the_menu_has_the_agreed_structure() {
 }
 
 #[test]
+fn a_line_keeps_the_window_items_apart_from_the_file_items() {
+    let mut driver = Driver::new(SIZE, Behind::Image);
+    let menu = driver.open(CANVAS);
+    let row = |action| menu.item(action).unwrap();
+    let (trash, new) = (row(MenuAction::MoveToTrash), row(MenuAction::NewWindow));
+    assert!((new.y - trash.y - ROW_HEIGHT - SEPARATOR_HEIGHT).abs() < 0.01);
+    // Nothing comes after them.
+    let bottom = menu.menu_rect.get().bottom() - frame().total_margin().bottom;
+    let close = row(MenuAction::CloseWindow);
+    assert!((close.y + ROW_HEIGHT / 2.0 - bottom).abs() < 0.01);
+
+    // The line itself does nothing.
+    let line = pos2(trash.x, f32::midpoint(trash.y, new.y));
+    let pass = driver.click(&menu, line);
+    assert_eq!(pass.out.actions, []);
+    assert!(!is_highlighted(&pass, line));
+}
+
+#[test]
 fn every_label_and_shortcut_fits_and_has_its_glyphs() {
     let mut driver = Driver::new(SIZE, Behind::Image);
     driver.pass(None, Vec::new());
@@ -282,7 +304,7 @@ fn every_label_and_shortcut_fits_and_has_its_glyphs() {
 
 #[test]
 fn the_menu_stays_in_the_window_and_a_submenu_beside_it() {
-    for size in [SIZE, vec2(480.0, 300.0), vec2(2560.0, 1440.0)] {
+    for size in [SIZE, vec2(480.0, 330.0), vec2(2560.0, 1440.0)] {
         let window = Rect::from_min_size(Pos2::ZERO, size);
         for x in [0.0, 10.0, size.x / 2.0, size.x - 10.0, size.x] {
             for y in [0.0, 10.0, size.y / 2.0, size.y - 10.0, size.y] {
@@ -938,7 +960,7 @@ fn a_window_of_any_size_gives_finite_sizes() {
 }
 
 /// Windows too narrow for a submenu beside the menu, which then covers a part
-/// of it. In the second one it is also too low, so the submenu scrolls.
+/// of it. The second one is also too low, so both scroll.
 const NARROW: Vec2 = vec2(300.0, 600.0);
 const NARROW_AND_LOW: Vec2 = vec2(260.0, 290.0);
 
@@ -957,7 +979,7 @@ fn covered_places() -> [(&'static str, Vec2, Pos2, Vec<MenuAction>); 3] {
         (
             "the scroll bar",
             NARROW_AND_LOW,
-            pos2(244.0, 245.0),
+            pos2(244.0, 235.0),
             Vec::new(),
         ),
     ]
@@ -980,9 +1002,18 @@ fn a_submenu_lets_no_click_through_to_the_menu_behind_it() {
     let opener = Some(MenuAction::FitToWindow);
     let anchor = pos2(20.0, 20.0);
     for (name, size, place, disabled) in covered_places() {
+        // On the menu above the submenu, and on an enabled row of the submenu. The low window
+        // moves the menu up.
+        let (paste, first) = if size == NARROW {
+            (pos2(100.0, 95.0), pos2(100.0, 165.0))
+        } else {
+            (pos2(100.0, 79.0), pos2(100.0, 149.0))
+        };
         let run = |from: Pos2, to: Pos2| {
             run_events_in(size, anchor, &disabled, opener, |menu| {
                 assert_covers_the_menu(menu, place, name);
+                assert!((menu.item(MenuAction::Paste).unwrap().y - paste.y).abs() < 9.0);
+                assert!((menu.item(MenuAction::FitToWindow).unwrap().y - first.y).abs() < 9.0);
                 vec![
                     Event::PointerMoved(from),
                     press(from),
@@ -992,10 +1023,7 @@ fn a_submenu_lets_no_click_through_to_the_menu_behind_it() {
             })
         };
         assert_eq!(run(place, place), [], "{name}");
-        // Between the panels: on the menu above the submenu, on an enabled row
-        // of the submenu, and on what is left of the covered row beside it.
-        let paste = pos2(100.0, 95.0);
-        let first = pos2(100.0, 165.0);
+        // Between the panels, also on what is left of the covered row beside the submenu.
         assert_eq!(run(paste, paste), [Action::Menu(MenuAction::Paste)]);
         assert_eq!(run(first, first), [Action::Menu(MenuAction::FitToWindow)]);
         for (from, to) in [
@@ -1027,6 +1055,60 @@ fn a_submenu_lets_no_click_through_to_the_menu_behind_it() {
         assert_eq!(menu.submenu.get(), None);
         let events = vec![press(trash), release(place)];
         assert_eq!(driver.pass(Some(&menu), events).out.actions, ran, "{name}");
+    }
+}
+
+/// No window has the scroll bar of a submenu over a row of the menu that can be clicked: where
+/// a submenu scrolls, the longer menu does too, and its own scroll bar lies there. So this
+/// puts the submenu of a low window over the menu of a high one, to test the hit test itself.
+#[test]
+fn the_scroll_bar_of_a_submenu_covers_the_menu_behind_it() {
+    let anchor = pos2(20.0, 20.0);
+    let open = |size| {
+        let mut driver = Driver::new(size, Behind::Image);
+        let menu = driver.open(anchor);
+        driver.hover(&menu, menu.opener(MenuAction::FitToWindow).unwrap());
+        (driver, menu)
+    };
+    let place = pos2(244.0, 245.0);
+    let paste = pos2(100.0, 95.0);
+    let first = pos2(100.0, 149.0);
+    for (from, to) in [
+        (place, place),
+        (place, paste),
+        (paste, place),
+        (place, first),
+        (first, place),
+    ] {
+        let (mut driver, menu) = open(NARROW);
+        let (_, low) = open(NARROW_AND_LOW);
+        // Without the submenu, a click there would move the file to the trash.
+        menu.submenu_rect.set(Rect::NOTHING);
+        let behind = menu.target_at(place).unwrap();
+        assert_eq!(behind.entry, Entry::Item(MenuAction::MoveToTrash));
+        assert!(behind.enabled);
+
+        let submenu = low.submenu_rect.get();
+        assert!(submenu.height() < panel_size(&VIEW_ENTRIES).y, "it scrolls");
+        menu.submenu_rect.set(submenu);
+        menu.submenu_targets.replace(low.submenu_targets.take());
+        let target = |at| menu.target_at(at).map(|target| target.entry);
+        assert_eq!(target(place), None);
+        assert_eq!(target(paste), Some(Entry::Item(MenuAction::Paste)));
+        assert_eq!(target(first), Some(Entry::Item(MenuAction::FitToWindow)));
+
+        // All in one pass, because it draws the submenu of the high window again.
+        let events = vec![
+            Event::PointerMoved(from),
+            press(from),
+            Event::PointerMoved(to),
+            release(to),
+            Event::PointerMoved(place),
+        ];
+        let pass = driver.pass(Some(&menu), events);
+        assert_eq!(pass.out.actions, [], "{from:?} to {to:?}");
+        assert_eq!(menu.submenu.get(), Some(Submenu::View));
+        assert!(!is_highlighted(&pass, place));
     }
 }
 
