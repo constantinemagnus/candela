@@ -12,8 +12,57 @@ permissions:
   contents: read
 
 jobs:
+  # Pushing main together with a version tag starts two runs for the same commit.
+  # The tag run does everything, so the main run skips its quality jobs.
+  # Keep this job free of a job-level `if`: skipping it would skip its dependents.
+  check-duplicate:
+    name: Check for a version tag run
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      skip: ${{ steps.check.outputs.skip }}
+    steps:
+      - name: Look for a version tag on this commit
+        id: check
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          skip=false
+          if [[ "$GITHUB_EVENT_NAME" == "push" && "$GITHUB_REF" == "refs/heads/main" ]]; then
+            auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 --wrap=0)
+            echo "::add-mask::$auth"
+            # Passed through the environment to keep the token out of the arguments.
+            export GIT_TERMINAL_PROMPT=0 GIT_CONFIG_COUNT=1
+            export GIT_CONFIG_KEY_0="http.$GITHUB_SERVER_URL/.extraHeader"
+            export GIT_CONFIG_VALUE_0="Authorization: Basic $auth"
+            if refs=$(timeout 60 git ls-remote --tags \
+                "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" 'refs/tags/v*'); then
+              # An annotated tag lists its tag object first and then its commit as
+              # "<tag>^{}", which replaces it here. A lightweight tag lists only the commit.
+              declare -A commits=()
+              while IFS=$'\t' read -r sha ref; do
+                # Like the "v*" trigger above, ignore tags that contain a slash.
+                [[ "$ref" =~ ^refs/tags/v[^/]*$ ]] || continue
+                commits["${ref%'^{}'}"]=$sha
+              done <<< "$refs"
+              for tag in "${!commits[@]}"; do
+                if [[ "${commits[$tag]}" == "$GITHUB_SHA" ]]; then
+                  echo "::notice::${tag#refs/tags/} is on this commit, its run does the checks."
+                  skip=true
+                fi
+              done
+            else
+              echo "::warning::Could not list the remote tags, running all checks."
+            fi
+          fi
+          echo "skip=$skip" >> "$GITHUB_OUTPUT"
+
   quality-linux:
     name: Quality checks (Linux)
+    needs: check-duplicate
+    if: needs.check-duplicate.outputs.skip != 'true'
     runs-on: ubuntu-24.04
     env:
       SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
@@ -104,6 +153,8 @@ jobs:
 
   quality-windows:
     name: Quality checks (Windows)
+    needs: check-duplicate
+    if: needs.check-duplicate.outputs.skip != 'true'
     runs-on: windows-2025
     env:
       # The lld of the pinned toolchain links the many test binaries faster than link.exe.
@@ -163,6 +214,8 @@ jobs:
 
   quality-macos:
     name: Quality checks (macOS)
+    needs: check-duplicate
+    if: needs.check-duplicate.outputs.skip != 'true'
     runs-on: macos-15
     steps:
       - name: Check out repository
@@ -194,6 +247,8 @@ jobs:
 
   quality-arch:
     name: Quality checks (Arch Linux with HEIC)
+    needs: check-duplicate
+    if: needs.check-duplicate.outputs.skip != 'true'
     runs-on: ubuntu-24.04
     container: archlinux:latest
     steps:
