@@ -78,6 +78,11 @@
   </branding>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="0.5.1" date="2026-12-31">
+      <description>
+        <p>Adds New Window and Close Window to the image context menu, updates the static libdav1d AV1 decoder in the AppImage and macOS packages to 1.6.0, improves the reliability of multi-window, clipboard, move to trash, Finder, and Wayland display handling, and refreshes the documentation.</p>
+      </description>
+    </release>
     <release version="0.5.0" date="2026-12-31">
       <description>
         <p>Adds multi-window support with shared GPU instance and cross-window clipboard ordering, delayed slow-open progress notices, block-cached JPEG XL file reading for network shares, PQ/HLG ICC v4.4 decoding for static and animated JPEG XL, multi-file same-folder CLI selection, comprehensive decode memory-budget and metadata hardening, and an auto-sized Info sidebar with centered bottom toolbar, thumbnail strip, and toasts.</p>
