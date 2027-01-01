@@ -21,7 +21,7 @@
   </p>
 </div>
 
-## What it does
+## Features
 
 - **Opens almost everything:** everyday photos, vector graphics, HDR stills, and animated GIF, APNG, WebP, JPEG XL, and AVIF files with play/pause and frame stepping.
 - **True HDR when you have it:** displays HDR images natively in BT.2100 PQ on HDR monitors, and tone-maps them cleanly to sRGB on SDR screens.
