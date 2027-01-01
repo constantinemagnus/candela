@@ -51,7 +51,11 @@ Works with SDR, PQ, HLG, CMYK, gain maps, and linear RGB (including scRGB) image
 Prebuilt Linux and Windows packages are on [GitHub Releases](https://github.com/constantinemagnus/candela/releases).
 
 - **Linux (`x86_64` AppImage):** needs glibc 2.36+, a native Wayland session, and a Vulkan driver.
-- **Windows (`x86_64` portable ZIP and NSIS installer):** builds aren't code-signed yet, so SmartScreen may show a warning. Click **More info** → **Run anyway** to open it.
+- **Windows (`x86_64` portable ZIP and NSIS installer):** install via WinGet or download from Releases. Builds aren't code-signed yet, so SmartScreen may show a warning. Click **More info** → **Run anyway** to open it.
+
+  ```console
+  winget install ConstantineMagnus.Candela
+  ```
 - **macOS (Metal):** manual and version-tag CI runs produce an Apple silicon DMG as the `candela-macos-dmg` workflow artifact. It hasn't been tested on macOS hardware yet, so please verify HDR and display output on your own screen. The app is only ad-hoc signed and not notarized, so Gatekeeper may block it — if you trust the download, open it via [System Settings → Privacy & Security → Open Anyway](https://support.apple.com/en-us/102445).
 
 All prebuilt packages leave out HEIC/HEIF support. Build from source with `--features heic` (or use the Arch `PKGBUILD`) if you want it.
